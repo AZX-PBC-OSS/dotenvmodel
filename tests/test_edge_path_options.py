@@ -1,5 +1,6 @@
 """Tests for path resolution and require_exists options."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -53,7 +54,9 @@ class TestPathResolution:
         try:
             link.symlink_to(target, target_is_directory=True)
         except OSError as exc:
-            pytest.skip(f"Symlink creation unavailable: {exc}")
+            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip(f"Symlink creation unavailable: {exc}")
+            raise
 
         class Config(DotEnvConfig):
             path: Path = Field()

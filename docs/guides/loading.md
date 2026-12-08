@@ -128,6 +128,8 @@ Resolution re-runs on every `load()` / `reload()`, so a default picks up a chang
 
 Bare keys (a line with just `KEY`, no `=`) are left unset — python-dotenv's `load_dotenv()` skips them too, so a bare key never satisfies a field with an empty string.
 
+Inline comments on empty values follow `python-dotenv>=1.2.4` rules: an unquoted empty value followed by whitespace and `# comment` (e.g., `KEY= # comment`) parses as `""`, whereas a `#` immediately after `=` with no preceding whitespace (e.g., `KEY=#value`) is kept as literal data `"#value"`.
+
 ## The `env` Parameter
 
 The `env` parameter selects which environment-specific files to load. If not provided, it reads from the `ENV` environment variable, defaulting to `"dev"`.
