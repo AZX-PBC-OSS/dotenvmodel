@@ -1,5 +1,7 @@
 """Tests for Field constraint parameter validation."""
 
+from decimal import Decimal
+
 import pytest
 
 from dotenvmodel import Field
@@ -111,8 +113,22 @@ class TestFieldConstraintValidation:
 
     def test_decimal_constraints(self) -> None:
         """Test that Decimal values work for numeric constraints."""
-        from decimal import Decimal
-
         # Should succeed
         Field(ge=Decimal("0"), le=Decimal("1"))
         Field(gt=Decimal("0"), lt=Decimal("1"))
+
+    def test_nan_numeric_bounds_rejected(self) -> None:
+        """A NaN bound would compare false against every value; reject it."""
+        with pytest.raises(ValueError, match="ge cannot be NaN"):
+            Field(ge=float("nan"))
+        with pytest.raises(ValueError, match="le cannot be NaN"):
+            Field(le=Decimal("NaN"))
+        with pytest.raises(ValueError, match="gt cannot be NaN"):
+            Field(gt=float("nan"))
+        with pytest.raises(ValueError, match="lt cannot be NaN"):
+            Field(lt=Decimal("sNaN"))
+
+    def test_signaling_nan_bound_rejected_before_constraint_comparison(self) -> None:
+        """A signaling-NaN bound must not escape as decimal.InvalidOperation."""
+        with pytest.raises(ValueError, match="ge cannot be NaN"):
+            Field(ge=Decimal("sNaN"), le=Decimal("1"))

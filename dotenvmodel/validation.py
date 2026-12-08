@@ -1,6 +1,7 @@
 """Field validation logic for dotenvmodel."""
 
-from decimal import Decimal
+import math
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -17,7 +18,8 @@ def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_n
         - Call directly if you need to validate a value outside of config loading
 
     Validates:
-        - Numeric constraints: `ge`, `le`, `gt`, `lt` (for int, float, Decimal)
+        - Numeric constraints: `ge`, `le`, `gt`, `lt` (for int, float, Decimal);
+          a constrained value must also be finite
         - String constraints: `min_length`, `max_length`, `regex` (for str, SecretStr)
         - Choice validation: `choices` (for any type)
         - Collection size: `min_items`, `max_items` (for list, set, tuple, dict)
@@ -72,10 +74,44 @@ def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_n
         _validate_uuid_version(field_name, value, field_info, env_var_name)
 
 
+def _is_non_finite(value: int | float | Decimal) -> bool:
+    """True for NaN or a signed infinity.
+
+    ``Decimal.is_finite()`` is the only safe check for a ``Decimal``:
+    ``math.isnan`` raises on a signaling NaN and the ``Decimal`` comparison
+    operators raise ``InvalidOperation``. ``bool`` and ``int`` values cannot
+    be non-finite.
+    """
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    return False
+
+
 def _validate_numeric(
     field_name: str, value: int | float | Decimal, field_info: FieldInfo, env_var_name: str
 ) -> None:
-    """Validate numeric constraints (ge, le, gt, lt) for int, float, and Decimal."""
+    """Validate numeric constraints (ge, le, gt, lt) for int, float, and Decimal.
+
+    A field carrying a numeric bound must hold a finite value. NaN compares
+    false against every bound, so without this check it silently satisfies
+    all of them; infinity can satisfy ``ge``/``gt`` while being no real
+    quantity. Unconstrained numeric fields keep accepting non-finite values
+    for 1.x compatibility.
+    """
+    bounded = any(
+        bound is not None for bound in (field_info.ge, field_info.le, field_info.gt, field_info.lt)
+    )
+    if bounded and _is_non_finite(value):
+        raise ConstraintViolationError(
+            field_name=field_name,
+            value=value,
+            constraint="finite",
+            error_msg="Value must be finite when a numeric constraint is set",
+            env_var_name=env_var_name,
+        )
+
     if field_info.ge is not None and value < field_info.ge:
         raise ConstraintViolationError(
             field_name=field_name,
@@ -183,6 +219,22 @@ def _unwrap_secret(value: Any) -> Any:
     return value.get_secret_value() if isinstance(value, SecretStr) else value
 
 
+def _matches_choice(value: Any, choice: Any) -> bool:
+    """Compare a value with one allowed choice using list-membership semantics.
+
+    Identity succeeds without calling ``==`` and the allowed choice is the
+    left operand, matching ``value in choices``. A ``Decimal`` signaling NaN
+    otherwise raises ``decimal.InvalidOperation`` on ``==``; that signal means
+    "not a choice" rather than escaping the validation pipeline.
+    """
+    if value is choice:
+        return True
+    try:
+        return bool(choice == value)
+    except InvalidOperation:
+        return False
+
+
 def _validate_choices(
     field_name: str, value: Any, field_info: FieldInfo, env_var_name: str
 ) -> None:
@@ -194,9 +246,9 @@ def _validate_choices(
     whose ``repr`` masks any secret, so no plaintext reaches the message.
     """
     choices = field_info.choices
-    if choices is not None and _unwrap_secret(value) not in [
-        _unwrap_secret(choice) for choice in choices
-    ]:
+    if choices is not None and not any(
+        _matches_choice(_unwrap_secret(value), _unwrap_secret(choice)) for choice in choices
+    ):
         raise ConstraintViolationError(
             field_name=field_name,
             value=value,

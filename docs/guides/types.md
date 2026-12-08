@@ -307,6 +307,9 @@ Collection types are parsed from comma-separated strings by default. Use the `se
         | `1w` | 1 week |
         | `1d2h30m` | 1 day 2 hours 30 minutes |
 
+    !!! note "The whole string must parse"
+        Trailing or embedded characters are rejected rather than ignored: `1hour` and `1h; rm -rf /` raise `TypeCoercionError` instead of silently becoming one hour. Out-of-range durations (e.g. `1e20` seconds) also raise `TypeCoercionError`.
+
 ---
 
 ## Secret Types
@@ -425,14 +428,17 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 !!! info "Available properties"
     All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property.
 
+!!! note "Port validation"
+    A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
+
 ---
 
 ## JSON Parsing
 
 Use `Json[T]` to parse JSON strings into Python objects. The inner type parameter controls validation:
 
-- `Json[dict]` — validates the parsed result is a dict
-- `Json[list]` — validates the parsed result is a list
+- `Json[dict]` / `Json[dict[K, V]]` — validates the parsed result is a dict (element types are not checked)
+- `Json[list]` / `Json[list[T]]` — validates the parsed result is a list (element types are not checked)
 - Other inner types are accepted but not deeply validated
 
 ```python

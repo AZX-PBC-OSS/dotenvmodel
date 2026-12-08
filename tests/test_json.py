@@ -125,6 +125,28 @@ class TestJsonType:
 
         assert "Expected JSON array (list)" in str(exc_info.value)
 
+    def test_json_parameterized_dict_rejects_array(self) -> None:
+        """A parameterized Json[dict[...]] enforces the dict shape too."""
+
+        class Config(DotEnvConfig):
+            flags: Json[dict[str, bool]] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"FLAGS": '["not", "a", "dict"]'})
+
+        assert "Expected JSON object (dict)" in str(exc_info.value)
+
+    def test_json_parameterized_list_rejects_object(self) -> None:
+        """A parameterized Json[list[...]] enforces the list shape too."""
+
+        class Config(DotEnvConfig):
+            roles: Json[list[str]] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ROLES": '{"not": "a list"}'})
+
+        assert "Expected JSON array (list)" in str(exc_info.value)
+
     def test_json_with_default(self) -> None:
         """Test JSON field with default value."""
 

@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, get_origin
 from urllib.parse import ParseResult, unquote, urlparse
 from uuid import UUID
 
@@ -173,7 +173,14 @@ class BaseDsn(str):
 
     def __new__(cls, value: str) -> Self:
         """Validate and create DSN instance."""
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            # NFKC validation can quote the raw netloc, including a password.
+            # Assign a sentinel and raise only after leaving the except block.
+            parsed = None
+        if parsed is None:
+            raise ValueError("URL is malformed")
 
         # Check for scheme
         if not parsed.scheme:
@@ -188,6 +195,19 @@ class BaseDsn(str):
         # Check for host if required
         if cls.require_host and not parsed.netloc:
             raise ValueError("URL must have a host")
+
+        # Validate the port eagerly. urlparse validates it lazily through the
+        # `.port` accessor, whose ValueError can quote the text occupying the
+        # port position — a netloc missing its "@host" puts the plaintext
+        # password there. Raise outside the except so __cause__/__context__
+        # stay empty and the quoted text cannot ride along.
+        invalid_port = False
+        try:
+            _ = parsed.port
+        except ValueError:
+            invalid_port = True
+        if invalid_port:
+            raise ValueError("URL contains an invalid port; expected an integer from 0 to 65535")
 
         return str.__new__(cls, value)
 
@@ -221,8 +241,9 @@ class BaseDsn(str):
 
     @property
     def port(self) -> int | None:
-        """Get the URL port or default port."""
-        return self.parsed.port or self.default_port
+        """Get the URL port, or `default_port` when the URL omits one."""
+        port = self.parsed.port
+        return self.default_port if port is None else port
 
     @property
     def path(self) -> str:
@@ -441,8 +462,10 @@ else:
             - For comma-separated lists (use `list[str]` with separator)
 
         Type Validation:
-            - `Json[dict]` validates that the parsed result is a dict
-            - `Json[list]` validates that the parsed result is a list
+            - `Json[dict]` and `Json[dict[K, V]]` validate that the parsed
+              result is a dict (element types are not checked)
+            - `Json[list]` and `Json[list[T]]` validate that the parsed result
+              is a list (element types are not checked)
             - Other inner types are accepted but not deeply validated
 
         Example:
@@ -472,6 +495,62 @@ else:
         pass
 
 
+# A plain seconds value: optional sign, digits with an optional fraction,
+# optional scientific-notation exponent.
+_SECONDS = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+# One "<amount><unit>" component of a human-readable duration ("1h", "-30m",
+# "500ms"). "ms" precedes "s"/"m" so the alternation picks the two-letter unit.
+_DURATION_TOKEN = re.compile(
+    r"(?P<amount>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?P<unit>ms|s|m|h|d|w)",
+    re.IGNORECASE,
+)
+
+_UNIT_SECONDS = {
+    "s": 1.0,
+    "m": 60.0,
+    "h": 3600.0,
+    "d": 86400.0,
+    "w": 604800.0,
+}
+
+
+def _invalid_timedelta(value: str) -> ValueError:
+    """Build the error for a duration string that does not fully parse."""
+    return ValueError(
+        f"Invalid timedelta format: {value}. "
+        "Expected format like '90' (seconds), '1h30m', '-30m', '2d', etc."
+    )
+
+
+def _duration_seconds(text: str, original: str) -> float:
+    """Sum the seconds in a stripped duration string.
+
+    The whole string must be consumed: either one plain number, or a run of
+    ``<amount><unit>`` components. Trailing or embedded garbage is rejected
+    instead of silently dropped (``"1hour"`` must not parse as one hour).
+    """
+    if _SECONDS.fullmatch(text):
+        return float(text)
+
+    if not text:
+        raise _invalid_timedelta(original)
+
+    total = 0.0
+    pos = 0
+    while pos < len(text):
+        match = _DURATION_TOKEN.match(text, pos)
+        if match is None:
+            raise _invalid_timedelta(original)
+        amount = float(match["amount"])
+        unit = match["unit"].lower()
+        # Division preserves the established half-microsecond rounding;
+        # multiplying by 0.001 can move the result across a rounding boundary.
+        total += amount / 1000 if unit == "ms" else amount * _UNIT_SECONDS[unit]
+        pos = match.end()
+    return total
+
+
 def parse_timedelta(value: str) -> timedelta:
     """Parse a human-readable duration string into a timedelta.
 
@@ -480,7 +559,7 @@ def parse_timedelta(value: str) -> timedelta:
         - Can be called directly for parsing durations outside of config
 
     Supports formats like:
-        - Plain integers: "90" (seconds)
+        - Plain seconds: "90", "1.5", "1e2" (scientific notation)
         - With units: "1h30m", "90s", "1.5h", "2d"
         - Combined: "1d2h30m"
 
@@ -492,6 +571,9 @@ def parse_timedelta(value: str) -> timedelta:
         - d: days
         - w: weeks
 
+    The entire string must be a valid duration (surrounding whitespace is
+    ignored); trailing characters such as "1hour" are rejected.
+
     Args:
         value: Duration string (e.g., "90", "1h30m", "2d")
 
@@ -499,7 +581,7 @@ def parse_timedelta(value: str) -> timedelta:
         timedelta object representing the parsed duration
 
     Raises:
-        ValueError: If the format is invalid
+        ValueError: If the format is invalid or the duration is out of range
 
     Example:
         >>> parse_timedelta("90")
@@ -515,40 +597,16 @@ def parse_timedelta(value: str) -> timedelta:
         - [`coerce_timedelta`][dotenvmodel.types.coerce_timedelta]: Wrapper that raises
           `TypeCoercionError` instead of `ValueError`.
     """
-    # Try parsing as plain number (seconds)
+    total_seconds = _duration_seconds(value.strip(), value)
     try:
-        return timedelta(seconds=float(value))
-    except ValueError:
-        pass
-
-    # Parse format like "1h30m", "90s", "-30m", etc.
-    pattern = r"(-?[\d.]+)(ms|s|m|h|d|w)"
-    matches = re.findall(pattern, value.lower())
-
-    if not matches:
-        raise ValueError(
-            f"Invalid timedelta format: {value}. "
-            "Expected format like '90' (seconds), '1h30m', '-30m', '2d', etc."
-        )
-
-    total_seconds = 0.0
-    for amount_str, unit in matches:
-        amount = float(amount_str)
-
-        if unit == "ms":
-            total_seconds += amount / 1000
-        elif unit == "s":
-            total_seconds += amount
-        elif unit == "m":
-            total_seconds += amount * 60
-        elif unit == "h":
-            total_seconds += amount * 3600
-        elif unit == "d":
-            total_seconds += amount * 86400
-        elif unit == "w":
-            total_seconds += amount * 604800
-
-    return timedelta(seconds=total_seconds)
+        return timedelta(seconds=total_seconds)
+    except (OverflowError, ValueError) as e:
+        # timedelta stores whole days/microseconds, so a huge value — or a
+        # non-finite total such as cancelling infinite components — cannot be
+        # represented. Surface it as the ValueError contract of this function
+        # instead of a raw OverflowError (or an opaque "cannot convert float
+        # NaN to integer").
+        raise ValueError(f"Duration out of range: {value}") from e
 
 
 def coerce_datetime(value: str, field_name: str, env_var_name: str) -> datetime:
@@ -589,7 +647,7 @@ def coerce_timedelta(value: str, field_name: str, env_var_name: str) -> timedelt
         - Can be called directly for parsing outside of config
 
     Supports:
-        - Plain integers: "90" (seconds)
+        - Plain seconds: "90", "1.5", "1e2" (scientific notation)
         - Human-readable: "1h30m", "90s", "2d"
 
     Args:
@@ -707,9 +765,12 @@ def coerce_json[T](
             env_var_name=env_var_name,
         ) from e
 
-    # Basic type validation if expected_type provided
+    # Basic shape validation if expected_type provided. A parameterized inner
+    # type (Json[dict[str, bool]], Json[list[str]]) is a generic alias, so
+    # normalize to its origin before comparing; element types stay unchecked.
     if expected_type is not None:
-        if expected_type is dict and not isinstance(parsed, dict):
+        shape = get_origin(expected_type) or expected_type
+        if shape is dict and not isinstance(parsed, dict):
             raise TypeCoercionError(
                 field_name=field_name,
                 value=value,
@@ -717,7 +778,7 @@ def coerce_json[T](
                 field_type=dict,
                 env_var_name=env_var_name,
             )
-        elif expected_type is list and not isinstance(parsed, list):
+        elif shape is list and not isinstance(parsed, list):
             raise TypeCoercionError(
                 field_name=field_name,
                 value=value,

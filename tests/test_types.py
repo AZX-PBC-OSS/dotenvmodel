@@ -9,7 +9,7 @@ from uuid import UUID
 import pytest
 
 from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, TypeCoercionError
-from dotenvmodel.types import SecretStr
+from dotenvmodel.types import SecretStr, parse_timedelta
 
 
 class TestPathType:
@@ -188,6 +188,47 @@ class TestDecimalType:
 
         assert "Invalid decimal format" in str(exc_info.value)
 
+    @pytest.mark.parametrize("raw", ["NaN", "sNaN", "Infinity", "-Infinity"])
+    def test_non_finite_decimal_violates_numeric_constraint(self, raw: str) -> None:
+        """A non-finite Decimal fails a numeric bound instead of bypassing it."""
+
+        class Config(DotEnvConfig):
+            ratio: Decimal = Field(ge=Decimal("0"))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_unconstrained_decimal_accepts_nan(self) -> None:
+        """1.x compatibility: a Decimal without numeric constraints still allows NaN."""
+
+        class Config(DotEnvConfig):
+            ratio: Decimal = Field()
+
+        config = Config.load_from_dict({"RATIO": "NaN"})
+        assert config.ratio.is_nan()
+
+    def test_signaling_nan_choice_does_not_escape_invalid_operation(self) -> None:
+        """A signaling-NaN comparison is a choice violation, not a raw InvalidOperation."""
+
+        class Config(DotEnvConfig):
+            tier: Decimal = Field(choices=[Decimal("1"), Decimal("2")])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TIER": "sNaN"})
+
+        assert "Value must be one of" in exc_info.value.error_msg
+
+    def test_identical_signaling_nan_choice_is_accepted(self) -> None:
+        """Choice membership keeps Python's identity-implies-equality semantics."""
+        choice = Decimal("sNaN")
+
+        class Config(DotEnvConfig):
+            tier: Decimal = Field(default=choice, choices=[choice])
+
+        assert Config.load_from_dict({}).tier is choice
+
 
 class TestDatetimeType:
     """Test datetime type coercion."""
@@ -294,6 +335,54 @@ class TestTimedeltaType:
             Config.load_from_dict({"WAIT": "not-a-duration"})
 
         assert "Invalid timedelta format" in str(exc_info.value)
+
+    def test_timedelta_signed_and_scientific_seconds(self) -> None:
+        """Plain seconds keep scientific notation and a leading sign."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        assert Config.load_from_dict({"SPAN": "+90"}).span == timedelta(seconds=90)
+        assert Config.load_from_dict({"SPAN": "1e2"}).span == timedelta(seconds=100)
+        assert Config.load_from_dict({"SPAN": "-30m"}).span == timedelta(minutes=-30)
+
+    @pytest.mark.parametrize("milliseconds", [0.0005, 9.0005, 1000.0005, 1000000000.0005])
+    def test_timedelta_fractional_milliseconds_preserve_rounding(self, milliseconds: float) -> None:
+        """Millisecond conversion retains the established seconds-based rounding."""
+        assert parse_timedelta(f"{milliseconds}ms") == timedelta(seconds=milliseconds / 1000)
+
+    def test_timedelta_preserves_case_insensitive_units_and_outer_whitespace(self) -> None:
+        """Unit parsing remains case-insensitive and ignores only surrounding whitespace."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        config = Config.load_from_dict({"SPAN": " \t1H30M\r\n"})
+        assert config.span == timedelta(hours=1, minutes=30)
+
+    @pytest.mark.parametrize("raw", ["1hour", "1h; rm -rf /", "30m extra", "   "])
+    def test_timedelta_rejects_unconsumed_input(self, raw: str) -> None:
+        """The whole string must be a duration; a discarded tail or blank input is rejected."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"SPAN": raw})
+
+        assert "Invalid timedelta format" in str(exc_info.value)
+
+    @pytest.mark.parametrize("raw", ["1e20", "999999999999999999999w", "1e400h-1e400h"])
+    def test_timedelta_overflow_raises_type_coercion_error(self, raw: str) -> None:
+        """An unrepresentable duration is a coercion error, never a raw OverflowError."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"SPAN": raw})
+
+        assert "Duration out of range" in str(exc_info.value)
 
 
 class TestSecretStrType:

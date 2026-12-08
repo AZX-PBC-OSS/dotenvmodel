@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -506,10 +507,18 @@ class FieldInfo:
 
         # Validate numeric constraint types
         for param_name, param_value in [("ge", ge), ("le", le), ("gt", gt), ("lt", lt)]:
-            if param_value is not None and not isinstance(param_value, (int, float, Decimal)):
+            if param_value is None:
+                continue
+            if not isinstance(param_value, (int, float, Decimal)):
                 raise TypeError(
                     f"{param_name} must be int, float, or Decimal, got {type(param_value).__name__}"
                 )
+            # A NaN bound never compares true, so it would silently disable the
+            # constraint (and hide itself from the contradiction checks below).
+            if isinstance(param_value, float) and math.isnan(param_value):
+                raise ValueError(f"{param_name} cannot be NaN")
+            if isinstance(param_value, Decimal) and param_value.is_nan():
+                raise ValueError(f"{param_name} cannot be NaN")
 
         # Validate length/size constraint types
         for param_name, param_value in [

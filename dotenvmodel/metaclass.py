@@ -16,6 +16,50 @@ from dotenvmodel.fields import (
     _ValidatorSpec,
 )
 
+# A pydantic decorator left in a class namespace is a silently inert hook:
+# DotEnvConfig only honours its own field pipeline. PydanticDescriptorProxy
+# carries ``decorator_info`` (whose ``decorator_repr`` names the decorator) and
+# @computed_field leaves a ``ComputedFieldInfo``; both live in the pydantic
+# package. Detection is duck-typed because pydantic is not a dependency.
+_PYDANTIC_MODEL_VALIDATOR = "@model_validator"
+
+
+def _is_pydantic_decorator(value: Any) -> bool:
+    """True when a class-namespace value is a pydantic decorator object.
+
+    Plain and ``staticmethod``/``classmethod``-wrapped values are inspected.
+    The module-name gate keeps a pydantic *data* object assigned in a class
+    body (a model instance or FieldInfo, whose type lives in the user's module
+    or in ``pydantic.fields`` without decorator metadata) from being mistaken
+    for a decorator.
+    """
+    target: Any = value
+    if isinstance(value, (staticmethod, classmethod)):
+        target = value.__func__
+    info = getattr(target, "decorator_info", None)
+    if info is not None and getattr(info, "decorator_repr", None) == _PYDANTIC_MODEL_VALIDATOR:
+        return True
+    module = getattr(type(target), "__module__", "")
+    return (
+        isinstance(module, str)
+        and module.startswith("pydantic")
+        and (info is not None or type(target).__name__ == "ComputedFieldInfo")
+    )
+
+
+def _reject_pydantic_decorators(namespace: dict[str, Any]) -> None:
+    """Fail class definition when a pydantic decorator would silently no-op.
+
+    Raises:
+        TypeError: If any namespace value is a pydantic decorator object.
+    """
+    if any(_is_pydantic_decorator(value) for value in namespace.values()):
+        raise TypeError(
+            "@pydantic.model_validator is not supported on DotEnvConfig; "
+            "use post_load() for model-wide validation or "
+            "dotenvmodel.field_validator for field hooks."
+        )
+
 
 def _is_optional_type(field_type: type) -> bool:
     """Check if a type is Optional (Union with None)."""
@@ -246,6 +290,10 @@ class ConfigMeta(type):
                 f"{type(namespace['strip_strings']).__name__}: "
                 f"{namespace['strip_strings']!r}"
             )
+
+        # A pydantic decorator in the class body would never run; fail fast
+        # instead of silently dropping a validation hook.
+        _reject_pydantic_decorators(namespace)
 
         hints = _get_annotations_from_namespace(namespace)
         own_fields: set[str] = set()

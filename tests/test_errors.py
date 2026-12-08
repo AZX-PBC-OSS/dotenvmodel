@@ -1,5 +1,7 @@
 """Tests for error messages and edge cases."""
 
+from typing import Any
+
 import pytest
 
 from dotenvmodel import (
@@ -229,6 +231,14 @@ class TestMetaclassEdgeCases:
         config = Config.load_from_dict({})
         assert config.value is None
 
+    def test_non_bool_strip_strings_rejected_at_class_definition(self) -> None:
+        """A non-bool strip_strings would silently change stripping semantics."""
+        with pytest.raises(TypeError, match="strip_strings must be a bool"):
+
+            class Bad(DotEnvConfig):
+                strip_strings: Any = "true"
+                name: str = Field()
+
 
 class TestConfigHelperMethods:
     """Test DotEnvConfig helper methods."""
@@ -325,3 +335,87 @@ class TestTypeCoercionEdgeCases:
             Config.load_from_dict({"CUSTOM": "value"})
 
         assert "Unsupported type" in str(exc_info.value)
+
+
+class _ModelValidatorInfo:
+    """Stand-in for pydantic's model-validator decorator metadata."""
+
+    decorator_repr = "@model_validator"
+
+
+class _PydanticDescriptorProxy:
+    """Stand-in for pydantic's PydanticDescriptorProxy (not a dependency)."""
+
+    def __init__(self) -> None:
+        self.decorator_info = _ModelValidatorInfo()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a pydantic decorator proxy is never called")
+
+
+class _PydanticDataValue:
+    """A pydantic-module object without decorator metadata."""
+
+    __module__ = "pydantic.fields"
+
+
+class TestPydanticDecoratorGuard:
+    """A pydantic decorator would silently no-op on DotEnvConfig; reject it."""
+
+    def test_model_validator_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+
+            class Bad(DotEnvConfig):
+                name: str = Field()
+                validate_name = _PydanticDescriptorProxy()
+
+        message = str(exc_info.value)
+        assert "@pydantic.model_validator is not supported on DotEnvConfig" in message
+        assert "post_load()" in message
+        assert "dotenvmodel.field_validator" in message
+
+    def test_wrapped_model_validator_rejected_at_class_definition(self) -> None:
+        """A staticmethod/classmethod wrapper must not hide the decorator object."""
+        with pytest.raises(TypeError, match="post_load"):
+
+            class BadStatic(DotEnvConfig):
+                name: str = Field()
+                validate_name = staticmethod(_PydanticDescriptorProxy())
+
+        with pytest.raises(TypeError, match="post_load"):
+
+            class BadClass(DotEnvConfig):
+                name: str = Field()
+                validate_name = classmethod(_PydanticDescriptorProxy())
+
+    def test_pydantic_descriptor_without_recognised_repr_rejected(self) -> None:
+        """Any pydantic decorator object is rejected, even without a known repr."""
+
+        class _Proxy:
+            __module__ = "pydantic._internal._decorators"
+            decorator_info = object()
+
+        with pytest.raises(TypeError, match="post_load"):
+
+            class Bad(DotEnvConfig):
+                name: str = Field()
+                validate_name = _Proxy()
+
+    def test_computed_field_info_rejected_at_class_definition(self) -> None:
+        """Pydantic's computed-field metadata is also an inert decorator object."""
+        computed_field_info = type("ComputedFieldInfo", (), {"__module__": "pydantic.fields"})()
+
+        with pytest.raises(TypeError, match="post_load"):
+
+            class Bad(DotEnvConfig):
+                name: str = Field()
+                display_name = computed_field_info
+
+    def test_pydantic_data_value_allowed_in_class_body(self) -> None:
+        """A pydantic-module data object is not a decorator and must not raise."""
+
+        class Config(DotEnvConfig):
+            name: str = Field()
+            pydantic_field = _PydanticDataValue()
+
+        assert Config.load_from_dict({"NAME": "ada"}).name == "ada"

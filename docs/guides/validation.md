@@ -424,6 +424,9 @@ Semantics:
 !!! tip "Pattern lineage"
     The hook follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).
 
+!!! warning "Pydantic decorators are rejected"
+    Pydantic decorator objects (`@pydantic.model_validator`, `@pydantic.computed_field`) are not honoured by `DotEnvConfig`, so they would silently never run. Defining one raises `TypeError` at class definition time; use `post_load()` for model-wide validation or `dotenvmodel.field_validator` for field hooks.
+
 ---
 
 ## Collection Size Constraints

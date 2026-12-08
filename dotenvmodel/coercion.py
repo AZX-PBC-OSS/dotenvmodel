@@ -15,7 +15,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel.exceptions import TypeCoercionError
-from dotenvmodel.types import SecretStr
+from dotenvmodel.types import SecretStr, is_sensitive_type
 
 if TYPE_CHECKING:
     from dotenvmodel.fields import FieldInfo
@@ -43,6 +43,17 @@ def unwrap_optional(field_type: TypeForm[Any]) -> TypeForm[Any]:
         if len(non_none) == 1:
             return non_none[0]
     return field_type
+
+
+def _contains_sensitive_type(field_type: TypeForm[Any]) -> bool:
+    """True when a type or any nested type argument holds sensitive values.
+
+    Collection wrappers need the recursive check: masking only the immediate
+    DSN error still lets an outer list/dict wrapper quote the raw input.
+    """
+    return is_sensitive_type(field_type) or any(
+        _contains_sensitive_type(arg) for arg in get_args(field_type)
+    )
 
 
 def is_string_like_type(field_type: TypeForm[Any]) -> bool:
@@ -287,16 +298,23 @@ def coerce_value(
             dotenv_types.PostgresDsn,
             dotenv_types.RedisDsn,
         ):
+            # The value is a connection string, so it may carry a password in
+            # the userinfo or even in the port position. Keep the construction
+            # error's message (BaseDsn sanitizes the only message that could
+            # quote one) but report the value masked, with an empty exception
+            # chain: neither the raw DSN nor the original __context__ may reach
+            # the caller.
             try:
                 return field_type(value)
             except ValueError as e:
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=value,
-                    error_msg=str(e),
-                    field_type=field_type,
-                    env_var_name=env_var_name,
-                ) from e
+                error_msg = str(e)
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=SecretStr("**********"),
+                error_msg=error_msg,
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
 
         case type() if hasattr(field_type, "__name__") and field_type.__name__.startswith("Json["):
             # Handle Json[T] type
@@ -496,6 +514,7 @@ def _coerce_list(
 
     # Coerce each item to the element type
     element_type = args[0]
+    sensitive = _contains_sensitive_type(element_type)
     result = []
     for item in items:
         try:
@@ -513,10 +532,11 @@ def _coerce_list(
                     continue
             result.append(coerced)
         except TypeCoercionError as e:
+            reported_item = "**********" if sensitive else item
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
-                error_msg=f"Failed to coerce list element '{item}': {e.error_msg}",
+                value=SecretStr("**********") if sensitive else value,
+                error_msg=f"Failed to coerce list element '{reported_item}': {e.error_msg}",
                 field_type=list,
                 env_var_name=env_var_name,
             ) from e
@@ -567,13 +587,15 @@ def _coerce_dict(
 
     key_type = args[0] if len(args) >= 1 else str
     value_type = args[1] if len(args) >= 2 else str
+    sensitive = _contains_sensitive_type(key_type) or _contains_sensitive_type(value_type)
 
     for pair in pairs:
         if "=" not in pair:
+            reported_pair = "**********" if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
-                error_msg=f"Invalid dict format. Expected 'key=value', got: {pair}",
+                value=SecretStr("**********") if sensitive else value,
+                error_msg=f"Invalid dict format. Expected 'key=value', got: {reported_pair}",
                 field_type=dict,
                 env_var_name=env_var_name,
             )
@@ -597,10 +619,11 @@ def _coerce_dict(
             # For values, we allow None if value_type is Optional
             result[coerced_key] = coerced_val
         except TypeCoercionError as e:
+            reported_pair = "**********" if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
-                error_msg=f"Failed to coerce dict pair '{pair}': {e.error_msg}",
+                value=SecretStr("**********") if sensitive else value,
+                error_msg=f"Failed to coerce dict pair '{reported_pair}': {e.error_msg}",
                 field_type=dict,
                 env_var_name=env_var_name,
             ) from e
