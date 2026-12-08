@@ -40,8 +40,10 @@ class TestPathInCollections:
             paths: list[Path] = Field(default_factory=list)
 
         config = Config.load_from_dict({"PATHS": "~/logs,/var/log"})
-        assert config.paths[0] == Path.home() / "logs"
-        assert config.paths[1] == Path("/var/log")
+        # resolve_path resolves each element, so compare against resolved paths:
+        # on macOS /var is a symlink to /private/var.
+        assert config.paths[0] == (Path.home() / "logs").resolve()
+        assert config.paths[1] == Path("/var/log").resolve()
 
     def test_resolve_path_disabled_in_list(self) -> None:
         class Config(DotEnvConfig):
