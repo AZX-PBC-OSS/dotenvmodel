@@ -141,6 +141,20 @@ config.api_url  # "https://api.example.com/api"
 
 Resolution re-runs on every `load()` / `reload()`, so a default picks up a changed environment. The resolved value then flows through the normal default machinery unchanged — a `str` default for a non-`str` field type is still coerced and validated (e.g. `"a,${REGION}"` for a `list[str]` field interpolates, then splits), and a `SecretStr` default stays masked in `repr` and errors.
 
+#### Opting Out of Interpolation
+
+Some values are opaque: a token, password, or JSON blob that happens to contain `$` or `${...}` text. Interpolating those corrupts them. `interpolate=False` on a field — or `interpolate_values = False` on the class — keeps the text exactly as the source wrote it, suppressing **both** the dotfile `${VAR}` pass for that field and the template resolution of its literal string default:
+
+```python
+class AppConfig(DotEnvConfig):
+    # ${...} in the .env value or the default stays literal
+    signing_key: SecretStr = Field(interpolate=False)
+```
+
+The cascade still merges and interpolates once for every other field: `DotenvLayer.raw_values` keeps the merged text from before the pass, and each opted-out field reads that view through [`resolve_env_value()`][dotenvmodel.loading.resolve_env_value]. Precedence is unaffected — an opted-out field resolves from the process environment first (unless `override=True`), and process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated in any mode.
+
+`read_env_files(interpolate=False)` is the whole-cascade switch for direct callers of the reader: no pass runs, so `values` holds the same literal text as `raw_values`. Because the reader never records the reference base, nothing can re-interpolate later — a lookup with `interpolate=True` against such a layer returns the literal text too, and `read_environ` has nothing left to influence.
+
 Bare keys (a line with just `KEY`, no `=`) are left unset — python-dotenv's `load_dotenv()` skips them too, so a bare key never satisfies a field with an empty string.
 
 Inline comments on empty values follow `python-dotenv>=1.2.4` rules: an unquoted empty value followed by whitespace and `# comment` (e.g., `KEY= # comment`) parses as `""`, whereas a `#` immediately after `=` with no preceding whitespace (e.g., `KEY=#value`) is kept as literal data `"#value"`.
