@@ -50,7 +50,7 @@ class ValidationError(DotEnvModelError):
     When to catch:
         - When you want to handle all validation errors (coercion + constraint)
         - As a parent class for `MissingFieldError`, `TypeCoercionError`,
-          and `ConstraintViolationError`
+          `ConstraintViolationError`, and `UnknownFieldError`
 
     Attributes:
         field_name: Name of the field that failed validation
@@ -255,11 +255,70 @@ class ConstraintViolationError(ValidationError):
         return msg
 
 
+class UnknownFieldError(ValidationError):
+    """Raised when `extra_policy="forbid"` finds an unrecognised env var.
+
+    The load inspects the variables in its prefix scope and reports every one
+    that no field in the config tree reads — typically a typo (`APP_PROT`
+    instead of `APP_PORT`) or a leftover from a removed field.
+
+    The error is **values-free**: `value` is always `None`, and the message
+    carries only the variable name, so a secret that happens to sit in an
+    unknown variable never reaches logs or error reports. One error is raised
+    per key; several aggregate into `MultipleValidationErrors` like any other
+    validation failure.
+
+    When to catch:
+        - When you want to fail startup on misconfigured or stale env vars
+        - When you want to report every unknown key at once
+
+    Attributes:
+        field_name: The unknown key (no field exists to name instead)
+        env_var_name: The unknown key
+        value: Always `None`
+
+    Example:
+        ```python
+        class AppConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            port: int = Field(default=8000)
+
+        try:
+            AppConfig.load_from_dict({"APP_PROT": "9000"})
+        except UnknownFieldError as e:
+            print(e.env_var_name)  # APP_PROT
+        ```
+
+    See Also:
+        - [`ValidationError`][dotenvmodel.exceptions.ValidationError]: Parent class.
+        - [`DotEnvConfig.extra_policy`][dotenvmodel.config.DotEnvConfig]: The setting that enables it.
+    """
+
+    def __init__(self, env_var_name: str) -> None:
+        super().__init__(
+            field_name=env_var_name,
+            value=None,
+            error_msg="Unknown environment variable: no field in the config tree reads it",
+            env_var_name=env_var_name,
+        )
+
+    def _format_message(self) -> str:
+        """Format an actionable, values-free message for an unknown key."""
+        msg = f"UnknownFieldError: Unknown environment variable '{self.env_var_name}'.\n\n"
+        msg += f"Environment variable: {self.env_var_name}\n"
+        msg += (
+            "Hint: Remove it, add a matching field, or set extra_policy='ignore' "
+            "to allow variables that no field reads"
+        )
+        return msg
+
+
 class MultipleValidationErrors(DotEnvModelError):
     """Raised when multiple validation errors occur simultaneously.
 
-    When loading a config with multiple invalid fields, all errors are
-    collected and raised together in this exception rather than failing
+    When loading a config produces multiple validation failures, all errors
+    are collected and raised together in this exception rather than failing
     on the first error.
 
     When to catch:
@@ -267,7 +326,7 @@ class MultipleValidationErrors(DotEnvModelError):
         - When you want to identify all missing/invalid fields in one pass
 
     Attributes:
-        errors: List of `ValidationError` instances (one per failed field)
+        errors: List of `ValidationError` instances (one per validation failure)
 
     Example:
         ```python

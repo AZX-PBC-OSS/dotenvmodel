@@ -98,17 +98,23 @@ class DotenvLayer:
         )
 
 
-def resolve_env_name(env: str | None) -> str:
-    """Resolve the environment name: explicit argument > `ENV` env var > "dev".
+def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) -> str:
+    """Resolve the environment name: explicit argument > selector > `ENV` > "dev".
 
     When to use:
         - Called by `resolve_load_params()` and `read_env_files()` — call
           directly only if you need the same resolution without loading
 
     Args:
-        env: Environment name, or None to read `ENV` (default "dev"; an
-            empty `ENV` value is treated as unset — the same policy
-            `DOTENV_DIR` applies to an empty value).
+        env: Environment name, or None to consult the selector variable and
+            then `ENV` (default "dev"; an empty value at either tier is
+            treated as unset — the same policy `DOTENV_DIR` applies to an
+            empty value).
+        env_selector_var: Absolute name of a process environment variable
+            that names the environment, consulted only when *env* is None.
+            It sits between the explicit argument and `ENV`, so it wins over
+            `ENV`; an empty value falls through to `ENV`. `env_prefix` is
+            never applied — the name is used as given, like an alias.
 
     Returns:
         The resolved environment name.
@@ -119,7 +125,8 @@ def resolve_env_name(env: str | None) -> str:
             that prevents path traversal via `env="../etc"`.
     """
     if env is None:
-        env = os.getenv("ENV") or "dev"
+        selected = os.getenv(env_selector_var) if env_selector_var is not None else None
+        env = selected or os.getenv("ENV") or "dev"
 
     if not env or not all(c.isalnum() or c in ("-", "_") for c in env):
         raise ValueError(
@@ -209,6 +216,7 @@ def resolve_bool(value: bool | None, env_var: str, default: bool) -> bool:
 def resolve_load_params(
     env: str | None = None,
     *,
+    env_selector_var: str | None = None,
     override: bool | None = None,
     env_dir: Path | str | None = None,
     read_dotfiles: bool | None = None,
@@ -236,13 +244,21 @@ def resolve_load_params(
     gitignored `.env.test.local` must not decide test outcomes either;
     `.env.{env}` itself is still read in every environment.
 
+    `env_selector_var` names an alternative selector variable for the
+    environment-name tier: when `env` is None it is consulted first, ahead of
+    `ENV` and `"dev"` (see `resolve_env_name`). It is a class-level setting,
+    not a `DotEnvConfig.load()` argument, so `load()` supplies it from the
+    config class.
+
     `read_environ=False` excludes `os.environ` as a *value* source only:
-    the knob channel itself (`ENV`, `DOTENV_DIR`, `DOTENV_OVERRIDE`,
-    `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL`)
-    still resolves from the process environment.
+    the knob channel itself (`ENV`, `env_selector_var`, `DOTENV_DIR`,
+    `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`,
+    `DOTENV_LOAD_LOCAL`) still resolves from the process environment.
 
     Args:
-        env: Environment name, or None for the `ENV` tier.
+        env: Environment name, or None for the selector/`ENV` tier.
+        env_selector_var: Absolute name of a selector variable that takes
+            precedence over `ENV` when `env` is None.
         override: Whether dotfiles beat the process env, or None for the tier.
         env_dir: Base directory, or None for the tier.
         read_dotfiles: Whether to read dotfiles at all, or None for the tier.
@@ -261,7 +277,7 @@ def resolve_load_params(
         - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Consumes these params.
         - [`LoadParams`][dotenvmodel.loading.LoadParams]: The record type.
     """
-    resolved_env = resolve_env_name(env)
+    resolved_env = resolve_env_name(env, env_selector_var=env_selector_var)
     return LoadParams(
         env=resolved_env,
         override=resolve_bool(override, "DOTENV_OVERRIDE", default=False),
@@ -581,7 +597,9 @@ def read_env_files(
 
     Args:
         env: Environment name (e.g., "dev", "prod", "test"). If None, reads from
-            the `ENV` environment variable, defaults to "dev"
+            the `ENV` environment variable, defaults to "dev". The class-level
+            `env_selector_var` is not consulted here: `load()` resolves the
+            environment (selector included) before it reads any files.
         env_dir: Custom base directory for .env files — a `str` is accepted
             and converted to a `Path`. If None, uses the `DOTENV_DIR`
             environment variable or current working directory

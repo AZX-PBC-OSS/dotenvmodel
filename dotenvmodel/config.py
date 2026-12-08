@@ -7,6 +7,7 @@ import os
 from collections import ChainMap
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, cast, get_origin
 
@@ -28,6 +29,7 @@ from dotenvmodel.exceptions import (
     MissingFieldError,
     MultipleValidationErrors,
     TypeCoercionError,
+    UnknownFieldError,
     ValidationError,
 )
 from dotenvmodel.fields import FieldInfo, ValidatorContext, _validator_name
@@ -526,6 +528,178 @@ def _resolve_default_value(
     return value, template
 
 
+@dataclass(frozen=True)
+class _ConfigSchema:
+    """The environment-variable surface of one config tree.
+
+    Attributes:
+        env_names: Every environment-variable name a leaf field in the tree
+            resolves, including absolute aliases, plus the root class's
+            selector variable.
+        dict_field_names: Every leaf's Python field name, which
+            `load_from_dict()` accepts as a fallback to its env-var name.
+        prefixes: The distinct non-empty `env_prefix` values in the tree,
+            sorted. Candidate keys are in scope when they start with one of
+            them; an empty tuple means the tree declares no prefix anywhere,
+            so every key of a config-owned source is in scope.
+    """
+
+    env_names: frozenset[str]
+    dict_field_names: frozenset[str]
+    prefixes: tuple[str, ...]
+
+
+def _is_nested_config(field_type: Any) -> bool:
+    """Whether *field_type* loads as a nested config rather than a scalar.
+
+    The single definition of "nested config", shared by the field loader and
+    the unknown-key schema walk so both recognise exactly the same tree. Only
+    a plain `type` counts: `Optional[Nested]` is a Union, never loads its own
+    fields, and so stays a leaf — its inner env-var names are not part of the
+    schema.
+    """
+    return isinstance(field_type, type) and issubclass(field_type, DotEnvConfig)
+
+
+def _env_schema(config_cls: "type[DotEnvConfig]") -> _ConfigSchema:
+    """Walk a config tree and collect the environment variables it resolves.
+
+    Descends through nested config fields using `_is_nested_config`, so the
+    recognised set matches what the loader actually reads at every level;
+    nested prefixes are absolute, exactly as the loader treats them.
+    """
+    names: set[str] = set()
+    dict_field_names: set[str] = set()
+    prefixes: set[str] = set()
+
+    # Only the root selector is read for this load. A nested class's selector
+    # is inert until that class is loaded directly, so it is not recognised
+    # as load-control configuration in this tree.
+    if config_cls.env_selector_var:
+        names.add(config_cls.env_selector_var)
+
+    def visit(cls: type[DotEnvConfig]) -> None:
+        own_prefix = cls.env_prefix
+        if own_prefix:
+            prefixes.add(own_prefix)
+        for field_name, (field_type, field_info) in cls._fields.items():
+            if _is_nested_config(field_type):
+                visit(cast("type[DotEnvConfig]", field_type))
+            else:
+                names.add(get_env_var_name(field_name, field_info.alias, own_prefix))
+                dict_field_names.add(field_name)
+
+    visit(config_cls)
+    return _ConfigSchema(
+        env_names=frozenset(names),
+        dict_field_names=frozenset(dict_field_names),
+        prefixes=tuple(sorted(prefixes)),
+    )
+
+
+def _unknown_env_var_names(
+    schema: _ConfigSchema,
+    *,
+    env_source: Mapping[str, str] | None,
+    dotenv_layer: DotenvLayer | None,
+    read_environ: bool,
+) -> list[str]:
+    """Candidate keys in scope that no field in the tree recognises, sorted.
+
+    A dict load's candidates are exactly its keys. An environment load
+    inspects both value layers — `os.environ` (only when `read_environ`) and
+    the merged dotfile values — even though `override` picks only one as the
+    value source: a key that would be ignored today is still a typo worth
+    reporting.
+
+    A tree with no `env_prefix` anywhere has no scope to filter by, so every
+    candidate is in scope. In production that is reachable only for the
+    application's own dotfiles with `read_environ=False`: validating dict
+    loads and loads that read the process environment require a root prefix.
+    """
+    if env_source is not None:
+        candidates: set[str] = set(env_source)
+    else:
+        candidates = set(os.environ) if read_environ else set()
+        if dotenv_layer is not None:
+            candidates.update(dotenv_layer.values)
+    if schema.prefixes:
+        candidates = {name for name in candidates if name.startswith(schema.prefixes)}
+    recognized = schema.env_names
+    if env_source is not None:
+        recognized = recognized | schema.dict_field_names
+    return sorted(candidates - recognized)
+
+
+def _check_unknown_env_vars(
+    cls: "type[DotEnvConfig]",
+    *,
+    env_source: Mapping[str, str] | None,
+    dotenv_layer: DotenvLayer | None,
+    read_environ: bool,
+    errors: list[ValidationError],
+) -> None:
+    """Apply the root class's `extra_policy` to one load.
+
+    Called once per root load: the policy of the class named in `load()`,
+    `reload()`, or `load_from_dict()` governs its whole nested tree, so
+    nested loads never run it again — no duplicate warnings or errors.
+    `warn` logs one names-only warning listing every unknown key, sorted;
+    `forbid` appends one `UnknownFieldError` per key to *errors* so they
+    aggregate with field errors like any other validation failure.
+
+    Args:
+        cls: The root config class whose policy governs this load.
+        env_source: The dict of a `load_from_dict()` call, else None.
+        dotenv_layer: The merged dotfile layer, or None when none was read.
+        read_environ: Whether `os.environ` is a value source of this load.
+        errors: The root load's collected errors; `forbid` appends to it.
+    """
+    policy = cls.extra_policy
+    if policy == "ignore":
+        return
+    unknown = _unknown_env_var_names(
+        _env_schema(cls),
+        env_source=env_source,
+        dotenv_layer=dotenv_layer,
+        read_environ=read_environ,
+    )
+    if not unknown:
+        return
+    if policy == "warn":
+        logger.warning(
+            f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
+            f"scope: {', '.join(unknown)}. Remove them, add matching fields, or set "
+            "extra_policy='forbid' to raise instead."
+        )
+        return
+    errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
+
+
+def _check_strict_policy_prefix(cls: "type[DotEnvConfig]", *, read_environ: bool) -> None:
+    """Reject a strict `extra_policy` with no prefix scope to check against.
+
+    Only guards loads whose parameters include the process environment:
+    `os.environ` is a shared, unbounded namespace, so without a prefix every
+    unrelated variable would be reported as unknown. A dotfile-only load is
+    config-owned and needs no prefix. Dict loads pass `read_environ=True` to
+    preserve their template-resolution behaviour, so they follow this guard.
+
+    Raises:
+        ValueError: If *cls* sets `extra_policy` to `warn`/`forbid`, the load
+            reads the process environment, and the root class has no
+            `env_prefix`.
+    """
+    if cls.extra_policy == "ignore" or not read_environ or cls.env_prefix:
+        return
+    raise ValueError(
+        f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
+        "Strict unknown-key handling requires a non-empty root env_prefix whenever "
+        f"read_environ=True. Set env_prefix on {cls.__name__} (for example "
+        "env_prefix='APP_'), or set extra_policy='ignore'."
+    )
+
+
 class DotEnvConfig(metaclass=ConfigMeta):
     """Base class for type-safe environment configuration.
 
@@ -561,6 +735,18 @@ class DotEnvConfig(metaclass=ConfigMeta):
             written. Per-field `Field(interpolate=...)` overrides this
             setting. Values from the process environment and
             `load_from_dict()` are never interpolated either way.
+        env_selector_var: Absolute name of the process environment variable
+            that selects the environment when `load()` gets no explicit `env`
+            (default `None`). It wins over `ENV`, an empty value falls through,
+            and `env_prefix` is never applied — like an alias. The resolved
+            name is recorded in `LoadParams`, so a bare `reload()` keeps it.
+        extra_policy: What to do with environment variables in this load's
+            prefix scope that no field in the config tree recognises (default
+            `"ignore"`). `"warn"` logs one names-only warning per load;
+            `"forbid"` raises an `UnknownFieldError` per key, aggregated like
+            any other validation error. The root class's setting governs its
+            whole nested tree, and `warn`/`forbid` need a non-empty
+            `env_prefix` whenever the load reads the process environment.
 
     Example:
         ```python
@@ -613,6 +799,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # resolves at load time, so a nested config and a subclass use their own.
     url_unquote_secrets: bool = True
     interpolate_values: bool = True
+    # Absolute name of the variable that selects the environment (no prefix);
+    # consulted only when load() receives no explicit env.
+    env_selector_var: str | None = None
+    # Unknown-key policy for this class's load; the root class's value governs
+    # its whole nested tree.
+    extra_policy: Literal["ignore", "warn", "forbid"] = "ignore"
 
     def _process_field(
         self,
@@ -674,13 +866,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # one sets) is present. A bare `field_type()` here would silently
         # produce an unloaded instance whose fields never got populated.
         #
-        # Note: this only matches a plain `type` — `Optional[Nested]` /
-        # `Nested | None` is a Union, not a `type`, so it does NOT take
-        # this branch and instead falls through to the Optional handling
-        # in coerce_value(), which just returns None for a missing literal
-        # env var without trying the nested prefix. See
+        # Note: `is_nested_config_type` only matches a plain `type` —
+        # `Optional[Nested]` / `Nested | None` is a Union, not a `type`, so
+        # it does NOT take this branch and instead falls through to the
+        # Optional handling in coerce_value(), which just returns None for a
+        # missing literal env var without trying the nested prefix. See
         # TestOptionalNestedConfigLimitation below — tracked as a known
-        # follow-up, not fixed here.
+        # follow-up, not fixed here. The unknown-key schema walk shares this
+        # helper, so both recognise the identical tree.
         #
         # Note: field_info.required is deliberately not consulted here —
         # a `Field()`-required (no default) nested config now always
@@ -696,6 +889,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 dotenv_layer=dotenv_layer,
                 override=override,
                 read_environ=read_environ,
+                # The root load already applied extra_policy across the whole
+                # tree; a nested load must not scan, warn, or raise again.
+                is_root=False,
             )
             return nested
 
@@ -857,13 +1053,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer: DotenvLayer | None = None,
         override: bool = False,
         read_environ: bool,
+        is_root: bool,
     ) -> None:
         """Process all fields from the given source, setting attributes on self.
 
         Args:
             env_source: If None, reads from environment variables. If a dict,
                 reads from the dict (for load_from_dict / testing).
-            validate: Whether to perform validation (default True).
+            validate: Whether to perform validation (default True). Also
+                gates `extra_policy` enforcement: a `validate=False` load
+                neither warns about nor rejects unknown keys.
             dotenv_layer: The merged .env cascade for this load, or None
                 when no dotfiles were read (dict loads, or
                 read_dotfiles=False). Only consulted when env_source is
@@ -879,6 +1078,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 interpolation base). `load_from_dict()` passes True — its
                 dict is the field-value source, and its template defaults
                 resolve against os.environ (documented behavior).
+            is_root: True for the load the caller asked for, False for a
+                nested config field. `extra_policy` is applied once, at the
+                root, so it covers the whole nested tree without duplicate
+                warnings or errors.
 
         Raises:
             ValidationError: If any field fails validation. Collects all errors
@@ -889,6 +1092,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
         url_unquote_default = cls.url_unquote_secrets
         interpolate_default = cls.interpolate_values
         errors: list[ValidationError] = []
+
+        if is_root and validate:
+            _check_unknown_env_vars(
+                cls,
+                env_source=env_source,
+                dotenv_layer=dotenv_layer,
+                read_environ=read_environ,
+                errors=errors,
+            )
 
         for field_name, (field_type, field_info) in cls._fields.items():
             # Resolve the tri-state fidelity options against this class's
@@ -985,6 +1197,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         | `read_environ` | `DOTENV_READ_ENVIRON` | `True` |
         | `load_local` | `DOTENV_LOAD_LOCAL` | `False` when the resolved env is `"test"`, else `True` |
 
+        The environment name has one tier above `ENV`: when `env` is None and
+        the class sets `env_selector_var`, that variable's non-empty value is
+        used; an empty value falls through to `ENV`, then to `"dev"`. An
+        explicit `env` always wins. The selector name is absolute
+        (`env_prefix` is not applied) and is read from the process
+        environment even with `read_environ=False` — it is load-control
+        configuration, not a field value.
+
         When to use:
             - In application startup to load config from the environment
             - When you want automatic `.env` file cascading
@@ -995,8 +1215,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - If you already have values in a dict: use `load_from_dict()`
 
         Args:
-            env: Environment name (e.g., "dev", "prod", "test"). If None, reads from
-                the `ENV` environment variable, defaults to "dev"
+            env: Environment name (e.g., "dev", "prod", "test"). If None, reads
+                the class's `env_selector_var` (when set) and then the `ENV`
+                environment variable, defaulting to "dev"
             override: If True, .env file values take precedence over existing
                 environment variables. If False or None-without-`DOTENV_OVERRIDE`
                 (the default), existing environment variables take precedence
@@ -1013,10 +1234,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 only (in both override modes — `override` becomes moot), and
                 `${VAR}` interpolation bases (file values and string defaults)
                 resolve against the merged dotfile values alone. The knob
-                channel itself (`ENV`, `DOTENV_DIR`, `DOTENV_OVERRIDE`,
-                `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`,
-                `DOTENV_LOAD_LOCAL`) still resolves from `os.environ` —
-                `read_environ` excludes it as a value source only
+                channel itself (`ENV`, `env_selector_var`, `DOTENV_DIR`,
+                `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
+                `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL`) still resolves from
+                `os.environ` — `read_environ` excludes it as a value source only
             load_local: If False, `.env.local` and `.env.{env}.local` are not
                 read in any environment. If None, `DOTENV_LOAD_LOCAL` applies,
                 else the default: skip `.local` files only when the resolved
@@ -1033,13 +1254,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             MissingFieldError: If a required field is not set in any source
             TypeCoercionError: If a value cannot be coerced to the field type
             ConstraintViolationError: If a value fails validation constraints
-            MultipleValidationErrors: If multiple fields fail validation simultaneously
+            UnknownFieldError: If `extra_policy="forbid"` finds an unknown key
+            MultipleValidationErrors: If multiple validation errors are collected
             FileNotFoundError: If dotfiles are read (read_dotfiles is not
                 False) and the resolved env_dir doesn't exist
             NotADirectoryError: If dotfiles are read and the resolved env_dir
                 exists but is not a directory (e.g. pointed at a `.env` file
                 rather than its parent directory)
             ValueError: If `env` contains invalid characters (path traversal protection)
+            ValueError: If `extra_policy` is `"warn"`/`"forbid"`, the load reads
+                the process environment, and the class has no `env_prefix`
 
         Note:
             `load()` never mutates `os.environ`; code that wants dotfile
@@ -1070,12 +1294,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         params = resolve_load_params(
             env,
+            env_selector_var=cls.env_selector_var,
             override=override,
             env_dir=env_dir,
             read_dotfiles=read_dotfiles,
             read_environ=read_environ,
             load_local=load_local,
         )
+        # Reject an unscoped strict policy before any file I/O: with no
+        # prefix every process environment variable would look unknown.
+        _check_strict_policy_prefix(cls, read_environ=params.read_environ)
         dotenv_layer = _layer_for(params)
 
         instance = cls()
@@ -1086,6 +1314,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             dotenv_layer=dotenv_layer,
             override=params.override,
             read_environ=params.read_environ,
+            is_root=True,
         )
 
         logger.info(f"{cls.__name__} configuration loaded successfully")
@@ -1177,7 +1406,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             MissingFieldError: If a required field is not set after reload
             TypeCoercionError: If a value cannot be coerced after reload
             ConstraintViolationError: If a value fails validation after reload
-            MultipleValidationErrors: If multiple fields fail after reload
+            UnknownFieldError: If `extra_policy="forbid"` finds an unknown key
+            MultipleValidationErrors: If multiple validation errors are collected
+            ValueError: If `extra_policy` is `"warn"`/`"forbid"`, the reload
+                reads the process environment, and the class has no
+                `env_prefix`
 
         Example:
             ```python
@@ -1211,12 +1444,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         params = resolve_load_params(
             env,
+            env_selector_var=self.__class__.env_selector_var,
             override=override,
             env_dir=env_dir,
             read_dotfiles=read_dotfiles,
             read_environ=read_environ,
             load_local=load_local,
         )
+        _check_strict_policy_prefix(self.__class__, read_environ=params.read_environ)
         dotenv_layer = _layer_for(params)
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
@@ -1225,6 +1460,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             dotenv_layer=dotenv_layer,
             override=params.override,
             read_environ=params.read_environ,
+            is_root=True,
         )
 
         logger.info(f"{self.__class__.__name__} configuration reloaded successfully")
@@ -1279,7 +1515,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             MissingFieldError: If a required field is missing from the dict
             TypeCoercionError: If a value cannot be coerced to the field type
             ConstraintViolationError: If a value fails validation constraints
-            MultipleValidationErrors: If multiple fields fail validation simultaneously
+            UnknownFieldError: If `extra_policy="forbid"` finds an unknown key
+            MultipleValidationErrors: If multiple validation errors are collected
+            ValueError: If `validate` is True, `extra_policy` is
+                `"warn"`/`"forbid"`, and the class has no `env_prefix` (dict
+                loads use `read_environ=True` for template resolution)
 
         Example:
             ```python
@@ -1300,7 +1540,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # read_environ=True keeps the documented dict-load behavior: the dict
         # is the field-value source, and template defaults resolve against
         # os.environ (see the Note in this method's docstring).
-        instance._load_fields(data, validate=validate, read_environ=True)
+        if validate:
+            # extra_policy enforcement runs only on a validating load, so
+            # `validate=False` bypasses warn and forbid alike — including
+            # the prefix requirement for validating dict loads.
+            _check_strict_policy_prefix(cls, read_environ=True)
+        instance._load_fields(data, validate=validate, read_environ=True, is_root=True)
         instance._loaded = True
         return instance
 
@@ -1359,8 +1604,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Args:
             env: Environment name (e.g., "dev", "prod", "test"). If None, reads
-                from the `ENV` environment variable, defaults to "dev". Only
-                used on the first call; ignored once the cache is warm.
+                the class's `env_selector_var` (when set) and then the `ENV`
+                environment variable, defaulting to "dev". Only used on the
+                first call; ignored once the cache is warm.
             override: If True, .env file values take precedence over existing
                 environment variables. If False or None (the default),
                 existing environment variables take precedence over .env
@@ -1391,8 +1637,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 (only on first call)
             ConstraintViolationError: If a value fails validation constraints
                 (only on first call)
-            MultipleValidationErrors: If multiple fields fail validation
-                simultaneously (only on first call)
+            UnknownFieldError: If `extra_policy="forbid"` finds an unknown key
+                (only on first call)
+            MultipleValidationErrors: If multiple validation errors are collected
+                (only on first call)
             RuntimeError: If `cached()` is called reentrantly for the same
                 class from within that class's own `load()` / `post_load()` /
                 field `validator` hooks. The internal lock is reentrant, so

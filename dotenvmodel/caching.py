@@ -226,6 +226,10 @@ def acquire_cached(
             try:
                 requested = resolve_load_params(
                     env,
+                    # Same class-level selector the cold path's load() uses:
+                    # without it a selector-resolved cache would be compared
+                    # against an ENV-tier request and warn spuriously.
+                    env_selector_var=cls.env_selector_var,
                     override=override,
                     env_dir=env_dir,
                     read_dotfiles=read_dotfiles,

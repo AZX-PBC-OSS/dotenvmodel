@@ -163,7 +163,7 @@ Inline comments on empty values follow `python-dotenv>=1.2.4` rules: an unquoted
 
 ## The `env` Parameter
 
-The `env` parameter selects which environment-specific files to load. If not provided, it reads from the `ENV` environment variable, defaulting to `"dev"`.
+The `env` parameter selects which environment-specific files to load. If not provided, the class's `env_selector_var` (when set) takes precedence, followed by the `ENV` environment variable and then the `"dev"` default.
 
 ```python
 # Auto-detect from ENV environment variable, default "dev"
@@ -195,11 +195,44 @@ config = AppConfig.load(env="test")
     config = AppConfig.load(env=env_from_base_files())
     ```
 
-    `None` falls through to the `ENV` environment-variable tier, so a missing key behaves exactly like not passing `env=` at all. Precedence is the caller's choice in code: as written, the file wins; `os.getenv("ENV") or env_from_base_files()` flips it to process-wins. The selector runs before the load — in the knob channel, not the value channel — so it composes with `read_environ=False`, which excludes `os.environ` as a *value* source only. For per-directory environment exports without any code, [direnv](https://direnv.net/) is the ecosystem-standard tool.
+    `None` falls through to the selector/`ENV` tiers, so a missing key behaves exactly like not passing `env=` at all. Precedence is the caller's choice in code: as written, the file wins; `os.getenv("ENV") or env_from_base_files()` flips it to process-wins. The selector runs before the load — in the knob channel, not the value channel — so it composes with `read_environ=False`, which excludes `os.environ` as a *value* source only. For per-directory environment exports without any code, [direnv](https://direnv.net/) is the ecosystem-standard tool.
 
 !!! warning "Valid environment names"
 
     Environment names must only contain alphanumeric characters, hyphens, and underscores. This prevents path traversal attacks. Invalid names raise `ValueError`.
+
+## The `env_selector_var` Class Setting
+
+A process often hosts several prefixed config classes that each need a different cascade environment. `env_selector_var` names the process environment variable that selects the environment for one class, so those classes do not have to share the process-wide `ENV`:
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    env_selector_var = "APP_ENV"  # absolute name — env_prefix is not applied
+    debug: bool = Field(default=False)
+
+
+# APP_ENV=prod in the environment
+config = AppConfig.load()
+config.loaded_with().env  # "prod"
+```
+
+When `load()` receives no explicit `env`, the name resolves through these tiers:
+
+| Tier | Source |
+|------|--------|
+| 1 | non-empty `os.environ[env_selector_var]` |
+| 2 | non-empty `ENV` |
+| 3 | `"dev"` |
+
+- An explicit `load(env=...)` argument always wins — the selector is only consulted when `env` is `None`.
+- An empty selector value falls through to `ENV`, exactly like an empty `ENV` is treated as unset.
+- A non-empty but invalid selector value raises `ValueError` (the same path-traversal guard applies).
+- The selector name is **absolute**: `env_prefix` is not prepended, just like a field `alias`.
+- The selector is load-control configuration, not a field value: it is read from `os.environ` even when `read_environ=False` (the same channel as `ENV` and the `DOTENV_*` knobs).
+- The resolved environment is recorded in `LoadParams`, so a bare `reload()` keeps the environment it loaded with even if the selector variable changes afterwards.
+
+The setting is validated at class-definition time: it must be `None` (the default) or a non-empty string. It is inherited by subclasses. Only the class you call `load()` on is consulted — a nested config class's own `env_selector_var` is inert during a parent load, and `read_env_files()` has no class context and never consults a selector (it resolves `env` from its argument or `ENV`).
 
 ## The `override` Parameter
 
@@ -289,7 +322,7 @@ This is the mirror of `read_dotfiles=False` for the same problem from the other 
 
 !!! note "The knob channel is unaffected"
 
-    `read_environ=False` excludes `os.environ` as a *value* source only. The knobs themselves — `ENV`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL` — still resolve from the process environment, so the env-var tier keeps steering a `read_environ=False` load.
+    `read_environ=False` excludes `os.environ` as a *value* source only. The knobs themselves — `ENV`, `env_selector_var`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL` — still resolve from the process environment, so the env-var tier keeps steering a `read_environ=False` load.
 
 Both knobs can be combined: `load(read_dotfiles=False, read_environ=False)` is allowed and is the hermetic defaults-only mode — fields resolve from `Field(default=...)` values, required fields still raise `MissingFieldError`, and a string default's `${VAR}` references resolve against an empty base. `load_from_dict()` deliberately does not offer this mode; its template defaults resolve against the process environment (see [Loading from a Dictionary](#loading-from-a-dictionary)).
 
@@ -328,6 +361,8 @@ A fresh `load()` — and the first, cache-cold `cached()` call — resolves ever
 | Include `.local` files | `load_local` | `DOTENV_LOAD_LOCAL` | `True`, except `False` when env is `test` |
 
 Boolean env vars parse case-insensitively (`true/1/yes/on` vs `false/0/no/off`). Any other value logs a warning naming the variable and falls back to the default — a stray env var never crashes a load.
+
+The environment name has one class-level tier above `ENV`: when `env` is `None` and the class sets [`env_selector_var`](#the-env_selector_var-class-setting), that variable's non-empty value is used. It is not a per-call argument, so it does not appear in the table above.
 
 The resolved values are recorded on the instance as a `LoadParams` (returned by `loaded_with()`), and they are exactly what a bare `reload()` repeats.
 

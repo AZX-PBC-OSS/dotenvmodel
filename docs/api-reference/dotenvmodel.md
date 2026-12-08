@@ -33,6 +33,7 @@ The package exports the following public API:
 - [`MissingFieldError`][dotenvmodel.exceptions.MissingFieldError]: Missing required field
 - [`TypeCoercionError`][dotenvmodel.exceptions.TypeCoercionError]: Type coercion failure
 - [`ConstraintViolationError`][dotenvmodel.exceptions.ConstraintViolationError]: Constraint violation
+- [`UnknownFieldError`][dotenvmodel.exceptions.UnknownFieldError]: Unknown env var under `extra_policy="forbid"`
 - [`MultipleValidationErrors`][dotenvmodel.exceptions.MultipleValidationErrors]: Multiple errors
 
 ## Module Reference
