@@ -5,9 +5,24 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
+from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import FieldInfo
-from dotenvmodel.types import SecretStr
+from dotenvmodel.types import SecretStr, is_sensitive_value
+
+
+def _reported_value(value: Any, field_info: FieldInfo) -> Any:
+    """Return the value to expose in a raised error.
+
+    ``SecretStr``/``BaseDsn`` values mask themselves on ``repr``, so they are
+    reported as-is. A ``sensitive=True`` field whose value would otherwise
+    render verbatim is reported as the shared mask instead: the plaintext is
+    never placed in the exception, so nothing can leak through its message or
+    ``__cause__``/``__context__`` chain.
+    """
+    if field_info.sensitive and not is_sensitive_value(value):
+        return SENSITIVE_MASK
+    return value
 
 
 def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_name: str) -> None:
@@ -42,13 +57,15 @@ def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_n
     if value is None:
         return
 
+    reported = _reported_value(value, field_info)
+
     # Numeric validation (int, float, Decimal)
     if isinstance(value, (int, float, Decimal)):
-        _validate_numeric(field_name, value, field_info, env_var_name)
+        _validate_numeric(field_name, value, field_info, env_var_name, report_value=reported)
 
     # String validation (including SecretStr)
     if isinstance(value, str):
-        _validate_string(field_name, value, field_info, env_var_name)
+        _validate_string(field_name, value, field_info, env_var_name, report_value=reported)
     elif isinstance(value, SecretStr):
         # Check the plaintext for length/regex, but report the masked SecretStr.
         # No plaintext-bearing exception is ever constructed, so nothing can
@@ -58,20 +75,22 @@ def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_n
             value.get_secret_value(),
             field_info,
             env_var_name,
-            report_value=value,
+            report_value=reported,
         )
 
     # Choice validation (works for any type)
     if field_info.choices is not None:
-        _validate_choices(field_name, value, field_info, env_var_name)
+        _validate_choices(field_name, value, field_info, env_var_name, report_value=reported)
 
     # Collection size validation (for list, set, tuple, dict)
     if isinstance(value, (list, set, tuple, dict)):
-        _validate_collection_size(field_name, value, field_info, env_var_name)
+        _validate_collection_size(
+            field_name, value, field_info, env_var_name, report_value=reported
+        )
 
     # UUID version validation
     if isinstance(value, UUID):
-        _validate_uuid_version(field_name, value, field_info, env_var_name)
+        _validate_uuid_version(field_name, value, field_info, env_var_name, report_value=reported)
 
 
 def _is_non_finite(value: int | float | Decimal) -> bool:
@@ -90,7 +109,11 @@ def _is_non_finite(value: int | float | Decimal) -> bool:
 
 
 def _validate_numeric(
-    field_name: str, value: int | float | Decimal, field_info: FieldInfo, env_var_name: str
+    field_name: str,
+    value: int | float | Decimal,
+    field_info: FieldInfo,
+    env_var_name: str,
+    report_value: object | None = None,
 ) -> None:
     """Validate numeric constraints (ge, le, gt, lt) for int, float, and Decimal.
 
@@ -99,14 +122,18 @@ def _validate_numeric(
     all of them; infinity can satisfy ``ge``/``gt`` while being no real
     quantity. Unconstrained numeric fields keep accepting non-finite values
     for 1.x compatibility.
+
+    ``report_value`` (when given) is what appears in a raised error, so a
+    sensitive field's plaintext never enters the exception.
     """
+    reported = value if report_value is None else report_value
     bounded = any(
         bound is not None for bound in (field_info.ge, field_info.le, field_info.gt, field_info.lt)
     )
     if bounded and _is_non_finite(value):
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint="finite",
             error_msg="Value must be finite when a numeric constraint is set",
             env_var_name=env_var_name,
@@ -115,7 +142,7 @@ def _validate_numeric(
     if field_info.ge is not None and value < field_info.ge:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"ge={field_info.ge}",
             error_msg=f"Value must be greater than or equal to {field_info.ge}",
             env_var_name=env_var_name,
@@ -124,7 +151,7 @@ def _validate_numeric(
     if field_info.le is not None and value > field_info.le:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"le={field_info.le}",
             error_msg=f"Value must be less than or equal to {field_info.le}",
             env_var_name=env_var_name,
@@ -133,7 +160,7 @@ def _validate_numeric(
     if field_info.gt is not None and value <= field_info.gt:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"gt={field_info.gt}",
             error_msg=f"Value must be greater than {field_info.gt}",
             env_var_name=env_var_name,
@@ -142,7 +169,7 @@ def _validate_numeric(
     if field_info.lt is not None and value >= field_info.lt:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"lt={field_info.lt}",
             error_msg=f"Value must be less than {field_info.lt}",
             env_var_name=env_var_name,
@@ -236,22 +263,28 @@ def _matches_choice(value: Any, choice: Any) -> bool:
 
 
 def _validate_choices(
-    field_name: str, value: Any, field_info: FieldInfo, env_var_name: str
+    field_name: str,
+    value: Any,
+    field_info: FieldInfo,
+    env_var_name: str,
+    report_value: object | None = None,
 ) -> None:
     """Validate that value is in allowed choices.
 
     Comparison unwraps secrets on both sides: a ``SecretStr`` never compares
     equal to a plain string, so the value and each choice are reduced to
-    their plaintext before comparing. The error reports the original value,
-    whose ``repr`` masks any secret, so no plaintext reaches the message.
+    their plaintext before comparing. The error reports ``report_value`` (the
+    original value by default), whose ``repr`` masks any secret, so no
+    plaintext reaches the message.
     """
+    reported = value if report_value is None else report_value
     choices = field_info.choices
     if choices is not None and not any(
         _matches_choice(_unwrap_secret(value), _unwrap_secret(choice)) for choice in choices
     ):
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"choices={choices!r}",
             error_msg=f"Value must be one of: {choices}",
             env_var_name=env_var_name,
@@ -263,14 +296,16 @@ def _validate_collection_size(
     value: list[Any] | set[Any] | tuple[Any, ...] | dict[Any, Any],
     field_info: FieldInfo,
     env_var_name: str,
+    report_value: object | None = None,
 ) -> None:
     """Validate collection size constraints (min_items, max_items)."""
+    reported = value if report_value is None else report_value
     collection_size = len(value)
 
     if field_info.min_items is not None and collection_size < field_info.min_items:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"min_items={field_info.min_items}",
             error_msg=f"Collection must have at least {field_info.min_items} items (got {collection_size})",
             env_var_name=env_var_name,
@@ -279,7 +314,7 @@ def _validate_collection_size(
     if field_info.max_items is not None and collection_size > field_info.max_items:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"max_items={field_info.max_items}",
             error_msg=f"Collection must have at most {field_info.max_items} items (got {collection_size})",
             env_var_name=env_var_name,
@@ -287,13 +322,18 @@ def _validate_collection_size(
 
 
 def _validate_uuid_version(
-    field_name: str, value: UUID, field_info: FieldInfo, env_var_name: str
+    field_name: str,
+    value: UUID,
+    field_info: FieldInfo,
+    env_var_name: str,
+    report_value: object | None = None,
 ) -> None:
     """Validate UUID version constraint."""
+    reported = value if report_value is None else report_value
     if field_info.uuid_version is not None and value.version != field_info.uuid_version:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=value,
+            value=reported,
             constraint=f"uuid_version={field_info.uuid_version}",
             error_msg=f"UUID must be version {field_info.uuid_version} (got version {value.version})",
             env_var_name=env_var_name,

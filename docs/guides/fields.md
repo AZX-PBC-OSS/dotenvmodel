@@ -53,9 +53,39 @@ class Config(DotEnvConfig):
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
 | `resolve_path` | `bool` | Whether to resolve `Path` values (`expanduser` + `resolve`). Default: `True`. |
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
+| `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
     The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
+
+---
+
+## Sensitive Fields
+
+`Field(sensitive=True)` masks a field's value on every display and error surface without changing its runtime type. Use it when a secret is declared as a plain `str` (or another plain type) and you do not want the `SecretStr` wrapper.
+
+```python
+class Config(DotEnvConfig):
+    api_key: str = Field(sensitive=True, min_length=32)
+    signing_secret: str = Field(default="...", sensitive=True)
+
+
+config = Config.load_from_dict({"API_KEY": "hunter2-with-at-least-32-characters"})
+config.api_key  # 'hunter2-with-at-least-32-characters' — a plain str, unchanged
+type(config.api_key)  # <class 'str'>
+repr(config)  # Config(api_key='**********', signing_secret='**********')
+```
+
+The flag covers:
+
+- Constraint and coercion errors, including `MultipleValidationErrors`: the error's `value` and message show `**********`, and no plaintext survives in the exception chain. DSN-typed fields keep their URL-password redaction (`user:***@host`) instead of the full mask.
+- `validator` hook failures: they use the generic `validator=<name> rejected the value` diagnostic with no exception chaining, exactly like `SecretStr`/DSN fields.
+- `repr(config)` — a present, non-`None` value renders as `field_name='**********'` (a plain mask string, never a `SecretStr`).
+- `repr(FieldInfo)` — a literal default renders as `default=<secret>` plus `sensitive=True`.
+- `describe()` and `generate_env_example()` — a non-`None` default renders as `<secret>`, an optional field emits `# KEY=your_secret_here`, a required field keeps the normal `KEY=` line, and the constraints column lists `sensitive`.
+
+!!! warning "Masking boundary"
+    Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
 
 ---
 

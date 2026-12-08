@@ -258,6 +258,16 @@ print(config.api_key)  # **********
 print(config.api_key.get_secret_value())  # 'actual-secret-key'
 ```
 
+**Sensitive plain fields (`Field(sensitive=True)`)**
+```python
+class Config(DotEnvConfig):
+    webhook_secret: str = Field(sensitive=True, min_length=32)
+    # Errors, repr(config), describe(), and .env.example mask the value;
+    # config.webhook_secret stays a plain str at runtime.
+```
+
+The flag is a display and error-path guarantee only: `dict()`, `post_load()` values, and traceback frame locals still hold the plaintext. See [SECURITY.md](SECURITY.md).
+
 **URL and DSN Types**
 ```python
 from dotenvmodel.types import HttpUrl, PostgresDsn, RedisDsn
@@ -520,7 +530,7 @@ Semantics to know:
 - The hook receives the **coerced** value. A `SecretStr` stays wrapped — use `get_secret_value()` to inspect the plaintext.
 - Runs **after** built-in constraints, on non-`None` values only, and even with `validate=False` (transformation is part of loading).
 - Built-in constraints are **not** re-run on a transformed value.
-- For sensitive fields (`SecretStr`, DSN types), returning a plain `str` re-wraps it in the declared type so the secret stays masked in `repr`.
+- For sensitive fields (`SecretStr`, DSN types), returning a plain `str` re-wraps it in the declared type so the secret stays masked in `repr`. A `Field(sensitive=True)` plain-type field keeps its declared type (the mask is display-only).
 - Returning `None` on a non-`Optional` field raises `TypeCoercionError`.
 - For sensitive fields, **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's message is never embedded, so a carelessly written hook can't leak the secret. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
 - Raise `ConstraintViolationError` directly for a fully custom message on non-sensitive fields (it passes through untouched).
@@ -592,7 +602,7 @@ Semantics to know:
 - The hook does **not** run on bare `Cls()` construction — no load path is involved.
 - If the hook both mutates and returns errors, the load still fails — on `load()`/`load_from_dict()` the half-built instance is discarded and the mutations vanish with it, but on `reload()` the caller already holds the instance, so hook mutations persist even though the reload raised (see the partial-reload caveat above).
 
-> **Warning — keep secrets out of `error_msg` and raised exceptions.** The library redacts the `value` attribute for `SecretStr`/DSN fields when formatting raised errors, but it cannot mask prose you write. Never embed secret values in `error_msg` — and don't interpolate them into exceptions raised from the hook either, since those propagate unmasked.
+> **Warning — keep secrets out of `post_load()` errors.** The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN/`Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 The pattern follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).
 

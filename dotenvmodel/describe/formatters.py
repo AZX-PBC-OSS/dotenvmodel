@@ -374,6 +374,9 @@ def format_constraints(
     if field_info.validator is not None:
         constraints.append(f"validator={_validator_name(field_info.validator)}")
 
+    if field_info.sensitive:
+        constraints.append("sensitive")
+
     return ", ".join(constraints) if constraints else "-"
 
 
@@ -502,6 +505,13 @@ def _render_default_value(
     """
     if value is None:
         return "None"
+
+    # An opt-in sensitive field never renders its value, whatever form the
+    # default takes (scalar, collection, Enum member). The `<secret>`
+    # sentinel is the describe-side convention shared with SecretStr/DSN
+    # defaults and drives the `.env.example` placeholder line.
+    if field_info.sensitive:
+        return "<secret>"
 
     if isinstance(value, Enum):
         member_value = value.value

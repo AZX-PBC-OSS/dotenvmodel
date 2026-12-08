@@ -11,6 +11,7 @@ from uuid import UUID
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.exceptions import TypeCoercionError
 
@@ -74,10 +75,10 @@ class SecretStr:
         return self.__secret
 
     def __str__(self) -> str:
-        return "**********"
+        return SENSITIVE_MASK
 
     def __repr__(self) -> str:
-        return "SecretStr('**********')"
+        return f"SecretStr('{SENSITIVE_MASK}')"
 
     def __setattr__(self, name: str, value: object) -> None:
         """Prevent attribute modification."""

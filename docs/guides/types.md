@@ -346,6 +346,10 @@ print(config.api_key.get_secret_value())  # 'super-secret-key-with-at-least-32-c
 !!! warning "SecretStr cannot be pickled"
     `SecretStr` prevents pickling for security reasons. Extract the value with `get_secret_value()` before serializing if needed.
 
+### Sensitive plain types
+
+When a secret must stay a plain type at runtime — for example a `str` handed to a client that rejects subclasses — use `Field(sensitive=True)` instead of `SecretStr`. Errors, `repr()`, `describe()`, and `.env.example` output mask the value while the field keeps its declared type. See [Field Definitions](fields.md#sensitive-fields).
+
 ---
 
 ## URL and DSN Types
