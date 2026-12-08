@@ -9,6 +9,8 @@ on:
       - "dotenvmodel/**"
       - "mkdocs.yml"
       - "Makefile"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 

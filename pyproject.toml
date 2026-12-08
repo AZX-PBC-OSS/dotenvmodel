@@ -93,12 +93,18 @@ select = [
     "DTZ",    # flake8-datetimez
     "SIM",    # flake8-simplify
     "RUF",    # ruff-specific rules
+    "TID251", # flake8-tidy-imports banned-api
 ]
 ignore = [
     "N802",   # Field function name is intentionally capitalized (Pydantic-style API)
     "N818",   # MultipleValidationErrors is acceptable naming
     "E501",   # Line length handled by formatter
 ]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"dotenv.main".msg = "Import from the public `dotenv` root API (e.g. `dotenv.dotenv_values`) instead of private `python-dotenv` submodules."
+"dotenv.parser".msg = "Import from the public `dotenv` root API (e.g. `dotenv.dotenv_values`) instead of private `python-dotenv` submodules."
+"dotenv.variables".msg = "Import from the public `dotenv` root API (e.g. `dotenv.dotenv_values`) instead of private `python-dotenv` submodules."
 
 [tool.ty]
 # ty will use the project's Python version for type checking

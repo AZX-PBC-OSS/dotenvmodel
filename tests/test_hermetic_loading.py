@@ -928,12 +928,12 @@ class TestReadEnvFilesUnits:
         """An empty unquoted value followed by an inline comment parses as "".
 
         Pinned to python-dotenv>=1.2.4 semantics (1.2.3 parsed `# comment` as
-        the value).
+        the value). A `#` without leading whitespace remains part of the value.
         """
-        (tmp_path / ".env").write_text("KEY= # comment\nOTHER=val # inline\n")
+        (tmp_path / ".env").write_text("KEY= # comment\nOTHER=val # inline\nNOSPACE=#novalue\n")
 
         layer = read_env_files(env="dev", env_dir=tmp_path)
-        assert layer.values == {"KEY": "", "OTHER": "val"}
+        assert layer.values == {"KEY": "", "OTHER": "val", "NOSPACE": "#novalue"}
 
     def test_missing_base_dir_raises_file_not_found(self) -> None:
         with pytest.raises(FileNotFoundError, match="does not exist"):

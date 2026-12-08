@@ -55,7 +55,7 @@ jobs:
           # implicitly: the env must be the pinned lockfile, and --no-sync
           # afterwards keeps later steps from re-syncing.
           uv sync --locked --group dev
-          version="$(uv run --no-sync python -c 'import importlib.metadata, os; print(importlib.metadata.version(os.environ["DIST_NAME"]))')"
+          version="$(uv run --no-sync python -c 'import dotenvmodel, importlib.metadata, os; meta = importlib.metadata.version(os.environ["DIST_NAME"]); pkg = dotenvmodel.__version__; assert pkg == meta, f"dotenvmodel.__version__ ({pkg}) != metadata version ({meta})"; print(meta)')"
           echo "Tag: ${tag}"
           echo "project version: ${version}"
           if [ "${tag}" != "${version}" ]; then
@@ -72,7 +72,7 @@ jobs:
         run: |
           uv venv test-env
           uv pip install --python test-env/bin/python dist/*.whl
-          cd /tmp && $GITHUB_WORKSPACE/test-env/bin/python -c "import importlib.metadata, os; print(importlib.metadata.version(os.environ['DIST_NAME']))"
+          cd /tmp && $GITHUB_WORKSPACE/test-env/bin/python -c "import dotenvmodel, importlib.metadata, os; meta = importlib.metadata.version(os.environ['DIST_NAME']); assert dotenvmodel.__version__ == meta, f'{dotenvmodel.__version__} != {meta}'; print(meta)"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

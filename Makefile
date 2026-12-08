@@ -1,4 +1,4 @@
-.PHONY: help install test lint format type-check docs docs-serve clean build publish
+.PHONY: help install test lint format type-check docs docs-serve clean build
 
 help:
 	@echo "Available commands:"
@@ -10,8 +10,7 @@ help:
 	@echo "  make docs         - Build docs site (changelog page generated from CHANGELOG.md)"
 	@echo "  make docs-serve   - Live-preview docs site (changelog page generated from CHANGELOG.md)"
 	@echo "  make clean        - Clean build artifacts"
-	@echo "  make build        - Build package"
-	@echo "  make publish      - Publish to PyPI"
+	@echo "  make build        - Build package (locked build backend, no build isolation)"
 
 install:
 	uv sync --group dev
@@ -52,8 +51,7 @@ clean:
 	find . -type d -name __pycache__ -exec rm -rf {} +
 	find . -type f -name "*.pyc" -delete
 
+# Releases are published via release-please and GitHub Trusted Publishing (.github/workflows/publish.yml).
 build: clean
-	uv build
-
-publish: build
-	uv publish
+	uv sync --locked --group dev
+	uv build --no-build-isolation
