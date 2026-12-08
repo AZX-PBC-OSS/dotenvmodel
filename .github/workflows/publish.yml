@@ -37,7 +37,7 @@ jobs:
         # from pyproject.toml, so releases build with the uv series the
         # project requires and the pin cannot go stale.
         id: install-uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
 
@@ -55,7 +55,7 @@ jobs:
           # implicitly: the env must be the pinned lockfile, and --no-sync
           # afterwards keeps later steps from re-syncing.
           uv sync --locked --group dev
-          version="$(uv run --no-sync python -c 'import importlib.metadata, os; print(importlib.metadata.version(os.environ["DIST_NAME"]))')"
+          version="$(uv run --no-sync python -c 'import dotenvmodel, importlib.metadata, os; meta = importlib.metadata.version(os.environ["DIST_NAME"]); pkg = dotenvmodel.__version__; assert pkg == meta, f"dotenvmodel.__version__ ({pkg}) != metadata version ({meta})"; print(meta)')"
           echo "Tag: ${tag}"
           echo "project version: ${version}"
           if [ "${tag}" != "${version}" ]; then
@@ -64,7 +64,7 @@ jobs:
           fi
 
       - name: Build sdist and wheel
-        run: uv build
+        run: uv build --no-build-isolation
 
       - name: Smoke-test install from wheel
         env:
@@ -72,10 +72,10 @@ jobs:
         run: |
           uv venv test-env
           uv pip install --python test-env/bin/python dist/*.whl
-          cd /tmp && $GITHUB_WORKSPACE/test-env/bin/python -c "import importlib.metadata, os; print(importlib.metadata.version(os.environ['DIST_NAME']))"
+          cd /tmp && $GITHUB_WORKSPACE/test-env/bin/python -c "import dotenvmodel, importlib.metadata, os; meta = importlib.metadata.version(os.environ['DIST_NAME']); assert dotenvmodel.__version__ == meta, f'{dotenvmodel.__version__} != {meta}'; print(meta)"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-dist
           path: dist/
@@ -97,7 +97,7 @@ jobs:
       id-token: write
     steps:
       - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           # No checkout in this job, so required-version cannot be
           # re-discovered from pyproject.toml: install the exact version
@@ -109,7 +109,7 @@ jobs:
           enable-cache: false
 
       - name: Download build artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-dist
           path: dist/

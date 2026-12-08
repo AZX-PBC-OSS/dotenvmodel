@@ -536,7 +536,7 @@ class TestFieldValidatorCallableForms:
 
         # A non-Signature __signature__ makes inspect.signature raise, so the
         # bind detection falls back to the no-receiver form.
-        Opaque.__signature__ = "not-a-signature"  # type: ignore[assignment]
+        Opaque.__signature__ = "not-a-signature"  # type: ignore[assignment]  # ty: ignore[missing-attribute]
 
         class Config(DotEnvConfig):
             name: str = Field()
@@ -976,15 +976,15 @@ class TestFieldValidatorDecoratorContract:
 
     def test_non_str_field_name_rejected(self) -> None:
         with pytest.raises(TypeError, match="field_name"):
-            field_validator(123)  # type: ignore[arg-type]
+            field_validator(123)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
     def test_invalid_mode_rejected(self) -> None:
         with pytest.raises(ValueError, match="mode"):
-            field_validator("name", mode="sometimes")  # type: ignore[arg-type]
+            field_validator("name", mode="sometimes")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
     def test_non_callable_target_rejected(self) -> None:
         with pytest.raises(TypeError, match="callable"):
-            field_validator("name")("not-a-callable")  # type: ignore[call-overload]
+            field_validator("name")("not-a-callable")  # type: ignore[call-overload]  # ty: ignore[invalid-argument-type]
 
     def test_target_without_attribute_space_rejected(self) -> None:
         """Builtins cannot carry the marker; the decorator says so clearly."""

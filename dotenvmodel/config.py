@@ -5,7 +5,7 @@ import inspect
 import logging
 import os
 from collections import ChainMap
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, ClassVar, Literal, Self, cast, get_origin
@@ -1320,7 +1320,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
     @classmethod
     @contextmanager
-    def cached_override(cls, instance: Self) -> Iterator[Self]:
+    def cached_override(cls, instance: Self) -> Generator[Self, None, None]:
         """Temporarily replace the cached() instance for this class inside a `with` block.
 
         On exit, restores whatever was cached before the `with` block started —

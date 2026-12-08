@@ -1,5 +1,6 @@
 """Tests for path resolution and require_exists options."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,7 @@ class TestPathResolution:
             path: Path = Field()
 
         config = Config.load_from_dict({"PATH": "~/logs"})
-        assert config.path == Path.home() / "logs"
+        assert config.path == (Path.home() / "logs").resolve()
 
     def test_relative_resolved_by_default(self) -> None:
         class Config(DotEnvConfig):
@@ -40,6 +41,29 @@ class TestPathResolution:
         config = Config.load_from_dict({"PATH": "/nonexistent/path/that/does/not/exist"})
         assert isinstance(config.path, Path)
 
+    def test_symlinked_path_resolved_to_target(self, tmp_path: Path) -> None:
+        """`resolve_path` follows symlinks, so a linked path reports its target.
+
+        Pins the `resolve` half of the documented `expanduser` + `resolve`
+        contract with a link this test owns: which system paths are symlinks
+        (macOS `/var`, for one) differs per platform, so the link is made here.
+        """
+        target = tmp_path / "target"
+        target.mkdir()
+        link = tmp_path / "link"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                pytest.skip(f"Symlink creation unavailable: {exc}")
+            raise
+
+        class Config(DotEnvConfig):
+            path: Path = Field()
+
+        config = Config.load_from_dict({"PATH": str(link)})
+        assert config.path == target.resolve()
+
     def test_reload_resolves_path(self, monkeypatch) -> None:
         class Config(DotEnvConfig):
             log_dir: Path = Field(default=Path("/tmp"))
@@ -49,7 +73,7 @@ class TestPathResolution:
 
         monkeypatch.setenv("LOG_DIR", "~/logs")
         config.reload()
-        assert config.log_dir == Path.home() / "logs"
+        assert config.log_dir == (Path.home() / "logs").resolve()
 
 
 class TestRequireExists:
@@ -74,7 +98,6 @@ class TestRequireExists:
         class Config(DotEnvConfig):
             cert: Path = Field(require_exists=True, resolve_path=True)
 
-        # Create a symlink-like structure
         real_file = tmp_path / "cert.pem"
         real_file.touch()
 

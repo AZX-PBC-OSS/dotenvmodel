@@ -106,7 +106,7 @@ class TestPathEdgeCases:
             path: Path = Field()
 
         config = Config.load_from_dict({"PATH": "~/config"})
-        assert config.path == Path.home() / "config"
+        assert config.path == (Path.home() / "config").resolve()
 
     def test_tilde_not_expanded_when_disabled(self) -> None:
         class Config(DotEnvConfig):

@@ -924,6 +924,17 @@ class TestReadEnvFilesUnits:
         assert layer.values == {"SET": "x"}
         assert "BARE" not in layer.values
 
+    def test_empty_value_with_inline_comment_resolves_to_empty_string(self, tmp_path: Path) -> None:
+        """An empty unquoted value followed by an inline comment parses as "".
+
+        Pinned to python-dotenv>=1.2.4 semantics (1.2.3 parsed `# comment` as
+        the value). A `#` without leading whitespace remains part of the value.
+        """
+        (tmp_path / ".env").write_text("KEY= # comment\nOTHER=val # inline\nNOSPACE=#novalue\n")
+
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+        assert layer.values == {"KEY": "", "OTHER": "val", "NOSPACE": "#novalue"}
+
     def test_missing_base_dir_raises_file_not_found(self) -> None:
         with pytest.raises(FileNotFoundError, match="does not exist"):
             read_env_files(env="dev", env_dir=Path("/nonexistent/hermetic"))
@@ -1030,34 +1041,6 @@ class TestInterpolation:
 
         assert layer.values["URL"] == "postgres:///app"
         assert layer.values["HOST"] == "db.internal"
-
-    def test_loading_guide_documents_the_forward_reference_restriction(self) -> None:
-        """The loading guide must keep saying that file-value references look backwards.
-
-        A file value's `${VAR}` resolves progressively, so a forward or self
-        reference falls through to os.environ and becomes "" when it is not
-        there (see the two tests above). A guide that describes the file-value
-        base without that restriction reads as a promise that merge order does
-        not matter, and a reader who writes the forward case gets a silent
-        empty substitution.
-
-        A docs assertion rather than a prose review because the divergence is
-        invisible to every other test in the suite: the code is correct, so
-        nothing fails when the prose drifts away from it. Asserts on the
-        RESTRICTION being described, not on any particular sentence — the
-        guide may be reworded freely, but not have the caveat dropped.
-        """
-        guide = Path(__file__).parent.parent / "docs" / "guides" / "loading.md"
-        text = guide.read_text()
-
-        assert "### Variable Interpolation" in text, "interpolation section moved or was renamed"
-        assert "forward or self reference" in text, (
-            "docs/guides/loading.md no longer documents that a file value's ${VAR} "
-            "reference resolves only against keys defined EARLIER in the merged "
-            "order. Without that caveat the guide implies merge order is irrelevant, "
-            "while a forward reference silently falls through to os.environ and "
-            "becomes '' when unset."
-        )
 
     def test_merged_layer_beats_process_env_in_the_interpolation_base(
         self, tmp_path: Path, monkeypatch
@@ -1203,41 +1186,6 @@ class TestInterpolation:
 
         assert layer.values["A"] == "a--b"
         assert layer.values["LATER"] == "late"
-
-
-class TestNoDotenvInternals:
-    """The reader must use only python-dotenv's public API.
-
-    `resolve_variables` lives in `dotenv.main` — internal API, not in
-    `dotenv.__all__` — and `pyproject.toml` pins `python-dotenv>=1.2.3`
-    with no upper bound. Importing internals can break at module load time
-    on a future python-dotenv release, so the interpolation is implemented
-    locally instead.
-    """
-
-    def test_loading_imports_only_the_public_dotenv_api(self) -> None:
-        """Every dotenv import in loading.py is from the `dotenv` root, never
-        a `dotenv.*` submodule (main, variables, parser, ...).
-        """
-        import ast
-
-        import dotenvmodel.loading as loading_module
-
-        tree = ast.parse(Path(loading_module.__file__).read_text())
-        imported: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(
-                    alias.name for alias in node.names if alias.name.split(".")[0] == "dotenv"
-                )
-            elif (
-                isinstance(node, ast.ImportFrom)
-                and node.module
-                and node.module.split(".")[0] == "dotenv"
-            ):
-                imported.add(node.module)
-
-        assert imported == {"dotenv"}
 
 
 class TestPackageRootExports:

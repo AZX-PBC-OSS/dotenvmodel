@@ -24,7 +24,7 @@ Thank you for your interest in contributing to dotenvmodel! We appreciate your t
    uv sync --group dev
    ```
 
-   This creates a virtual environment and installs everything CI uses: pytest, pyright, ruff, pip-audit, and the MkDocs toolchain.
+   This creates a virtual environment and installs everything CI uses: pytest, pyright, ty, ruff, pip-audit, hatchling, and the MkDocs toolchain.
 
    The `Makefile` wraps the same commands CI runs: `make install`, `make test`, `make lint`, `make format`, `make type-check`, `make docs`.
 
@@ -78,11 +78,14 @@ The project is configured with the following pytest settings (in `pyproject.toml
 
 ### Type Checking
 
-The project uses `pyright` for type checking (the same invocation CI and `make type-check` use):
+The project uses both `pyright` and `ty` for type checking (the same invocations CI and `make type-check` use):
 
 ```bash
-# Run type checking (package and tests)
+# Run type checking with pyright (package and tests)
 uv run pyright dotenvmodel tests
+
+# Run type checking with ty
+uv run ty check .
 
 # Type check specific file
 uv run pyright dotenvmodel/config.py
@@ -116,6 +119,7 @@ uv run pytest
 
 # Run type checking
 uv run pyright dotenvmodel tests
+uv run ty check .
 
 # Run linting
 uv run ruff check .
@@ -146,7 +150,7 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/). 
 - `perf:`, `docs:`, `refactor:`, `build:`, `ci:` → their own changelog sections
 - `style:`, `chore:`, `test:` → hidden from the changelog
 
-Merging the release PR that release-please opens updates `CHANGELOG.md`, `pyproject.toml`, `dotenvmodel/__init__.py`, and `.release-please-manifest.json`, then tags the release and publishes it. Never bump versions or edit the changelog manually; write good conventional commit messages instead, and let the tooling do the rest.
+Merging the release PR that release-please opens updates `CHANGELOG.md`, `pyproject.toml`, `dotenvmodel/__init__.py`, `uv.lock`, and `.release-please-manifest.json`, then tags the release and publishes it. Never bump versions or edit the changelog manually; write good conventional commit messages instead, and let the tooling do the rest.
 
 Full history lives in [CHANGELOG.md](CHANGELOG.md).
 
@@ -190,6 +194,7 @@ Full history lives in [CHANGELOG.md](CHANGELOG.md).
 
    # Check types
    uv run pyright dotenvmodel tests
+   uv run ty check .
 
    # Check linting
    uv run ruff check .
@@ -210,6 +215,7 @@ Full history lives in [CHANGELOG.md](CHANGELOG.md).
 2. **Ensure type checking passes:**
    ```bash
    uv run pyright dotenvmodel tests
+   uv run ty check .
    ```
 
 3. **Ensure code is properly formatted:**

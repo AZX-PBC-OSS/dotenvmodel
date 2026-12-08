@@ -264,13 +264,13 @@ def resolve_load_params(
 
 
 # python-dotenv's ${VAR} resolver (dotenv.main.resolve_variables) is internal
-# API — not in dotenv.__all__ — and pyproject.toml pins python-dotenv>=1.2.3
+# API — not in dotenv.__all__ — and pyproject.toml pins python-dotenv>=1.2.4
 # with no upper bound, so importing it can break at module load time on a
-# future release. The helpers below replicate the 1.2.3 resolver's surface
-# locally: ${VAR} and ${VAR:-default} only (no $VAR shorthand; unclosed ${ and
-# a bare $ stay literal), with the default applying only when the name is
-# absent from the base — a present-but-empty value wins, matching 1.2.3's
-# dict.get lookup.
+# future release. The helpers below replicate python-dotenv 1.2.3's resolver
+# surface locally: ${VAR} and ${VAR:-default} only (no $VAR shorthand;
+# unclosed ${ and a bare $ stay literal), with the default applying only when
+# the name is absent from the base — a present-but-empty value wins, matching
+# 1.2.3's dict.get lookup.
 _POSIX_VARIABLE = re.compile(
     r"""
     \$\{

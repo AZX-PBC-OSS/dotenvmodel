@@ -349,7 +349,7 @@ class TestSecretStrType:
     def test_secret_str_rejects_nested_secret_str(self) -> None:
         """Constructing from another SecretStr raises instead of nesting."""
         with pytest.raises(TypeError, match="SecretStr"):
-            SecretStr(SecretStr("inner"))  # type: ignore[arg-type]
+            SecretStr(SecretStr("inner"))  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
     def test_secret_str_deepcopy_preserves_subclass_type(self) -> None:
         """deepcopy of a SecretStr subclass keeps the subclass type.
@@ -369,7 +369,7 @@ class TestSecretStrType:
     def test_secret_str_rejects_non_str_input(self) -> None:
         """Non-str construction input raises, naming the offending type."""
         with pytest.raises(TypeError, match="int"):
-            SecretStr(123)  # type: ignore[arg-type]
+            SecretStr(123)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
     def test_get_secret_value_always_returns_str(self) -> None:
         """The construction guard keeps get_secret_value()'s return a str."""

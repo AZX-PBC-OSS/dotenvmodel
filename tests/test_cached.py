@@ -218,14 +218,13 @@ class TestCached:
         class Config(DotEnvConfig):
             value: str = Field(default="x")
 
-        args = {"env": "prod", "override": False, "env_dir": Path("/tmp")}
-        first = Config.cached(**args)
+        first = Config.cached(env="prod", override=False, env_dir=Path("/tmp"))
 
         # Window opened AFTER the populating call, so only the repeats are observed.
         with caplog.at_level("WARNING", logger="dotenvmodel"):
             caplog.clear()
-            second = Config.cached(**args)
-            third = Config.cached(**args)
+            second = Config.cached(env="prod", override=False, env_dir=Path("/tmp"))
+            third = Config.cached(env="prod", override=False, env_dir=Path("/tmp"))
             repeats_reported = list(caplog.records)
 
         assert second is first
