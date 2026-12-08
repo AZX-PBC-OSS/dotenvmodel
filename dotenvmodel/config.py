@@ -360,6 +360,108 @@ def _layer_for(params: LoadParams) -> DotenvLayer | None:
     )
 
 
+def _resolve_default_value(
+    field_name: str,
+    field_type: TypeForm[Any],
+    field_info: FieldInfo,
+    env_var_name: str,
+    *,
+    dotenv_layer: DotenvLayer | None,
+    read_environ: bool,
+) -> tuple[Any, str | None]:
+    """Resolve a defaulted field's value: default / factory, interpolation, coercion.
+
+    Shared by the missing-value path and the empty-external-value path — an
+    empty external value is "unset" for a non-Optional field, so it resolves
+    exactly like an absent one. The caller validates the result afterwards and
+    is responsible for rejecting required fields (they have no default).
+
+    A literal str default is a template: its ${VAR} / ${VAR:-default}
+    references resolve at load time through interpolate_value, the same entry
+    point the .env file layer uses, against the fully merged dotfile layer over
+    os.environ — every merged key visible to every reference, unlike the file
+    layer's progressive merged-key order (os.environ alone when no layer was
+    read, e.g. read_dotfiles=False) — independent of the override knob.
+    read_environ=False excludes os.environ from this base too: the merged
+    dotfile values when a layer was read, an empty mapping when none was (so
+    references resolve to "" or the :- default). In every mode default_factory
+    results are built programmatically and stay verbatim. The "${" membership
+    check keeps ordinary defaults off the interpolation path entirely;
+    resolution re-runs on every load()/reload(), so a changed environment
+    re-resolves the template.
+
+    Args:
+        field_name: Name of the field
+        field_type: Type annotation for the field
+        field_info: Field metadata
+        env_var_name: Environment variable name for error messages
+        dotenv_layer: The merged dotfile layer for this load, or None
+        read_environ: Whether the process environment backs interpolation
+
+    Returns:
+        The resolved value, plus the unresolved template when the value came
+        from an interpolated string default (None otherwise) so the caller can
+        report the template in place of the resolution.
+
+    Raises:
+        TypeCoercionError: If a str default does not coerce to the field type.
+    """
+    template: str | None = None
+    value = field_info.get_default()
+    if field_info.default_factory is None and isinstance(value, str) and "${" in value:
+        # ChainMap gives the layer-over-environ lookup order without copying
+        # the process environment.
+        if read_environ:
+            base: Mapping[str, str] = (
+                ChainMap(dotenv_layer.values, os.environ)
+                if dotenv_layer is not None
+                else os.environ
+            )
+        else:
+            base = dotenv_layer.values if dotenv_layer is not None else {}
+        # Keep the unresolved template for error reporting: a reference can
+        # pull secret material out of the layer or os.environ, and the resolved
+        # value would otherwise reach the error text verbatim for a plainly
+        # typed field (masking keys off the declared type, so it does not
+        # engage for int/list/etc.). The template is also the better
+        # diagnostic — it is what the caller wrote.
+        template = value
+        value = interpolate_value(value, base)
+    # Route str defaults for non-str field types through coercion. Historically
+    # the verbatim default bypassed coerce_value, so a SecretStr str-default
+    # leaked as a plaintext str (repr exposed it, the pickle guard was
+    # bypassed, get_secret_value raised), an int str-default skipped
+    # constraints, a bool str-default stayed truthy, and DSN/UUID/Path/Json/list
+    # str-defaults were type-confused. The unwrap gate (unwrapped type is
+    # exactly ``str``) keeps str defaults for str-ish fields — including
+    # Optional[str] default='' — untouched, preserving the Optional
+    # empty-string -> None semantics. Non-str defaults (int 8000,
+    # default_factory=list) are left alone. Validation runs afterwards on the
+    # typed value, so constraints fire.
+    if isinstance(value, str) and unwrap_optional(field_type) is not str:
+        # Same deferral as the constraint path: a sensitively-typed field masks
+        # itself more strongly.
+        if template is None or is_sensitive_type(field_type):
+            value = coerce_value(field_name, value, field_type, env_var_name, field_info)
+        else:
+            # Report the template, never the resolved value. Chain with
+            # `from None`: the original error carries the resolved value in
+            # both its `value` attribute and its message, so re-raising
+            # `from err` would print the secret in the "direct cause"
+            # traceback section.
+            try:
+                value = coerce_value(field_name, value, field_type, env_var_name, field_info)
+            except TypeCoercionError as err:
+                raise TypeCoercionError(
+                    field_name=field_name,
+                    value=template,
+                    field_type=field_type,
+                    env_var_name=env_var_name,
+                    error_msg=_mask_template_resolution(err.error_msg, value),
+                ) from None
+    return value, template
+
+
 class DotEnvConfig(metaclass=ConfigMeta):
     """Base class for type-safe environment configuration.
 
@@ -531,82 +633,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     field_type=field_type,
                     env_var_name=env_var_name,
                 )
-            else:
-                value = field_info.get_default()
-                # A literal str default is a template: its ${VAR} /
-                # ${VAR:-default} references resolve at load time through
-                # interpolate_value, the same entry point the .env file
-                # layer uses, against the fully merged dotfile layer over
-                # os.environ — every merged key visible to every reference,
-                # unlike the file layer's progressive merged-key order
-                # (os.environ alone when no layer was read, e.g.
-                # read_dotfiles=False) — independent of the
-                # override knob. read_environ=False excludes os.environ
-                # from this base too: the merged dotfile values when a
-                # layer was read, an empty mapping when none was (so
-                # references resolve to "" or the :- default). In every
-                # mode default_factory results are built programmatically
-                # and stay verbatim. The "${" membership check keeps
-                # ordinary defaults off the interpolation path entirely;
-                # resolution re-runs on every load()/reload(), so a
-                # changed environment re-resolves the template.
-                if field_info.default_factory is None and isinstance(value, str) and "${" in value:
-                    # ChainMap gives the layer-over-environ lookup order
-                    # without copying the process environment.
-                    if read_environ:
-                        base: Mapping[str, str] = (
-                            ChainMap(dotenv_layer.values, os.environ)
-                            if dotenv_layer is not None
-                            else os.environ
-                        )
-                    else:
-                        base = dotenv_layer.values if dotenv_layer is not None else {}
-                    # Keep the unresolved template for error reporting: a
-                    # reference can pull secret material out of the layer
-                    # or os.environ, and the resolved value would otherwise
-                    # reach the error text verbatim for a plainly-typed
-                    # field (masking keys off the declared type, so it does
-                    # not engage for int/list/etc.). The template is also
-                    # the better diagnostic — it is what the caller wrote.
-                    template = value
-                    value = interpolate_value(value, base)
-                # Route str defaults for non-str field types through coercion.
-                # Historically the verbatim default bypassed coerce_value, so a
-                # SecretStr str-default leaked as a plaintext str (repr exposed
-                # it, the pickle guard was bypassed, get_secret_value raised),
-                # an int str-default skipped constraints, a bool str-default
-                # stayed truthy, and DSN/UUID/Path/Json/list str-defaults were
-                # type-confused. The unwrap gate (unwrapped type is exactly
-                # ``str``) keeps str defaults for str-ish fields — including
-                # Optional[str] default='' — untouched, preserving the
-                # Optional empty-string -> None semantics. Non-str defaults
-                # (int 8000, default_factory=list) are left alone. Validation
-                # runs afterwards on the typed value, so constraints now fire.
-                if isinstance(value, str) and unwrap_optional(field_type) is not str:
-                    # Same deferral as the constraint path below: a
-                    # sensitively-typed field masks itself more strongly.
-                    if template is None or is_sensitive_type(field_type):
-                        value = coerce_value(
-                            field_name, value, field_type, env_var_name, field_info
-                        )
-                    else:
-                        # Report the template, never the resolved value. Chain
-                        # with `from None`: the original error carries the
-                        # resolved value in both its `value` attribute and its
-                        # message, so re-raising `from err` would print the
-                        # secret in the "direct cause" traceback section.
-                        try:
-                            value = coerce_value(
-                                field_name, value, field_type, env_var_name, field_info
-                            )
-                        except TypeCoercionError as err:
-                            raise TypeCoercionError(
-                                field_name=field_name,
-                                value=template,
-                                field_type=field_type,
-                                env_var_name=env_var_name,
-                                error_msg=_mask_template_resolution(err.error_msg, value),
-                            ) from None
+            value, template = _resolve_default_value(
+                field_name,
+                field_type,
+                field_info,
+                env_var_name,
+                dotenv_layer=dotenv_layer,
+                read_environ=read_environ,
+            )
         else:
             # Decorator before-hooks run on the raw external value, ahead of
             # the built-in strip and coercion. A str result feeds the normal
@@ -637,8 +671,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
                         strip_mode = type(self).strip_strings
                     raw_value = apply_strip(raw_value, strip_mode)
 
-                # Coerce the string value to the target type
-                value = coerce_value(field_name, raw_value, field_type, env_var_name, field_info)
+                # An empty external value means "unset" (None) for a bool
+                # field, but _coerce_bool maps "" to False. Take the unset path
+                # here instead of changing _coerce_bool, which also serves empty
+                # items inside list[bool] and direct coerce_value() callers.
+                if raw_value == "" and unwrap_optional(field_type) is bool:
+                    value = None
+                else:
+                    value = coerce_value(
+                        field_name, raw_value, field_type, env_var_name, field_info
+                    )
             else:
                 value = _typed_before_hook_result(field_name, raw_value, field_type, env_var_name)
 
@@ -648,6 +690,28 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     field_name=field_name,
                     field_type=field_type,
                     env_var_name=env_var_name,
+                )
+
+            # An empty external value that coerces to None is "unset" for a
+            # non-Optional field, so a defaulted field resolves its default
+            # rather than loading None — which would violate the declared type
+            # and silently bypass the default, factory, string-default
+            # coercion, constraints, and validators. Optional fields are
+            # excluded: their empty value means None. str, collections, and
+            # Json[list]/Json[dict] never coerce to None.
+            if (
+                value is None
+                and isinstance(raw_value, str)
+                and raw_value == ""
+                and unwrap_optional(field_type) is field_type
+            ):
+                value, template = _resolve_default_value(
+                    field_name,
+                    field_type,
+                    field_info,
+                    env_var_name,
+                    dotenv_layer=dotenv_layer,
+                    read_environ=read_environ,
                 )
 
         # Validate the value (whether from default or coerced)

@@ -16,7 +16,7 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.exceptions import TypeCoercionError
-from dotenvmodel.types import BaseDsn, SecretStr, is_sensitive_type
+from dotenvmodel.types import _NOT_JSON, BaseDsn, SecretStr, _json_inner_type, is_sensitive_type
 
 if TYPE_CHECKING:
     from dotenvmodel.fields import FieldInfo
@@ -110,6 +110,27 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     return mode.sub("", value)
 
 
+def _empty_json_value(field_type: TypeForm[Any]) -> Any:
+    """Return the value an empty external string produces for ``field_type``.
+
+    ``Json[list]`` / ``Json[list[T]]`` yield ``[]`` and ``Json[dict]`` /
+    ``Json[dict[K, V]]`` yield ``{}`` — the same empty collections the plain
+    collection types produce, and never a ``None`` that violates the declared
+    shape or bypasses a default. Bare ``Json`` and scalar ``Json[T]`` have no
+    container shape to fill, and every non-Json type keeps the ordinary
+    empty-string -> ``None`` coercion.
+    """
+    inner_type = _json_inner_type(field_type)
+    if inner_type is _NOT_JSON:
+        return None
+    container = get_origin(inner_type) or inner_type
+    if container is list:
+        return []
+    if container is dict:
+        return {}
+    return None
+
+
 def coerce_value(
     field_name: str,
     value: str | None,
@@ -139,7 +160,11 @@ def coerce_value(
         field_info: Optional field metadata (used for separator, url_unquote, etc.)
 
     Returns:
-        Coerced value of the target type, or None for empty optional values
+        Coerced value of the target type. An empty value yields `""` for `str`,
+        `False` for `bool`, `None` for Optional and other scalar types, and an
+        empty collection for collection types (including `Json[list]` / `Json[dict]`).
+        Enum rejects an empty value; Literal accepts one only when `""` is an
+        allowed member.
 
     Raises:
         TypeCoercionError: If coercion fails (with helpful error message)
@@ -222,10 +247,12 @@ def coerce_value(
     if field_type is str:
         return value  # Allow empty strings for str fields
 
-    # For other non-collection types (not str, not bool), empty string is treated as None
-    # This will cause required fields to fail validation
+    # For other non-collection types (not str, not bool), an empty string is
+    # treated as None, which makes a required field fail and lets a defaulted
+    # non-Optional field resolve its default. The Json container shapes are
+    # the exception: they fill their empty collection instead.
     if value == "":
-        return None
+        return _empty_json_value(field_type)
 
     # Import types module here to avoid circular imports
     from dotenvmodel import types as dotenv_types
@@ -325,10 +352,9 @@ def coerce_value(
                 env_var_name=env_var_name,
             )
 
-        case type() if hasattr(field_type, "__name__") and field_type.__name__.startswith("Json["):
+        case type() if (json_inner := _json_inner_type(field_type)) is not _NOT_JSON:
             # Handle Json[T] type
-            inner_type = getattr(field_type, "__inner_type__", None)
-            return dotenv_types.coerce_json(value, field_name, env_var_name, inner_type)
+            return dotenv_types.coerce_json(value, field_name, env_var_name, json_inner)
 
         case _:
             # If we get here, the type is not supported

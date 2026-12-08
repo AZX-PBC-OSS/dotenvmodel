@@ -17,6 +17,7 @@ semantics.
 """
 
 import pickle
+from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
 
@@ -243,3 +244,113 @@ class TestDefaultCoercionUnwrapGate:
         assert isinstance(config.port, int)
         assert config.debug is False
         assert config.hosts == []
+
+
+class TestEmptyExternalValueUsesDefault:
+    """An empty external value is unset for a non-Optional field: its default applies.
+
+    Coercing ``""`` yields ``None`` for these scalar types, so without the
+    fallback a non-Optional field would silently load ``None`` — violating the
+    declared type and bypassing the default, its factory, its string
+    coercion, and its constraints.
+    """
+
+    def test_int_default_applies(self) -> None:
+        """An empty value resolves the int default."""
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        assert Config.load_from_dict({"PORT": ""}).port == 8000
+
+    def test_empty_process_environment_value_uses_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The process-environment entry point preserves empty values for default fallback."""
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        monkeypatch.setenv("PORT", "")
+
+        assert Config.load(read_dotfiles=False).port == 8000
+
+    def test_float_default_applies(self) -> None:
+        """An empty value resolves the float default."""
+
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=0.5)
+
+        assert Config.load_from_dict({"RATIO": ""}).ratio == 0.5
+
+    def test_timedelta_default_applies(self) -> None:
+        """An empty value resolves the timedelta default."""
+
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta(minutes=5))
+
+        assert Config.load_from_dict({"TTL": ""}).ttl == timedelta(minutes=5)
+
+    def test_default_factory_applies(self) -> None:
+        """An empty value invokes the default_factory once and uses its result."""
+        factory_calls: list[int] = []
+
+        def factory() -> int:
+            factory_calls.append(8000)
+            return 8000
+
+        class Config(DotEnvConfig):
+            port: int = Field(default_factory=factory)
+
+        assert Config.load_from_dict({"PORT": ""}).port == 8000
+        assert factory_calls == [8000]
+
+    def test_str_default_is_coerced(self) -> None:
+        """A str default reached through an empty value is still coerced."""
+
+        class Config(DotEnvConfig):
+            port: int = Field(default="8000")
+
+        assert Config.load_from_dict({"PORT": ""}).port == 8000
+
+    def test_template_default_is_resolved(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A string default reached through an empty value keeps its ``${VAR}`` template."""
+
+        monkeypatch.setenv("DEFAULT_PORT", "8001")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default="${DEFAULT_PORT}")
+
+        assert Config.load_from_dict({"PORT": ""}).port == 8001
+
+    def test_template_coercion_failure_masks_resolved_secret(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The empty-value fallback reports the template, not its secret resolution."""
+        monkeypatch.setenv("SECRET_TOKEN", "supersecret123")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default="${SECRET_TOKEN}")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"PORT": ""})
+
+        assert "supersecret123" not in str(exc_info.value)
+        assert "${SECRET_TOKEN}" in str(exc_info.value)
+
+    def test_default_is_validated(self) -> None:
+        """The resolved default runs the same constraint checks as any other value."""
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=0, ge=1)
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"PORT": ""})
+
+    def test_optional_field_still_yields_none(self) -> None:
+        """Optional fields keep their empty -> None contract even with a default."""
+
+        class Config(DotEnvConfig):
+            port: int | None = Field(default=8000)
+
+        assert Config.load_from_dict({"PORT": ""}).port is None

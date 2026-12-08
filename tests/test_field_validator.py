@@ -592,6 +592,28 @@ class TestFieldValidatorDefaults:
 
         assert Config.load_from_dict({"NAME": "ada"}).name == "ADA"
 
+    def test_empty_scalar_default_flows_through_after_hooks(self) -> None:
+        """Before hooks see the empty input; after hooks see the resolved default."""
+        calls: list[tuple[str, object]] = []
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+            @field_validator("port", mode="before")
+            def before(self, value: str, ctx: ValidatorContext) -> str:
+                calls.append(("before", value))
+                return value
+
+            @field_validator("port")
+            def after(self, value: int, ctx: ValidatorContext) -> int:
+                calls.append(("after", value))
+                return value + 1
+
+        config = Config.load_from_dict({"PORT": ""})
+
+        assert config.port == 8001
+        assert calls == [("before", ""), ("after", 8000)]
+
 
 class TestFieldValidatorErrorWrapping:
     """Hook errors are wrapped exactly like the inline validator's."""

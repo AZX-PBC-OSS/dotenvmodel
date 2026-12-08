@@ -208,3 +208,60 @@ class TestJsonType:
 
         config = Config.load_from_dict({"RAW_CONFIG": raw})
         assert config.raw_config == expected
+
+    def test_json_none_inner_type(self) -> None:
+        """Json[None] remains a supported scalar annotation."""
+
+        class Config(DotEnvConfig):
+            data: Json[None] = Field(default=None)
+
+        config = Config.load_from_dict({"DATA": "null"})
+        assert config.data is None
+
+
+class TestJsonEmptyValue:
+    """An empty external value fills a JSON container shape instead of None."""
+
+    def test_json_list_empty_value_is_empty_list(self) -> None:
+        """Json[list] keeps its declared list shape when the value is empty."""
+
+        class Config(DotEnvConfig):
+            allowed_roles: Json[list[str]] = Field()
+
+        config = Config.load_from_dict({"ALLOWED_ROLES": ""})
+        assert config.allowed_roles == []
+        assert isinstance(config.allowed_roles, list)
+
+    def test_json_dict_empty_value_is_empty_dict(self) -> None:
+        """Json[dict] keeps its declared dict shape when the value is empty."""
+
+        class Config(DotEnvConfig):
+            feature_flags: Json[dict[str, bool]] = Field()
+
+        config = Config.load_from_dict({"FEATURE_FLAGS": ""})
+        assert config.feature_flags == {}
+        assert isinstance(config.feature_flags, dict)
+
+    def test_empty_value_does_not_invoke_default_factory(self) -> None:
+        """An empty JSON collection comes from the value, never the factory."""
+        factory_calls: list[str] = []
+
+        def factory() -> list[str]:
+            factory_calls.append("called")
+            return ["from-factory"]
+
+        class Config(DotEnvConfig):
+            allowed_roles: Json[list[str]] = Field(default_factory=factory)
+
+        config = Config.load_from_dict({"ALLOWED_ROLES": ""})
+        assert config.allowed_roles == []
+        assert factory_calls == []
+
+    def test_scalar_json_empty_value_uses_default(self) -> None:
+        """A scalar Json[T] has no container shape, so it falls back to its default."""
+
+        class Config(DotEnvConfig):
+            retries: Json[int] = Field(default=3)
+
+        config = Config.load_from_dict({"RETRIES": ""})
+        assert config.retries == 3
