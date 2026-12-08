@@ -64,7 +64,7 @@ jobs:
           fi
 
       - name: Build sdist and wheel
-        run: uv build
+        run: uv build --no-build-isolation
 
       - name: Smoke-test install from wheel
         env:

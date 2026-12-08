@@ -50,7 +50,10 @@ class TestPathResolution:
         target = tmp_path / "target"
         target.mkdir()
         link = tmp_path / "link"
-        link.symlink_to(target, target_is_directory=True)
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"Symlink creation unavailable: {exc}")
 
         class Config(DotEnvConfig):
             path: Path = Field()
@@ -92,7 +95,6 @@ class TestRequireExists:
         class Config(DotEnvConfig):
             cert: Path = Field(require_exists=True, resolve_path=True)
 
-        # Create a symlink-like structure
         real_file = tmp_path / "cert.pem"
         real_file.touch()
 

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0,<2"]
 build-backend = "hatchling.build"
 
 [project]
@@ -64,6 +64,7 @@ only-include = [
 
 [dependency-groups]
 dev = [
+    "hatchling>=1.27.0,<2",
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.7.7",
     "mkdocstrings[python]>=1.0.6",
@@ -72,7 +73,7 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.0",
-    "ty>=0.0.86",
+    "ty>=1.2.0",
 ]
 
 [tool.ruff]

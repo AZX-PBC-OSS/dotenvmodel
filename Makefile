@@ -6,7 +6,7 @@ help:
 	@echo "  make test         - Run tests with coverage"
 	@echo "  make lint         - Run ruff linter and formatting check (matches CI)"
 	@echo "  make format       - Format code with ruff"
-	@echo "  make type-check   - Run pyright type checker (dotenvmodel + tests)"
+	@echo "  make type-check   - Run pyright and ty type checkers"
 	@echo "  make docs         - Build docs site (changelog page generated from CHANGELOG.md)"
 	@echo "  make docs-serve   - Live-preview docs site (changelog page generated from CHANGELOG.md)"
 	@echo "  make clean        - Clean build artifacts"
@@ -29,6 +29,7 @@ format:
 
 type-check:
 	uv run pyright dotenvmodel tests
+	uv run ty check .
 
 # The changelog page is generated from CHANGELOG.md before every build
 # so the published site can never drift from the root changelog.
