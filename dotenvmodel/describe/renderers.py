@@ -41,8 +41,15 @@ def render_table(
     prefix: str,
     fields: list[FieldDescription],
     line_ending: str,
+    *,
+    truncate: bool = True,
 ) -> str:
-    """Render fields as ASCII table with dynamic column widths."""
+    """Render fields as ASCII table with dynamic column widths.
+
+    With ``truncate`` true (the default) every cell is capped at the
+    corresponding ``MAX_WIDTHS`` entry. With ``truncate`` false the columns
+    grow to fit their content, so full values stay readable.
+    """
     if not fields:
         return f"{class_name}{line_ending}{'=' * len(class_name)}{line_ending}{line_ending}No fields defined.{line_ending}"
 
@@ -57,9 +64,10 @@ def render_table(
         widths[4] = max(widths[4], len(f.description))
         widths[5] = max(widths[5], len(f.constraints))
 
-    for i, max_width in MAX_WIDTHS.items():
-        if i < len(widths):
-            widths[i] = min(widths[i], max_width)
+    if truncate:
+        for i, max_width in MAX_WIDTHS.items():
+            if i < len(widths):
+                widths[i] = min(widths[i], max_width)
 
     lines: list[str] = []
 
@@ -179,7 +187,10 @@ def render_dotenv(
 
     lines.append(f"# Configuration for {class_name}")
     if prefix:
-        lines.append(f"# All variables prefixed with: {prefix}")
+        if all(field.env_var.startswith(prefix) for field in fields):
+            lines.append(f"# All variables prefixed with: {prefix}")
+        else:
+            lines.append(f"# Top-level env_prefix: {prefix}")
     lines.append("")
 
     for field in fields:

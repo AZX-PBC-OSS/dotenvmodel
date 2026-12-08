@@ -1,0 +1,110 @@
+"""Leaf-field extraction for describe output.
+
+The describe pipeline renders one row per environment variable. A nested
+`DotEnvConfig` field is not an environment variable itself — its own fields
+are — so this module flattens a configuration schema into the leaf fields
+`load()` actually reads.
+
+The walk mirrors runtime loading: a nested section resolves through its own
+`env_prefix` (never a composed parent prefix), and each leaf is typed exactly
+as the class's field map records it. A string forward reference is therefore
+not resolved here; it stays opaque, exactly as `load()` treats it.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from dotenvmodel.fields import FieldInfo
+from dotenvmodel.loading import get_env_var_name
+
+if TYPE_CHECKING:
+    from dotenvmodel.config import DotEnvConfig
+
+
+@dataclass(frozen=True)
+class LeafField:
+    """One env-var-bearing field, flattened out of a configuration schema.
+
+    Attributes:
+        field_name: Dotted path from the described class to the leaf
+            (e.g. `"nested.port"`).
+        field_type: The field's declared type annotation.
+        field_info: The field's metadata.
+        env_var: The env var name, computed with the owning class's own
+            `env_prefix`.
+        class_strip_strings: The owning class's `strip_strings` default,
+            needed to render the field's effective strip mode.
+    """
+
+    field_name: str
+    field_type: type
+    field_info: FieldInfo
+    env_var: str
+    class_strip_strings: bool
+
+
+def leaf_fields(
+    config_cls: type[DotEnvConfig],
+    *,
+    recursive: bool = True,
+) -> Iterator[LeafField]:
+    """Yield the leaf fields of *config_cls* in declaration order.
+
+    With *recursive* false, a nested config field is yielded as one opaque
+    leaf — the shallow, pre-recursion describe behaviour. With *recursive*
+    true, nested sections are descended into and only their leaves are
+    yielded; the nested field itself is not a row.
+
+    Nested classes are detected exactly as runtime loading detects them
+    (`isinstance(field_type, type) and issubclass(field_type, DotEnvConfig)`),
+    so `Optional[Nested]` stays a scalar leaf here just as it does in `load()`.
+
+    Raises:
+        ValueError: If recursion reaches a class already on the current path
+            (a true `A -> B -> A` cycle). Sibling reuse of the same section
+            class is fine: the guard tracks the path being walked, not every
+            class ever visited.
+    """
+    yield from _walk(config_cls, path=(), ancestors=(config_cls,), recursive=recursive)
+
+
+def _walk(
+    config_cls: type[DotEnvConfig],
+    *,
+    path: tuple[str, ...],
+    ancestors: tuple[type[DotEnvConfig], ...],
+    recursive: bool,
+) -> Iterator[LeafField]:
+    """Yield leaves, descending into nested config sections when recursing."""
+    # Function-local import: config.py imports the describe package lazily, so
+    # a module-level config import here would re-enter the cycle that the
+    # describe modules deliberately keep one-directional.
+    from dotenvmodel.config import DotEnvConfig
+
+    prefix = config_cls.env_prefix
+    class_strip_strings = config_cls.strip_strings
+    for field_name, (field_type, field_info) in config_cls.get_fields().items():
+        if recursive and isinstance(field_type, type) and issubclass(field_type, DotEnvConfig):
+            if field_type in ancestors:
+                chain = " -> ".join(cls.__name__ for cls in (*ancestors, field_type))
+                raise ValueError(
+                    f"cyclic nested configuration: {chain}; a DotEnvConfig class "
+                    "cannot contain itself directly or indirectly"
+                )
+            yield from _walk(
+                field_type,
+                path=(*path, field_name),
+                ancestors=(*ancestors, field_type),
+                recursive=recursive,
+            )
+            continue
+        yield LeafField(
+            field_name=".".join((*path, field_name)),
+            field_type=field_type,
+            field_info=field_info,
+            env_var=get_env_var_name(field_name, field_info.alias, prefix),
+            class_strip_strings=class_strip_strings,
+        )

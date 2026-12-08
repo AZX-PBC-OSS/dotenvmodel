@@ -719,10 +719,65 @@ class TestCachedLifecycle:
         """
         assert "_cached_instance" not in DotEnvConfig.__dict__
         assert has_cached(DotEnvConfig) is False
+        assert DotEnvConfig.is_cached() is False
+        assert DotEnvConfig.peek_cached() is None
 
         DotEnvConfig.reset_cached()  # must not raise
 
         assert "_cached_instance" not in DotEnvConfig.__dict__
+
+    def test_cache_introspection_is_read_only_and_never_loads(self) -> None:
+        """is_cached()/peek_cached() inspect cache state without triggering load()."""
+
+        class Config(DotEnvConfig):
+            value: str = Field()  # required: load() would raise MissingFieldError
+
+        assert Config.is_cached() is False
+        assert Config.peek_cached() is None
+
+    def test_cache_introspection_tracks_cached_and_reset_state(self, monkeypatch) -> None:
+        monkeypatch.setenv("VALUE", "cached")
+
+        class Config(DotEnvConfig):
+            value: str = Field()
+
+        cached = Config.cached()
+
+        assert Config.is_cached() is True
+        assert Config.peek_cached() is cached
+
+        Config.reset_cached()
+
+        assert Config.is_cached() is False
+        assert Config.peek_cached() is None
+
+    def test_cache_introspection_is_per_exact_class(self, monkeypatch) -> None:
+        """A subclass of a cached class reports its own cold cache, not the parent's."""
+        monkeypatch.setenv("VALUE", "parent")
+
+        class Parent(DotEnvConfig):
+            value: str = Field()
+
+        class Child(Parent):
+            pass
+
+        Parent.cached()
+
+        assert Child.is_cached() is False
+        assert Child.peek_cached() is None
+
+    def test_peek_cached_sees_an_active_override_and_its_restoration(self) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="cached")
+
+        cached = Config.cached()
+        override = Config.load_from_dict({"VALUE": "override"})
+
+        with Config.cached_override(override):
+            assert Config.is_cached() is True
+            assert Config.peek_cached() is override
+
+        assert Config.peek_cached() is cached
 
 
 class TestHookReentrancy:

@@ -8,6 +8,7 @@ to use between tests.
 """
 
 import inspect
+import logging
 import os
 from pathlib import Path
 
@@ -15,11 +16,13 @@ import pytest
 
 from dotenvmodel import DotEnvConfig, Field, LoadParams, MissingFieldError
 from dotenvmodel.loading import (
+    DotenvLayer,
     get_env_var,
     read_env_files,
     resolve_bool,
     resolve_env_dir,
     resolve_env_name,
+    resolve_env_value,
     resolve_load_params,
 )
 
@@ -248,6 +251,161 @@ class TestCascadeLayer:
         assert config.x == "dev_local"
         assert config.only_base == "y"
         assert config.only_local_base == "z"
+
+
+class TestResolveEnvValue:
+    """The public cascade resolver shared by ``load()`` and direct callers."""
+
+    @staticmethod
+    def _layer(value: str | None) -> DotenvLayer:
+        values = {} if value is None else {"VALUE": value}
+        return DotenvLayer(values=values, base_dir=Path("/srv"), files=())
+
+    @staticmethod
+    def _params(*, override: bool = False, read_environ: bool = True) -> LoadParams:
+        return LoadParams(
+            env="dev",
+            override=override,
+            env_dir=Path("/srv"),
+            read_dotfiles=True,
+            read_environ=read_environ,
+            load_local=False,
+        )
+
+    @pytest.mark.parametrize(
+        ("override", "env_value", "file_value", "expected"),
+        [
+            pytest.param(False, "from_env", "from_file", "from_env", id="env-wins-by-default"),
+            pytest.param(True, "from_env", "from_file", "from_file", id="file-wins-with-override"),
+            pytest.param(False, "from_env", None, "from_env", id="env-only"),
+            pytest.param(True, "from_env", None, "from_env", id="env-only-with-override"),
+            pytest.param(False, None, "from_file", "from_file", id="file-only"),
+            pytest.param(True, None, "from_file", "from_file", id="file-only-with-override"),
+            pytest.param(False, None, None, None, id="unset-everywhere"),
+            pytest.param(True, None, None, None, id="unset-everywhere-with-override"),
+        ],
+    )
+    def test_precedence_matrix(
+        self,
+        override: bool,
+        env_value: str | None,
+        file_value: str | None,
+        expected: str | None,
+    ) -> None:
+        environ = {} if env_value is None else {"VALUE": env_value}
+
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer(file_value),
+            override=override,
+            environ=environ,
+        )
+
+        assert resolved == expected
+
+    def test_empty_env_value_is_present_and_beats_the_file_layer(self) -> None:
+        """An empty string is a value, not a missing layer — `or` would silently pick the file."""
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer("from_file"),
+            environ={"VALUE": ""},
+        )
+
+        assert resolved == ""
+
+    def test_empty_file_value_wins_with_override(self) -> None:
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer(""),
+            override=True,
+            environ={"VALUE": "from_env"},
+        )
+
+        assert resolved == ""
+
+    def test_read_environ_false_ignores_the_mapping_entirely(self) -> None:
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer("from_file"),
+            read_environ=False,
+            environ={"VALUE": "from_env"},
+        )
+
+        assert resolved == "from_file"
+
+    def test_read_environ_false_without_a_layer_returns_none(self) -> None:
+        assert resolve_env_value("VALUE", read_environ=False, environ={"VALUE": "from_env"}) is None
+
+    def test_override_is_moot_when_the_process_env_is_excluded(self) -> None:
+        layer = self._layer("from_file")
+        environ = {"VALUE": "from_env"}
+
+        assert (
+            resolve_env_value(
+                "VALUE", dotenv_layer=layer, override=False, read_environ=False, environ=environ
+            )
+            == "from_file"
+        )
+        assert (
+            resolve_env_value(
+                "VALUE", dotenv_layer=layer, override=True, read_environ=False, environ=environ
+            )
+            == "from_file"
+        )
+
+    def test_params_supply_the_override_and_read_environ_defaults(self) -> None:
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer("from_file"),
+            params=self._params(override=True, read_environ=True),
+            environ={"VALUE": "from_env"},
+        )
+
+        assert resolved == "from_file"
+
+    def test_params_can_exclude_the_process_environment(self) -> None:
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer("from_file"),
+            params=self._params(read_environ=False),
+            environ={"VALUE": "from_env"},
+        )
+
+        assert resolved == "from_file"
+
+    def test_explicit_arguments_beat_params(self) -> None:
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer("from_file"),
+            params=self._params(override=True, read_environ=False),
+            override=False,
+            read_environ=True,
+            environ={"VALUE": "from_env"},
+        )
+
+        assert resolved == "from_env"
+
+    def test_explicit_environ_mapping_replaces_os_environ(self, monkeypatch) -> None:
+        """The mapping is the whole process-env layer, not an overlay on os.environ."""
+        monkeypatch.setenv("VALUE", "from_process")
+
+        assert resolve_env_value("VALUE", environ={}) is None
+        assert resolve_env_value("VALUE", environ={"VALUE": "from_mapping"}) == "from_mapping"
+
+    def test_logs_the_winning_source_but_never_the_value(self, caplog) -> None:
+        caplog.set_level(logging.DEBUG, logger="dotenvmodel")
+
+        resolve_env_value("API_TOKEN", environ={"API_TOKEN": "super-secret-value"})
+
+        assert "API_TOKEN: resolved from process env" in caplog.text
+        assert "super-secret-value" not in caplog.text
+
+    def test_logs_an_unset_variable_without_a_value(self, caplog) -> None:
+        caplog.set_level(logging.DEBUG, logger="dotenvmodel")
+
+        assert resolve_env_value("VALUE", environ={}) is None
+
+        assert "VALUE: unset in every layer, using the field default" in caplog.text
 
 
 class TestReadDotfilesFalse:
@@ -994,6 +1152,17 @@ class TestInterpolation:
         layer = read_env_files(env="dev", env_dir=tmp_path)
         assert layer.values["URL"] == "http://localhost:5432"
 
+    def test_escaped_reference_stays_literal_in_file_values(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """`${{VAR}` survives the file-value pass even when the name is resolvable."""
+        monkeypatch.setenv("HOST", "db.internal")
+        (tmp_path / ".env").write_text("URL=/srv/${{HOST}/data\n")
+
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values["URL"] == "/srv/${HOST}/data"
+
     def test_cross_file_reference_reads_earlier_files_values(self, tmp_path: Path) -> None:
         """A reference resolves against a value defined in an EARLIER cascade file.
 
@@ -1202,6 +1371,19 @@ class TestPackageRootExports:
 
         assert read_env_files is loading_module.read_env_files
         assert DotenvLayer is loading_module.DotenvLayer
+
+    def test_cascade_and_field_helpers_are_importable_from_the_package_root(self) -> None:
+        import dotenvmodel
+        import dotenvmodel.fields as fields_module
+        import dotenvmodel.loading as loading_module
+
+        for name in ("resolve_env_value", "resolve_load_params", "FieldInfo", "get_env_var_name"):
+            assert name in dotenvmodel.__all__
+
+        assert dotenvmodel.resolve_env_value is loading_module.resolve_env_value
+        assert dotenvmodel.resolve_load_params is loading_module.resolve_load_params
+        assert dotenvmodel.get_env_var_name is loading_module.get_env_var_name
+        assert dotenvmodel.FieldInfo is fields_module.FieldInfo
 
 
 class TestBareKeyParity:

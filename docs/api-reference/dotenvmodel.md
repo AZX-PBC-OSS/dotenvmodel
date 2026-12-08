@@ -17,6 +17,10 @@ The package exports the following public API:
 - [`RedisDsn`][dotenvmodel.types.RedisDsn]: Redis DSN type
 - [`Json`][dotenvmodel.types.Json]: JSON parsing type
 - [`LoadParams`][dotenvmodel.loading.LoadParams]: Resolved load parameters, as returned by `DotEnvConfig.loaded_with()`
+- [`resolve_load_params`][dotenvmodel.loading.resolve_load_params]: Resolve every load knob through the argument > environment variable > default tiers
+- [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Apply the process-env / dotfile / default precedence rule to one variable without loading a config
+- [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata, as returned by `DotEnvConfig.get_fields()`
+- [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's env var name, honouring its alias and prefix
 - [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the merged `.env` cascade without touching `os.environ`
 - [`DotenvLayer`][dotenvmodel.loading.DotenvLayer]: The merged-cascade record (values, base_dir, files) returned by `read_env_files()`
 - [`describe_configs`][dotenvmodel.describe.describe_configs]: Document multiple configs

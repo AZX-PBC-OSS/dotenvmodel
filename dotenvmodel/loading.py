@@ -263,6 +263,101 @@ def resolve_load_params(
     )
 
 
+def resolve_env_value(
+    env_var_name: str,
+    *,
+    dotenv_layer: DotenvLayer | None = None,
+    params: LoadParams | None = None,
+    override: bool | None = None,
+    read_environ: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """Resolve one variable across the process environment and the dotfile layer.
+
+    The single precedence rule every `DotEnvConfig` field lookup uses, exposed
+    for callers that need the same answer outside a load. Pure and
+    side-effect-free: it reads `os.environ` (or the supplied mapping) and the
+    already-merged layer, never the filesystem, and logs the winning source
+    only — never the value, which may be a secret.
+
+    Precedence:
+        - default (`override` false): process environment -> dotfile layer -> `None`
+        - `override=True`: dotfile layer -> process environment -> `None`
+        - `read_environ=False`: dotfile layer only (`override` is moot —
+          there is no process-env layer to promote or demote)
+
+    An empty string is a present value and wins according to the same rule;
+    `None` alone means "unset in that layer".
+
+    When to use:
+        - To apply dotenvmodel's cascade precedence without loading a config
+        - In tests, with an explicit `environ` mapping, to resolve hermetically
+
+    Args:
+        env_var_name: The environment variable name to resolve.
+        dotenv_layer: The merged dotfile layer, or None for no file layer.
+            Files are never read implicitly.
+        params: Resolved load parameters supplying the defaults for
+            `override` and `read_environ`.
+        override: Whether the dotfile layer beats the process environment.
+            When None, falls back to `params.override`, then `False`.
+        read_environ: Whether the process environment is consulted at all.
+            When None, falls back to `params.read_environ`, then `True`.
+        environ: Mapping to read instead of `os.environ`; ignored entirely
+            when the effective `read_environ` is false.
+
+    Returns:
+        The winning raw value, or None when no layer has the variable.
+
+    Example:
+        ```python
+        layer = DotenvLayer(values={"PORT": "9000"}, base_dir=Path("/srv"), files=())
+        resolve_env_value("PORT", dotenv_layer=layer, environ={})
+        # '9000'
+        resolve_env_value("PORT", dotenv_layer=layer, override=True, environ={"PORT": "8000"})
+        # '9000'
+        ```
+
+    See Also:
+        - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Loads a
+          whole config through this rule.
+        - [`LoadParams`][dotenvmodel.loading.LoadParams]: The resolved knobs.
+    """
+    effective_override = (
+        override if override is not None else (params.override if params is not None else False)
+    )
+    effective_read_environ = (
+        read_environ
+        if read_environ is not None
+        else (params.read_environ if params is not None else True)
+    )
+
+    environ_value = None
+    if effective_read_environ:
+        environ_value = (os.environ if environ is None else environ).get(env_var_name)
+    file_value = dotenv_layer.values.get(env_var_name) if dotenv_layer is not None else None
+
+    if effective_override:
+        value, source = (
+            (file_value, "dotfile layer")
+            if file_value is not None
+            else (environ_value, "process env")
+        )
+    else:
+        value, source = (
+            (environ_value, "process env")
+            if environ_value is not None
+            else (file_value, "dotfile layer")
+        )
+
+    # Log the source only, never the value — a raw value may be a secret.
+    if value is not None:
+        logger.debug(f"{env_var_name}: resolved from {source}")
+    else:
+        logger.debug(f"{env_var_name}: unset in every layer, using the field default")
+    return value
+
+
 # python-dotenv's ${VAR} resolver (dotenv.main.resolve_variables) is internal
 # API — not in dotenv.__all__ — and pyproject.toml pins python-dotenv>=1.2.4
 # with no upper bound, so importing it can break at module load time on a
@@ -270,22 +365,38 @@ def resolve_load_params(
 # surface locally: ${VAR} and ${VAR:-default} only (no $VAR shorthand;
 # unclosed ${ and a bare $ stay literal), with the default applying only when
 # the name is absent from the base — a present-but-empty value wins, matching
-# 1.2.3's dict.get lookup.
+# 1.2.3's dict.get lookup. One deliberate extension: doubling the brace that
+# opens a reference (${{VAR}) escapes interpolation and yields a literal
+# ${VAR}. python-dotenv has no escape form, but a generated .env.example needs
+# one to carry a literal ${...} — e.g. a Path default that happens to contain
+# template syntax — through a reload unchanged. Doubling the brace rather than
+# the dollar keeps $${VAR} (a dollar sign followed by a reference) working.
 _POSIX_VARIABLE = re.compile(
     r"""
-    \$\{
-        (?P<name>[^\}:]*)
-        (?::-
-            (?P<default>[^\}]*)
-        )?
-    \}
+    \$
+    (?:
+        (?P<escaped>\{\{)
+        |
+        \{
+            (?P<name>[^\}:]*)
+            (?::-
+                (?P<default>[^\}]*)
+            )?
+        \}
+    )
     """,
     re.VERBOSE,
 )
 
 
 def _resolve_reference(match: re.Match[str], base: Mapping[str, str]) -> str:
-    """Resolve one ${VAR} / ${VAR:-default} match with python-dotenv 1.2.3 semantics."""
+    """Resolve one ${VAR} / ${VAR:-default} match, or unescape `${{VAR}`."""
+    escaped = match["escaped"]
+    if escaped is not None:
+        # The match consumed `${{`; the literal it denotes is `${`. Matching
+        # only the introducer (not through the closing brace) keeps the escape
+        # exactly invertible, including for an unclosed `${` in a literal.
+        return "${"
     default = match["default"]
     return base.get(match["name"], default if default is not None else "")
 
@@ -302,7 +413,12 @@ def interpolate_value(text: str, base: Mapping[str, str]) -> str:
     ``:-`` default when one is given, else ``""`` — a present-but-empty
     value beats the ``:-`` default, plain ``dict.get`` semantics. Nothing
     else is a reference: a bare ``$``, ``$VAR`` shorthand, and an unclosed
-    ``${`` stay literal.
+    ``${`` stay literal. To emit a literal ``${`` in a value that
+    interpolation would otherwise consume — a filesystem path, a password —
+    double the brace that opens the reference: ``${{``. So ``${{X}`` is the
+    literal ``${X}``, while ``$${X}`` still resolves to a literal ``$``
+    followed by the resolved value; dollars not followed by ``{`` are never
+    touched, so ``pa$$word`` survives unchanged.
 
     When to use:
         - Resolving a template-bearing string against the same base
@@ -322,6 +438,8 @@ def interpolate_value(text: str, base: Mapping[str, str]) -> str:
         ```python
         interpolate_value("postgres://${HOST}/app", {"HOST": "db.internal"})
         # 'postgres://db.internal/app'
+        interpolate_value("/srv/${{HOST}/data", {})
+        # '/srv/${HOST}/data'  (escaped: no lookup)
         ```
     """
     # The membership guard keeps ordinary values off the regex path: most
@@ -341,6 +459,15 @@ def interpolate_value(text: str, base: Mapping[str, str]) -> str:
     return "".join(parts)
 
 
+def _escape_interpolation(text: str) -> str:
+    """Escape every ``${`` as ``${{`` — the exact inverse of `interpolate_value`.
+
+    Use where a value is literal data that must survive interpolation, such as
+    a `Path` default emitted into a generated ``.env.example`` file.
+    """
+    return text.replace("${", "${{")
+
+
 def _interpolate(values: dict[str, str], *, environ: Mapping[str, str]) -> dict[str, str]:
     """Resolve ${VAR} / ${VAR:-default} references, python-dotenv 1.2.3 semantics.
 
@@ -352,9 +479,10 @@ def _interpolate(values: dict[str, str], *, environ: Mapping[str, str]) -> dict[
     for ``read_environ=False``); there is deliberately no silent
     ``os.environ`` default here. Unresolved references become "". Nothing
     between ${ and its closing } other than the two supported forms is a
-    reference at all, so it stays literal. Each value resolves through
-    `interpolate_value`, the same single-string entry point the
-    field-default path uses.
+    reference at all, so it stays literal. ``${{VAR}`` is the escape form
+    (see `interpolate_value`): it yields the literal ``${VAR}`` instead of
+    resolving it. Each value resolves through `interpolate_value`, the same
+    single-string entry point the field-default path uses.
     """
     resolved: dict[str, str] = {}
     base: dict[str, str] = dict(environ)
@@ -396,7 +524,8 @@ def read_env_files(
     replicated locally (`${VAR}` / `${VAR:-default}`; no `$VAR` shorthand;
     an unresolved reference becomes `""`; the `:-` default applies only
     when the name is absent from the base — a present-but-empty value wins
-    over it). Bare keys (`KEY` with no `=`) are left unset, matching
+    over it; `${{VAR}` escapes interpolation and yields a literal
+    `${VAR}`). Bare keys (`KEY` with no `=`) are left unset, matching
     `load_dotenv()`, which skips them.
 
     Probing order:
@@ -538,8 +667,9 @@ def read_env_files(
     # independent of load()'s override knob, which only governs per-field
     # precedence afterwards.
     # Unresolved references become "" (python-dotenv 1.2.3 semantics: ${VAR}
-    # / ${VAR:-default} only; $VAR shorthand is not interpolated), and no
-    # None values entered the merge, so none leave — every output is a str.
+    # / ${VAR:-default} only; $VAR shorthand is not interpolated; ${{VAR}
+    # escapes to a literal ${VAR}), and no None values entered the merge, so
+    # none leave — every output is a str.
     values = _interpolate(values, environ=os.environ if resolved_read_environ else {})
 
     if loaded_files:

@@ -1,7 +1,8 @@
 """Cached singleton-instance machinery for DotEnvConfig subclasses.
 
 Provides the internal implementation behind ``DotEnvConfig.cached()``,
-``DotEnvConfig.reset_cached()``, and ``DotEnvConfig.cached_override()``.
+``DotEnvConfig.reset_cached()``, ``DotEnvConfig.cached_override()``,
+``DotEnvConfig.is_cached()``, and ``DotEnvConfig.peek_cached()``.
 The public API lives on ``DotEnvConfig`` itself as thin classmethod wrappers
 that preserve concrete-subclass typing (``Self``); this module operates on
 plain ``type[DotEnvConfig]`` / ``DotEnvConfig`` and is not part of the

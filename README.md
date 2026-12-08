@@ -659,7 +659,7 @@ config = AppConfig.load(env="dev")
 # Final ENABLE_PROFILING: true (from .env.dev.local)
 ```
 
-`${VAR}` references in `.env` values — and in string field defaults — resolve against the merged files, then the process environment; `read_environ=False` (or `DOTENV_READ_ENVIRON=false`) excludes the process environment from the interpolation bases too, leaving the merged dotfiles alone; see [Variable Interpolation](docs/guides/loading.md#variable-interpolation) and [The `read_environ` Parameter](docs/guides/loading.md#the-read_environ-parameter) in the loading guide.
+`${VAR}` references in `.env` values — and in string field defaults — resolve against the merged files, then the process environment; `read_environ=False` (or `DOTENV_READ_ENVIRON=false`) excludes the process environment from the interpolation bases too, leaving the merged dotfiles alone; write `${{VAR}` for a literal `${VAR}` (generated `.env.example` uses it for `Path` defaults containing `${`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation) and [The `read_environ` Parameter](docs/guides/loading.md#the-read_environ-parameter) in the loading guide.
 
 ### From Dictionary (Testing)
 
@@ -936,6 +936,40 @@ with open("config.html", "w") as f:
 # Generate .env.example format
 dotenv_docs = AppConfig.describe(output_format="dotenv")
 print(dotenv_docs)
+```
+
+### Nested Configurations
+
+Nested `DotEnvConfig` fields are expanded by default: each nested leaf gets its own row, the env var is computed with the nested class's own `env_prefix`, and the JSON `field_name` carries the dotted path. The nested field itself is not emitted as a row.
+
+```python
+class OIDCSettings(DotEnvConfig):
+    env_prefix = "WARDEN_OIDC_"
+    issuer: str = Field(default="")
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "WARDEN_"
+    oidc: OIDCSettings = Field(default_factory=OIDCSettings)
+
+
+print(Settings.describe(output_format="dotenv"))
+# # Configuration for Settings
+# # Top-level env_prefix: WARDEN_
+#
+# # Type: str
+# # WARDEN_OIDC_ISSUER=""
+```
+
+Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output.
+
+### Truncating Values
+
+Long values, descriptions, and constraints are truncated in the `table` and `markdown` formats by default; `json`, `dotenv`, and `html` render them in full. The `truncate` keyword overrides this per call:
+
+```python
+AppConfig.describe(truncate=True)  # force truncation in every format
+AppConfig.describe(truncate=False)  # full values in every format, including table widths
 ```
 
 ### File Export
@@ -1222,7 +1256,7 @@ settings.oidc.session_max_age_seconds  # 3600 (overridden)
 settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 ```
 
-Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. See [Known Limitations](#known-limitations) for `Optional[NestedConfig]` and `describe()` caveats.
+Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)). See [Known Limitations](#known-limitations) for `Optional[NestedConfig]`.
 
 ## Error Handling
 
@@ -1341,6 +1375,8 @@ app_config.reload()
 
 ### Testing Configuration
 
+Configuration tests should be hermetic — fixed inputs, no reliance on the developer's shell or a repository `.env` file. The [Testing guide](docs/guides/testing.md) covers the full set of seams; the patterns below are the short version.
+
 ```python
 import pytest
 from dotenvmodel import DotEnvConfig, Field, Required, MissingFieldError
@@ -1407,7 +1443,7 @@ def reset_config_cache():
     AppConfig.reset_cached()
 ```
 
-See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection.
+See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
 
 ## Best Practices
 
@@ -1499,9 +1535,7 @@ config.nested  # None — the override above is silently ignored
 
 **Workaround**: give the nested field a non-Optional type with `default_factory`, as in [Nested Configuration](#nested-configuration) above. If the nested config is conditionally absent in your app, model that with a `bool`/enum field inside the nested config itself rather than making the field Optional.
 
-### `describe()` / `generate_env_example()` and Nested Configuration
-
-`describe()` and `generate_env_example()` do not recurse into nested config fields — a nested field renders as an opaque, non-functional placeholder (e.g. `APP_NESTED=NestedConfig(port=None)`, the repr of a default-constructed nested instance) rather than expanding to the nested class's real, settable env vars (e.g. `APP_NESTED_PORT`). Don't rely on generated `.env.example` output to discover a nested config's real variables — read the nested class's own fields (or its own `describe()` output) directly.
+Because the field is a Union rather than a nested section, `describe()` renders it as a single scalar row instead of expanding the nested class's fields.
 
 ## License
 

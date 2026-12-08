@@ -44,6 +44,45 @@ class TestInterpolateValueContract:
 
         assert resolved == "postgres://db.internal:5432/app"
 
+    def test_doubled_brace_escapes_a_literal_reference(self) -> None:
+        """`${{VAR}` yields a literal `${VAR}` — the form `.env.example` uses."""
+        base = {"HOST": "db.internal"}
+
+        assert loading_module.interpolate_value("${HOST}", base) == "db.internal"
+        assert loading_module.interpolate_value("${{HOST}", base) == "${HOST}"
+        assert loading_module.interpolate_value("/srv/${{HOST}/data", base) == "/srv/${HOST}/data"
+
+    def test_dollar_before_a_reference_is_not_escaped(self) -> None:
+        """`$${VAR}` still means a literal `$` followed by the resolved value."""
+        base = {"AMOUNT": "5"}
+
+        assert loading_module.interpolate_value("$${AMOUNT}", base) == "$5"
+        assert loading_module.interpolate_value("PRICE=$${AMOUNT}", base) == "PRICE=$5"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "${HOST}",
+            "${{HOST}",
+            "$${HOST}",
+            "/srv/${A}/${B}",
+            "/srv/${{A}/${{B}",
+            "pa$$word",
+            "$$",
+            "cost $5",
+            "${",
+            "${{",
+            "no references here",
+        ],
+    )
+    def test_escaping_is_the_exact_inverse_of_interpolation(self, text: str) -> None:
+        """The encoder neutralises every reference, whatever the input shape."""
+        base = {"HOST": "db.internal", "A": "1", "B": "2"}
+
+        escaped = loading_module._escape_interpolation(text)
+
+        assert loading_module.interpolate_value(escaped, base) == text
+
 
 class TestDefaultInterpolationBase:
     """Where a default template's references resolve from."""
