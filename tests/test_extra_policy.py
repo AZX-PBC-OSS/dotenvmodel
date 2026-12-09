@@ -587,26 +587,50 @@ class TestIgnoredVarsAllowlist:
 
         assert config.url == "https://example.com/api"
 
-    def test_allowlisted_key_is_not_reported_from_a_dict(self) -> None:
-        config_cls = _allowlisted_config("forbid")
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_allowlisted_key_is_not_reported_from_a_dict(
+        self, policy: Literal["warn", "forbid"], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _allowlisted_config(policy)
 
-        config = config_cls.load_from_dict({"APP_PORT": "2", "APP_LEGACY_FLAG": "on"})
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load_from_dict({"APP_PORT": "2", "APP_LEGACY_FLAG": "on"})
 
         assert config.port == 2
+        assert caplog.records == []
 
-    def test_allowlist_survives_a_reload(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        config_cls = _allowlisted_config("forbid")
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_allowlist_survives_a_reload(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _allowlisted_config(policy)
         config = config_cls.load(read_dotfiles=False)
-
         monkeypatch.setenv("APP_LEGACY_FLAG", "on")
 
-        assert config.reload().port == 1
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            reloaded = config.reload()
 
-    def test_allowlist_applies_to_a_cached_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        config_cls = _allowlisted_config("forbid")
+        assert reloaded.port == 1
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_allowlist_applies_to_a_cached_load(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _allowlisted_config(policy)
         monkeypatch.setenv("APP_LEGACY_FLAG", "on")
 
-        assert config_cls.cached(read_dotfiles=False).port == 1
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.cached(read_dotfiles=False)
+
+        assert config.port == 1
+        assert caplog.records == []
 
     @pytest.mark.parametrize(
         "unknown_name",
