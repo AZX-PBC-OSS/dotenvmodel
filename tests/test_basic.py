@@ -1,5 +1,7 @@
 """Basic tests for dotenvmodel."""
 
+import math
+
 import pytest
 
 from dotenvmodel import (
@@ -312,6 +314,43 @@ class TestValidation:
         # Invalid
         with pytest.raises(ConstraintViolationError):
             Config.load_from_dict({"ENV": "staging"})
+
+    def test_choices_use_the_allowed_values_equality(self) -> None:
+        """Choice validation preserves list-membership comparison order."""
+
+        class Value:
+            def __eq__(self, other: object) -> bool:
+                return False
+
+        class Choice:
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, Value)
+
+        class Config(DotEnvConfig):
+            setting: Value = Field(default=Value(), choices=[Choice()])
+
+        assert isinstance(Config.load_from_dict({}).setting, Value)
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "NaN", "Infinity"])
+    def test_numeric_constraint_rejects_non_finite_float(self, raw: str) -> None:
+        """A bounded float rejects non-finite values instead of bypassing the bound."""
+
+        class Config(DotEnvConfig):
+            ratio: float = Field(ge=0)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_unconstrained_float_accepts_nan(self) -> None:
+        """1.x compatibility: a float without numeric constraints still allows NaN."""
+
+        class Config(DotEnvConfig):
+            unset_ratio: float = Field()
+
+        config = Config.load_from_dict({"UNSET_RATIO": "nan"})
+        assert math.isnan(config.unset_ratio)
 
 
 class TestFieldAlias:

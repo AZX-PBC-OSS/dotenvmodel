@@ -149,6 +149,40 @@ class TestPostgresDsn:
 
         assert "URL must have a host" in str(exc_info.value)
 
+    def test_non_numeric_port_rejected_at_construction(self) -> None:
+        """A port that is not an integer fails when the DSN is constructed."""
+        with pytest.raises(ValueError, match="invalid port"):
+            PostgresDsn("postgresql://host:not-a-port/db")
+
+    def test_out_of_range_port_rejected_at_construction(self) -> None:
+        """A port outside 0-65535 fails when the DSN is constructed."""
+        with pytest.raises(ValueError, match="invalid port"):
+            PostgresDsn("postgresql://host:99999/db")
+
+    def test_invalid_port_error_sanitizes_password_and_exception_chain(self) -> None:
+        """Direct construction does not retain CPython's password-bearing port error."""
+        secret = "s3cr3t-pw"
+
+        with pytest.raises(ValueError, match="invalid port") as exc_info:
+            PostgresDsn(f"postgresql://dbuser:{secret}/appdb")
+
+        error = exc_info.value
+        assert secret not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_multi_host_libpq_uri_rejected_at_construction(self) -> None:
+        """Multi-host libpq netlocs fail eager port validation without leaking credentials."""
+        secret = "s3cr3t-pw"
+
+        with pytest.raises(ValueError, match="invalid port") as exc_info:
+            PostgresDsn(f"postgresql://dbuser:{secret}@h1.app:5432,h2.app:5433/appdb")
+
+        error = exc_info.value
+        assert secret not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
 
 class TestRedisDsn:
     """Test RedisDsn type."""
@@ -220,6 +254,26 @@ class TestRedisDsn:
 
 class TestUrlDsnProperties:
     """Test URL/DSN property access."""
+
+    def test_explicit_zero_port_is_preserved(self) -> None:
+        """An explicit :0 is a real port, not a missing one."""
+
+        class Config(DotEnvConfig):
+            db: PostgresDsn = Field()
+            cache: RedisDsn = Field()
+            api: HttpUrl = Field()
+
+        config = Config.load_from_dict(
+            {
+                "DB": "postgresql://host:0/db",
+                "CACHE": "redis://host:0/0",
+                "API": "http://host:0/x",
+            }
+        )
+
+        assert config.db.port == 0
+        assert config.cache.port == 0
+        assert config.api.port == 0
 
     def test_url_properties_immutable(self) -> None:
         """Test that URL properties are read-only."""

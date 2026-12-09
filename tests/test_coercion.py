@@ -112,6 +112,12 @@ class TestCoerceValue:
         assert isinstance(result, timedelta)
         assert result.total_seconds() == 3600
 
+    def test_coerce_timedelta_overflow_is_type_coercion_error(self) -> None:
+        """An out-of-range duration surfaces as a coercion error, not OverflowError."""
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("test_field", "1e20", timedelta, "TEST_FIELD")
+        assert "Duration out of range" in str(exc_info.value)
+
     def test_coerce_optional_with_value(self) -> None:
         """Test coercing Optional type with value."""
         result = coerce_value("test_field", "123", int | None, "TEST_FIELD")  # type: ignore[arg-type]

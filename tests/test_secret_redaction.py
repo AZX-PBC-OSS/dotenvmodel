@@ -17,12 +17,13 @@ value. Use ``SecretStr`` for values that must never appear in serialized output.
 
 import logging
 import traceback
+from enum import Enum
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
+from dotenvmodel import DotEnvConfig, Field, MultipleValidationErrors, TypeCoercionError
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
+from dotenvmodel.types import BaseDsn, PostgresDsn, RedisDsn, SecretStr
 
 SECRET = "s3cr3t-pw"
 DSN = f"postgresql://dbuser:{SECRET}@db.example.com:5432/appdb"
@@ -88,6 +89,14 @@ class TestDsnStillUsable:
 class TestDsnCoercionErrorRedaction:
     """A DSN that fails coercion must not echo its password in the error."""
 
+    def _assert_password_masked(self, error: TypeCoercionError) -> None:
+        current: BaseException | None = error
+        while current is not None:
+            assert SECRET not in str(current)
+            assert SECRET not in repr(getattr(current, "value", ""))
+            assert SECRET not in str(getattr(current, "error_msg", ""))
+            current = current.__cause__ or current.__context__
+
     def test_type_coercion_error_masks_password(self) -> None:
         class Config(DotEnvConfig):
             database_url: PostgresDsn = Field()
@@ -97,15 +106,168 @@ class TestDsnCoercionErrorRedaction:
             Config.load_from_dict({"DATABASE_URL": bad})
         assert SECRET not in str(exc_info.value)
 
-    def test_malformed_url_does_not_leak_password_in_exception(self) -> None:
-        # urlparse() raises on this (bad IPv6) — the fallback must still mask.
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            f"postgresql://user:{SECRET}@[::1:5432/db",
+            f"postgresql://user:{SECRET}\N{FULLWIDTH COLON}@db.example.com/appdb",
+        ],
+        ids=["invalid-ipv6", "invalid-netloc-characters"],
+    )
+    def test_malformed_url_does_not_leak_password_in_exception(self, bad: str) -> None:
+        # urlparse() raises for both inputs; its NFKC error quotes the netloc.
         class Config(DotEnvConfig):
             database_url: PostgresDsn = Field()
 
-        bad = f"postgresql://user:{SECRET}@[::1:5432/db"
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"DATABASE_URL": bad})
+
+        error = exc_info.value
+        assert SECRET not in str(error)
+        assert SECRET not in error.error_msg
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_aggregated_dsn_errors_keep_passwords_masked(self) -> None:
+        """Error aggregation must not reintroduce raw DSN values or exception chains."""
+
+        class Config(DotEnvConfig):
+            primary_url: PostgresDsn = Field()
+            replica_url: PostgresDsn = Field()
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            Config.load_from_dict({"PRIMARY_URL": bad, "REPLICA_URL": bad})
+
         assert SECRET not in str(exc_info.value)
+        assert len(exc_info.value.errors) == 2
+        for error in exc_info.value.errors:
+            assert SECRET not in repr(error.value)
+            assert error.__cause__ is None
+            assert error.__context__ is None
+
+    def test_port_position_password_never_reaches_the_error(self) -> None:
+        # No "@host": urlparse reads the netloc tail as the port, and
+        # CPython's ValueError quotes the password text in its message.
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        err = exc_info.value
+        assert "invalid port" in err.error_msg
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_nested_dsn_list_errors_keep_passwords_masked(self) -> None:
+        """Outer collection errors must not reattach a masked child's raw input."""
+
+        class Config(DotEnvConfig):
+            database_urls: list[list[PostgresDsn]] = Field()
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASE_URLS": bad})
+
+        self._assert_password_masked(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            f"primary=postgresql://dbuser:{SECRET}/appdb",
+            f"postgresql://dbuser:{SECRET}/appdb",
+        ],
+        ids=["invalid-dsn-value", "missing-pair-separator"],
+    )
+    def test_dsn_dict_errors_keep_passwords_masked(self, bad: str) -> None:
+        """Sensitive dict failures mask both coercion and malformed-pair errors."""
+
+        class Config(DotEnvConfig):
+            databases: dict[str, PostgresDsn] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASES": bad})
+
+        self._assert_password_masked(exc_info.value)
+
+    @pytest.mark.parametrize("optional", [False, True], ids=["non-optional", "optional"])
+    def test_union_dsn_coercion_error_masks_password(self, optional: bool) -> None:
+        """Unsupported multi-member DSN unions must not echo port-position secrets."""
+        if optional:
+
+            class Config(DotEnvConfig):
+                dsn: PostgresDsn | RedisDsn | None = Field()
+
+            config_cls: type[DotEnvConfig] = Config
+        else:
+
+            class NonOptionalConfig(DotEnvConfig):
+                dsn: PostgresDsn | RedisDsn = Field()
+
+            config_cls = NonOptionalConfig
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"DSN": bad})
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_unsupported_sensitive_generic_masks_secret(self) -> None:
+        """Unsupported generics holding SecretStr or BaseDsn mask raw input."""
+
+        class Config(DotEnvConfig):
+            tokens: frozenset[SecretStr] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"TOKENS": f"tok1,{SECRET}"})
+
+        err = exc_info.value
+        assert "Unsupported generic type" in err.error_msg
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_unsupported_custom_dsn_subclass_masks_password(self) -> None:
+        """An unsupported BaseDsn subclass still masks its raw input on coercion error."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            endpoint: CustomDsn = Field()
+
+        bad = f"custom://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": bad})
+
+        err = exc_info.value
+        assert "Unsupported type" in err.error_msg
+        self._assert_password_masked(err)
+
+    def test_enum_with_dsn_members_masks_passwords_on_coercion_error(self) -> None:
+        """Enum coercion errors mask both DSN member passwords and sensitive input."""
+        member_secret = "m3mb3r-pw"
+
+        class DbEndpoint(Enum):
+            PRIMARY = PostgresDsn(f"postgresql://dbuser:{member_secret}@db.example.com/appdb")
+
+        class Config(DotEnvConfig):
+            endpoint: DbEndpoint = Field()
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": bad})
+
+        err = exc_info.value
+        assert member_secret not in str(err)
+        assert member_secret not in err.error_msg
+        self._assert_password_masked(err)
 
 
 class TestDsnDefaultRedactionInDocs:

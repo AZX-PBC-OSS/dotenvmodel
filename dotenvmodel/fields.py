@@ -2,6 +2,7 @@
 
 import copy
 import inspect
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -506,10 +507,18 @@ class FieldInfo:
 
         # Validate numeric constraint types
         for param_name, param_value in [("ge", ge), ("le", le), ("gt", gt), ("lt", lt)]:
-            if param_value is not None and not isinstance(param_value, (int, float, Decimal)):
+            if param_value is None:
+                continue
+            if not isinstance(param_value, (int, float, Decimal)):
                 raise TypeError(
                     f"{param_name} must be int, float, or Decimal, got {type(param_value).__name__}"
                 )
+            # A NaN bound never compares true, so it would silently disable the
+            # constraint (and hide itself from the contradiction checks below).
+            if isinstance(param_value, float) and math.isnan(param_value):
+                raise ValueError(f"{param_name} cannot be NaN")
+            if isinstance(param_value, Decimal) and param_value.is_nan():
+                raise ValueError(f"{param_name} cannot be NaN")
 
         # Validate length/size constraint types
         for param_name, param_value in [
@@ -819,9 +828,9 @@ def Field(
 
     Raises:
         ValueError: If both `default` and `default_factory` are specified,
-            if constraint values are invalid (e.g., `ge > le`),
-            if `min_length > max_length`, if `uuid_version` is not 1/3/4/5,
-            or if `strip` is an empty string
+            if constraint values are invalid (e.g., `ge > le`, or a NaN
+            numeric bound), if `min_length > max_length`, if `uuid_version`
+            is not 1/3/4/5, or if `strip` is an empty string
         TypeError: If numeric constraints (`ge`, `le`, `gt`, `lt`) are not
             int, float, or Decimal, if `starts_with`/`ends_with` are not str,
             or if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
