@@ -1,5 +1,6 @@
 """Environment variable and .env file reading, plus load-parameter resolution."""
 
+import io
 import logging
 import os
 import re
@@ -540,7 +541,7 @@ def _interpolate(values: dict[str, str], *, environ: Mapping[str, str]) -> dict[
     return resolved
 
 
-def _warn_on_duplicate_keys(file_path: Path) -> None:
+def _warn_on_duplicate_keys(file_path: Path, content: str) -> None:
     """Warn, per key, when one `.env` file assigns the same key more than once.
 
     A repeat inside a single file is almost always an accident whose earlier
@@ -552,9 +553,10 @@ def _warn_on_duplicate_keys(file_path: Path) -> None:
     python-dotenv's public `dotenv_values()` collapses a file to one value per
     key and keeps the first position, so it cannot tell a repeat from a single
     assignment. The only API that exposes each statement and its source location
-    is the `dotenv.parser` tokenizer, which is why this scanner re-reads the file
-    rather than sharing the merged mapping. The import is guarded so a future
-    python-dotenv release that moves or drops that module degrades to no
+    is the `dotenv.parser` tokenizer; this scanner inspects the same
+    already-read `content` snapshot passed to `dotenv_values()` rather than
+    re-opening `file_path`. The import is guarded so a future python-dotenv
+    release that moves or drops that module degrades to a DEBUG trace and no
     warning instead of breaking this package's import.
 
     The warning names the key, the file, and every 1-based line where the key
@@ -570,21 +572,21 @@ def _warn_on_duplicate_keys(file_path: Path) -> None:
         # statement line numbers.
         from dotenv.parser import parse_stream  # noqa: TID251
     except ImportError:
+        logger.debug(
+            f"Skipping duplicate-key scan for {file_path}: python-dotenv parser unavailable"
+        )
         return
 
     lines_by_key: dict[str, list[int]] = {}
-    with file_path.open(encoding="utf-8") as stream:
-        for binding in parse_stream(stream):
-            if binding.error or binding.key is None or binding.value is None:
-                continue
-            original = binding.original
-            leading_whitespace = original.string[
-                : len(original.string) - len(original.string.lstrip())
-            ]
-            # `Original.line` precedes whitespace consumed before the
-            # statement, so blank lines must not be attributed to the key.
-            line = original.line + len(re.findall(r"\r\n|\n|\r", leading_whitespace))
-            lines_by_key.setdefault(binding.key, []).append(line)
+    for binding in parse_stream(io.StringIO(content)):
+        if binding.error or binding.key is None or binding.value is None:
+            continue
+        original = binding.original
+        leading_whitespace = original.string[: len(original.string) - len(original.string.lstrip())]
+        # `Original.line` precedes whitespace consumed before the
+        # statement, so blank lines must not be attributed to the key.
+        line = original.line + len(re.findall(r"\r\n|\n|\r", leading_whitespace))
+        lines_by_key.setdefault(binding.key, []).append(line)
 
     for key, lines in lines_by_key.items():
         if len(lines) > 1:
@@ -765,11 +767,16 @@ def read_env_files(
         # exactly what a developer debugging "why isn't my local override
         # picked up in test?" needs to see, with both ways to restore it.
         for local_file in (base_dir / ".env.local", base_dir / f".env.{resolved_env}.local"):
-            if local_file.exists():
+            if local_file not in env_files and local_file.exists():
                 logger.info(
                     f"Skipping {local_file}: local files are excluded for this load. "
                     "Pass load_local=True or set DOTENV_LOAD_LOCAL=true to include them."
                 )
+
+    # Deduplicate candidate paths preserving cascade order (e.g. env="local"
+    # with load_local=True produces `.env.local` in both the local-base and
+    # environment-specific slots).
+    env_files = list(dict.fromkeys(env_files))
 
     logger.debug(f"Searching for .env files in order: {[str(f) for f in env_files]}")
 
@@ -778,12 +785,20 @@ def read_env_files(
     for file_path in env_files:
         if file_path.exists():
             logger.info(f"Reading .env file: {file_path}")
-            # dotenv_values() is pure (no os.environ writes). Reading with
-            # interpolate=False defers ${VAR} resolution to one pass over
-            # the whole merged layer below, so a later file's references
-            # can see an earlier file's values without any injection.
-            file_values = dotenv_values(file_path, interpolate=False)
-            _warn_on_duplicate_keys(file_path)
+            file_values: dict[str, str | None]
+            if file_path.is_file() or file_path.is_fifo():
+                content = file_path.read_text(encoding="utf-8")
+                # dotenv_values() is pure (no os.environ writes). Reading with
+                # interpolate=False defers ${VAR} resolution to one pass over
+                # the whole merged layer below, so a later file's references
+                # can see an earlier file's values without any injection.
+                # Parsing and duplicate scanning share this single snapshot so
+                # FIFOs are not opened twice and concurrent writes cannot make
+                # warnings disagree with merged values.
+                file_values = dotenv_values(stream=io.StringIO(content), interpolate=False)
+                _warn_on_duplicate_keys(file_path, content)
+            else:
+                file_values = {}
             # A bare key (`KEY` with no `=`) comes back as None and is
             # dropped, matching load_dotenv(), which never sets such keys.
             values.update({k: v for k, v in file_values.items() if v is not None})
