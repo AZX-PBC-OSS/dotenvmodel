@@ -44,6 +44,15 @@ included) or as the Python field name (`"port"`); the env-var spelling is
 checked first, so it wins when both are present. Pass `validate=False` when a
 test needs to exercise parsing without constraints.
 
+For a config with nested sections, key nested overrides by their emitted leaf
+env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as
+`"oidc.port"` (as published in `describe()` output) are not accepted input
+keys — they are silently ignored, as is a nested section's own env var (e.g.,
+`"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable
+placeholder). A bare field name (`"port"`) resolves independently in the
+parent and every nested section, so it can set the same field name in more
+than one section.
+
 A field default containing a `${VAR}` template still resolves against
 `os.environ`, because that is the documented `load()` behavior for string
 defaults. A test that must be hermetic around templates should use

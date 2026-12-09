@@ -659,7 +659,7 @@ config = AppConfig.load(env="dev")
 # Final ENABLE_PROFILING: true (from .env.dev.local)
 ```
 
-`${VAR}` references in `.env` values — and in string field defaults — resolve against the merged files, then the process environment; `read_environ=False` (or `DOTENV_READ_ENVIRON=false`) excludes the process environment from the interpolation bases too, leaving the merged dotfiles alone; write `${{VAR}` for a literal `${VAR}` (generated `.env.example` uses it for `Path` defaults containing `${`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation) and [The `read_environ` Parameter](docs/guides/loading.md#the-read_environ-parameter) in the loading guide.
+`${VAR}` references in `.env` values — and in string field defaults — resolve against the merged files, then the process environment; `read_environ=False` (or `DOTENV_READ_ENVIRON=false`) excludes the process environment from the interpolation bases too, leaving the merged dotfiles alone; write `${{VAR}` for a literal `${VAR}` (generated `.env.example` uses it for `Path` defaults containing `${`). The `${{` escape is a dotenvmodel-specific extension not decoded by python-dotenv or other dotenv readers, so a `.env` file relying on it is not portable to other dotenv tooling; see [Variable Interpolation](docs/guides/loading.md#variable-interpolation) and [The `read_environ` Parameter](docs/guides/loading.md#the-read_environ-parameter) in the loading guide.
 
 ### From Dictionary (Testing)
 
@@ -955,13 +955,13 @@ class Settings(DotEnvConfig):
 
 print(Settings.describe(output_format="dotenv"))
 # # Configuration for Settings
-# # Top-level env_prefix: WARDEN_
+# # All variables prefixed with: WARDEN_
 #
 # # Type: str
 # # WARDEN_OIDC_ISSUER=""
 ```
 
-Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output.
+Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output. In that mode a nested section is rendered as one opaque, non-loadable placeholder row (e.g. `# WARDEN_OIDC=OIDCSettings(...)` showing the section's repr) rather than as settable environment variables — only the recursive output's leaf env vars load back.
 
 ### Truncating Values
 

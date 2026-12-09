@@ -107,6 +107,10 @@ LITERAL_PATH=/srv/${{HOST}/data   # loads as /srv/${HOST}/data, no lookup
 
 `${{X}` is the literal `${X}`, and an unclosed `${{` is a literal `${`. This choice leaves `$${X}` (a literal `$` followed by a reference) working: it still resolves to `$` plus the value. Dollars not followed by `{` are never touched, so `pa$$word` survives unchanged. Generated `.env.example` files use this escape for `Path` defaults containing `${`, so an uncommented example loads back unchanged.
 
+!!! warning "`${{` is not portable"
+
+    The `${{` escape is a dotenvmodel-specific extension: python-dotenv and other dotenv readers have no escape form, so they will not decode it — python-dotenv mangles `/srv/${{HOST}/data` into `/srv//data`. A `.env` file relying on the escape is not portable to other dotenv tooling.
+
 File values resolve once, after the whole cascade is merged:
 
 ```bash
@@ -333,6 +337,10 @@ config = AppConfig.load_from_dict(data, validate=False)
 !!! tip "Keys can be field names or env var names"
 
     Dictionary keys can be either the env var name (e.g., `"DATABASE_URL"`) or the field name (e.g., `"database_url"`). Env var names take precedence.
+
+!!! warning "Nested overrides must use the emitted env var names"
+
+    For a config with nested sections, key nested overrides by their emitted leaf env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as `"oidc.port"` (as published in `describe()` output) are not accepted input keys — they are silently ignored, as is a nested section's own env var (e.g., `"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable placeholder). A bare field name (`"port"`) resolves independently in the parent and every nested section, so it can set the same field name in more than one section.
 
 !!! note "No hermetic-template mode here"
 

@@ -9,6 +9,10 @@ The walk mirrors runtime loading: a nested section resolves through its own
 `env_prefix` (never a composed parent prefix), and each leaf is typed exactly
 as the class's field map records it. A string forward reference is therefore
 not resolved here; it stays opaque, exactly as `load()` treats it.
+
+This module also owns `is_nested_config_type`, the single nested-section
+predicate both the walk and runtime loading (`config._process_field`) consume,
+so the two ends cannot drift on what counts as a section.
 """
 
 from __future__ import annotations
@@ -16,6 +20,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+
+from typing_extensions import TypeIs
 
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import get_env_var_name
@@ -58,9 +64,9 @@ def leaf_fields(
     true, nested sections are descended into and only their leaves are
     yielded; the nested field itself is not a row.
 
-    Nested classes are detected exactly as runtime loading detects them
-    (`isinstance(field_type, type) and issubclass(field_type, DotEnvConfig)`),
-    so `Optional[Nested]` stays a scalar leaf here just as it does in `load()`.
+    Nested classes are detected by the same shared predicate runtime loading
+    uses (`is_nested_config_type`), so `Optional[Nested]` stays a scalar leaf
+    here just as it does in `load()`.
 
     Raises:
         ValueError: If recursion reaches a class already on the current path
@@ -71,6 +77,21 @@ def leaf_fields(
     yield from _walk(config_cls, path=(), ancestors=(config_cls,), recursive=recursive)
 
 
+def is_nested_config_type(field_type: object) -> TypeIs[type[DotEnvConfig]]:
+    """Return whether *field_type* is a plain nested `DotEnvConfig` section.
+
+    The single nested-section predicate shared by the schema walk (describe /
+    `.env.example` rendering) and runtime loading (`_process_field`). A Union
+    such as `Optional[Nested]` is not a `type`, so it is not a section —
+    callers treat it as a scalar leaf / coerced value instead.
+    """
+    # Function-local import: config.py imports this module at module scope,
+    # so a module-level config import here would be circular.
+    from dotenvmodel.config import DotEnvConfig
+
+    return isinstance(field_type, type) and issubclass(field_type, DotEnvConfig)
+
+
 def _walk(
     config_cls: type[DotEnvConfig],
     *,
@@ -79,15 +100,13 @@ def _walk(
     recursive: bool,
 ) -> Iterator[LeafField]:
     """Yield leaves, descending into nested config sections when recursing."""
-    # Function-local import: config.py imports the describe package lazily, so
-    # a module-level config import here would re-enter the cycle that the
-    # describe modules deliberately keep one-directional.
-    from dotenvmodel.config import DotEnvConfig
-
+    # Read the metaclass-assembled `_fields` registry directly — the same
+    # source `_load_fields` reads — so describe output never emits rows that
+    # runtime loading would ignore (e.g. a `get_fields()` override's extras).
     prefix = config_cls.env_prefix
     class_strip_strings = config_cls.strip_strings
-    for field_name, (field_type, field_info) in config_cls.get_fields().items():
-        if recursive and isinstance(field_type, type) and issubclass(field_type, DotEnvConfig):
+    for field_name, (field_type, field_info) in config_cls._fields.items():
+        if recursive and is_nested_config_type(field_type):
             if field_type in ancestors:
                 chain = " -> ".join(cls.__name__ for cls in (*ancestors, field_type))
                 raise ValueError(

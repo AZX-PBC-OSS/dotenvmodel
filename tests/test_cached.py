@@ -710,21 +710,22 @@ class TestCachedLifecycle:
         assert again.value == "second"
 
     def test_base_class_has_no_cached_instance_entry(self) -> None:
-        """DotEnvConfig itself carries no ``_cached_instance`` entry in ``__dict__``.
+        """The bare base class is never cached, and reset_cached() is a harmless no-op.
 
         The class attribute is a bare annotation (no assignment), so the base
-        class's ``__dict__`` has no entry: ``has_cached(DotEnvConfig)`` is
-        False, and ``reset_cached()`` on the bare base class is a harmless
-        no-op that neither raises nor creates/deletes anything.
+        class never gains a cache entry of its own: ``has_cached(DotEnvConfig)``
+        is False, and ``reset_cached()`` on the bare base class neither raises
+        nor creates/deletes anything.
         """
-        assert "_cached_instance" not in DotEnvConfig.__dict__
         assert has_cached(DotEnvConfig) is False
         assert DotEnvConfig.is_cached() is False
         assert DotEnvConfig.peek_cached() is None
 
         DotEnvConfig.reset_cached()  # must not raise
 
-        assert "_cached_instance" not in DotEnvConfig.__dict__
+        assert has_cached(DotEnvConfig) is False
+        assert DotEnvConfig.is_cached() is False
+        assert DotEnvConfig.peek_cached() is None
 
     def test_cache_introspection_is_read_only_and_never_loads(self) -> None:
         """is_cached()/peek_cached() inspect cache state without triggering load()."""

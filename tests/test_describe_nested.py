@@ -6,6 +6,7 @@ path. `truncate` controls value-level truncation on every public entry point.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -97,6 +98,9 @@ class TestRecursiveDescribe:
     def test_generate_env_example_emits_the_nested_env_vars(self) -> None:
         example = Outer.generate_env_example()
 
+        # Every leaf's env var starts with the parent prefix (the nested
+        # prefix extends it), so the header claims the shared prefix.
+        assert "# All variables prefixed with: APP_" in example
         assert "# APP_SECTION_PORT=10" in example
         assert '# APP_SECTION_LABEL="section-label"' in example
         assert "# APP_SECTION=" not in example
@@ -209,28 +213,119 @@ class TestRecursiveDescribe:
         assert "section.port" in {f["field_name"] for f in data[0]["fields"]}
         assert [f["field_name"] for f in shallow[0]["fields"]] == ["name", "section"]
 
-    def test_true_cycle_raises_instead_of_recursing(self) -> None:
+    def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A cycle is unreachable through class definitions, so the schema is supplied directly.
 
         A forward reference stays a string annotation, so no pair of classes can
         express `A -> B -> A` through `_fields`. The guard exists for
-        defensive safety; this pins that it fails loudly rather than recursing.
+        defensive safety; this injects the cyclic schema onto the local test
+        classes (auto-reverting) to pin that it fails loudly rather than
+        recursing.
         """
 
         class NodeA(DotEnvConfig):
-            @classmethod
-            def get_fields(cls) -> dict[str, tuple[type, FieldInfo]]:
-                return {"child": (NodeB, FieldInfo())}
+            pass
 
         class NodeB(DotEnvConfig):
-            @classmethod
-            def get_fields(cls) -> dict[str, tuple[type, FieldInfo]]:
-                return {"parent": (NodeA, FieldInfo())}
+            pass
+
+        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
+        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
 
         with pytest.raises(
             ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
         ):
             describe_class(NodeA)
+
+    def test_describe_does_not_emit_get_fields_only_unloadable_rows(self) -> None:
+        """Describe must agree with runtime loading and never emit get_fields()-only rows."""
+
+        class OverriddenSection(DotEnvConfig):
+            env_prefix = "APP_SEC_"
+            port: int = Field(default=10)
+
+            @classmethod
+            def get_fields(cls) -> dict[str, tuple[type, FieldInfo]]:
+                fields = super().get_fields()
+                fields["section_only"] = (str, FieldInfo(default="ghost"))
+                return fields
+
+        class OverriddenRoot(DotEnvConfig):
+            env_prefix = "APP_"
+            host: str = Field(default="localhost")
+            section: OverriddenSection = Field(default_factory=OverriddenSection)
+
+            @classmethod
+            def get_fields(cls) -> dict[str, tuple[type, FieldInfo]]:
+                fields = super().get_fields()
+                fields["documented_only"] = (str, FieldInfo(default="ghost"))
+                return fields
+
+        # Public get_fields() keeps the subclass override; runtime loading ignores it.
+        assert "documented_only" in OverriddenRoot.get_fields()
+        assert "section_only" in OverriddenSection.get_fields()
+
+        loaded = OverriddenRoot.load_from_dict(
+            {
+                "APP_HOST": "prod.internal",
+                "APP_SEC_PORT": "99",
+                "APP_DOCUMENTED_ONLY": "ignored",
+                "APP_SEC_SECTION_ONLY": "ignored",
+            }
+        )
+        assert loaded.host == "prod.internal"
+        assert loaded.section.port == 99
+        assert not hasattr(loaded, "documented_only")
+        assert not hasattr(loaded.section, "section_only")
+
+        described = json.loads(OverriddenRoot.describe(output_format="json"))
+        emitted_env_vars = [field["env_var"] for field in described["fields"]]
+        assert emitted_env_vars == ["APP_HOST", "APP_SEC_PORT"]
+
+        example = OverriddenRoot.generate_env_example()
+        assert "APP_DOCUMENTED_ONLY" not in example
+        assert "APP_SEC_SECTION_ONLY" not in example
+
+    def test_emitted_nested_env_vars_load_back_through_both_entry_points(
+        self, tmp_path: Path
+    ) -> None:
+        """Env vars describe()/generate_env_example() emit must load back with non-default values."""
+
+        class CredSection(DotEnvConfig):
+            env_prefix = "APP_CRED_"
+            username: str = Field(default="unset")
+            token: str = Field(default="unset", alias="CRED_TOKEN")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            host: str = Field(default="unset")
+            cred: CredSection = Field(default_factory=CredSection)
+
+        _, _, fields = describe_class(Root)
+        emitted = [f.env_var for f in fields]
+        assert emitted == ["APP_HOST", "APP_CRED_USERNAME", "CRED_TOKEN"]
+
+        # Non-default values keyed by exactly the emitted env var names, so a
+        # failed load cannot be masked by the fields' defaults.
+        values = {"APP_HOST": "prod.internal", "APP_CRED_USERNAME": "ci", "CRED_TOKEN": "tok-1"}
+
+        from_dict = Root.load_from_dict(values)
+        assert (from_dict.host, from_dict.cred.username, from_dict.cred.token) == (
+            "prod.internal",
+            "ci",
+            "tok-1",
+        )
+
+        # Same env vars, this time through a real .env file: the generated
+        # example's key names must be the ones a load actually reads.
+        (tmp_path / ".env").write_text("\n".join(f"{k}={values[k]}" for k in emitted) + "\n")
+
+        from_env = Root.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert (from_env.host, from_env.cred.username, from_env.cred.token) == (
+            "prod.internal",
+            "ci",
+            "tok-1",
+        )
 
 
 class TestTruncate:
@@ -273,6 +368,18 @@ class TestTruncate:
             assert "x" * 40 not in output, output_format
             assert "y" * 60 not in output, output_format
             assert "..." in output, output_format
+
+    def test_true_forces_path_default_truncation_in_every_format(self) -> None:
+        path = Path("/tmp") / ("segment-" + "x" * 40)
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=path)
+
+        for output_format in ("table", "markdown", "json", "dotenv", "html"):
+            output = Config.describe(output_format=output_format, truncate=True)
+            ellipsis = r"\.\.\." if output_format == "markdown" else "..."
+            assert str(path) not in output, output_format
+            assert ellipsis in output, output_format
 
     def test_explicit_flag_controls_constraints_in_every_format(self) -> None:
         pattern = "a" * 40

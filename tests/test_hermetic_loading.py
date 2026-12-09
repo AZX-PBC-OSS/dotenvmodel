@@ -10,6 +10,7 @@ to use between tests.
 import inspect
 import logging
 import os
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -333,6 +334,26 @@ class TestResolveEnvValue:
 
         assert resolved == "from_file"
 
+    def test_read_environ_false_does_not_access_the_supplied_mapping(self) -> None:
+        class UnreadableMapping(Mapping[str, str]):
+            def __getitem__(self, key: str) -> str:
+                raise AssertionError("the excluded environment mapping was read")
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(("VALUE",))
+
+            def __len__(self) -> int:
+                return 1
+
+        resolved = resolve_env_value(
+            "VALUE",
+            dotenv_layer=self._layer("from_file"),
+            read_environ=False,
+            environ=UnreadableMapping(),
+        )
+
+        assert resolved == "from_file"
+
     def test_read_environ_false_without_a_layer_returns_none(self) -> None:
         assert resolve_env_value("VALUE", read_environ=False, environ={"VALUE": "from_env"}) is None
 
@@ -405,7 +426,7 @@ class TestResolveEnvValue:
 
         assert resolve_env_value("VALUE", environ={}) is None
 
-        assert "VALUE: unset in every layer, using the field default" in caplog.text
+        assert "VALUE: unset in every layer" in caplog.text
 
 
 class TestReadDotfilesFalse:

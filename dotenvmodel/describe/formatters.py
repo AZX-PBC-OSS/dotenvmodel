@@ -450,7 +450,7 @@ def _render_collection_item(item: Any) -> str:
 
 
 def _bounded(rendered: str, truncate: bool) -> str:
-    """Cap a joined/JSON default at ``TRUNCATE_THRESHOLD_MEDIUM`` when truncating.
+    """Cap a rendered default at ``TRUNCATE_THRESHOLD_MEDIUM`` when truncating.
 
     Truncated display formats (table, markdown) bound collection renders
     the way the repr path always has. The dotenv format opts out by default;
@@ -486,8 +486,8 @@ def _render_default_value(
             return "<secret>"
         if isinstance(member_value, BaseDsn):
             # Match the scalar DSN default render: quoted, password redacted.
-            return f'"{_format_enum_member_value(member_value)}"'
-        return str(member_value)
+            return _bounded(f'"{_format_enum_member_value(member_value)}"', truncate)
+        return _bounded(str(member_value), truncate)
 
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
     # (e.g. `PostgresDsn | RedisDsn | None`) so nested defaults are redacted.
@@ -496,7 +496,7 @@ def _render_default_value(
 
     # DSN defaults may embed credentials; redact the password before display.
     if _is_type_in_union(field_type, BaseDsn) and isinstance(value, str):
-        return f'"{redact_url_password(str.__str__(value))}"'
+        return _bounded(f'"{redact_url_password(str.__str__(value))}"', truncate)
 
     if _is_json_typed(field_type) and isinstance(value, (list, dict)):
         return _bounded(json.dumps(value), truncate)
@@ -547,9 +547,10 @@ def _render_default_value(
         if dotenv:
             path = _escape_interpolation(path)
             if path != path.strip() or any(char in path for char in ('"', "'", "#", "\n", "\r")):
-                return json.dumps(path, ensure_ascii=False)
-            return path
-        return f"Path({path!r})"
+                path = json.dumps(path, ensure_ascii=False)
+        else:
+            path = f"Path({path!r})"
+        return _bounded(path, truncate)
 
     # Collections render exactly as _coerce_list/_coerce_dict parse them
     # back; empty collections render as an empty value (not "[]", which
@@ -654,8 +655,11 @@ def describe_class(
         recursive: Whether to descend into nested `DotEnvConfig` fields. When
             true, leaves are flattened with dotted `field_name` paths and the
             nested field itself is not rendered as a row.
-        dotenv: Render values for a `.env` file rather than for display, so
-            they load back unchanged when uncommented.
+        dotenv: Render values for a `.env` file rather than for display. Only
+            the `Path` branch changes shape (see `_render_default_value`);
+            other defaults containing `${` are emitted unescaped, so an
+            uncommented line interpolates them on reload unless the default
+            is a literal `str` — the one kind `load()` interpolates too.
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)

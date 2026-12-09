@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json
 
 
@@ -158,6 +159,9 @@ class TestParseableRendering:
             Path("/tmp/${HOME}/service data"),
             Path("/tmp/${HOME}/a #b"),
             Path("/tmp/service data\t"),
+            Path('/tmp/service "primary"'),
+            Path("/tmp/service\nprimary"),
+            Path("C:\\Program Files\\Acme #1\\${HOME}\\"),
         ],
         ids=[
             "comment-character",
@@ -165,6 +169,9 @@ class TestParseableRendering:
             "interpolation-syntax",
             "interpolation-and-comment",
             "trailing-tab",
+            "double-quotes",
+            "newline",
+            "windows-backslashes-comment-and-interpolation",
         ],
     )
     def test_path_default_with_dotenv_syntax_round_trips_through_env_file(
@@ -182,6 +189,11 @@ class TestParseableRendering:
         config = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
 
         assert config.data_dir == path
+        # The generated line itself must supply the value — not the field's
+        # identical default: parse the written .env directly.
+        assert read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values[
+            "DATA_DIR"
+        ] == str(path)
 
 
 class TestEnumCollectionRendering:

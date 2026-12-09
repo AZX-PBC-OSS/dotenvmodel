@@ -13,6 +13,7 @@ from typing import Any, ClassVar, Literal, Self, cast, get_origin
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._schema import is_nested_config_type
 from dotenvmodel.caching import (
     acquire_cached,
     begin_override,
@@ -505,7 +506,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # rather than raising MissingFieldError. "Required" is expressed
         # on the nested class's own fields instead. See
         # TestRequiredNestedConfigField below for the pinned behavior.
-        if isinstance(field_type, type) and issubclass(field_type, DotEnvConfig):
+        if is_nested_config_type(field_type):
             nested = field_type()
             nested._load_fields(
                 env_source,
@@ -1085,7 +1086,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Args:
             data: Dictionary mapping environment variable names (or field names) to
                 string values. Keys can be either the env var name (e.g., "DATABASE_URL")
-                or the field name (e.g., "database_url") — env var names take precedence
+                or the field name (e.g., "database_url") — env var names take precedence.
+                For a config with nested sections, key nested overrides by their emitted
+                leaf env var names (e.g., "APP_OIDC_PORT"); dotted identities such as
+                "oidc.port" (as published in describe() output) and a nested section's
+                own env var (e.g., "APP_OIDC" as emitted by recursive=False describe
+                output) are not accepted keys and are silently ignored. A bare field
+                name ("port") resolves independently in the parent and every nested
+                section, so it can set the same field name in more than one section
             validate: Whether to perform validation (default True). Set to False
                 to skip validation for performance or testing edge cases
 
@@ -1265,7 +1273,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         no environment or file I/O, and never calls `load()`. Safe to call
         before startup to decide whether a config has already been loaded.
         Only the exact class is inspected — a subclass of a cached class
-        reports `False` until it has been cached itself.
+        reports `False` until it has been cached itself. Also returns `True`
+        while a `cached_override()` block is active (the override instance is
+        the cached instance for the block's duration). Both this probe and
+        `peek_cached()` are deliberately lock-free, transient point-in-time
+        observations — not for check-then-act synchronization.
 
         When to use:
             - Pre-startup checks that need to fail closed before a config is
@@ -1299,7 +1311,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `None` when this exact class has not been cached. While a
         `cached_override()` block is active, the override instance is
         returned. A subclass of a cached class gets `None` until it has been
-        cached itself.
+        cached itself. Like `is_cached()`, this is a deliberately lock-free,
+        transient point-in-time observation — not for check-then-act
+        synchronization.
 
         When to use:
             - Reading an already-loaded config in pre-startup checks that must
@@ -1538,6 +1552,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         """Get all fields defined on this configuration class.
 
         Returns a copy of the fields dictionary to prevent external modification.
+
+        This is an inspection helper only: `describe()`, `generate_env_example()`,
+        `load()`, `load_from_dict()`, and `reload()` read the metaclass-assembled
+        `_fields` registry directly, so overriding `get_fields()` affects its own
+        callers only and does not alter schema rendering or loading.
 
         Returns:
             Dictionary mapping field names to tuples of (type, FieldInfo)

@@ -354,7 +354,7 @@ def resolve_env_value(
     if value is not None:
         logger.debug(f"{env_var_name}: resolved from {source}")
     else:
-        logger.debug(f"{env_var_name}: unset in every layer, using the field default")
+        logger.debug(f"{env_var_name}: unset in every layer")
     return value
 
 
@@ -418,7 +418,10 @@ def interpolate_value(text: str, base: Mapping[str, str]) -> str:
     double the brace that opens the reference: ``${{``. So ``${{X}`` is the
     literal ``${X}``, while ``$${X}`` still resolves to a literal ``$``
     followed by the resolved value; dollars not followed by ``{`` are never
-    touched, so ``pa$$word`` survives unchanged.
+    touched, so ``pa$$word`` survives unchanged. The ``${{`` escape is a
+    dotenvmodel-specific extension: python-dotenv and other dotenv readers
+    have no escape form, so they will not decode it — a ``.env`` file
+    relying on it is not portable to other dotenv tooling.
 
     When to use:
         - Resolving a template-bearing string against the same base
@@ -525,8 +528,10 @@ def read_env_files(
     an unresolved reference becomes `""`; the `:-` default applies only
     when the name is absent from the base — a present-but-empty value wins
     over it; `${{VAR}` escapes interpolation and yields a literal
-    `${VAR}`). Bare keys (`KEY` with no `=`) are left unset, matching
-    `load_dotenv()`, which skips them.
+    `${VAR}`). The `${{` escape is a dotenvmodel-specific extension not
+    decoded by python-dotenv or other dotenv readers, so a file relying on
+    it is not portable to other dotenv tooling. Bare keys (`KEY` with no `=`)
+    are left unset, matching `load_dotenv()`, which skips them.
 
     Probing order:
         1. `.env` (base configuration)
@@ -615,7 +620,7 @@ def read_env_files(
     )
 
     # Same tier resolution as load(): explicit argument > DOTENV_READ_ENVIRON
-    # > default True. S5: this knob — and every other DOTENV_* knob above —
+    # > default True. This knob — and every other DOTENV_* knob above —
     # still resolves from os.environ even when it resolves to False; the
     # False value excludes os.environ as a VALUE source (the interpolation
     # base below) only.
