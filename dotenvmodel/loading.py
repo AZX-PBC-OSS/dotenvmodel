@@ -1,5 +1,6 @@
 """Environment variable and .env file reading, plus load-parameter resolution."""
 
+import io
 import logging
 import os
 import re
@@ -9,8 +10,10 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+from dotenvmodel._constants import LOGGER_NAME
+
 # Module-level logger
-logger = logging.getLogger("dotenvmodel")
+logger = logging.getLogger(LOGGER_NAME)
 
 _TRUTHY = frozenset(("true", "1", "yes", "on"))
 _FALSY = frozenset(("false", "0", "no", "off"))
@@ -538,6 +541,62 @@ def _interpolate(values: dict[str, str], *, environ: Mapping[str, str]) -> dict[
     return resolved
 
 
+def _warn_on_duplicate_keys(file_path: Path, content: str) -> None:
+    """Warn, per key, when one `.env` file assigns the same key more than once.
+
+    A repeat inside a single file is almost always an accident whose earlier
+    value is silently lost; the merge itself keeps python-dotenv's last-wins
+    result unchanged. Only a within-file repeat is reported — a later file in
+    the cascade overriding an earlier one is the intended layering, not a
+    duplicate.
+
+    python-dotenv's public `dotenv_values()` collapses a file to one value per
+    key and keeps the first position, so it cannot tell a repeat from a single
+    assignment. The only API that exposes each statement and its source location
+    is the `dotenv.parser` tokenizer; this scanner inspects the same
+    already-read `content` snapshot passed to `dotenv_values()` rather than
+    re-opening `file_path`. The import is guarded so a future python-dotenv
+    release that moves or drops that module degrades to a DEBUG trace and no
+    warning instead of breaking this package's import.
+
+    The warning names the key, the file, and every 1-based line where the key
+    is assigned — never either value, which may be a secret. Comments and
+    whitespace-only input (`key is None`), malformed statements (`error`), and
+    bare keys (`value is None`, which `load_dotenv()` never sets) are not assignments, so
+    they cannot be the duplicate.
+    """
+    try:
+        # The public `dotenv` root has no binding/tokenizer API, so this is
+        # the one place the package needs a python-dotenv internal. TID251 is
+        # suppressed here only: there is no public equivalent that reports
+        # statement line numbers.
+        from dotenv.parser import parse_stream  # noqa: TID251
+    except ImportError:
+        logger.debug(
+            f"Skipping duplicate-key scan for {file_path}: python-dotenv parser unavailable"
+        )
+        return
+
+    lines_by_key: dict[str, list[int]] = {}
+    for binding in parse_stream(io.StringIO(content)):
+        if binding.error or binding.key is None or binding.value is None:
+            continue
+        original = binding.original
+        leading_whitespace = original.string[: len(original.string) - len(original.string.lstrip())]
+        # `Original.line` precedes whitespace consumed before the
+        # statement, so blank lines must not be attributed to the key.
+        line = original.line + len(re.findall(r"\r\n|\n|\r", leading_whitespace))
+        lines_by_key.setdefault(binding.key, []).append(line)
+
+    for key, lines in lines_by_key.items():
+        if len(lines) > 1:
+            line_list = ", ".join(str(line) for line in lines)
+            logger.warning(
+                f"Duplicate key {key!r} in {file_path} (lines {line_list}): "
+                "the later definition wins. Remove the duplicate entry."
+            )
+
+
 def read_env_files(
     env: str | None = None,
     *,
@@ -576,6 +635,12 @@ def read_env_files(
     decoded by python-dotenv or other dotenv readers, so a file relying on
     it is not portable to other dotenv tooling. Bare keys (`KEY` with no `=`)
     are left unset, matching `load_dotenv()`, which skips them.
+
+    A key assigned more than once inside one file is reported with a
+    `WARNING` naming the key, the file, and every 1-based line where it is
+    assigned — never the values. The merge still keeps the last value, as
+    `dotenv_values()` does; cross-file overrides are normal cascading and are
+    not reported.
 
     The merged text before that pass is always kept in `raw_values`, so an
     opt-out can read the files' text verbatim (`DotEnvConfig.interpolate_values
@@ -702,11 +767,16 @@ def read_env_files(
         # exactly what a developer debugging "why isn't my local override
         # picked up in test?" needs to see, with both ways to restore it.
         for local_file in (base_dir / ".env.local", base_dir / f".env.{resolved_env}.local"):
-            if local_file.exists():
+            if local_file not in env_files and local_file.exists():
                 logger.info(
                     f"Skipping {local_file}: local files are excluded for this load. "
                     "Pass load_local=True or set DOTENV_LOAD_LOCAL=true to include them."
                 )
+
+    # Deduplicate candidate paths preserving cascade order (e.g. env="local"
+    # with load_local=True produces `.env.local` in both the local-base and
+    # environment-specific slots).
+    env_files = list(dict.fromkeys(env_files))
 
     logger.debug(f"Searching for .env files in order: {[str(f) for f in env_files]}")
 
@@ -715,11 +785,20 @@ def read_env_files(
     for file_path in env_files:
         if file_path.exists():
             logger.info(f"Reading .env file: {file_path}")
-            # dotenv_values() is pure (no os.environ writes). Reading with
-            # interpolate=False defers ${VAR} resolution to one pass over
-            # the whole merged layer below, so a later file's references
-            # can see an earlier file's values without any injection.
-            file_values = dotenv_values(file_path, interpolate=False)
+            file_values: dict[str, str | None]
+            if file_path.is_file() or file_path.is_fifo():
+                content = file_path.read_text(encoding="utf-8")
+                # dotenv_values() is pure (no os.environ writes). Reading with
+                # interpolate=False defers ${VAR} resolution to one pass over
+                # the whole merged layer below, so a later file's references
+                # can see an earlier file's values without any injection.
+                # Parsing and duplicate scanning share this single snapshot so
+                # FIFOs are not opened twice and concurrent writes cannot make
+                # warnings disagree with merged values.
+                file_values = dotenv_values(stream=io.StringIO(content), interpolate=False)
+                _warn_on_duplicate_keys(file_path, content)
+            else:
+                file_values = {}
             # A bare key (`KEY` with no `=`) comes back as None and is
             # dropped, matching load_dotenv(), which never sets such keys.
             values.update({k: v for k, v in file_values.items() if v is not None})

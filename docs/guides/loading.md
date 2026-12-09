@@ -92,6 +92,18 @@ config = AppConfig.load(env="dev")
     - **Commit**: `.env.{env}` files (e.g., `.env.dev`, `.env.prod`) — shared defaults
     - **Gitignore**: `.env`, `.env.local`, `.env.{env}.local` — contain secrets and local overrides
 
+### Duplicate Key Warnings
+
+A key assigned more than once inside the same file is usually an accident: the later assignment silently wins, so the earlier value is dead. dotenvmodel reports it at load time with one `WARNING` per duplicated key per file:
+
+```text
+Duplicate key 'CACHE_ENABLED' in /app/.env (lines 2, 14): the later definition wins. Remove the duplicate entry.
+```
+
+Only the key name, the file, and the 1-based line numbers are logged — never either value, which may be a secret. A key defined three or more times still produces a single warning listing all of its lines.
+
+Only a repeat inside one file is reported. A later file overriding an earlier one (`.env.local` over `.env`) is normal cascading and stays silent. Bare keys (`KEY` with no `=`), comments, and malformed lines are not assignments and cannot be duplicates; `export KEY=value` counts as an assignment like `KEY=value`.
+
 ### Variable Interpolation
 
 `${VAR}` references inside `.env` values — and inside string field defaults — resolve through one implementation and one reference syntax; the two paths differ in what a reference can see:

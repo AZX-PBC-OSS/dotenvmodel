@@ -10,11 +10,15 @@ to use between tests.
 import inspect
 import logging
 import os
+import sys
+import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import IO
 
 import pytest
 
+import dotenvmodel.loading as loading_module
 from dotenvmodel import DotEnvConfig, Field, LoadParams, MissingFieldError
 from dotenvmodel.loading import (
     DotenvLayer,
@@ -1226,6 +1230,322 @@ class TestReadEnvFilesUnits:
     def test_invalid_env_name_raises_value_error(self) -> None:
         with pytest.raises(ValueError, match="Invalid environment name"):
             read_env_files(env="../etc", env_dir=Path("."))
+
+
+class TestDuplicateKeyWarnings:
+    """A within-file duplicate key is reported once; cross-file overrides are not."""
+
+    def test_duplicate_key_warns_once_naming_key_file_and_lines(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "CACHE_ENABLED=false\n# keep me\nOTHER=x\n# and me\nCACHE_ENABLED=true\n"
+        )
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values["CACHE_ENABLED"] == "true"
+        assert layer.raw_values["CACHE_ENABLED"] == "true"
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert duplicate_warnings[0].name == "dotenvmodel"
+        assert duplicate_warnings[0].levelno == logging.WARNING
+        assert duplicate_warnings[0].message == (
+            f"Duplicate key 'CACHE_ENABLED' in {env_file} (lines 1, 5): "
+            "the later definition wins. Remove the duplicate entry."
+        )
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+    def test_duplicate_lines_skip_blank_lines_before_assignments(
+        self, tmp_path: Path, caplog, newline: str
+    ) -> None:
+        content = newline.join(["", "FIRST=one", "", "", "SECOND=two", "FIRST=three", ""])
+        (tmp_path / ".env").write_bytes(content.encode("utf-8"))
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"FIRST": "three", "SECOND": "two"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "lines 2, 6" in duplicate_warnings[0].message
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param("  KEY=1\nKEY=2\n", id="indented-first-line"),
+            pytest.param("\ufeffKEY=1\nKEY=2\n", id="utf8-bom-first-line"),
+        ],
+    )
+    def test_first_line_bom_and_indentation_report_line_one(
+        self, tmp_path: Path, caplog, content: str
+    ) -> None:
+        (tmp_path / ".env").write_text(content, encoding="utf-8")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"KEY": "2"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "lines 1, 2" in duplicate_warnings[0].message
+
+    def test_duplicate_warning_never_includes_either_value(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("API_TOKEN=s3cr3t-first\nAPI_TOKEN=s3cr3t-second\n")
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values["API_TOKEN"] == "s3cr3t-second"
+        assert any("Duplicate key 'API_TOKEN'" in r.message for r in caplog.records)
+        assert "s3cr3t-first" not in caplog.text
+        assert "s3cr3t-second" not in caplog.text
+
+    def test_every_definition_line_is_reported_in_appearance_order(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        (tmp_path / ".env").write_text("DUP=1\nX=2\nDUP=3\nY=4\nDUP=5\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            read_env_files(env="dev", env_dir=tmp_path)
+
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "lines 1, 3, 5" in duplicate_warnings[0].message
+
+    def test_each_duplicated_key_in_a_file_gets_one_warning(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("A=1\nB=first\nA=2\nB=second\nA=3\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"A": "3", "B": "second"}
+        duplicate_warnings = [r.message for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 2
+        assert any(
+            "'A'" in message and "lines 1, 3, 5" in message for message in duplicate_warnings
+        )
+        assert any("'B'" in message and "lines 2, 4" in message for message in duplicate_warnings)
+
+    def test_duplicate_in_environment_file_warns_for_that_file(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        (tmp_path / ".env").write_text("A=base\n")
+        environment_file = tmp_path / ".env.dev"
+        environment_file.write_text("A=dev-first\nA=dev-second\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"A": "dev-second"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert str(environment_file) in duplicate_warnings[0].message
+        assert "lines 1, 2" in duplicate_warnings[0].message
+
+    def test_cross_file_override_is_not_a_duplicate(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("A=base\n")
+        (tmp_path / ".env.local").write_text("A=local\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"A": "local"}
+        assert [r for r in caplog.records if "Duplicate key" in r.message] == []
+
+    def test_quoted_multiline_value_does_not_false_positive(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text('PROMPT="line one\nKEY=not a key\nline two"\nKEY=real\n')
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values["KEY"] == "real"
+        assert [r for r in caplog.records if "Duplicate key" in r.message] == []
+
+    @pytest.mark.parametrize(
+        ("content", "expected_values"),
+        [
+            pytest.param("KEY\nKEY=val\n", {"KEY": "val"}, id="bare-then-assigned"),
+            pytest.param("KEY\nKEY\n", {}, id="two-bare-keys"),
+            pytest.param("# note\nA=1\n", {"A": "1"}, id="comment-line"),
+            pytest.param(
+                "A=1\nthis is not valid !!!\nB=2\n", {"A": "1", "B": "2"}, id="malformed-line"
+            ),
+        ],
+    )
+    def test_non_assignment_lines_are_not_duplicates(
+        self, tmp_path: Path, caplog, content: str, expected_values: dict[str, str]
+    ) -> None:
+        (tmp_path / ".env").write_text(content)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == expected_values
+        assert [r for r in caplog.records if "Duplicate key" in r.message] == []
+
+    def test_empty_assignments_count_as_duplicates(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("KEY=\nKEY=value\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"KEY": "value"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "lines 1, 2" in duplicate_warnings[0].message
+
+    def test_malformed_line_does_not_hide_a_later_duplicate(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("A=1\nthis is not valid !!!\nA=2\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"A": "2"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "lines 1, 3" in duplicate_warnings[0].message
+
+    def test_export_prefixed_assignment_counts_as_a_duplicate(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("export KEY=1\nKEY=2\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            read_env_files(env="dev", env_dir=tmp_path)
+
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "lines 1, 2" in duplicate_warnings[0].message
+
+    def test_missing_tokenizer_module_degrades_without_raising(
+        self, tmp_path: Path, monkeypatch, caplog
+    ) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text("A=1\nA=2\n")
+        monkeypatch.setitem(sys.modules, "dotenv.parser", None)
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"A": "2"}
+        assert [
+            r
+            for r in caplog.records
+            if r.levelno == logging.WARNING and "Duplicate key" in r.message
+        ] == []
+        assert any(
+            r.levelno == logging.DEBUG
+            and "Skipping duplicate-key scan" in r.message
+            and str(env_file) in r.message
+            for r in caplog.records
+        )
+
+    def test_directory_named_dotenv_does_not_raise_or_warn(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").mkdir()
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {}
+        assert [r for r in caplog.records if "Duplicate key" in r.message] == []
+
+    @pytest.mark.parametrize("mutation", ["rewrite", "delete"])
+    def test_single_snapshot_survives_concurrent_rewrite_or_delete(
+        self, tmp_path: Path, monkeypatch, caplog, mutation: str
+    ) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text("A=1\nA=2\n")
+        real_dotenv_values = loading_module.dotenv_values
+
+        def _mutating_dotenv_values(
+            dotenv_path: str | os.PathLike[str] | None = None,
+            stream: IO[str] | None = None,
+            verbose: bool = False,
+            interpolate: bool = True,
+            encoding: str | None = "utf-8",
+        ) -> dict[str, str | None]:
+            if mutation == "rewrite":
+                env_file.write_text("B=1\nB=2\n")
+            else:
+                env_file.unlink()
+            return real_dotenv_values(
+                dotenv_path=dotenv_path,
+                stream=stream,
+                verbose=verbose,
+                interpolate=interpolate,
+                encoding=encoding,
+            )
+
+        monkeypatch.setattr(loading_module, "dotenv_values", _mutating_dotenv_values)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert layer.values == {"A": "2"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "'A'" in duplicate_warnings[0].message
+        assert "lines 1, 2" in duplicate_warnings[0].message
+        assert "'B'" not in duplicate_warnings[0].message
+
+    @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="mkfifo unavailable")
+    def test_fifo_dotenv_is_read_once_and_warns_on_duplicates(self, tmp_path: Path, caplog) -> None:
+        fifo_path = tmp_path / ".env"
+        os.mkfifo(fifo_path)
+        write_error: list[BaseException] = []
+
+        def _write_fifo() -> None:
+            try:
+                with fifo_path.open("w", encoding="utf-8") as writer:
+                    writer.write("A=1\nA=2\n")
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                write_error.append(exc)
+
+        thread = threading.Thread(target=_write_fifo, daemon=True)
+        thread.start()
+        try:
+            with caplog.at_level("WARNING", logger="dotenvmodel"):
+                layer = read_env_files(env="dev", env_dir=tmp_path)
+        finally:
+            thread.join(timeout=5)
+
+        assert not thread.is_alive()
+        assert write_error == []
+        assert layer.values == {"A": "2"}
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "'A'" in duplicate_warnings[0].message
+        assert "lines 1, 2" in duplicate_warnings[0].message
+
+    def test_env_local_deduplicates_cascade_file_and_warns_once(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        local_file = tmp_path / ".env.local"
+        local_file.write_text("DUP=1\nDUP=2\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            layer = read_env_files(env="local", env_dir=tmp_path)
+
+        assert layer.values == {"DUP": "2"}
+        assert layer.files == (local_file,)
+        duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
+        assert len(duplicate_warnings) == 1
+        assert "'DUP'" in duplicate_warnings[0].message
+        assert "lines 1, 2" in duplicate_warnings[0].message
+
+    def test_env_local_with_load_local_false_does_not_log_skip_for_loaded_file(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        local_file = tmp_path / ".env.local"
+        local_file.write_text("KEY=from_local_env\n")
+
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
+            layer = read_env_files(env="local", env_dir=tmp_path, load_local=False)
+
+        assert layer.values == {"KEY": "from_local_env"}
+        assert layer.files == (local_file,)
+        assert not any(f"Skipping {local_file}:" in r.message for r in caplog.records)
 
 
 class TestInterpolation:
