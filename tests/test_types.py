@@ -420,7 +420,9 @@ class TestTimedeltaType:
         with pytest.raises(MissingFieldError):
             Config.load_from_dict({"SPAN": "   "})
 
-    @pytest.mark.parametrize("raw", ["1e20", "999999999999999999999w", "1e400h-1e400h"])
+    @pytest.mark.parametrize(
+        "raw", ["1e20", "999999999999999999999w", "1e400h-1e400h", "P999999999999D"]
+    )
     def test_timedelta_overflow_raises_type_coercion_error(self, raw: str) -> None:
         """An unrepresentable duration is a coercion error, never a raw OverflowError."""
 
@@ -431,6 +433,178 @@ class TestTimedeltaType:
             Config.load_from_dict({"SPAN": raw})
 
         assert "Duration out of range" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            pytest.param("PT5S", timedelta(seconds=5), id="seconds"),
+            pytest.param("PT24H", timedelta(days=1), id="hours-roll-into-days"),
+            pytest.param("P120D", timedelta(days=120), id="days"),
+            pytest.param("P3650D", timedelta(days=3650), id="many-days"),
+            pytest.param("P2W", timedelta(weeks=2), id="weeks"),
+            pytest.param("P1W2D", timedelta(weeks=1, days=2), id="weeks-and-days"),
+            pytest.param(
+                "P1W2DT3H4M5S",
+                timedelta(weeks=1, days=2, hours=3, minutes=4, seconds=5),
+                id="all-components",
+            ),
+            pytest.param(
+                "P1W2DT3H4M5.5S",
+                timedelta(weeks=1, days=2, hours=3, minutes=4, seconds=5.5),
+                id="fractional-seconds",
+            ),
+            pytest.param("PT1M", timedelta(minutes=1), id="minutes-not-calendar-months"),
+            pytest.param("PT0.5S", timedelta(seconds=0.5), id="dot-fraction"),
+            pytest.param("PT0,5S", timedelta(seconds=0.5), id="comma-fraction"),
+            pytest.param("P0.5D", timedelta(days=0.5), id="fractional-days"),
+            pytest.param("P1.5W", timedelta(weeks=1.5), id="fractional-weeks"),
+            pytest.param("P1,5W", timedelta(weeks=1.5), id="fractional-weeks-comma"),
+            pytest.param("PT1.5H", timedelta(hours=1.5), id="fractional-hours"),
+            pytest.param(
+                "P1DT2.5H", timedelta(days=1, hours=2.5), id="fraction-on-final-component"
+            ),
+            pytest.param("-PT30M", timedelta(minutes=-30), id="negative"),
+            pytest.param("+PT5S", timedelta(seconds=5), id="explicit-positive"),
+            pytest.param("p1dt2h", timedelta(days=1, hours=2), id="lowercase"),
+            pytest.param("  PT5S\n", timedelta(seconds=5), id="outer-whitespace"),
+            pytest.param("PT0S", timedelta(0), id="zero"),
+            pytest.param(
+                "P999999999DT0.000001S",
+                timedelta(days=999_999_999, microseconds=1),
+                id="max-range-microseconds",
+            ),
+            pytest.param("P999999999DT23H59M59.999999S", timedelta.max, id="maximum-timedelta"),
+            pytest.param("-P999999999D", timedelta.min, id="minimum-timedelta"),
+        ],
+    )
+    def test_iso_duration_parses_components(self, raw: str, expected: timedelta) -> None:
+        """ISO-8601 durations map onto the exact timedelta they describe."""
+        assert parse_timedelta(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            pytest.param("PT1H30M", timedelta(hours=1, minutes=30), id="minutes-and-hours"),
+            pytest.param("-PT30M", timedelta(minutes=-30), id="negative"),
+            pytest.param("P2W", timedelta(weeks=2), id="weeks"),
+        ],
+    )
+    def test_timedelta_iso_durations_load_from_dict(self, raw: str, expected: timedelta) -> None:
+        """A timedelta field accepts ISO-8601 values through the config entry point."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        assert Config.load_from_dict({"SPAN": raw}).span == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param("P", id="empty-designator"),
+            pytest.param("+P", id="signed-empty-designator"),
+            pytest.param("-P", id="negative-empty-designator"),
+            pytest.param("PT", id="empty-time-designator"),
+            pytest.param("+PT", id="signed-empty-time-designator"),
+            pytest.param("-PT", id="negative-empty-time-designator"),
+            pytest.param("P1DT", id="dangling-time-separator"),
+            pytest.param("P2WT", id="dangling-time-separator-after-weeks"),
+            pytest.param("PT1.5H30M", id="fraction-not-on-final-component"),
+            pytest.param("P1.5DT2H", id="date-fraction-with-time"),
+            pytest.param("P0.5W1D", id="week-fraction-with-days"),
+            pytest.param("PT1e2S", id="scientific-notation"),
+            pytest.param("PT.5S", id="bare-leading-decimal-point"),
+            pytest.param("PT5.S", id="bare-trailing-decimal-point"),
+            pytest.param("P 1D", id="space-after-designator"),
+            pytest.param("PT 5S", id="space-after-time-designator"),
+            pytest.param("P1D T2H", id="space-before-time-separator"),
+            pytest.param("PT-5S", id="per-component-sign"),
+            pytest.param("P-1D", id="per-component-date-sign"),
+            pytest.param("PT5Sfoo", id="trailing-garbage"),
+            pytest.param("P1D2D", id="duplicate-unit"),
+            pytest.param("PT1M1H", id="out-of-order-units"),
+            pytest.param("PT\u0665S", id="non-ascii-digits"),
+            pytest.param("PT1\u017f", id="unicode-long-s"),
+        ],
+    )
+    def test_iso_duration_rejects_malformed_input(self, raw: str) -> None:
+        """Anything outside the ISO-8601 duration grammar fails with the format hint."""
+        with pytest.raises(ValueError) as exc_info:
+            parse_timedelta(raw)
+
+        message = str(exc_info.value)
+        assert message.startswith(f"Invalid timedelta format: {raw}.")
+        assert "PT5S" in message
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param("P1Y", id="years"),
+            pytest.param("P1M", id="date-months"),
+            pytest.param("P0Y", id="zero-years"),
+            pytest.param("P0M", id="zero-date-months"),
+            pytest.param("P1Y2M3D", id="mixed-calendar-and-days"),
+            pytest.param("P1MT5S", id="calendar-month-with-time"),
+            pytest.param("-P6M", id="negative-date-months"),
+        ],
+    )
+    def test_iso_duration_rejects_calendar_units(self, raw: str) -> None:
+        """Well-formed calendar durations are unrepresentable and explained actionably."""
+        with pytest.raises(ValueError) as exc_info:
+            parse_timedelta(raw)
+
+        message = str(exc_info.value)
+        assert message.startswith(f"Invalid timedelta format: {raw}.")
+        assert "years ('Y')" in message
+        assert "calendar months" in message
+        assert "P30D" in message
+        assert "PT30M" in message
+
+    @pytest.mark.parametrize("raw", ["Python", "PM"])
+    def test_iso_prefixed_non_durations_use_standard_error(self, raw: str) -> None:
+        """A P-prefixed string that is not an ISO duration gets the generic error."""
+        with pytest.raises(ValueError) as exc_info:
+            parse_timedelta(raw)
+
+        message = str(exc_info.value)
+        assert message.startswith(f"Invalid timedelta format: {raw}.")
+        assert "calendar months" not in message
+
+    def test_iso_duration_malformed_surfaces_type_coercion_error(self) -> None:
+        """Malformed ISO-8601 input reaches callers as a TypeCoercionError."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"SPAN": "PT1.5H30M"})
+
+        assert "Invalid timedelta format" in str(exc_info.value)
+
+    def test_iso_duration_calendar_unit_surfaces_type_coercion_error(self) -> None:
+        """A calendar duration surfaces the actionable message through coercion."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"SPAN": "P1M"})
+
+        message = str(exc_info.value)
+        assert "Invalid timedelta format" in message
+        assert "calendar months" in message
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param("P999999999999D", id="days-beyond-range"),
+            pytest.param("-P999999999DT1S", id="negation-beyond-range"),
+            pytest.param("P" + "9" * 5000 + "D", id="huge-integer"),
+        ],
+    )
+    def test_iso_duration_out_of_range(self, raw: str) -> None:
+        """An ISO duration beyond timedelta's range is a ValueError, not an OverflowError."""
+        with pytest.raises(ValueError, match="Duration out of range"):
+            parse_timedelta(raw)
 
 
 class TestSecretStrType:

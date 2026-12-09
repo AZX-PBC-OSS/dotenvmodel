@@ -777,12 +777,49 @@ _UNIT_SECONDS = {
     "w": 604800.0,
 }
 
+# A single ISO-8601 amount: integer digits with an optional fractional part
+# written with a full stop or a comma.
+_ISO_AMOUNT = r"[0-9]+(?:[.,][0-9]+)?"
+
+# The ISO-8601 duration grammar. Calendar years (`Y`) and date-position months
+# (`M` before `T`) are deliberately part of the pattern so a well-formed
+# "P1Y"/"P1M" reaches the actionable unrepresentable-unit error instead of the
+# generic invalid-format hint. `M` after `T` is minutes. re.ASCII keeps
+# non-ASCII digits and Unicode case pairs (U+017F long s matching `s`, for
+# example) out of the match while re.IGNORECASE makes the designators
+# case-insensitive.
+_ISO_DURATION = re.compile(
+    rf"""
+    (?P<sign>[+-]?)
+    p
+    (?:(?P<years>{_ISO_AMOUNT})y)?
+    (?:(?P<months>{_ISO_AMOUNT})m)?
+    (?:(?P<weeks>{_ISO_AMOUNT})w)?
+    (?:(?P<days>{_ISO_AMOUNT})d)?
+    (?:
+        (?P<time_separator>t)
+        (?:(?P<hours>{_ISO_AMOUNT})h)?
+        (?:(?P<minutes>{_ISO_AMOUNT})m)?
+        (?:(?P<seconds>{_ISO_AMOUNT})s)?
+    )?
+    """,
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
+
+# Only P-designated input enters the ISO path, keeping the legacy grammar
+# (plain seconds, scientific notation, "1h30m", ...) on its existing path.
+_ISO_DURATION_PREFIX = re.compile(r"[+-]?[Pp]")
+
+_ISO_DURATION_UNITS = ("weeks", "days", "hours", "minutes", "seconds")
+_ISO_DURATION_TIME_UNITS = ("hours", "minutes", "seconds")
+
 
 def _invalid_timedelta(value: str) -> ValueError:
     """Build the error for a duration string that does not fully parse."""
     return ValueError(
         f"Invalid timedelta format: {value}. "
-        "Expected format like '90' (seconds), '1h30m', '-30m', '2d', etc."
+        "Expected format like '90' (seconds), '1h30m', '-30m', '2d', "
+        "or an ISO-8601 duration such as 'PT5S' or 'P1DT2H'."
     )
 
 
@@ -818,8 +855,79 @@ def _duration_seconds(text: str, original: str) -> float:
     return total
 
 
+def _has_iso_fraction(amount: str) -> bool:
+    """Return whether an ISO-8601 amount carries a fractional part."""
+    return "." in amount or "," in amount
+
+
+def _iso_component_value(amount: str | None) -> int | float:
+    """Convert one ISO-8601 amount, treating an absent component as zero.
+
+    Whole amounts stay ``int`` so very large day or week counts keep their
+    exact value instead of being rounded through a float.
+    """
+    if amount is None:
+        return 0
+    if _has_iso_fraction(amount):
+        return float(amount.replace(",", "."))
+    return int(amount)
+
+
+def _iso_calendar_unit_error(value: str) -> ValueError:
+    """Build the actionable error for an ISO-8601 duration timedelta cannot hold."""
+    return ValueError(
+        f"Invalid timedelta format: {value}. ISO-8601 years ('Y') and calendar months "
+        "(date 'M') cannot be represented by timedelta; use days or weeks instead "
+        "('P30D', 'P2W') and put sub-day units after 'T' ('PT30M' is 30 minutes)."
+    )
+
+
+def _parse_iso_duration(text: str, original: str) -> timedelta:
+    """Parse a stripped ISO-8601 duration string.
+
+    ``text`` starts with an optional sign and a ``P`` designator; anything that
+    is not the exact duration grammar is rejected rather than partially
+    consumed, including empty designators (``P``, ``PT``), a dangling ``T``,
+    fractions on non-final components, and non-ASCII input.
+    """
+    match = _ISO_DURATION.fullmatch(text)
+    if match is None:
+        raise _invalid_timedelta(original)
+    if match["years"] is not None or match["months"] is not None:
+        raise _iso_calendar_unit_error(original)
+
+    components = [
+        (name, amount) for name in _ISO_DURATION_UNITS if (amount := match[name]) is not None
+    ]
+    if not components:
+        raise _invalid_timedelta(original)
+    if match["time_separator"] is not None and all(
+        match[name] is None for name in _ISO_DURATION_TIME_UNITS
+    ):
+        raise _invalid_timedelta(original)
+    # A decimal fraction describes a remainder, so it only makes sense on the
+    # final (lowest-order) component: "PT0.5S" is valid, "PT1.5H30M" is not.
+    if any(_has_iso_fraction(amount) for _, amount in components[:-1]):
+        raise _invalid_timedelta(original)
+
+    try:
+        duration = timedelta(
+            weeks=_iso_component_value(match["weeks"]),
+            days=_iso_component_value(match["days"]),
+            hours=_iso_component_value(match["hours"]),
+            minutes=_iso_component_value(match["minutes"]),
+            seconds=_iso_component_value(match["seconds"]),
+        )
+        return -duration if match["sign"] == "-" else duration
+    except (OverflowError, ValueError) as e:
+        # An enormous component, or negating a duration at the very edge of the
+        # representable range, must surface as this function's documented
+        # ValueError rather than a raw OverflowError.
+        raise ValueError(f"Duration out of range: {original}") from e
+
+
 def parse_timedelta(value: str) -> timedelta:
-    """Parse a human-readable duration string into a timedelta.
+    """Parse a human-readable or ISO-8601 duration string into a timedelta.
 
     When to use:
         - Called automatically when a field is typed as `timedelta`
@@ -829,6 +937,7 @@ def parse_timedelta(value: str) -> timedelta:
         - Plain seconds: "90", "1.5", "1e2" (scientific notation)
         - With units: "1h30m", "1h 30m", "90s", "1.5h", "2d"
         - Combined: "1d2h30m", "1d 2h 30m"
+        - ISO-8601: "PT5S", "PT24H", "P120D", "P2W", "P1DT2H", "-PT30M"
 
     Units (case-insensitive):
         - ms: milliseconds
@@ -838,12 +947,19 @@ def parse_timedelta(value: str) -> timedelta:
         - d: days
         - w: weeks
 
-    The entire string must be a valid duration (surrounding whitespace and
-    whitespace between components are allowed); trailing or embedded
-    non-duration characters such as "1hour" are rejected.
+    ISO-8601 durations accept weeks, days, and time components in canonical
+    order (`P1W2DT3H4M5S`; combining weeks with days/time follows ISO 8601-2),
+    an optional leading `+`/`-`, and a decimal `.` or `,` on the final present
+    component (`PT0.5S`, `P1DT2.5H`). Calendar years (`Y`) and date-position
+    months (`M` before `T`) are rejected because a `timedelta` cannot represent
+    them; minutes after `T` (`PT1M`) are accepted.
+
+    The entire string must be a valid duration (surrounding whitespace and,
+    for the human-readable form, whitespace between components are allowed);
+    trailing or embedded non-duration characters such as "1hour" are rejected.
 
     Args:
-        value: Duration string (e.g., "90", "1h30m", "2d")
+        value: Duration string (e.g., "90", "1h30m", "PT5S")
 
     Returns:
         timedelta object representing the parsed duration
@@ -860,12 +976,18 @@ def parse_timedelta(value: str) -> timedelta:
         timedelta(days=2)
         >>> parse_timedelta("500ms")
         timedelta(milliseconds=500)
+        >>> parse_timedelta("PT5S")
+        timedelta(seconds=5)
 
     See Also:
         - [`coerce_timedelta`][dotenvmodel.types.coerce_timedelta]: Wrapper that raises
           `TypeCoercionError` instead of `ValueError`.
     """
-    total_seconds = _duration_seconds(value.strip(), value)
+    text = value.strip()
+    if _ISO_DURATION_PREFIX.match(text):
+        return _parse_iso_duration(text, original=value)
+
+    total_seconds = _duration_seconds(text, value)
     try:
         return timedelta(seconds=total_seconds)
     except (OverflowError, ValueError) as e:
@@ -917,6 +1039,8 @@ def coerce_timedelta(value: str, field_name: str, env_var_name: str) -> timedelt
     Supports:
         - Plain seconds: "90", "1.5", "1e2" (scientific notation)
         - Human-readable: "1h30m", "90s", "2d"
+        - ISO-8601: "PT5S", "P1DT2H", "-PT30M" (see
+          [`parse_timedelta`][dotenvmodel.types.parse_timedelta] for the full grammar)
 
     Args:
         value: Duration string
