@@ -19,6 +19,11 @@ def _reported_value(value: Any, field_info: FieldInfo) -> Any:
     render verbatim is reported as the shared mask instead: the plaintext is
     never placed in the exception, so nothing can leak through its message or
     ``__cause__``/``__context__`` chain.
+
+    Invariant: every ``error_msg`` raised in this module is built from the
+    constraint parameters and scalar metadata (length or UUID version) and
+    never embeds the field's value, because ``DotEnvConfig._process_field``
+    forwards it verbatim for an unresolved ``${VAR}`` template default.
     """
     if field_info.sensitive and not is_sensitive_value(value):
         return SENSITIVE_MASK

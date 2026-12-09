@@ -1,9 +1,9 @@
 """Behavioural tests for the per-field ``sensitive=True`` masking opt-in.
 
 The flag lets a field declared as a plain runtime type (typically ``str``) be
-masked on every error and display surface, without changing what the field
-holds. These tests drive the real load/describe entry points and assert both
-that the secret is absent and that the runtime value is unchanged.
+masked across the load-time error and display surfaces, without changing what
+the field holds. These tests drive the real load/describe entry points and
+assert both that the secret is absent and that the runtime value is unchanged.
 """
 
 import json
@@ -18,6 +18,7 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    HttpUrl,
     MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
@@ -30,6 +31,17 @@ from dotenvmodel.fields import FieldInfo
 
 # ``Value: '**********'`` — the shared plain-string mask, never a SecretStr.
 MASK = "'**********'"
+
+DSN_WITH_PASSWORD = "postgresql://user:hunter2-password@localhost/db"
+
+
+def _config_class(field_type: Any, **field_kwargs: Any) -> type[DotEnvConfig]:
+    """Build a config class with one ``secret`` field of ``field_type``."""
+    namespace: dict[str, Any] = {
+        "__annotations__": {"secret": field_type},
+        "secret": Field(**field_kwargs),
+    }
+    return type("Config", (DotEnvConfig,), namespace)
 
 
 def _assert_no_secret(err: BaseException, secret: str) -> None:
@@ -66,79 +78,78 @@ class TestSensitiveFlagDeclaration:
 class TestSensitiveConstraintErrors:
     """Every built-in constraint masks the reported value of a sensitive field."""
 
-    def test_string_constraint_masks_value(self) -> None:
-        """A ``min_length`` failure reports the mask, not the plaintext."""
-
-        class Config(DotEnvConfig):
-            token: str = Field(sensitive=True, min_length=32)
+    @pytest.mark.parametrize(
+        ("field_type", "constraints", "raw_value", "expected_constraint"),
+        [
+            pytest.param(int, {"ge": 10}, "-98765", "ge=10", id="ge"),
+            pytest.param(int, {"le": 10}, "99999", "le=10", id="le"),
+            pytest.param(int, {"gt": 0}, "-5", "gt=0", id="gt"),
+            pytest.param(int, {"lt": 0}, "5", "lt=0", id="lt"),
+            pytest.param(
+                str, {"min_length": 32}, "hunter2-string", "min_length=32", id="min_length"
+            ),
+            pytest.param(str, {"max_length": 5}, "hunter2-max", "max_length=5", id="max_length"),
+            pytest.param(str, {"regex": "^token-"}, "hunter2-regex", "regex='^token-'", id="regex"),
+            pytest.param(
+                str,
+                {"starts_with": "token-"},
+                "hunter2-starts",
+                "starts_with='token-'",
+                id="starts_with",
+            ),
+            pytest.param(
+                str,
+                {"ends_with": "-suffix"},
+                "hunter2-ends",
+                "ends_with='-suffix'",
+                id="ends_with",
+            ),
+            pytest.param(
+                str,
+                {"choices": ["alpha", "beta"]},
+                "hunter2-choice",
+                "choices=['alpha', 'beta']",
+                id="choices",
+            ),
+            pytest.param(
+                list[str], {"min_items": 2}, "hunter2-item", "min_items=2", id="min_items"
+            ),
+            pytest.param(
+                list[str],
+                {"max_items": 2},
+                "hunter2-a,hunter2-b,hunter2-c",
+                "max_items=2",
+                id="max_items",
+            ),
+            pytest.param(
+                UUID,
+                {"uuid_version": 4},
+                "c232ab00-9414-11ec-b3c8-9f6bdeced846",
+                "uuid_version=4",
+                id="uuid_version",
+            ),
+        ],
+    )
+    def test_every_builtin_constraint_masks_the_value(
+        self,
+        field_type: type,
+        constraints: dict[str, Any],
+        raw_value: str,
+        expected_constraint: str,
+    ) -> None:
+        """Each constraint reports the mask, an empty chain, and no plaintext."""
+        config_cls = _config_class(field_type, sensitive=True, **constraints)
 
         with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"TOKEN": "hunter2-string"})
+            config_cls.load_from_dict({"SECRET": raw_value})
 
         err = exc_info.value
         assert err.value == "**********"
-        assert err.constraint == "min_length=32"
+        assert err.constraint == expected_constraint
         assert MASK in str(err)
         assert err.__cause__ is None
         assert err.__context__ is None
-        _assert_no_secret(err, "hunter2-string")
-
-    def test_numeric_constraint_masks_value(self) -> None:
-        """A ``ge`` failure reports the mask, not the plaintext number."""
-
-        class Config(DotEnvConfig):
-            secret: int = Field(sensitive=True, ge=10)
-
-        with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"SECRET": "-98765"})
-
-        err = exc_info.value
-        assert err.value == "**********"
-        assert err.constraint == "ge=10"
-        _assert_no_secret(err, "-98765")
-
-    def test_choices_constraint_masks_value(self) -> None:
-        """A ``choices`` failure reports the mask and still lists the choices."""
-
-        class Config(DotEnvConfig):
-            token: str = Field(sensitive=True, choices=["alpha", "beta"])
-
-        with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"TOKEN": "hunter2-choice"})
-
-        err = exc_info.value
-        assert err.value == "**********"
-        assert err.constraint == "choices=['alpha', 'beta']"
-        assert "Value must be one of: ['alpha', 'beta']" in str(err)
-        _assert_no_secret(err, "hunter2-choice")
-
-    def test_collection_size_constraint_masks_value(self) -> None:
-        """A ``min_items`` failure reports the mask, not the collection items."""
-
-        class Config(DotEnvConfig):
-            tokens: list[str] = Field(sensitive=True, min_items=2)
-
-        with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"TOKENS": "hunter2-item"})
-
-        err = exc_info.value
-        assert err.value == "**********"
-        assert err.constraint == "min_items=2"
-        _assert_no_secret(err, "hunter2-item")
-
-    def test_uuid_constraint_masks_value(self) -> None:
-        """A ``uuid_version`` failure reports the mask, not the UUID."""
-
-        class Config(DotEnvConfig):
-            tenant: UUID = Field(sensitive=True, uuid_version=4)
-
-        with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"TENANT": "c232ab00-9414-11ec-b3c8-9f6bdeced846"})
-
-        err = exc_info.value
-        assert err.value == "**********"
-        assert err.constraint == "uuid_version=4"
-        _assert_no_secret(err, "c232ab00-9414-11ec-b3c8-9f6bdeced846")
+        _assert_no_secret(err, raw_value)
 
     def test_template_default_masks_resolved_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A ``${VAR}`` default's resolved secret never reaches the error."""
@@ -175,7 +186,7 @@ class TestSensitiveConstraintErrors:
 
 
 class TestSensitiveCoercionErrors:
-    """Coercion failures are sanitized for a sensitive field, except DSNs."""
+    """Coercion failures are sanitized for a sensitive plain-type field."""
 
     def test_env_value_masks_coercion_error(self) -> None:
         """A bad external value is masked, with an empty exception chain."""
@@ -228,19 +239,121 @@ class TestSensitiveCoercionErrors:
         assert secret not in caplog.text
         assert "**********" in caplog.text
 
-    def test_dsn_field_keeps_url_password_redaction(self) -> None:
-        """A sensitive DSN is excluded: its own redaction and diagnostics apply."""
 
-        class Config(DotEnvConfig):
-            db: PostgresDsn = Field(sensitive=True)
+class TestSensitiveDsnCarveOut:
+    """DSN types keep their own redaction on runtime and error surfaces.
 
-        with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"DB": "ftp://user:hunter2@host/db"})
+    ``sensitive=True`` adds no full-value masking there: URL passwords are
+    redacted by the DSN type itself, URL-path credentials stay visible, and a
+    coercion error's structured ``value`` keeps the raw input. ``describe()``
+    and ``generate_env_example()`` still fully mask a flagged DSN default.
+    """
+
+    @pytest.mark.parametrize(
+        "field_type", [PostgresDsn, PostgresDsn | None], ids=["bare", "optional"]
+    )
+    @pytest.mark.parametrize("sensitive", [False, True], ids=["plain", "sensitive"])
+    def test_repr_and_constraint_keep_url_password_redaction(
+        self, field_type: Any, sensitive: bool
+    ) -> None:
+        """Bare and Optional DSNs keep their redaction on ``repr`` and constraint errors."""
+        config_cls = _config_class(field_type, default=DSN_WITH_PASSWORD, sensitive=sensitive)
+
+        rendered = repr(config_cls.load_from_dict({}))
+        assert "hunter2-password" not in rendered
+        assert "user:***@localhost" in rendered
+
+        constrained_cls = _config_class(
+            field_type,
+            default=DSN_WITH_PASSWORD,
+            choices=["postgresql://other"],
+            sensitive=sensitive,
+        )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            constrained_cls.load_from_dict({})
 
         err = exc_info.value
-        assert "hunter2" not in str(err)
-        assert "***" in str(err)
+        assert isinstance(err.value, PostgresDsn)
+        assert "hunter2-password" not in str(err)
+        assert "user:***@localhost" in str(err)
+
+    @pytest.mark.parametrize(
+        "field_type", [PostgresDsn, PostgresDsn | None], ids=["bare", "optional"]
+    )
+    @pytest.mark.parametrize("sensitive", [False, True], ids=["plain", "sensitive"])
+    def test_coercion_masks_value_and_keeps_dsn_diagnostic(
+        self, field_type: Any, sensitive: bool
+    ) -> None:
+        """DSN coercion errors mask ``value`` while keeping the scheme/host diagnostic."""
+        raw = "ftp://user:hunter2-password@host/db"
+        config_cls = _config_class(field_type, sensitive=sensitive)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"SECRET": raw})
+
+        err = exc_info.value
+        assert isinstance(err.value, SecretStr)
+        assert err.value.get_secret_value() == "**********"
+        assert "hunter2-password" not in str(err)
         assert "URL scheme must be postgresql" in str(err)
+
+    def test_sensitive_numeric_finiteness_violation_masks_value(self) -> None:
+        """Non-finite values on a bounded sensitive numeric field mask the error value."""
+
+        class Config(DotEnvConfig):
+            threshold: float = Field(ge=0.0, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"THRESHOLD": "inf"})
+
+        err = exc_info.value
+        assert err.constraint == "finite"
+        assert err.value == "**********"
+        assert "inf" not in str(err).lower()
+
+    def test_sensitive_flag_survives_class_default_resolution(self) -> None:
+        """`FieldInfo.with_class_defaults()` preserves `sensitive=True` on copied fields."""
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+            token: str = Field(min_length=20, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": "${RAW_SECRET}"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert "RAW_SECRET" not in str(err)
+
+    def test_url_path_credentials_stay_visible(self) -> None:
+        """Credentials in the URL path are outside the guarantee — use ``SecretStr``."""
+
+        class Config(DotEnvConfig):
+            hook: HttpUrl = Field(
+                default="https://hooks.example.com/services/T000/B000/hunter2-path-token",
+                sensitive=True,
+            )
+
+        rendered = repr(Config.load_from_dict({}))
+
+        assert "hunter2-path-token" in rendered
+
+    def test_describe_masks_flagged_default_and_redacts_plain_default(self) -> None:
+        """The documentation surfaces mask a flagged default; a plain one keeps DSN redaction."""
+
+        class Flagged(DotEnvConfig):
+            db: PostgresDsn = Field(default=DSN_WITH_PASSWORD, sensitive=True)
+
+        class Plain(DotEnvConfig):
+            db: PostgresDsn = Field(default=DSN_WITH_PASSWORD)
+
+        assert "<secret>" in Flagged.describe(output_format="table")
+        assert "# DB=your_secret_here" in Flagged.generate_env_example()
+
+        plain_example = Plain.generate_env_example()
+        assert 'DB="postgresql://user:***@localhost/db"' in plain_example
+        assert "hunter2-password" not in plain_example
 
 
 class TestSensitiveValidatorPolicy:

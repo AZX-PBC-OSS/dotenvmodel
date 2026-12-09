@@ -62,7 +62,7 @@ class Config(DotEnvConfig):
 
 ## Sensitive Fields
 
-`Field(sensitive=True)` masks a field's value on every display and error surface without changing its runtime type. Use it when a secret is declared as a plain `str` (or another plain type) and you do not want the `SecretStr` wrapper.
+`Field(sensitive=True)` masks a field's value on the display and error surfaces listed below without changing its runtime type. Use it when a secret is declared as a plain `str` (or another plain type) and you do not want the `SecretStr` wrapper.
 
 ```python
 class Config(DotEnvConfig):
@@ -78,11 +78,15 @@ repr(config)  # Config(api_key='**********', signing_secret='**********')
 
 The flag covers:
 
-- Constraint and coercion errors, including `MultipleValidationErrors`: the error's `value` and message show `**********`, and no plaintext survives in the exception chain. DSN-typed fields keep their URL-password redaction (`user:***@host`) instead of the full mask.
+- Constraint and coercion errors, including `MultipleValidationErrors`: the error's `value` and message show `**********`, and no plaintext survives in the exception chain.
 - `validator` hook failures: they use the generic `validator=<name> rejected the value` diagnostic with no exception chaining, exactly like `SecretStr`/DSN fields.
 - `repr(config)` — a present, non-`None` value renders as `field_name='**********'` (a plain mask string, never a `SecretStr`).
 - `repr(FieldInfo)` — a literal default renders as `default=<secret>` plus `sensitive=True`.
 - `describe()` and `generate_env_example()` — a non-`None` default renders as `<secret>`, an optional field emits `# KEY=your_secret_here`, a required field keeps the normal `KEY=` line, and the constraints column lists `sensitive`.
+
+DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` forms) are the exception on the runtime and error surfaces: `sensitive=True` adds no full-value masking to `repr(config)` or load-time error `value`/message. What applies there is the DSN type's own URL redaction — userinfo, query-string, and fragment credentials render as `***` — plus masked `value` (`SecretStr('**********')`) with the scheme/host diagnostic on a coercion error. That redaction does not cover a credential in the URL *path* (a webhook token such as `https://hooks.example.com/services/T00/B00/XXXXXXXX`) or a value that is not URL-shaped at all. Declare those as `SecretStr` (or a plain `str` with `sensitive=True`) instead. `describe()`, `generate_env_example()`, and `repr(FieldInfo)` do fully mask a `sensitive=True` DSN default (`<secret>`, `# KEY=your_secret_here`, `default=<secret>`).
+
+`sensitive` follows inheritance like any other `Field` parameter: a subclass that inherits the field keeps the masking, while redeclaring it with a fresh `Field(...)` resets `sensitive` to `False` unless you pass `sensitive=True` again.
 
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).

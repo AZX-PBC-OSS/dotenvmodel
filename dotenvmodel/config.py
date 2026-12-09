@@ -812,8 +812,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # constraint path needs the same template substitution
                 # rather than inheriting it. Built-in constraints in
                 # validation.py never embed the field value in constraint or
-                # error_msg, and raising outside the ``except`` block keeps
-                # both ``__cause__`` and ``__context__`` None.
+                # error_msg (see validation._reported_value), and raising
+                # outside the ``except`` block keeps both ``__cause__`` and
+                # ``__context__`` None.
                 constraint_failure: tuple[str, str] | None = None
                 try:
                     validate_field(field_name, value, field_info, env_var_name)
