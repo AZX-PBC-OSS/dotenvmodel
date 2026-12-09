@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.1.0...v1.2.0) (2026-12-09)
+
+
+### Features
+
+* add Field(sensitive=True) masking for plain-type secret fields ([#111](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/111)) ([0f52361](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/0f5236179a48463265044b77877394823b01c782))
+* class-level and per-field secret value fidelity opt-outs (url_unquote_secrets, interpolate_values) ([#110](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/110)) ([1445cc0](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/1445cc03e8b431ae544cf6f872752dcff3f70613))
+* class-level env_selector_var and extra_policy unknown-key handling ([#112](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/112)) ([8807062](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/8807062e5892c70660398254d43f86baf4ba2fff))
+* public env cascade resolver, cache introspection, recursive describe, and testing guide ([#108](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/108)) ([8f34ea5](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/8f34ea50806f82e489903131b544066944fb5c98))
+
+
+### Bug Fixes
+
+* **ci:** install from the pinned lockfile, not an implicit re-resolve ([f6dc887](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/f6dc8871edf45a019ab816ab3741999ab2b0517f))
+* harden type parsing, numeric/DSN validation, and Pydantic validator guard ([#107](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/107)) ([4ebe4a5](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/4ebe4a58731306334bd43f7cd838512d50ba2419))
+* treat empty external values as unset for non-Optional fields and support bare Json ([#109](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/109)) ([631a1a1](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/631a1a1c820049d5f8b50aafe92e15775d0f6faa))
+
 ## [1.1.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.0.0...v1.1.0) (2026-09-01)
 
 
