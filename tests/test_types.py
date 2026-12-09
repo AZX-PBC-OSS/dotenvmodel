@@ -336,6 +336,11 @@ class TestTimedeltaType:
 
         assert "Invalid timedelta format" in str(exc_info.value)
 
+    def test_parse_timedelta_overflow_raises_value_error(self) -> None:
+        """The public parser normalizes overflow before its coercion wrapper runs."""
+        with pytest.raises(ValueError, match="Duration out of range"):
+            parse_timedelta("1e20")
+
     def test_timedelta_signed_and_scientific_seconds(self) -> None:
         """Plain seconds keep scientific notation and a leading sign."""
 

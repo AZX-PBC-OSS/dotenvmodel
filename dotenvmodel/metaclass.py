@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import sys
-from typing import Any, cast, get_args, get_origin, get_type_hints
+from typing import Any, Final, cast, get_args, get_origin, get_type_hints
 
 from dotenvmodel.fields import (
     _MISSING,
@@ -16,49 +16,52 @@ from dotenvmodel.fields import (
     _ValidatorSpec,
 )
 
-# A pydantic decorator left in a class namespace is a silently inert hook:
-# DotEnvConfig only honours its own field pipeline. PydanticDescriptorProxy
-# carries ``decorator_info`` (whose ``decorator_repr`` names the decorator) and
-# @computed_field leaves a ``ComputedFieldInfo``; both live in the pydantic
-# package. Detection is duck-typed because pydantic is not a dependency.
-_PYDANTIC_MODEL_VALIDATOR = "@model_validator"
+# A pydantic validator decorator left in a class namespace is a silently inert
+# hook: DotEnvConfig only honours its own field pipeline. A pydantic decorator
+# proxy carries ``decorator_info`` whose ``decorator_repr`` names the
+# decorator. Detection is duck-typed because pydantic is not a dependency.
+# Only the two validators are rejected; other pydantic decorators
+# (@computed_field, @field_serializer, @model_serializer) are also silently
+# inert here and are deliberately not guarded.
+_PYDANTIC_VALIDATOR_REPRS: Final[dict[str, str]] = {
+    "@model_validator": "@pydantic.model_validator",
+    "@field_validator": "@pydantic.field_validator",
+}
 
 
-def _is_pydantic_decorator(value: Any) -> bool:
-    """True when a class-namespace value is a pydantic decorator object.
+def _pydantic_validator_decorator(value: object) -> str | None:
+    """Display name of the pydantic validator decorator on a namespace value.
 
     Plain and ``staticmethod``/``classmethod``-wrapped values are inspected.
-    The module-name gate keeps a pydantic *data* object assigned in a class
-    body (a model instance or FieldInfo, whose type lives in the user's module
-    or in ``pydantic.fields`` without decorator metadata) from being mistaken
-    for a decorator.
+    Returns ``None`` for every other value: pydantic *data* objects,
+    non-validator pydantic decorators, and ordinary class-body attributes.
     """
-    target: Any = value
-    if isinstance(value, (staticmethod, classmethod)):
-        target = value.__func__
+    target: object = value
+    if isinstance(target, (staticmethod, classmethod)):
+        target = target.__func__
     info = getattr(target, "decorator_info", None)
-    if info is not None and getattr(info, "decorator_repr", None) == _PYDANTIC_MODEL_VALIDATOR:
-        return True
-    module = getattr(type(target), "__module__", "")
-    return (
-        isinstance(module, str)
-        and module.startswith("pydantic")
-        and (info is not None or type(target).__name__ == "ComputedFieldInfo")
-    )
+    if info is None:
+        return None
+    decorator_repr = getattr(info, "decorator_repr", None)
+    if not isinstance(decorator_repr, str):
+        return None
+    return _PYDANTIC_VALIDATOR_REPRS.get(decorator_repr)
 
 
-def _reject_pydantic_decorators(namespace: dict[str, Any]) -> None:
-    """Fail class definition when a pydantic decorator would silently no-op.
+def _reject_pydantic_validators(namespace: dict[str, Any]) -> None:
+    """Fail class definition when a pydantic validator would silently no-op.
 
     Raises:
-        TypeError: If any namespace value is a pydantic decorator object.
+        TypeError: If any namespace value is a pydantic validator decorator.
     """
-    if any(_is_pydantic_decorator(value) for value in namespace.values()):
-        raise TypeError(
-            "@pydantic.model_validator is not supported on DotEnvConfig; "
-            "use post_load() for model-wide validation or "
-            "dotenvmodel.field_validator for field hooks."
-        )
+    for value in namespace.values():
+        decorator = _pydantic_validator_decorator(value)
+        if decorator is not None:
+            raise TypeError(
+                f"{decorator} is not supported on DotEnvConfig; "
+                "use post_load() for model-wide validation or "
+                "dotenvmodel.field_validator for field hooks."
+            )
 
 
 def _is_optional_type(field_type: type) -> bool:
@@ -291,9 +294,9 @@ class ConfigMeta(type):
                 f"{namespace['strip_strings']!r}"
             )
 
-        # A pydantic decorator in the class body would never run; fail fast
-        # instead of silently dropping a validation hook.
-        _reject_pydantic_decorators(namespace)
+        # A pydantic validator decorator in the class body would never run;
+        # fail fast instead of silently dropping a validation hook.
+        _reject_pydantic_validators(namespace)
 
         hints = _get_annotations_from_namespace(namespace)
         own_fields: set[str] = set()

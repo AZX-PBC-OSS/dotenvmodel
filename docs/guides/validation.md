@@ -88,6 +88,12 @@ class Config(DotEnvConfig):
 !!! warning "Contradictory constraints"
     `Field()` raises `ValueError` at class definition time if you specify impossible constraints: `ge > le`, `gt >= lt`. This fails fast so you catch the bug immediately, not at runtime.
 
+!!! warning "NaN bounds are rejected"
+    Nothing ever compares true against `NaN`, so a `NaN` bound would silently disable its own constraint. `Field()` raises `ValueError` at class definition time when `ge`, `le`, `gt`, or `lt` is `NaN` (e.g. `float("nan")` or `Decimal("NaN")`). Infinite bounds such as `le=float("inf")` remain valid.
+
+!!! note "Bounded numeric values must be finite"
+    A numeric field carrying any of `ge`, `le`, `gt`, or `lt` must load a finite value: `nan`, `inf`, and `-inf` raise `ConstraintViolationError` with `Constraint: finite` rather than silently satisfying every bound. A numeric field with no bounds still accepts non-finite values.
+
 ---
 
 ## String Constraints
@@ -424,8 +430,10 @@ Semantics:
 !!! tip "Pattern lineage"
     The hook follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).
 
-!!! warning "Pydantic decorators are rejected"
-    Pydantic decorator objects (`@pydantic.model_validator`, `@pydantic.computed_field`) are not honoured by `DotEnvConfig`, so they would silently never run. Defining one raises `TypeError` at class definition time; use `post_load()` for model-wide validation or `dotenvmodel.field_validator` for field hooks.
+!!! warning "Pydantic validators are rejected"
+    Pydantic validator decorators are not honoured by `DotEnvConfig`, so they would silently never run. Defining `@pydantic.model_validator` or `@pydantic.field_validator` raises `TypeError` at class definition time; use `post_load()` for model-wide validation or `dotenvmodel.field_validator` for field hooks.
+
+    Other Pydantic decorators (`@pydantic.computed_field`, `@pydantic.field_serializer`, `@pydantic.model_serializer`) are not rejected at class definition time, but they are **not** honoured by `DotEnvConfig` either — they remain silently inert.
 
 ---
 

@@ -1,5 +1,7 @@
 """Tests for error messages and edge cases."""
 
+import logging
+import warnings
 from typing import Any
 
 import pytest
@@ -359,8 +361,41 @@ class _PydanticDataValue:
     __module__ = "pydantic.fields"
 
 
+class _DecoratorInfo:
+    """Stand-in for pydantic decorator metadata carrying decorator_repr."""
+
+    def __init__(self, decorator_repr: object) -> None:
+        self.decorator_repr = decorator_repr
+
+
+class _FieldValidatorProxy:
+    """Duck-typed @pydantic.field_validator proxy without a pydantic module."""
+
+    def __init__(self) -> None:
+        self.decorator_info = _DecoratorInfo("@field_validator")
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a pydantic decorator proxy is never called")
+
+
+class _PydanticModuleDescriptorProxy:
+    """Stand-in for pydantic._internal._decorators.PydanticDescriptorProxy."""
+
+    __module__ = "pydantic._internal._decorators"
+
+    def __init__(self, decorator_info: Any) -> None:
+        self.decorator_info = decorator_info
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a pydantic decorator proxy is never called")
+
+
 class TestPydanticDecoratorGuard:
-    """A pydantic decorator would silently no-op on DotEnvConfig; reject it."""
+    """Pydantic validators would silently no-op on DotEnvConfig; reject them.
+
+    Every other class-body value -- including non-validator pydantic
+    decorators and pydantic data objects -- is allowed silently.
+    """
 
     def test_model_validator_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError) as exc_info:
@@ -388,34 +423,137 @@ class TestPydanticDecoratorGuard:
                 name: str = Field()
                 validate_name = classmethod(_PydanticDescriptorProxy())
 
-    def test_pydantic_descriptor_without_recognised_repr_rejected(self) -> None:
-        """Any pydantic decorator object is rejected, even without a known repr."""
-
-        class _Proxy:
-            __module__ = "pydantic._internal._decorators"
-            decorator_info = object()
-
-        with pytest.raises(TypeError, match="post_load"):
-
-            class Bad(DotEnvConfig):
-                name: str = Field()
-                validate_name = _Proxy()
-
-    def test_computed_field_info_rejected_at_class_definition(self) -> None:
-        """Pydantic's computed-field metadata is also an inert decorator object."""
-        computed_field_info = type("ComputedFieldInfo", (), {"__module__": "pydantic.fields"})()
-
-        with pytest.raises(TypeError, match="post_load"):
-
-            class Bad(DotEnvConfig):
-                name: str = Field()
-                display_name = computed_field_info
-
-    def test_pydantic_data_value_allowed_in_class_body(self) -> None:
+    def test_pydantic_data_value_allowed_in_class_body(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """A pydantic-module data object is not a decorator and must not raise."""
 
-        class Config(DotEnvConfig):
-            name: str = Field()
-            pydantic_field = _PydanticDataValue()
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            caplog.at_level(logging.WARNING),
+        ):
+            warnings.simplefilter("always")
 
+            class Config(DotEnvConfig):
+                name: str = Field()
+                pydantic_field = _PydanticDataValue()
+
+        assert caught == []
+        assert caplog.records == []
+        assert Config.load_from_dict({"NAME": "ada"}).name == "ada"
+
+    def test_non_string_decorator_repr_allowed_at_class_definition(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An unhashable, non-string decorator_repr must not break class creation."""
+        odd_proxy = _PydanticModuleDescriptorProxy(_DecoratorInfo(["@model_validator"]))
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            caplog.at_level(logging.WARNING),
+        ):
+            warnings.simplefilter("always")
+
+            class Config(DotEnvConfig):
+                name: str = Field()
+                odd = odd_proxy
+
+        assert caught == []
+        assert caplog.records == []
+        assert Config.load_from_dict({"NAME": "ada"}).name == "ada"
+
+    @pytest.mark.parametrize(
+        "variant",
+        ["plain", "pydantic_module", "staticmethod", "classmethod"],
+    )
+    def test_field_validator_rejected_at_class_definition(self, variant: str) -> None:
+        """@pydantic.field_validator is rejected and named accurately in the error."""
+        decorator_obj: Any
+        if variant == "plain":
+            decorator_obj = _FieldValidatorProxy()
+        elif variant == "pydantic_module":
+            decorator_obj = _PydanticModuleDescriptorProxy(_DecoratorInfo("@field_validator"))
+        elif variant == "staticmethod":
+            decorator_obj = staticmethod(_FieldValidatorProxy())
+        else:
+            decorator_obj = classmethod(_FieldValidatorProxy())
+
+        with pytest.raises(TypeError) as exc_info:
+
+            class Bad(DotEnvConfig):
+                name: str = Field()
+                validate_name = decorator_obj
+
+        message = str(exc_info.value)
+        assert "@pydantic.field_validator" in message
+        assert "@pydantic.model_validator" not in message
+        assert "post_load()" in message
+        assert "dotenvmodel.field_validator" in message
+
+    @pytest.mark.parametrize(
+        "variant",
+        ["computed_field_info", "computed_field_descriptor_proxy"],
+    )
+    def test_computed_field_allowed_at_class_definition(
+        self,
+        variant: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """@pydantic.computed_field is allowed silently (no TypeError or warning)."""
+        computed_field_obj: Any
+        if variant == "computed_field_info":
+            computed_field_obj = type(
+                "ComputedFieldInfo",
+                (),
+                {"__module__": "pydantic.fields", "decorator_repr": "@computed_field"},
+            )()
+        else:
+            computed_field_obj = _PydanticModuleDescriptorProxy(_DecoratorInfo("@computed_field"))
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            caplog.at_level(logging.WARNING),
+        ):
+            warnings.simplefilter("always")
+
+            class Config(DotEnvConfig):
+                name: str = Field()
+                display_name = computed_field_obj
+
+        assert caught == []
+        assert caplog.records == []
+        assert Config.load_from_dict({"NAME": "ada"}).name == "ada"
+
+    @pytest.mark.parametrize(
+        "variant",
+        ["field_serializer", "model_serializer", "unrecognised_descriptor"],
+    )
+    def test_other_pydantic_decorators_allowed_at_class_definition(
+        self,
+        variant: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Non-validator pydantic decorators are allowed silently (no TypeError or warning)."""
+        descriptor_obj: Any
+        if variant == "field_serializer":
+            descriptor_obj = _PydanticModuleDescriptorProxy(_DecoratorInfo("@field_serializer"))
+        elif variant == "model_serializer":
+            descriptor_obj = _PydanticModuleDescriptorProxy(_DecoratorInfo("@model_serializer"))
+        else:
+            descriptor_obj = _PydanticModuleDescriptorProxy(object())
+
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            caplog.at_level(logging.WARNING),
+        ):
+            warnings.simplefilter("always")
+
+            class Config(DotEnvConfig):
+                name: str = Field()
+                serialize_name = descriptor_obj
+
+        assert caught == []
+        assert caplog.records == []
         assert Config.load_from_dict({"NAME": "ada"}).name == "ada"
