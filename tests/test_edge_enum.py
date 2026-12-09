@@ -58,8 +58,10 @@ class TestIntEnum:
         class Config(DotEnvConfig):
             color: Color = Field(default=Color.GREEN)
 
-        with pytest.raises(TypeCoercionError):
+        with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"COLOR": "   "})
+
+        assert exc_info.value.value == "   "
 
 
 class TestIntFlagCombined:
@@ -224,6 +226,25 @@ class TestEnumSpacesInValues:
         assert config.level == LogLevel.INFO
 
 
+class _Status(Enum):
+    PENDING = "pending"
+    ACTIVE = "active"
+
+
+class _Color(IntEnum):
+    RED = 1
+    GREEN = 2
+    BLUE = 3
+
+
+class _OptionalStatusConfig(DotEnvConfig):
+    value: _Status | None = Field()
+
+
+class _OptionalColorConfig(DotEnvConfig):
+    value: _Color | None = Field()
+
+
 class TestEnumDefaultAndOptional:
     """Test Enum with defaults and optional types."""
 
@@ -261,8 +282,10 @@ class TestEnumDefaultAndOptional:
         class Config(DotEnvConfig):
             status: Status = Field(default=Status.PENDING)
 
-        with pytest.raises(TypeCoercionError):
+        with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"STATUS": "   "})
+
+        assert exc_info.value.value == "   "
 
     def test_optional_enum_none(self) -> None:
         class Status(Enum):
@@ -285,3 +308,20 @@ class TestEnumDefaultAndOptional:
 
         config = Config.load_from_dict({"STATUS": "active"})
         assert config.status == Status.ACTIVE
+
+    @pytest.mark.parametrize(
+        "config_cls",
+        [_OptionalStatusConfig, _OptionalColorConfig],
+        ids=["optional_enum", "optional_int_enum"],
+    )
+    def test_optional_enum_empty_is_none_and_whitespace_raises(
+        self,
+        config_cls: type[_OptionalStatusConfig] | type[_OptionalColorConfig],
+    ) -> None:
+        """Optional Enum and IntEnum treat empty strings as None and reject whitespace."""
+        assert config_cls.load_from_dict({"VALUE": ""}).value is None
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.value == "   "
