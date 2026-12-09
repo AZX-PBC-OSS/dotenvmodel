@@ -671,6 +671,8 @@ class FieldInfo:
 
     @url_unquote.setter
     def url_unquote(self, value: bool) -> None:
+        if not isinstance(value, bool):
+            raise TypeError(f"url_unquote must be bool, got {type(value).__name__}")
         self._url_unquote = value
         self._url_unquote_inherited = False
 
@@ -681,6 +683,8 @@ class FieldInfo:
 
     @interpolate.setter
     def interpolate(self, value: bool) -> None:
+        if not isinstance(value, bool):
+            raise TypeError(f"interpolate must be bool, got {type(value).__name__}")
         self._interpolate = value
         self._interpolate_inherited = False
 

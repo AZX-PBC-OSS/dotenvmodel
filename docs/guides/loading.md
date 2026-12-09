@@ -143,13 +143,15 @@ Resolution re-runs on every `load()` / `reload()`, so a default picks up a chang
 
 #### Opting Out of Interpolation
 
-Some values are opaque: a token, password, or JSON blob that happens to contain `$` or `${...}` text. Interpolating those corrupts them. `interpolate=False` on a field — or `interpolate_values = False` on the class — keeps the text exactly as the source wrote it, suppressing **both** the dotfile `${VAR}` pass for that field and the template resolution of its literal string default:
+Some values are opaque: a token, password, or JSON blob that happens to contain `$` or `${...}` text. Interpolating those corrupts them. `interpolate=False` on a field — or `interpolate_values = False` on the class — suppresses **both** the dotfile `${VAR}` pass for that field and the template resolution of its literal string default, keeping `python-dotenv`'s parsed value uninterpolated:
 
 ```python
 class AppConfig(DotEnvConfig):
     # ${...} in the .env value or the default stays literal
     signing_key: SecretStr = Field(interpolate=False)
 ```
+
+Fidelity starts from `python-dotenv`'s parsed value: `.env` quotes, escape sequences, `export` prefixes, and inline comments are still processed by `python-dotenv` before dotenvmodel sees the value, so quote values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). Stripping is also independent of `interpolate=False` — set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class.
 
 The cascade still merges and interpolates once for every other field: `DotenvLayer.raw_values` keeps the merged text from before the pass, and each opted-out field reads that view through [`resolve_env_value()`][dotenvmodel.loading.resolve_env_value]. Precedence is unaffected — an opted-out field resolves from the process environment first (unless `override=True`), and process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated in any mode.
 

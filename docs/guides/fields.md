@@ -240,7 +240,7 @@ class Config(DotEnvConfig):
 
 ## Secret Value Fidelity
 
-Two options keep a value exactly as its source wrote it, for secrets that are opaque rather than structured. Both are tri-state: `None` (the default) inherits the class-level setting, `True` / `False` pin the field.
+Two options disable dotenvmodel's transformations for opaque secrets. Both are tri-state: `None` (the default) inherits the class-level setting, `True` / `False` pin the field.
 
 | Option | Class setting | Default | Effect |
 |---|---|---|---|
@@ -249,7 +249,7 @@ Two options keep a value exactly as its source wrote it, for secrets that are op
 
 ```python
 class Config(DotEnvConfig):
-    # Class-wide: secrets are opaque, so keep every one exactly as stored
+    # Class-wide: secrets are opaque, so do not URL-decode them
     url_unquote_secrets: bool = False
 
     # "p%40ss" stays percent-encoded
@@ -263,6 +263,9 @@ class Config(DotEnvConfig):
 ```
 
 Both settings resolve at load time against the class actually being loaded, so a nested config and a subclass each use their own — the same rule [String Stripping](#string-stripping) follows.
+
+!!! note "Scope: parsed values and independent stripping"
+    These opt-outs suppress only URL-unquoting and `${VAR}` interpolation; fidelity starts from `python-dotenv`'s parsed value. Quotes, escape sequences, `export` prefixes, and inline comments are still processed by `python-dotenv` when reading `.env` files, so quote values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). [String Stripping](#string-stripping) also remains independent — set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class.
 
 !!! note "Interpolation opt-out covers both template paths"
     `interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default. It does not change where a value comes from: process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated in either mode. See [Variable Interpolation](loading.md#variable-interpolation).

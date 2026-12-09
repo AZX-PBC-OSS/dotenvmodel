@@ -1517,7 +1517,10 @@ class TestResolveEnvValueInterpolation:
         (tmp_path / ".env").write_text("HOST=db.internal\nURL=postgres://${HOST}/app\nEMPTY=\n")
         layer = read_env_files(env="dev", env_dir=tmp_path)
 
-        assert resolve_env_value("EMPTY", dotenv_layer=layer, read_environ=False, interpolate=False) == ""
+        assert (
+            resolve_env_value("EMPTY", dotenv_layer=layer, read_environ=False, interpolate=False)
+            == ""
+        )
         assert (
             resolve_env_value("ABSENT", dotenv_layer=layer, read_environ=False, interpolate=False)
             is None

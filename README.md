@@ -416,7 +416,7 @@ For `SecretStr` fields, `strip` runs **before** `url_unquote`, so percent-encode
 
 ### Secret Value Fidelity
 
-Opaque secrets must survive loading byte-for-byte. Two tri-state options do that, each with a class-level default and a per-field pin:
+Two tri-state options disable dotenvmodel's secret-altering transformations, each with a class-level default and a per-field pin:
 
 ```python
 class Config(DotEnvConfig):
@@ -428,7 +428,9 @@ class Config(DotEnvConfig):
     signing_key: SecretStr = Field(interpolate=False)  # "${...}" stays literal
 ```
 
-`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded, so nested configs and subclasses use their own. See [Secret Value Fidelity](docs/guides/fields.md#secret-value-fidelity) and [Opting Out of Interpolation](docs/guides/loading.md#opting-out-of-interpolation) in the guides.
+`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded, so nested configs and subclasses use their own.
+
+Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape sequences, `export` prefixes, and inline comments are processed by `python-dotenv` before dotenvmodel sees the string, so quote `.env` values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). Stripping also remains independent: set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class. See [Secret Value Fidelity](docs/guides/fields.md#secret-value-fidelity) and [Opting Out of Interpolation](docs/guides/loading.md#opting-out-of-interpolation) in the guides.
 
 ## Validation
 

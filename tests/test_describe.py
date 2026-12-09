@@ -2810,13 +2810,38 @@ class TestDescribeValueFidelityOptions:
         """A nested config's own fields resolve its settings, not its parent's."""
 
         class Inner(DotEnvConfig):
-            pass
+            env_prefix: str = "INNER_"
+            secret: SecretStr = Field()
+            token: str = Field(default="${BASE}/x")
 
         class Outer(DotEnvConfig):
             interpolate_values: bool = False
             url_unquote_secrets: bool = False
             inner: Inner = Field(default_factory=Inner)
 
-        _, _, fields = describe_class(Outer, truncate=False)
-        assert "interpolate" not in fields[0].constraints
-        assert "url_unquote" not in fields[0].constraints
+        _, _, shallow_fields = describe_class(Outer, truncate=False, recursive=False)
+        assert "interpolate" not in shallow_fields[0].constraints
+        assert "url_unquote" not in shallow_fields[0].constraints
+
+        _, _, recursive_fields = describe_class(Outer, truncate=False, recursive=True)
+        assert len(recursive_fields) == 2
+        for field in recursive_fields:
+            assert "interpolate" not in field.constraints
+            assert "url_unquote" not in field.constraints
+
+    def test_nested_section_own_opt_outs_shown_in_recursive_describe(self) -> None:
+        """Recursive describe surfaces a nested section's own fidelity opt-outs."""
+
+        class Inner(DotEnvConfig):
+            env_prefix: str = "INNER_"
+            interpolate_values: bool = False
+            url_unquote_secrets: bool = False
+            secret: SecretStr = Field()
+
+        class Outer(DotEnvConfig):
+            inner: Inner = Field(default_factory=Inner)
+
+        _, _, fields = describe_class(Outer, truncate=False, recursive=True)
+        assert len(fields) == 1
+        assert "interpolate=False" in fields[0].constraints
+        assert "url_unquote=False" in fields[0].constraints

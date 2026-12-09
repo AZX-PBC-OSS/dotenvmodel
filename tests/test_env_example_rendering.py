@@ -195,6 +195,24 @@ class TestParseableRendering:
             "DATA_DIR"
         ] == str(path)
 
+    def test_path_default_with_interpolation_disabled_round_trips_without_escaping(
+        self, tmp_path: Path
+    ) -> None:
+        """Opted-out Path fields omit `${{` escaping so raw-view reload stays literal."""
+        path = Path("/tmp/${HOME}/service data")
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=path, resolve_path=False, interpolate=False)
+
+        example = Config.generate_env_example()
+        value_line = next(line for line in example.splitlines() if line.startswith("# DATA_DIR="))
+        assert "${{HOME}" not in value_line
+        assert "${HOME}" in value_line
+        (tmp_path / ".env").write_text(value_line.removeprefix("# ") + "\n")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert config.data_dir == path
+
     def test_bare_json_dict_default_rendered_as_json(self) -> None:
         class Config(DotEnvConfig):
             raw_config: Json = Field(default={"nested": {"value": 42}})

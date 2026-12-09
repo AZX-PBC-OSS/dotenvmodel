@@ -832,11 +832,13 @@ class TestInterpolationOptOut:
         class Child(Base):
             interpolate_values: bool = True
 
-        config = Child.load(env_dir=tmp_path)
+        # Load Base before Child so resolving Base's False default against the
+        # shared FieldInfo would corrupt Child if with_class_defaults() mutated in place.
         parent = Base.load(env_dir=tmp_path)
+        config = Child.load(env_dir=tmp_path)
 
-        assert config.opaque == "value"
         assert parent.opaque == "${BASE}"
+        assert config.opaque == "value"
 
     def test_nested_class_controls_its_own_fields(self, tmp_path: Path) -> None:
         """A nested config's setting governs its fields, not its parent's."""
@@ -888,6 +890,34 @@ class TestInterpolationOptOut:
 
         config = Config.load(env_dir=tmp_path)
 
+        assert config.opaque == "${BASE}"
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [None, "false", 0, 1],
+        ids=["none", "truthy-str", "int-zero", "int-one"],
+    )
+    def test_setter_rejects_non_bool_and_preserves_inheritance(
+        self, tmp_path: Path, bad_value: object
+    ) -> None:
+        """Runtime assignment via get_fields() rejects every non-bool without mutating state."""
+        (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        field_info = Config.get_fields()["opaque"][1]
+
+        with pytest.raises(TypeError) as exc_info:
+            field_info.interpolate = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+        assert "interpolate" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()
+        # Failed assignment must neither alter the stored value nor break class inheritance.
+        assert field_info.interpolate is True
+        config = Config.load(env_dir=tmp_path)
         assert config.opaque == "${BASE}"
 
     @pytest.mark.parametrize("bad_value", ["false", 0], ids=["str", "int"])

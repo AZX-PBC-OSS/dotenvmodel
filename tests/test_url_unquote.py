@@ -239,11 +239,13 @@ class TestUrlUnquoteClassLevelDefault:
         class Child(Base):
             url_unquote_secrets: bool = True
 
-        config = Child.load_from_dict({"API_KEY": "a%2Fb"})
+        # Load Base before Child so resolving Base's False default against the
+        # shared FieldInfo would corrupt Child if with_class_defaults() mutated in place.
         parent = Base.load_from_dict({"API_KEY": "a%2Fb"})
+        config = Child.load_from_dict({"API_KEY": "a%2Fb"})
 
-        assert config.api_key.get_secret_value() == "a/b"
         assert parent.api_key.get_secret_value() == "a%2Fb"
+        assert config.api_key.get_secret_value() == "a/b"
 
     def test_parent_setting_does_not_reach_nested_fields(self) -> None:
         """Each nested config class resolves its own setting."""
@@ -321,6 +323,31 @@ class TestUrlUnquoteFieldOption:
 
         config = Config.load_from_dict({"API_KEY": "a%2Fb"})
 
+        assert config.api_key.get_secret_value() == "a%2Fb"
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [None, "false", 0, 1],
+        ids=["none", "truthy-str", "int-zero", "int-one"],
+    )
+    def test_setter_rejects_non_bool_and_preserves_inheritance(self, bad_value: object) -> None:
+        """Runtime assignment via get_fields() rejects every non-bool without mutating state."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        field_info = Config.get_fields()["api_key"][1]
+
+        with pytest.raises(TypeError) as exc_info:
+            field_info.url_unquote = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+        assert "url_unquote" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()
+        # Failed assignment must neither alter the stored value nor break class inheritance.
+        assert field_info.url_unquote is True
+        config = Config.load_from_dict({"API_KEY": "a%2Fb"})
         assert config.api_key.get_secret_value() == "a%2Fb"
 
     @pytest.mark.parametrize("bad_value", ["false", 0], ids=["str", "int"])
