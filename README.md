@@ -694,6 +694,8 @@ config = AppConfig.load(env="dev")
 
 `${VAR}` references in `.env` values — and in string field defaults — resolve against the merged files, then the process environment; `read_environ=False` (or `DOTENV_READ_ENVIRON=false`) excludes the process environment from the interpolation bases too, leaving the merged dotfiles alone; write `${{VAR}` for a literal `${VAR}` (generated `.env.example` uses it for `Path` defaults containing `${`). The `${{` escape is a dotenvmodel-specific extension not decoded by python-dotenv or other dotenv readers, so a `.env` file relying on it is not portable to other dotenv tooling; see [Variable Interpolation](docs/guides/loading.md#variable-interpolation) and [The `read_environ` Parameter](docs/guides/loading.md#the-read_environ-parameter) in the loading guide.
 
+A key assigned more than once inside the same file logs one `WARNING` per duplicated key — `Duplicate key 'CACHE_ENABLED' in /app/.env (lines 2, 14): the later definition wins.` — naming the key, the file, and every 1-based line, never the values, which may be secrets. Cross-file overrides are normal cascading and never warn. See [Duplicate Key Warnings](docs/guides/loading.md#duplicate-key-warnings) in the loading guide.
+
 ### From Dictionary (Testing)
 
 ```python
@@ -751,7 +753,7 @@ configure_logging("DEBUG")
 # INFO - Shows file loading and configuration status
 configure_logging("INFO")
 
-# WARNING - Only shows warnings (e.g., missing files)
+# WARNING - Only shows warnings (e.g., missing files, duplicate keys)
 configure_logging("WARNING")
 
 # ERROR - Only shows errors
