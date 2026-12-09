@@ -47,6 +47,22 @@ class TestIntEnum:
         config = Config.load_from_dict({"COLOR": "green"})
         assert config.color == Color.GREEN
 
+    def test_int_enum_whitespace_only_value_is_not_unset(self) -> None:
+        """An IntEnum is an int subclass but keeps its own coercion, whitespace included."""
+
+        class Color(IntEnum):
+            RED = 1
+            GREEN = 2
+            BLUE = 3
+
+        class Config(DotEnvConfig):
+            color: Color = Field(default=Color.GREEN)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"COLOR": "   "})
+
+        assert exc_info.value.value == "   "
+
 
 class TestIntFlagCombined:
     """Test IntFlag with combined values."""
@@ -210,6 +226,25 @@ class TestEnumSpacesInValues:
         assert config.level == LogLevel.INFO
 
 
+class _Status(Enum):
+    PENDING = "pending"
+    ACTIVE = "active"
+
+
+class _Color(IntEnum):
+    RED = 1
+    GREEN = 2
+    BLUE = 3
+
+
+class _OptionalStatusConfig(DotEnvConfig):
+    value: _Status | None = Field()
+
+
+class _OptionalColorConfig(DotEnvConfig):
+    value: _Color | None = Field()
+
+
 class TestEnumDefaultAndOptional:
     """Test Enum with defaults and optional types."""
 
@@ -237,6 +272,21 @@ class TestEnumDefaultAndOptional:
         with pytest.raises(TypeCoercionError):
             Config.load_from_dict({"STATUS": ""})
 
+    def test_enum_default_rejects_whitespace_only_string(self) -> None:
+        """Enum keeps whitespace as content, so a blank value is not treated as unset."""
+
+        class Status(Enum):
+            PENDING = "pending"
+            ACTIVE = "active"
+
+        class Config(DotEnvConfig):
+            status: Status = Field(default=Status.PENDING)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"STATUS": "   "})
+
+        assert exc_info.value.value == "   "
+
     def test_optional_enum_none(self) -> None:
         class Status(Enum):
             PENDING = "pending"
@@ -258,3 +308,20 @@ class TestEnumDefaultAndOptional:
 
         config = Config.load_from_dict({"STATUS": "active"})
         assert config.status == Status.ACTIVE
+
+    @pytest.mark.parametrize(
+        "config_cls",
+        [_OptionalStatusConfig, _OptionalColorConfig],
+        ids=["optional_enum", "optional_int_enum"],
+    )
+    def test_optional_enum_empty_is_none_and_whitespace_raises(
+        self,
+        config_cls: type[_OptionalStatusConfig] | type[_OptionalColorConfig],
+    ) -> None:
+        """Optional Enum and IntEnum treat empty strings as None and reject whitespace."""
+        assert config_cls.load_from_dict({"VALUE": ""}).value is None
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.value == "   "

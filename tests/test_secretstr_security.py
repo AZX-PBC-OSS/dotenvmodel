@@ -130,3 +130,12 @@ class TestSecretStrSecurity:
         error_msg = str(exc_info.value)
         assert "short-secret" not in error_msg
         assert "**********" in error_msg
+
+    def test_whitespace_only_value_is_preserved(self) -> None:
+        """A whitespace-only secret is real secret material, never an unset value."""
+
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field(default="fallback")
+
+        config = Config.load_from_dict({"API_KEY": "   "})
+        assert config.api_key.get_secret_value() == "   "

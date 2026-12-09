@@ -54,6 +54,18 @@ def _simple_config(
     return Config
 
 
+def _allowlisted_config(policy: Literal["ignore", "warn", "forbid"]) -> type[Any]:
+    """A prefixed config exempting ``APP_LEGACY_FLAG`` from the unknown-key scan."""
+
+    class Config(DotEnvConfig):
+        env_prefix = "APP_"
+        extra_policy = policy
+        extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+        port: int = Field(default=1)
+
+    return Config
+
+
 def _nested_configs(
     root_policy: Literal["ignore", "warn", "forbid"],
     nested_policy: Literal["ignore", "warn", "forbid"],
@@ -532,3 +544,327 @@ class TestPolicyClassSetting:
 
         with pytest.raises(UnknownFieldError):
             Child.load_from_dict({"APP_TYPO": "1"})
+
+
+class TestIgnoredVarsAllowlist:
+    """The class-level ``extra_ignored_vars`` exemption from the unknown-key scan."""
+
+    @pytest.mark.parametrize(
+        "policy",
+        ["warn", "forbid"],
+        ids=["warn", "forbid"],
+    )
+    def test_allowlisted_key_is_not_reported_from_the_environment(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = policy
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        monkeypatch.setenv("APP_LEGACY_FLAG", "on")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = Config.load(read_dotfiles=False)
+
+        assert config.port == 1
+        assert caplog.records == []
+
+    def test_allowlisted_dotfile_interpolation_helper_is_not_reported(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"APP_BASE_URL"})
+            url: str = Field(default="${APP_BASE_URL}/api")
+
+        (tmp_path / ".env").write_text("APP_BASE_URL=https://example.com\n")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.url == "https://example.com/api"
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_allowlisted_key_is_not_reported_from_a_dict(
+        self, policy: Literal["warn", "forbid"], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _allowlisted_config(policy)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load_from_dict({"APP_PORT": "2", "APP_LEGACY_FLAG": "on"})
+
+        assert config.port == 2
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_allowlist_survives_a_reload(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _allowlisted_config(policy)
+        config = config_cls.load(read_dotfiles=False)
+        monkeypatch.setenv("APP_LEGACY_FLAG", "on")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            reloaded = config.reload()
+
+        assert reloaded.port == 1
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_allowlist_applies_to_a_cached_load(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _allowlisted_config(policy)
+        monkeypatch.setenv("APP_LEGACY_FLAG", "on")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.cached(read_dotfiles=False)
+
+        assert config.port == 1
+        assert caplog.records == []
+
+    @pytest.mark.parametrize(
+        "unknown_name",
+        ["APP_legacy_flag", "APP_LEGACY", "APP_LEGACY_FLAGS"],
+        ids=["case-mismatch", "partial-prefix-tail", "partial-longer-tail"],
+    )
+    def test_near_miss_names_are_still_reported(self, unknown_name: str) -> None:
+        """Matching is exact, full, and case-sensitive — no globs or case folding."""
+        config_cls = _allowlisted_config("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({unknown_name: "on"})
+
+        assert exc_info.value.env_var_name == unknown_name
+
+    @pytest.mark.parametrize(
+        "entry",
+        [" APP_LEGACY_FLAG ", "LEGACY_FLAG", "APP_legacy_flag", "APP_*"],
+        ids=["surrounding-whitespace", "prefix-less", "mixed-case", "glob"],
+    )
+    def test_entries_are_not_normalized(self, entry: str) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({entry})
+            port: int = Field(default=1)
+
+        assert Config.extra_ignored_vars == frozenset({entry})
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_LEGACY_FLAG": "on"})
+
+        assert exc_info.value.env_var_name == "APP_LEGACY_FLAG"
+
+    def test_annotated_declaration_is_not_discovered_as_a_field(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars: frozenset[str] = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        assert Config.load_from_dict({"APP_LEGACY_FLAG": "on"}).port == 1
+        assert "extra_ignored_vars" not in Config.get_fields()
+
+    def test_not_discovered_as_a_field_or_rendered_in_docs(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        assert "extra_ignored_vars" not in Config.get_fields()
+        for output in (
+            Config.describe(output_format="table"),
+            Config.describe(output_format="markdown"),
+            Config.describe(output_format="json"),
+            Config.describe(output_format="html"),
+            Config.describe(output_format="dotenv"),
+            Config.generate_env_example(),
+        ):
+            assert "extra_ignored_vars" not in output
+            assert "APP_LEGACY_FLAG" not in output
+
+    def test_harmless_entries_load_normally(self) -> None:
+        """Entries outside the prefix, absent, or shadowing a real field are harmless."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"UNRELATED", "APP_ABSENT", "APP_PORT"})
+            port: int = Field(default=1)
+
+        assert Config.load_from_dict({"APP_PORT": "2"}).port == 2
+
+    def test_strict_policy_still_requires_a_root_prefix(self) -> None:
+        class Strict(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        with pytest.raises(ValueError, match="env_prefix"):
+            Strict.load(read_dotfiles=False)
+
+    def test_forbid_error_mentions_the_allowlist_without_values(self) -> None:
+        config_cls = _allowlisted_config("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"APP_PROT": "hunter2"})
+
+        message = str(exc_info.value)
+        assert "extra_ignored_vars" in message
+        assert "hunter2" not in message
+
+    def test_warn_message_mentions_the_allowlist_without_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _allowlisted_config("warn")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load_from_dict({"APP_PROT": "hunter2"})
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert "extra_ignored_vars" in message
+        assert "hunter2" not in message
+
+
+class TestIgnoredVarsInheritance:
+    def test_inherited_when_omitted(self) -> None:
+        class Base(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+
+        class Child(Base):
+            port: int = Field(default=1)
+
+        assert Child.load_from_dict({"APP_LEGACY_FLAG": "on"}).port == 1
+
+    def test_cleared_by_redeclaring_an_empty_frozenset(self) -> None:
+        class Base(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+
+        class Child(Base):
+            extra_ignored_vars = frozenset()
+            port: int = Field(default=1)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Child.load_from_dict({"APP_LEGACY_FLAG": "on"})
+
+        assert exc_info.value.env_var_name == "APP_LEGACY_FLAG"
+
+    def test_extended_by_union_with_the_base_allowlist(self) -> None:
+        class Base(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+
+        class Child(Base):
+            extra_ignored_vars = Base.extra_ignored_vars | frozenset({"APP_RUNTIME_MODE"})
+            port: int = Field(default=1)
+
+        config = Child.load_from_dict({"APP_LEGACY_FLAG": "on", "APP_RUNTIME_MODE": "batch"})
+
+        assert config.port == 1
+
+
+class TestIgnoredVarsNestedTree:
+    def test_nested_section_allowlist_reaches_the_root_scan(self) -> None:
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_DB_"
+            extra_ignored_vars = frozenset({"APP_DB_RUNTIME_FLAG"})
+            host: str = Field(default="localhost")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"APP_RUNTIME_FLAG"})
+            db: Nested = Field(default_factory=Nested)
+
+        config = Root.load_from_dict(
+            {
+                "APP_RUNTIME_FLAG": "on",
+                "APP_DB_RUNTIME_FLAG": "on",
+                "APP_DB_HOST": "db",
+            }
+        )
+
+        assert config.db.host == "db"
+
+    def test_optional_nested_allowlist_is_not_collected(self) -> None:
+        """Mirrors the walk: `Optional[Nested]` is a leaf, so its allowlist is inert."""
+
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_NESTED_"
+            extra_ignored_vars = frozenset({"APP_NESTED_RUNTIME_FLAG"})
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            nested: Nested | None = Field(default=None)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load_from_dict({"APP_NESTED_RUNTIME_FLAG": "on"})
+
+        assert exc_info.value.env_var_name == "APP_NESTED_RUNTIME_FLAG"
+
+
+class TestIgnoredVarsDeclaration:
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            "APP_LEGACY_FLAG",
+            b"APP_LEGACY_FLAG",
+            bytearray(b"APP_LEGACY_FLAG"),
+            {"APP_LEGACY_FLAG"},
+            ["APP_LEGACY_FLAG"],
+            ("APP_LEGACY_FLAG",),
+            {"APP_LEGACY_FLAG": True},
+            None,
+        ],
+        ids=["str", "bytes", "bytearray", "set", "list", "tuple", "dict", "none"],
+    )
+    def test_non_frozenset_container_is_rejected_at_class_definition(
+        self, declared: object
+    ) -> None:
+        """The default policy is ``"ignore"``, so validation is policy-independent."""
+        with pytest.raises(TypeError, match="extra_ignored_vars"):
+            # Deliberately invalid values: exercise the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_vars = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    def test_generator_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match="extra_ignored_vars"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_vars = (name for name in ["APP_LEGACY_FLAG"])  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    def test_non_str_entry_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match="entries must be str"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_vars = frozenset({1})  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    @pytest.mark.parametrize(
+        "entry",
+        ["", "   ", "\t\n"],
+        ids=["empty", "spaces", "tabs-newlines"],
+    )
+    def test_blank_entry_is_rejected_at_class_definition(self, entry: str) -> None:
+        with pytest.raises(ValueError, match="non-empty"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_vars = frozenset({entry})
+
+    def test_base_default_is_empty(self) -> None:
+        assert DotEnvConfig.extra_ignored_vars == frozenset()

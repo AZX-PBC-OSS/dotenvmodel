@@ -41,6 +41,13 @@ class TestCoerceValue:
         result = coerce_value("test_field", "", float, "TEST_FIELD")
         assert result is None
 
+    def test_coerce_whitespace_only_string_is_not_unset(self) -> None:
+        """Direct coercion keeps whitespace as content; the unset path is load-time only."""
+        with pytest.raises(TypeCoercionError):
+            coerce_value("test_field", "   ", int, "TEST_FIELD")
+
+        assert coerce_value("test_field", "   ", str, "TEST_FIELD") == "   "
+
     # pyright mistypes the Json[...] alias expressions as GenericAlias, which
     # its provisional TypeForm support rejects — the casts assert the runtime type.
     @pytest.mark.parametrize(
@@ -278,6 +285,11 @@ class TestCoerceBool:
         """Test boolean coercion strips whitespace."""
         assert _coerce_bool("field", "  true  ", "ENV_VAR") is True
         assert _coerce_bool("field", "  false  ", "ENV_VAR") is False
+
+    def test_coerce_bool_whitespace_only_is_false(self) -> None:
+        """Direct bool coercion keeps its empty-string mapping; only loading makes it unset."""
+        assert _coerce_bool("field", "   ", "ENV_VAR") is False
+        assert coerce_value("field", "   ", bool, "ENV_VAR") is False
 
     def test_coerce_bool_invalid_value(self) -> None:
         """Test invalid boolean value raises error."""

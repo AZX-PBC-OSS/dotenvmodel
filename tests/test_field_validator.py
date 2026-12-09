@@ -168,6 +168,23 @@ class TestFieldValidatorOrdering:
 
         assert Config.load_from_dict({"FALLBACK": ""}).fallback == "unset"
 
+    def test_before_hook_sees_raw_whitespace_before_normalization(self) -> None:
+        """Before hooks run ahead of whitespace normalization and may supply a value."""
+        calls: list[str] = []
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+            @field_validator("port", mode="before")
+            def replace_blank(self, value: str, ctx: ValidatorContext) -> str:
+                calls.append(value)
+                return "9000" if not value.strip() else value
+
+        config = Config.load_from_dict({"PORT": "   "})
+
+        assert config.port == 9000
+        assert calls == ["   "]
+
     def test_inline_returning_none_stops_after_hooks(self) -> None:
         """A hook returning None ends the chain: later after hooks never run."""
         calls: list[Any] = []
@@ -613,6 +630,28 @@ class TestFieldValidatorDefaults:
 
         assert config.port == 8001
         assert calls == [("before", ""), ("after", 8000)]
+
+    def test_whitespace_scalar_default_flows_through_after_hooks(self) -> None:
+        """Before hooks see the raw whitespace; after hooks see the resolved default."""
+        calls: list[tuple[str, object]] = []
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+            @field_validator("port", mode="before")
+            def before(self, value: str, ctx: ValidatorContext) -> str:
+                calls.append(("before", value))
+                return value
+
+            @field_validator("port")
+            def after(self, value: int, ctx: ValidatorContext) -> int:
+                calls.append(("after", value))
+                return value + 1
+
+        config = Config.load_from_dict({"PORT": "   "})
+
+        assert config.port == 8001
+        assert calls == [("before", "   "), ("after", 8000)]
 
 
 class TestFieldValidatorErrorWrapping:

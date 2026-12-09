@@ -176,18 +176,42 @@ except UnknownFieldError as e:
 The rules:
 
 - **The root class's policy governs the whole nested tree.** Loading `AppConfig` above checks every nested class's prefix too, using the nested fields' own env-var names. A nested class's own `extra_policy` applies only when it is loaded directly; nested loads never warn or raise a second time.
-- **Recognised names are the declared field-input surface**: every leaf field's env-var name at every level, including absolute aliases. Dictionary loads also recognise each leaf's Python field name, matching `load_from_dict()`'s documented fallback. A variable used only as a `${VAR}` interpolation reference is not a declared field input and is not exempt; keep such helper variables outside the checked prefixes or declare a matching field. The root class's `env_selector_var` is exempt because it is load-control configuration rather than a field. A nested class's selector is inert during a parent load, so it is not exempt there; it becomes the root selector when that nested class is loaded directly.
+- **Recognised names are the declared field-input surface plus any `extra_ignored_vars` entries**: every leaf field's env-var name at every level, including absolute aliases. Dictionary loads also recognise each leaf's Python field name, matching `load_from_dict()`'s documented fallback. A variable used only as a `${VAR}` interpolation reference is not a declared field input and is not exempt unless its exact name is listed in `extra_ignored_vars`; otherwise keep such helper variables outside the checked prefixes or declare a matching field. The root class's `env_selector_var` is exempt because it is load-control configuration rather than a field. A nested class's selector is inert during a parent load, so it is not exempt there; it becomes the root selector when that nested class is loaded directly.
 - **Candidate scope** is the union of non-empty `env_prefix` values in the tree. A variable outside every prefix is invisible to the check, so unrelated process variables cannot trip it. When the tree declares no prefix at all, every candidate is in scope: all keys of a dotfile-only load (`read_environ=False`), or all keys of a dictionary load (`load_from_dict()`), which the caller's dict bounds. When the tree declares at least one non-empty `env_prefix`, a prefix-less nested class's unprefixed variables sit outside that union — they are neither scanned nor reported.
 - **Both environment layers are inspected**: `os.environ` (when `read_environ=True`) and the merged `.env` files, even when `override` makes only one of them the value source.
 - **A non-empty root `env_prefix` is required** when the policy is `warn`/`forbid` and the load reads the process environment (`read_environ=True`, the default for `load()` / `reload()`): `os.environ` is a shared, unbounded namespace, and without a prefix every unrelated process variable would be reported as unknown. Dotfile-only loads (`read_environ=False`) and dictionary loads (`load_from_dict()`, bounded by the caller's dict) need no prefix. The error is raised by `load()` / `reload()` (at load time, not class-definition time, so a reusable `StrictBase` mixin can exist without a prefix).
 - **`load_from_dict(validate=False)` performs no unknown-key enforcement**, so a test dict with extra keys loads unchanged.
 - **Warnings and errors are values-free**: only key names appear, so a secret that happens to sit in an unknown variable never reaches a log line or an exception.
 
+### Exempting Known Variables
+
+An application that shares its prefix with variables the config model does not own — orchestration flags, runtime toggles, `${VAR}` interpolation helpers — can name them exactly in the class-level `extra_ignored_vars`:
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    extra_ignored_vars = frozenset({"APP_LEGACY_FLAG", "APP_BASE_URL"})
+
+    port: int = Field(default=8000)
+    url: str = Field(default="${APP_BASE_URL}/api")
+```
+
+- **Matching is exact, full, and case-sensitive**: entries are taken as written, with no automatic prefixing, globbing, stripping, or case folding. `APP_LEGACY_FLAG` does not exempt `APP_legacy_flag`.
+- **Inheritance follows normal class override rules**: omit the setting to inherit it, redeclare `frozenset()` to clear it, or extend the inherited allowlist with `Base.extra_ignored_vars | frozenset({...})`.
+- **Nested sections contribute their allowlists**: a nested config's `extra_ignored_vars` joins the root load's recognised names, so it can exempt a variable in its own prefix. An `Optional[Nested]` field is not a section (matching the loader) and contributes nothing.
+- **The declaration is validated at class-definition time, even when `extra_policy="ignore"`**: it must be a `frozenset` of non-empty, non-whitespace strings. A non-`frozenset` container, a non-`str` entry, or a blank entry raises `TypeError` or `ValueError` where the class is defined.
+- **Harmless cases stay harmless**: entries outside every checked prefix, entries absent from the environment, and entries that overlap a real field's env var do not change loading — the real field still loads normally. Exempting names never relaxes the non-empty root `env_prefix` requirement above.
+- **`extra_ignored_vars` is configuration, not a field**: it never appears in `get_fields()`, `describe()`, or `generate_env_example()`.
+
+A reusable mixin can carry both the policy and its allowlist, leaving subclasses to supply only the prefix:
+
 ```python
 class StrictBase(DotEnvConfig):
     """Reusable policy; subclasses supply the prefix."""
 
     extra_policy = "forbid"
+    extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
 
 
 class AppConfig(StrictBase):
@@ -197,7 +221,7 @@ class AppConfig(StrictBase):
 
 ## See Also
 
-- [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix`, `env_selector_var`, and `extra_policy` attributes, `load()`, `load_from_dict()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix`, `env_selector_var`, `extra_policy`, and `extra_ignored_vars` attributes, `load()`, `load_from_dict()`
 - [Error Handling](error-handling.md) — `UnknownFieldError` and the rest of the exception hierarchy
 - [Field Definitions](fields.md) — `Field()` and `alias` parameter
 - [Configuration Documentation](configuration-docs.md) — `describe()` shows prefixed env var names

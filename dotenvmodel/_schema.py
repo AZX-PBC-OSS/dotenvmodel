@@ -69,11 +69,16 @@ class ConfigEnvSchema:
             sorted. Candidate keys are in scope when they start with one of
             them; an empty tuple means the tree declares no prefix anywhere,
             so every key of a config-owned source is in scope.
+        ignored_vars: The exact, full environment-variable names every
+            visited config class in the tree allowlists through
+            `extra_ignored_vars`. They are recognised inputs even though no
+            field reads them.
     """
 
     env_names: frozenset[str]
     dict_field_names: frozenset[str]
     prefixes: tuple[str, ...]
+    ignored_vars: frozenset[str]
 
 
 def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
@@ -81,11 +86,14 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
 
     Shares `_walk` and `is_nested_config_type` with `leaf_fields()` and
     runtime loading, so unknown-key detection recognises the exact same tree
-    and handles nested prefixes (and cyclic definitions) identically.
+    and handles nested prefixes (and cyclic definitions) identically. The
+    same walk accumulates each visited class's `extra_ignored_vars`, keeping
+    the allowlist scoped to the tree that actually runs.
     """
     names: set[str] = set()
     dict_field_names: set[str] = set()
     prefixes: set[str] = set()
+    ignored_vars: set[str] = set()
 
     # Only the root selector is read for this load. A nested class's selector
     # is inert until that class is loaded directly, so it is not recognised
@@ -94,7 +102,12 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         names.add(config_cls.env_selector_var)
 
     for leaf in _walk(
-        config_cls, path=(), ancestors=(config_cls,), recursive=True, prefixes=prefixes
+        config_cls,
+        path=(),
+        ancestors=(config_cls,),
+        recursive=True,
+        prefixes=prefixes,
+        ignored_vars=ignored_vars,
     ):
         names.add(leaf.env_var)
         dict_field_names.add(leaf.field_name.rsplit(".", 1)[-1])
@@ -103,6 +116,7 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         env_names=frozenset(names),
         dict_field_names=frozenset(dict_field_names),
         prefixes=tuple(sorted(prefixes)),
+        ignored_vars=frozenset(ignored_vars),
     )
 
 
@@ -153,6 +167,7 @@ def _walk(
     ancestors: tuple[type[DotEnvConfig], ...],
     recursive: bool,
     prefixes: set[str] | None = None,
+    ignored_vars: set[str] | None = None,
 ) -> Iterator[LeafField]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
@@ -161,6 +176,8 @@ def _walk(
     prefix = config_cls.env_prefix
     if prefixes is not None and prefix:
         prefixes.add(prefix)
+    if ignored_vars is not None:
+        ignored_vars.update(config_cls.extra_ignored_vars)
     class_strip_strings = config_cls.strip_strings
     class_url_unquote_secrets = config_cls.url_unquote_secrets
     class_interpolate_values = config_cls.interpolate_values
@@ -178,6 +195,7 @@ def _walk(
                 ancestors=(*ancestors, field_type),
                 recursive=recursive,
                 prefixes=prefixes,
+                ignored_vars=ignored_vars,
             )
             continue
         yield LeafField(

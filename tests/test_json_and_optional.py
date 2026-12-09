@@ -238,6 +238,25 @@ class TestLiteralType:
 
         assert "must be one of" in str(exc_info.value).lower()
 
+    def test_literal_whitespace_only_rejected_when_not_member(self) -> None:
+        """Literal rejects whitespace that is not a member instead of treating it as empty."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field(default="fast")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"MODE": "   "})
+
+        assert "must be one of" in str(exc_info.value).lower()
+
+    def test_literal_whitespace_only_accepted_when_member(self) -> None:
+        """Literal keeps its member semantics for a whitespace-only allowed value."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["   ", "fast"] = Field(default="fast")
+
+        assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
 
 class TestEmptyStringHandling:
     """Test empty string handling for various types."""
@@ -307,22 +326,19 @@ class TestCollectionValidation:
         class Config(DotEnvConfig):
             allowed_ips: list[str] = Field(min_items=1)
 
-        # Valid - has items
-        config = Config.load_from_dict({"ALLOWED_IPS": "192.168.1.1,10.0.0.1"})
-        assert len(config.allowed_ips) == 2
+        assert len(Config.load_from_dict({"ALLOWED_IPS": "192.168.1.1,10.0.0.1"}).allowed_ips) == 2
 
-        # Invalid - empty
-        # Note: min_items/max_items not yet implemented in validation.py
-        # This test documents expected behavior
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"ALLOWED_IPS": ""})
 
     def test_list_max_items(self) -> None:
         """Test list max_items validation."""
 
         class Config(DotEnvConfig):
-            backup_servers: list[str] = Field(max_items=10)
+            backup_servers: list[str] = Field(max_items=3)
 
-        # Valid - within limit
         config = Config.load_from_dict({"BACKUP_SERVERS": "server1,server2,server3"})
         assert len(config.backup_servers) == 3
 
-        # Note: max_items validation not yet implemented
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"BACKUP_SERVERS": "server1,server2,server3,server4"})

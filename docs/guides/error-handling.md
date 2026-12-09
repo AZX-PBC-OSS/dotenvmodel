@@ -21,7 +21,7 @@ DotEnvModelError (base)
 - **`MissingFieldError`** — A required field is not set
 - **`TypeCoercionError`** — A value cannot be converted to the target type
 - **`ConstraintViolationError`** — A value fails a validation constraint
-- **`UnknownFieldError`** — `extra_policy="forbid"` found an env var no field reads
+- **`UnknownFieldError`** — `extra_policy="forbid"` found an env var neither a field nor `extra_ignored_vars` recognises
 - **`MultipleValidationErrors`** — Multiple fields failed validation simultaneously
 
 ## MissingFieldError
@@ -145,7 +145,7 @@ For `SecretStr` and plain `Field(sensitive=True)` fields, the `value` attribute 
 
 ## UnknownFieldError
 
-Raised when a class with `extra_policy = "forbid"` finds an environment variable in its prefix scope that no field in the config tree reads. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
+Raised when a class with `extra_policy = "forbid"` finds an environment variable in its prefix scope that no field in the config tree reads and no `extra_ignored_vars` entry exempts. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, UnknownFieldError
@@ -169,10 +169,23 @@ except UnknownFieldError as e:
     UnknownFieldError: Unknown environment variable 'APP_PROT'.
 
     Environment variable: APP_PROT
-    Hint: Remove it, add a matching field, or set extra_policy='ignore' to allow variables that no field reads
+    Hint: Remove it, add a matching field, list it in extra_ignored_vars, or set extra_policy='ignore' to allow variables that no field reads
     ```
 
 One error is raised per unknown key; several aggregate into `MultipleValidationErrors` together with any field errors.
+
+If the variable is one the application genuinely owns but does not model as a field — an orchestration flag or a `${VAR}` interpolation helper inside the prefix — list its exact name in the class-level `extra_ignored_vars` instead of disabling the policy:
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+
+    port: int = Field(default=8000)
+```
+
+Matching is exact and case-sensitive, so genuine typos still raise. See [Exempting Known Variables](prefixes.md#exempting-known-variables) for the inheritance, nested-section, and validation rules.
 
 ### Useful Attributes
 

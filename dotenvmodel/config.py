@@ -22,7 +22,13 @@ from dotenvmodel.caching import (
     get_cached,
     has_cached,
 )
-from dotenvmodel.coercion import apply_strip, coerce_value, is_string_like_type, unwrap_optional
+from dotenvmodel.coercion import (
+    apply_strip,
+    coerce_value,
+    is_non_string_scalar_type,
+    is_string_like_type,
+    unwrap_optional,
+)
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     MissingFieldError,
@@ -548,6 +554,11 @@ def _unknown_env_var_names(
     application's own dotfiles with `read_environ=False` and for validating
     dict loads (whose candidates the caller's dict bounds); only loads that
     read the process environment require a root prefix.
+
+    A key named in any class's `extra_ignored_vars` is recognised even though
+    no field reads it, so applications sharing a prefix can exempt their own
+    known variables without disabling the policy. Matching is exact, full,
+    and case-sensitive: entries are not prefixed, globbed, or case-folded.
     """
     if env_source is not None:
         candidates: set[str] = set(env_source)
@@ -557,7 +568,7 @@ def _unknown_env_var_names(
             candidates.update(dotenv_layer.values)
     if schema.prefixes:
         candidates = {name for name in candidates if name.startswith(schema.prefixes)}
-    recognized = schema.env_names
+    recognized = schema.env_names | schema.ignored_vars
     if env_source is not None:
         recognized = recognized | schema.dict_field_names
     return sorted(candidates - recognized)
@@ -578,7 +589,9 @@ def _check_unknown_env_vars(
     nested loads never run it again — no duplicate warnings or errors.
     `warn` logs one names-only warning listing every unknown key, sorted;
     `forbid` appends one `UnknownFieldError` per key to *errors* so they
-    aggregate with field errors like any other validation failure.
+    aggregate with field errors like any other validation failure. Names
+    allowlisted through any class's `extra_ignored_vars` are recognised and
+    never reported.
 
     Args:
         cls: The root config class whose policy governs this load.
@@ -602,8 +615,8 @@ def _check_unknown_env_vars(
     if policy == "warn":
         logger.warning(
             f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
-            f"scope: {', '.join(unknown)}. Remove them, add matching fields, or set "
-            "extra_policy='forbid' to raise instead."
+            f"scope: {', '.join(unknown)}. Remove them, add matching fields, list them "
+            "in extra_ignored_vars, or set extra_policy='forbid' to raise instead."
         )
         return
     errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
@@ -680,6 +693,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             any other validation error. The root class's setting governs its
             whole nested tree, and `warn`/`forbid` need a non-empty
             `env_prefix` whenever the load reads the process environment.
+        extra_ignored_vars: Exact environment variable names to exempt from
+            the `extra_policy` scan (default `frozenset()`, no exemptions).
+            Entries are used exactly as written — full, exact, and
+            case-sensitive, with no prefixing, globs, stripping, or case
+            folding — and accumulate across the nested config tree, so a
+            nested section can exempt a variable in its own prefix. A name a
+            real field already reads is harmless. The declaration itself
+            never becomes a field and never appears in `describe()` output;
+            a non-`frozenset` container, a non-`str` entry, or an
+            empty/whitespace-only entry fails at class-definition time.
 
     Example:
         ```python
@@ -738,6 +761,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # Unknown-key policy for this class's load; the root class's value governs
     # its whole nested tree.
     extra_policy: Literal["ignore", "warn", "forbid"] = "ignore"
+    # Exact env var names exempted from the extra_policy scan. Used as written
+    # (full, exact, case-sensitive) and accumulated across the nested tree;
+    # the metaclass validates the declaration at class-definition time.
+    extra_ignored_vars: frozenset[str] = frozenset()
 
     def _process_field(
         self,
@@ -880,6 +907,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     if strip_mode is None:
                         strip_mode = type(self).strip_strings
                     raw_value = apply_strip(raw_value, strip_mode)
+
+                # A whitespace-only external value is "unset" for a
+                # non-string scalar, exactly like "". Normalizing here
+                # (independently of strip_strings) reuses the empty-value
+                # pipeline below: _coerce_bool would otherwise turn "   "
+                # into False and silently invert a True default, and every
+                # other scalar would raise instead of resolving its default.
+                # Before-hooks above already saw the raw string and may have
+                # replaced it.
+                elif is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
+                    raw_value = ""
 
                 # An empty external value means "unset" (None) for a bool
                 # field, but _coerce_bool maps "" to False. Take the unset path
@@ -1114,10 +1152,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `.env.{env}.local`) is merged once per load with later files
         winning, then the override policy is applied once against the
         whole merged layer. Layer precedence is presence-based: a key present
-        in the winning layer (even as `""`) masks lower external layers rather
-        than falling through to them, after which an empty value on a
-        non-`Optional` scalar falls back to the field default (or raises
-        `MissingFieldError` if required).
+        in the winning layer (even as `""` or whitespace-only) masks lower
+        external layers rather than falling through to them, after which an
+        empty or whitespace-only value on a non-`Optional` non-string scalar
+        falls back to the field default (or raises `MissingFieldError` if
+        required), and an `Optional` one resolves to `None`. Whitespace-only
+        is unset only for non-string scalars. String-like fields retain their
+        configured stripping, collections retain their item/pair parsing, and
+        `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their
+        existing coercion without this whitespace-only unset normalization.
 
         Every parameter follows explicit argument > environment variable > default:
 

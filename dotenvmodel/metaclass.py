@@ -78,8 +78,37 @@ def _is_optional_type(field_type: type) -> bool:
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
 _BOOL_CLASS_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
 _CLASS_SETTINGS = frozenset(
-    ("env_prefix", "env_selector_var", "extra_policy", *_BOOL_CLASS_SETTINGS)
+    ("env_prefix", "env_selector_var", "extra_policy", "extra_ignored_vars", *_BOOL_CLASS_SETTINGS)
 )
+
+
+def _validate_extra_ignored_vars(raw: object) -> None:
+    """Validate an ``extra_ignored_vars`` declaration from a class body.
+
+    The allowlist feeds an exact-name lookup, so a coerced container or a
+    partially validated entry would either silently drop a name the author
+    meant to allowlist or allowlist a name no environment variable can ever
+    match. Both are rejected here, at class-definition time, regardless of
+    the ``extra_policy`` in force; valid entries are never rewritten.
+
+    Raises:
+        TypeError: If *raw* is not a ``frozenset`` or holds a non-``str``.
+        ValueError: If an entry is empty or whitespace-only.
+    """
+    if not isinstance(raw, frozenset):
+        raise TypeError(
+            f"extra_ignored_vars must be a frozenset of str, got {type(raw).__name__}: {raw!r}"
+        )
+    for item in raw:
+        if not isinstance(item, str):
+            raise TypeError(
+                f"extra_ignored_vars entries must be str, got {type(item).__name__}: {item!r}"
+            )
+        if not item.strip():
+            raise ValueError(
+                f"extra_ignored_vars entries must be non-empty environment variable "
+                f"names, got {item!r}"
+            )
 
 
 def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]:
@@ -332,6 +361,13 @@ class ConfigMeta(type):
                 f"extra_policy must be 'ignore', 'warn', or 'forbid', got "
                 f"{namespace['extra_policy']!r}"
             )
+
+        # extra_ignored_vars is the exact-name allowlist for extra_policy.
+        # Validate it even under the default "ignore" policy: the declaration
+        # is a class contract, so a malformed one must never sit dormant until
+        # someone flips the policy on.
+        if "extra_ignored_vars" in namespace:
+            _validate_extra_ignored_vars(namespace["extra_ignored_vars"])
 
         hints = _get_annotations_from_namespace(namespace)
         own_fields: set[str] = set()

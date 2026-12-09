@@ -246,7 +246,8 @@ class TestSensitiveDsnCarveOut:
     ``sensitive=True`` adds no full-value masking there: URL passwords are
     redacted by the DSN type itself, URL-path credentials stay visible, and a
     coercion error's structured ``value`` keeps the raw input. ``describe()``
-    and ``generate_env_example()`` still fully mask a flagged DSN default.
+    and ``generate_env_example()`` fully mask a non-empty flagged DSN default;
+    an exactly empty default renders unmasked.
     """
 
     @pytest.mark.parametrize(
@@ -354,6 +355,18 @@ class TestSensitiveDsnCarveOut:
         plain_example = Plain.generate_env_example()
         assert 'DB="postgresql://user:***@localhost/db"' in plain_example
         assert "hunter2-password" not in plain_example
+
+    def test_describe_renders_empty_flagged_default_unmasked(self) -> None:
+        """An empty flagged DSN default survives URL redaction as an empty string."""
+
+        class Config(DotEnvConfig):
+            db: PostgresDsn = Field(default="", sensitive=True)
+
+        output = Config.generate_env_example()
+
+        assert format_default(Config.get_fields()["db"][1], PostgresDsn) == '""'
+        assert '# DB=""' in output
+        assert "your_secret_here" not in output
 
 
 class TestSensitiveValidatorPolicy:
@@ -558,6 +571,94 @@ class TestSensitiveDescribe:
         assert format_constraints(FieldInfo(min_length=8, sensitive=True)) == (
             "min_length=8, sensitive"
         )
+
+
+class TestSensitiveEmptyDefaultDescribe:
+    """Exactly empty sensitive defaults carry no secret material, so every
+    describe surface renders them unmasked while masking stays strict for
+    whitespace-only and non-empty defaults."""
+
+    def test_empty_str_default_renders_unmasked_in_every_format(self) -> None:
+        """Field(default='', sensitive=True) matches a plain empty str default."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(default="", sensitive=True)
+
+        table = Config.describe(output_format="table")
+        markdown = Config.describe(output_format="markdown")
+        html = Config.describe(output_format="html")
+        dotenv = Config.describe(output_format="dotenv")
+        data = json.loads(Config.describe(output_format="json"))
+
+        assert '""' in table
+        assert "<secret>" not in table
+        assert '`""`' in markdown
+        assert "<secret>" not in markdown
+        assert "<span class='default'>\"\"</span>" in html
+        assert "&lt;secret&gt;" not in html
+        assert '# TOKEN=""' in dotenv
+        assert "your_secret_here" not in dotenv
+        assert "your_value_here" not in dotenv
+        assert data["fields"][0]["default"] == '""'
+        assert data["fields"][0]["constraints"] == "sensitive"
+
+    def test_empty_str_default_factory_renders_unmasked_in_env_example(self) -> None:
+        """A factory returning the empty string renders like a literal empty default."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(default_factory=lambda: "", sensitive=True)
+
+        output = Config.generate_env_example()
+
+        assert '# TOKEN=""' in output
+        assert "your_secret_here" not in output
+        assert "your_value_here" not in output
+
+    @pytest.mark.parametrize("default", ["", SecretStr("")], ids=["plain-str", "secretstr"])
+    def test_empty_secretstr_default_renders_unmasked(self, default: object) -> None:
+        """An empty SecretStr field default renders as the empty string."""
+
+        config_cls = _config_class(SecretStr, default=default)
+
+        output = config_cls.generate_env_example()
+
+        field_info = config_cls.get_fields()["secret"][1]
+        assert format_default(field_info, SecretStr) == '""'
+        assert '# SECRET=""' in output
+        assert "your_secret_here" not in output
+
+    @pytest.mark.parametrize("default", ["   ", SecretStr("   ")], ids=["str", "secretstr"])
+    def test_whitespace_only_default_stays_masked(self, default: object) -> None:
+        """Whitespace-only defaults carry secret material and stay masked."""
+
+        field_type = SecretStr if isinstance(default, SecretStr) else str
+        config_cls = _config_class(field_type, default=default, sensitive=True)
+
+        output = config_cls.generate_env_example()
+
+        assert "<secret>" in config_cls.describe(output_format="table")
+        assert "# SECRET=your_secret_here" in output
+
+    def test_empty_sensitive_collection_default_renders_empty(self) -> None:
+        """An empty sensitive list renders '' like list[SecretStr] does."""
+
+        class Config(DotEnvConfig):
+            tokens: list[str] = Field(default_factory=list, sensitive=True)
+
+        output = Config.generate_env_example()
+
+        assert "# TOKENS=" in output
+        assert "<secret>" not in output
+        assert "your_secret_here" not in output
+
+    def test_repr_surfaces_keep_masking_empty_sensitive_values(self) -> None:
+        """``repr`` keeps masking sensitive defaults and runtime values, including ''."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(default="", sensitive=True)
+
+        assert "default=<secret>" in repr(FieldInfo(default="", sensitive=True))
+        assert "token='**********'" in repr(Config.load_from_dict({}))
 
 
 class TestSensitiveOptIn:

@@ -2,7 +2,9 @@
 
 from pathlib import Path
 
-from dotenvmodel import DotEnvConfig, Field
+import pytest
+
+from dotenvmodel import DotEnvConfig, Field, MissingFieldError
 from dotenvmodel.types import Json
 
 
@@ -58,6 +60,14 @@ class TestStringEdgeCases:
         config = Config.load_from_dict({"NAME": ""})
         assert config.name == ""
 
+    def test_whitespace_only_string_preserved(self) -> None:
+        """Whitespace is content for a str field, never an unset marker."""
+
+        class Config(DotEnvConfig):
+            name: str = Field(default="fallback")
+
+        assert Config.load_from_dict({"NAME": "   "}).name == "   "
+
 
 class TestBooleanEdgeCases:
     """Test boolean coercion edge cases."""
@@ -108,14 +118,39 @@ class TestBooleanEdgeCases:
         config = Config.load_from_dict({"DEBUG": ""})
         assert config.debug is True
 
-    def test_whitespace_only_value_is_false(self) -> None:
-        """Whitespace is explicit content, not an empty value: it still parses as false."""
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_whitespace_only_value_keeps_true_default(self, raw: str) -> None:
+        """A whitespace-only value is unset, so a defaulted bool keeps its True default."""
 
         class Config(DotEnvConfig):
             debug: bool = Field(default=True)
 
-        config = Config.load_from_dict({"DEBUG": "  "})
-        assert config.debug is False
+        assert Config.load_from_dict({"DEBUG": raw}).debug is True
+
+    def test_whitespace_only_value_keeps_false_default(self) -> None:
+        """A whitespace-only value is unset, so a defaulted bool keeps its False default."""
+
+        class Config(DotEnvConfig):
+            debug: bool = Field(default=False)
+
+        assert Config.load_from_dict({"DEBUG": "   "}).debug is False
+
+    def test_whitespace_only_value_required_raises(self) -> None:
+        """A required bool treats a whitespace-only value as missing."""
+
+        class Config(DotEnvConfig):
+            debug: bool = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"DEBUG": "   "})
+
+    def test_whitespace_only_value_optional_is_none(self) -> None:
+        """An Optional bool resolves a whitespace-only value to None, never False."""
+
+        class Config(DotEnvConfig):
+            debug: bool | None = Field(default=True)
+
+        assert Config.load_from_dict({"DEBUG": "   "}).debug is None
 
 
 class TestPathEdgeCases:

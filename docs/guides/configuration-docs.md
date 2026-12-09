@@ -257,7 +257,7 @@ The `.env.example` file includes:
 - **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.)
 - **Examples** — Shows example values for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
 - **Commented defaults** — Optional fields are commented out with their default values
-- **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; a `Field(sensitive=True)` default renders `<secret>` and is listed as `sensitive` in the constraints column
+- **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; a `Field(sensitive=True)` default renders `<secret>` and is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
 
 ### How default values are rendered
 

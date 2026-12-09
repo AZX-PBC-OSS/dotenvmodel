@@ -1,12 +1,12 @@
 """Regression tests: str defaults are coerced for non-str field types.
 
-GROUP A of the 2026-07-17 code-review findings. Previously the missing-value
-branch of ``DotEnvConfig._process_field`` used ``field_info.get_default()``
-verbatim, so a ``str`` default for a non-``str`` field bypassed coercion and
-validation: a ``SecretStr`` field with ``default='sekret'`` loaded a plaintext
-``str`` (repr leaked it, pickle block bypassed, ``get_secret_value`` raised),
-an ``int`` str default skipped ``le``, a ``bool`` str default stayed truthy,
-and DSN/UUID/Decimal/Path/Json/list str defaults were type-confused.
+Previously the missing-value branch of ``DotEnvConfig._process_field`` used
+``field_info.get_default()`` verbatim, so a ``str`` default for a non-``str``
+field bypassed coercion and validation: a ``SecretStr`` field with
+``default='sekret'`` loaded a plaintext ``str`` (repr leaked it, pickle block
+bypassed, ``get_secret_value`` raised), an ``int`` str default skipped ``le``,
+a ``bool`` str default stayed truthy, and DSN/UUID/Decimal/Path/Json/list str
+defaults were type-confused.
 
 These tests pin the corrected behavior: a ``str`` default whose
 Optional-unwrapped field type is not ``str`` is routed through
@@ -194,6 +194,18 @@ class TestDefaultCoercionScalars:
         config = Config.load_from_dict({})
         assert isinstance(config.location, Path)
         assert config.location.name == "dotenvmodel_default"
+
+    def test_whitespace_str_default_for_int_still_raises(self) -> None:
+        """A whitespace-only author default is literal content, not an unset external value."""
+
+        class Config(DotEnvConfig):
+            port: int = Field(default="   ")
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"PORT": "   "})
 
 
 class TestDefaultCoercionFactory:

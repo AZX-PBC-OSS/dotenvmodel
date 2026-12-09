@@ -8,8 +8,14 @@ from uuid import UUID
 
 import pytest
 
-from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, TypeCoercionError
-from dotenvmodel.types import SecretStr, parse_timedelta
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    MissingFieldError,
+    TypeCoercionError,
+)
+from dotenvmodel.types import SecretStr, coerce_timedelta, parse_timedelta
 
 
 class TestPathType:
@@ -384,9 +390,9 @@ class TestTimedeltaType:
         config = Config.load_from_dict({"SPAN": raw})
         assert config.span == expected
 
-    @pytest.mark.parametrize("raw", ["1hour", "1h; rm -rf /", "30m extra", "1 h", "1h 30", "   "])
+    @pytest.mark.parametrize("raw", ["1hour", "1h; rm -rf /", "30m extra", "1 h", "1h 30"])
     def test_timedelta_rejects_unconsumed_input(self, raw: str) -> None:
-        """The whole string must be a duration; a discarded tail or blank input is rejected."""
+        """The whole string must be a duration; a discarded tail is rejected."""
 
         class Config(DotEnvConfig):
             span: timedelta = Field()
@@ -395,6 +401,24 @@ class TestTimedeltaType:
             Config.load_from_dict({"SPAN": raw})
 
         assert "Invalid timedelta format" in str(exc_info.value)
+
+    def test_direct_timedelta_parsing_still_rejects_blank_input(self) -> None:
+        """Direct callers keep the blank-input rejection; the unset path is load-time only."""
+
+        with pytest.raises(ValueError, match="Invalid timedelta format"):
+            parse_timedelta("   ")
+
+        with pytest.raises(TypeCoercionError, match="Invalid timedelta format"):
+            coerce_timedelta("   ", "span", "SPAN")
+
+    def test_whitespace_only_external_value_is_unset(self) -> None:
+        """A whitespace-only external value is unset, so a required timedelta is missing."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"SPAN": "   "})
 
     @pytest.mark.parametrize("raw", ["1e20", "999999999999999999999w", "1e400h-1e400h"])
     def test_timedelta_overflow_raises_type_coercion_error(self, raw: str) -> None:
