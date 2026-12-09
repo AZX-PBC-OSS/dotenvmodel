@@ -16,6 +16,8 @@
 - **.env.example Generation**: Automatically generate `.env.example` files with type hints, constraints, and examples
 - **File Export**: Save documentation directly to files for integration with build tools and wikis
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
+- **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
+- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope
 - **Validation**: Numeric constraints (ge, le, gt, lt), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
@@ -610,18 +612,19 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 
 ### Load Behavior Knobs
 
-Four behaviors worth knowing before your first `load()`:
+Five behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
-- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`).
+- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`) — note `read_env_files()` has no class context, so it does not consult `env_selector_var`.
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
+- **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).
 
 Every load behavior knob resolves through argument > environment variable > default:
 
 | Parameter | Env var | Default |
 |---|---|---|
-| `env` | `ENV` | `"dev"` |
+| `env` | `ENV`, or the class's `env_selector_var` when set | `"dev"` |
 | `env_dir` | `DOTENV_DIR` | current working directory |
 | `override` | `DOTENV_OVERRIDE` | `False` |
 | `read_dotfiles` | `DOTENV_READ_DOTFILES` | `True` |
@@ -649,7 +652,7 @@ from pathlib import Path
 config = AppConfig.load(env_dir=Path("/app/config"))
 ```
 
-You can also select the environment from the `.env` files themselves — a short recipe that reads `ENV` from the base files and passes it as `env=` lives in [The `env` Parameter](docs/guides/loading.md#the-env-parameter) in the loading guide.
+You can also select the environment from the `.env` files themselves — a short recipe that reads `ENV` from the base files and passes it as `env=` lives in [The `env` Parameter](docs/guides/loading.md#the-env-parameter) in the loading guide. For a class-scoped selector without any code, set `env_selector_var` (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 
 ### .env File Cascading
 
@@ -1233,6 +1236,31 @@ config = DatabaseConfig.load_from_dict(
       host: str = Field()  # Reads HOST
   ```
 
+### Strict Unknown-Key Handling
+
+Set `extra_policy` to have the load check every variable in the class's prefix scope against the declared field inputs:
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"  # or "warn"; the default "ignore" does not scan
+
+    port: int = Field(default=8000)
+
+
+# APP_PROT (a typo) is in the APP_ scope but no field reads it
+try:
+    AppConfig.load()
+except UnknownFieldError as e:
+    print(e.env_var_name)  # APP_PROT
+```
+
+- `"ignore"` (default) performs no scan at all — zero overhead.
+- `"warn"` logs one sorted, values-free warning per load naming every unknown variable.
+- `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`.
+
+The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy requires a non-empty `env_prefix` when the load reads the process environment, so unrelated variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
+
 ### Multiple Config Classes with Different Prefixes
 
 ```python
@@ -1332,6 +1360,21 @@ except ConstraintViolationError as e:
     # Constraint: le=65535
     # Error: Value must be less than or equal to 65535
     # Hint: Set PORT to a value that satisfies the constraint
+```
+
+### Unknown Environment Variable
+
+Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches no field. The message and the error carry the key name only — never its value:
+
+```python
+try:
+    config = AppConfig.load()
+except UnknownFieldError as e:
+    print(e)
+    # UnknownFieldError: Unknown environment variable 'APP_PROT'.
+    #
+    # Environment variable: APP_PROT
+    # Hint: Remove it, add a matching field, or set extra_policy='ignore' to allow variables that no field reads
 ```
 
 ## Advanced Examples
@@ -1565,7 +1608,11 @@ config.nested  # None — the override above is silently ignored
 
 **Workaround**: give the nested field a non-Optional type with `default_factory`, as in [Nested Configuration](#nested-configuration) above. If the nested config is conditionally absent in your app, model that with a `bool`/enum field inside the nested config itself rather than making the field Optional.
 
-Because the field is a Union rather than a nested section, `describe()` renders it as a single scalar row instead of expanding the nested class's fields.
+Because the field is a Union rather than a nested section, `describe()` renders it as a single scalar row instead of expanding the nested class's fields, and the unknown-key schema walk treats it as a leaf too: `extra_policy = "warn"`/`"forbid"` does not recognise the Optional nested class's own variables, so they are reported as unknown when they fall inside a prefix the tree scans.
+
+### Strict `extra_policy` and Interpolation Helpers
+
+A variable used only as a `${VAR}` interpolation reference inside a checked prefix is not a declared field input, so a strict `extra_policy` (`warn`/`forbid`) reports it as unknown. Keep such helper variables outside the checked prefixes or declare a matching field — see [Strict Unknown-Key Handling](docs/guides/prefixes.md#strict-unknown-key-handling). For the same reason, an `ENV=...` entry inside a dotfile in an unprefixed dotfile-only strict load is reported as unknown: the environment selector resolves from `os.environ` and is never read from dotfiles.
 
 ## License
 

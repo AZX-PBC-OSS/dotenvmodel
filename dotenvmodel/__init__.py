@@ -30,6 +30,9 @@ Public API:
       self-restoring override for test isolation
     - `DotEnvConfig.is_cached` / `DotEnvConfig.peek_cached`: Read-only cache
       probes that never trigger `load()`
+    - `DotEnvConfig.env_prefix` / `DotEnvConfig.env_selector_var` /
+      `DotEnvConfig.extra_policy`: Class-level settings for env-var prefixing,
+      choosing the cascade environment, and unknown-key handling
     - `SecretStr`: String type that hides values in logs
     - `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with validation
     - `Json`: Type for parsing JSON strings
@@ -52,8 +55,8 @@ Public API:
     - `generate_env_example`: Generate .env.example files
     - `configure_logging`, `disable_logging`: Logging utilities
     - `DotEnvModelError`, `ValidationError`, `MissingFieldError`,
-      `TypeCoercionError`, `ConstraintViolationError`, `MultipleValidationErrors`:
-      Exception hierarchy
+      `TypeCoercionError`, `ConstraintViolationError`, `UnknownFieldError`,
+      `MultipleValidationErrors`: Exception hierarchy
 """
 
 __version__ = "1.1.0"  # x-release-please-version
@@ -71,6 +74,7 @@ from dotenvmodel.exceptions import (
     MissingFieldError,
     MultipleValidationErrors,
     TypeCoercionError,
+    UnknownFieldError,
     ValidationError,
 )
 from dotenvmodel.fields import Field, FieldInfo, Required, ValidatorContext, field_validator
@@ -109,6 +113,7 @@ __all__ = [
     "Required",
     "SecretStr",
     "TypeCoercionError",
+    "UnknownFieldError",
     "ValidationError",
     "ValidatorContext",
     "__version__",

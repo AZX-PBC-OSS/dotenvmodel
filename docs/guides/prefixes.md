@@ -149,8 +149,55 @@ app_config = AppConfig.load(env="prod")
 
     When you use `describe()` or `generate_env_example()`, the output shows the prefixed environment variable names, making it easy for developers to know exactly what to set.
 
+## Strict Unknown-Key Handling
+
+A prefix gives a config class its own namespace, which makes it possible to check that namespace for variables that no field reads — a typo (`APP_PROT` for `APP_PORT`), a leftover after removing a field, or a stale alias. Set the class-level `extra_policy` to opt in:
+
+| `extra_policy` | Behavior |
+|----------------|----------|
+| `"ignore"` (default) | No scan at all — zero overhead |
+| `"warn"` | One deterministic, sorted, values-free warning per load naming every unknown variable |
+| `"forbid"` | One `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors` |
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+
+    port: int = Field(default=8000)
+
+
+try:
+    AppConfig.load()
+except UnknownFieldError as e:
+    print(e.env_var_name)  # APP_PROT
+```
+
+The rules:
+
+- **The root class's policy governs the whole nested tree.** Loading `AppConfig` above checks every nested class's prefix too, using the nested fields' own env-var names. A nested class's own `extra_policy` applies only when it is loaded directly; nested loads never warn or raise a second time.
+- **Recognised names are the declared field-input surface**: every leaf field's env-var name at every level, including absolute aliases. Dictionary loads also recognise each leaf's Python field name, matching `load_from_dict()`'s documented fallback. A variable used only as a `${VAR}` interpolation reference is not a declared field input and is not exempt; keep such helper variables outside the checked prefixes or declare a matching field. The root class's `env_selector_var` is exempt because it is load-control configuration rather than a field. A nested class's selector is inert during a parent load, so it is not exempt there; it becomes the root selector when that nested class is loaded directly.
+- **Candidate scope** is the union of non-empty `env_prefix` values in the tree. A variable outside every prefix is invisible to the check, so unrelated process variables cannot trip it. When the tree declares no prefix at all, every candidate is in scope: all keys of a dotfile-only load (`read_environ=False`), or all keys of a dictionary load (`load_from_dict()`), which the caller's dict bounds. When the tree declares at least one non-empty `env_prefix`, a prefix-less nested class's unprefixed variables sit outside that union — they are neither scanned nor reported.
+- **Both environment layers are inspected**: `os.environ` (when `read_environ=True`) and the merged `.env` files, even when `override` makes only one of them the value source.
+- **A non-empty root `env_prefix` is required** when the policy is `warn`/`forbid` and the load reads the process environment (`read_environ=True`, the default for `load()` / `reload()`): `os.environ` is a shared, unbounded namespace, and without a prefix every unrelated process variable would be reported as unknown. Dotfile-only loads (`read_environ=False`) and dictionary loads (`load_from_dict()`, bounded by the caller's dict) need no prefix. The error is raised by `load()` / `reload()` (at load time, not class-definition time, so a reusable `StrictBase` mixin can exist without a prefix).
+- **`load_from_dict(validate=False)` performs no unknown-key enforcement**, so a test dict with extra keys loads unchanged.
+- **Warnings and errors are values-free**: only key names appear, so a secret that happens to sit in an unknown variable never reaches a log line or an exception.
+
+```python
+class StrictBase(DotEnvConfig):
+    """Reusable policy; subclasses supply the prefix."""
+
+    extra_policy = "forbid"
+
+
+class AppConfig(StrictBase):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+```
+
 ## See Also
 
-- [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix` attribute, `load()`, `load_from_dict()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix`, `env_selector_var`, and `extra_policy` attributes, `load()`, `load_from_dict()`
+- [Error Handling](error-handling.md) — `UnknownFieldError` and the rest of the exception hierarchy
 - [Field Definitions](fields.md) — `Field()` and `alias` parameter
 - [Configuration Documentation](configuration-docs.md) — `describe()` shows prefixed env var names

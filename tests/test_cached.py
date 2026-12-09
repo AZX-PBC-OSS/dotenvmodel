@@ -231,6 +231,37 @@ class TestCached:
         assert third is first
         assert repeats_reported == []
 
+    def test_warm_cache_judges_requests_through_the_selector(self, monkeypatch, caplog) -> None:
+        """The warm path resolves the environment the same way the cold path did.
+
+        A selector-resolved cache holds env="prod"; the warm path must resolve the
+        caller's (empty) arguments through the selector too, or every repeat call
+        would compare that "prod" against the ambient `ENV` tier and report a
+        disagreement that does not exist. A real change is still reported, so the
+        comparison itself stays live.
+        """
+
+        class Config(DotEnvConfig):
+            env_selector_var = "DOTENVMODEL_TEST_SELECTOR"
+            value: str = Field(default="x")
+
+        monkeypatch.setenv("DOTENVMODEL_TEST_SELECTOR", "prod")
+        monkeypatch.setenv("ENV", "dev")
+        warm = Config.cached()
+        assert warm.loaded_with().env == "prod"
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            caplog.clear()
+            assert Config.cached() is warm
+            repeats_reported = [r for r in caplog.records if "arguments were ignored" in r.message]
+
+            monkeypatch.setenv("DOTENVMODEL_TEST_SELECTOR", "dev")
+            assert Config.cached() is warm
+            changed_reported = [r for r in caplog.records if "arguments were ignored" in r.message]
+
+        assert repeats_reported == []
+        assert len(changed_reported) == 1
+
     def test_warm_cached_survives_an_unresolvable_ambient_env(self, monkeypatch, caplog) -> None:
         """A stray ambient ENV must not break a warm cached() whose args are ignored anyway.
 

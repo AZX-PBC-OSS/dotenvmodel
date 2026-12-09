@@ -11,15 +11,17 @@ DotEnvModelError (base)
 ├── ValidationError
 │   ├── MissingFieldError
 │   ├── TypeCoercionError
-│   └── ConstraintViolationError
+│   ├── ConstraintViolationError
+│   └── UnknownFieldError
 └── MultipleValidationErrors
 ```
 
 - **`DotEnvModelError`** — Base exception for all dotenvmodel errors
-- **`ValidationError`** — Base class for all validation failures (coercion + constraints)
+- **`ValidationError`** — Base class for all validation failures (missing fields, coercion, constraints, and unknown keys)
 - **`MissingFieldError`** — A required field is not set
 - **`TypeCoercionError`** — A value cannot be converted to the target type
 - **`ConstraintViolationError`** — A value fails a validation constraint
+- **`UnknownFieldError`** — `extra_policy="forbid"` found an env var no field reads
 - **`MultipleValidationErrors`** — Multiple fields failed validation simultaneously
 
 ## MissingFieldError
@@ -141,9 +143,49 @@ except ConstraintViolationError as e:
 
 For `SecretStr` and plain `Field(sensitive=True)` fields, the `value` attribute and message show the mask (`**********`) instead of the plaintext. A sensitive plain-field coercion failure carries no chained cause or context. DSN-formatted errors instead keep their existing URL-password redaction (`user:***@host`) on constraint errors and mask `value` as `SecretStr('**********')` while retaining the scheme/host diagnostic on coercion errors. Because DSN redaction only covers userinfo, query-string, and fragment credentials (not URL path tokens), treat `value` on a DSN constraint error as secret if credentials appear in the path.
 
+## UnknownFieldError
+
+Raised when a class with `extra_policy = "forbid"` finds an environment variable in its prefix scope that no field in the config tree reads. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
+
+```python
+from dotenvmodel import DotEnvConfig, Field, UnknownFieldError
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    port: int = Field(default=8000)
+
+
+try:
+    AppConfig.load()
+except UnknownFieldError as e:
+    print(e)
+```
+
+!!! example "Error Output"
+
+    ```text
+    UnknownFieldError: Unknown environment variable 'APP_PROT'.
+
+    Environment variable: APP_PROT
+    Hint: Remove it, add a matching field, or set extra_policy='ignore' to allow variables that no field reads
+    ```
+
+One error is raised per unknown key; several aggregate into `MultipleValidationErrors` together with any field errors.
+
+### Useful Attributes
+
+| Attribute | Description |
+|-----------|-------------|
+| `field_name` | The unknown key (no field exists to name instead) |
+| `env_var_name` | The unknown key |
+| `value` | Always `None` — values are never reported |
+| `error_msg` | Short description of the problem |
+
 ## MultipleValidationErrors
 
-When multiple fields fail validation, all errors are collected and raised together rather than failing on the first error. This provides a better developer experience by showing all problems at once.
+When loading produces multiple validation failures, all errors are collected and raised together rather than failing on the first error. This provides a better developer experience by showing all problems at once.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, MultipleValidationErrors
@@ -229,7 +271,7 @@ except ConstraintViolationError as e:
 
 ### Catch All Validation Errors
 
-Catch `ValidationError` to handle all validation failures (missing, coercion, constraint) uniformly:
+Catch `ValidationError` to handle all validation failures (missing fields, coercion, constraints, and unknown keys) uniformly:
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, ValidationError
@@ -254,6 +296,8 @@ except DotEnvModelError as e:
     print(f"Configuration error: {e}")
     sys.exit(1)
 ```
+
+Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environment name (path-traversal protection) and a strict `extra_policy` without a root `env_prefix` on a load that reads the process environment raise plain built-in `ValueError`s, so `except DotEnvModelError` does not catch them.
 
 !!! tip "Catching order"
 
@@ -285,7 +329,7 @@ except MultipleValidationErrors as e:
 
 !!! note "MultipleValidationErrors vs individual errors"
 
-    dotenvmodel collects all validation errors and raises `MultipleValidationErrors` when more than one field fails. If only one field fails, the specific exception (`MissingFieldError`, `TypeCoercionError`, or `ConstraintViolationError`) is raised directly.
+    dotenvmodel collects all validation errors and raises `MultipleValidationErrors` when more than one error is collected. If only one error is collected, the specific exception (`MissingFieldError`, `TypeCoercionError`, `ConstraintViolationError`, or `UnknownFieldError`) is raised directly.
 
 ## See Also
 

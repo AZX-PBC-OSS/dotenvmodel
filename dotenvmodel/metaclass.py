@@ -77,7 +77,9 @@ def _is_optional_type(field_type: type) -> bool:
 # defining fields. They are skipped by field discovery and keep their value as
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
 _BOOL_CLASS_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
-_CLASS_SETTINGS = frozenset(("env_prefix", *_BOOL_CLASS_SETTINGS))
+_CLASS_SETTINGS = frozenset(
+    ("env_prefix", "env_selector_var", "extra_policy", *_BOOL_CLASS_SETTINGS)
+)
 
 
 def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]:
@@ -305,6 +307,31 @@ class ConfigMeta(type):
         # A pydantic validator decorator in the class body would never run;
         # fail fast instead of silently dropping a validation hook.
         _reject_pydantic_validators(namespace)
+
+        # env_selector_var is either absent/None (no selector) or the name of
+        # a process environment variable. An empty name would read no
+        # variable at all, so it is rejected here rather than silently
+        # disabling the tier.
+        if "env_selector_var" in namespace:
+            selector = namespace["env_selector_var"]
+            if selector is not None and (not isinstance(selector, str) or not selector):
+                raise TypeError(
+                    f"env_selector_var must be None or a non-empty str, got "
+                    f"{type(selector).__name__}: {selector!r}"
+                )
+
+        # extra_policy drives whether an unknown key warns, raises, or is
+        # ignored; a typo ("forbide") would otherwise fall through to the
+        # strictest branch and reject keys the author meant to allow.
+        if "extra_policy" in namespace and namespace["extra_policy"] not in (
+            "ignore",
+            "warn",
+            "forbid",
+        ):
+            raise TypeError(
+                f"extra_policy must be 'ignore', 'warn', or 'forbid', got "
+                f"{namespace['extra_policy']!r}"
+            )
 
         hints = _get_annotations_from_namespace(namespace)
         own_fields: set[str] = set()

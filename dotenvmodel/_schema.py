@@ -1,18 +1,15 @@
-"""Leaf-field extraction for describe output.
+"""Configuration tree schema walking shared by describe and extra_policy.
 
-The describe pipeline renders one row per environment variable. A nested
-`DotEnvConfig` field is not an environment variable itself — its own fields
-are — so this module flattens a configuration schema into the leaf fields
-`load()` actually reads.
+Both `describe()` and `extra_policy` need to flatten a `DotEnvConfig` tree
+into the leaf fields `load()` actually reads. A nested `DotEnvConfig` field
+is not an environment variable itself — its own fields are — so this module
+owns the single recursive tree walk and the single nested-section predicate
+(`is_nested_config_type`).
 
 The walk mirrors runtime loading: a nested section resolves through its own
 `env_prefix` (never a composed parent prefix), and each leaf is typed exactly
 as the class's field map records it. A string forward reference is therefore
 not resolved here; it stays opaque, exactly as `load()` treats it.
-
-This module also owns `is_nested_config_type`, the single nested-section
-predicate both the walk and runtime loading (`config._process_field`) consume,
-so the two ends cannot drift on what counts as a section.
 """
 
 from __future__ import annotations
@@ -56,6 +53,57 @@ class LeafField:
     class_strip_strings: bool
     class_url_unquote_secrets: bool = True
     class_interpolate_values: bool = True
+
+
+@dataclass(frozen=True)
+class ConfigEnvSchema:
+    """The environment-variable surface of one config tree.
+
+    Attributes:
+        env_names: Every environment-variable name a leaf field in the tree
+            resolves, including absolute aliases, plus the root class's
+            selector variable.
+        dict_field_names: Every leaf's Python field name, which
+            `load_from_dict()` accepts as a fallback to its env-var name.
+        prefixes: The distinct non-empty `env_prefix` values in the tree,
+            sorted. Candidate keys are in scope when they start with one of
+            them; an empty tuple means the tree declares no prefix anywhere,
+            so every key of a config-owned source is in scope.
+    """
+
+    env_names: frozenset[str]
+    dict_field_names: frozenset[str]
+    prefixes: tuple[str, ...]
+
+
+def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
+    """Walk a config tree and collect the environment variables it resolves.
+
+    Shares `_walk` and `is_nested_config_type` with `leaf_fields()` and
+    runtime loading, so unknown-key detection recognises the exact same tree
+    and handles nested prefixes (and cyclic definitions) identically.
+    """
+    names: set[str] = set()
+    dict_field_names: set[str] = set()
+    prefixes: set[str] = set()
+
+    # Only the root selector is read for this load. A nested class's selector
+    # is inert until that class is loaded directly, so it is not recognised
+    # as load-control configuration in this tree.
+    if config_cls.env_selector_var:
+        names.add(config_cls.env_selector_var)
+
+    for leaf in _walk(
+        config_cls, path=(), ancestors=(config_cls,), recursive=True, prefixes=prefixes
+    ):
+        names.add(leaf.env_var)
+        dict_field_names.add(leaf.field_name.rsplit(".", 1)[-1])
+
+    return ConfigEnvSchema(
+        env_names=frozenset(names),
+        dict_field_names=frozenset(dict_field_names),
+        prefixes=tuple(sorted(prefixes)),
+    )
 
 
 def leaf_fields(
@@ -104,12 +152,15 @@ def _walk(
     path: tuple[str, ...],
     ancestors: tuple[type[DotEnvConfig], ...],
     recursive: bool,
+    prefixes: set[str] | None = None,
 ) -> Iterator[LeafField]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
     # source `_load_fields` reads — so describe output never emits rows that
     # runtime loading would ignore (e.g. a `get_fields()` override's extras).
     prefix = config_cls.env_prefix
+    if prefixes is not None and prefix:
+        prefixes.add(prefix)
     class_strip_strings = config_cls.strip_strings
     class_url_unquote_secrets = config_cls.url_unquote_secrets
     class_interpolate_values = config_cls.interpolate_values
@@ -126,6 +177,7 @@ def _walk(
                 path=(*path, field_name),
                 ancestors=(*ancestors, field_type),
                 recursive=recursive,
+                prefixes=prefixes,
             )
             continue
         yield LeafField(
