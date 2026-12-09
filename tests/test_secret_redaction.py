@@ -28,6 +28,10 @@ from dotenvmodel.types import BaseDsn, PostgresDsn, RedisDsn, SecretStr
 
 SECRET = "s3cr3t-pw"
 DSN = f"postgresql://dbuser:{SECRET}@db.example.com:5432/appdb"
+MULTI_HOST_DSN = (
+    f"postgresql://dbuser:{SECRET}@primary.db.internal:5432,"
+    "replica.db.internal:5432/appdb?target_session_attrs=read-write"
+)
 
 
 class _DsnConfig(DotEnvConfig):
@@ -315,6 +319,87 @@ class TestDsnDefaultRedactionInDocs:
         assert SECRET not in Config.describe(output_format="markdown")
 
 
+class TestMultiHostDsnRedaction:
+    """libpq multi-host DSNs redact credentials on every display path."""
+
+    def _loaded(self, url: str) -> PostgresDsn:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        return Config.load_from_dict({"DATABASE_URL": url}).database_url
+
+    def _described_default(self, url: str) -> tuple[str, str]:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field(default=url)
+
+        return (
+            Config.describe(output_format="markdown", truncate=False),
+            Config.generate_env_example(),
+        )
+
+    def test_repr_masks_password_and_keeps_every_host(self) -> None:
+        shown = repr(self._loaded(MULTI_HOST_DSN))
+
+        assert SECRET not in shown
+        assert "primary.db.internal" in shown
+        assert "replica.db.internal" in shown
+
+    def test_describe_and_env_example_mask_default(self) -> None:
+        described, env_example = self._described_default(MULTI_HOST_DSN)
+
+        assert SECRET not in described
+        assert SECRET not in env_example
+        assert "replica" in described
+        assert "replica.db.internal" in env_example
+
+    def test_str_stays_the_raw_connection_string(self) -> None:
+        assert str(self._loaded(MULTI_HOST_DSN)) == MULTI_HOST_DSN
+
+    @pytest.mark.parametrize(
+        ("url", "secrets"),
+        [
+            ("postgresql://dbuser:my pass@[::1],[2001:db8::1]/appdb", ("my pass",)),
+            ("postgresql://dbuser:p@ss@[::1],[2001:db8::1]/appdb", ("p@ss",)),
+            (
+                f"postgresql://dbuser:{SECRET}@[::1],[2001:db8::1]/appdb?sslpassword=query-secret",
+                (SECRET, "query-secret"),
+            ),
+        ],
+        ids=["password-with-space", "password-with-at-sign", "sslpassword-query"],
+    )
+    def test_ipv6_secrets_never_displayed(self, url: str, secrets: tuple[str, ...]) -> None:
+        """Unparseable multi-host IPv6 DSNs redact on repr and dotenv output."""
+        loaded = self._loaded(url)
+        described, env_example = self._described_default(url)
+
+        for secret in secrets:
+            assert secret not in repr(loaded)
+            assert secret not in env_example
+            assert secret not in described
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            f"postgresql://dbuser:{SECRET}@h1.app:5432,[not-ipv6]:5433/appdb",
+            f"postgresql://dbuser:{SECRET},other/appdb",
+            f"postgresql://dbuser:{SECRET}@h1.app:5432,h2.app:notaport/appdb",
+        ],
+        ids=["malformed-bracket", "port-position-with-comma", "invalid-port"],
+    )
+    def test_malformed_multi_host_coercion_error_is_sanitized(self, bad: str) -> None:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        error = exc_info.value
+        assert SECRET not in str(error)
+        assert SECRET not in repr(error.value)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+
 class TestRedactionHelper:
     """The standalone helper masks userinfo and sensitive query keys."""
 
@@ -431,6 +516,7 @@ class TestRedactionHelper:
         [
             ("postgresql://dbuser:secret/db", "postgresql://dbuser:***/db"),
             ("postgresql://dbuser:pa:ss/db", "postgresql://dbuser:***/db"),
+            ("postgresql://dbuser:pa:123/db", "postgresql://dbuser:***/db"),
             ("postgresql://dbuser:secret,other/db", "postgresql://dbuser:***/db"),
             ("postgresql://dbuser:my,secret/db", "postgresql://dbuser:***/db"),
             ("postgresql://h1:5432,dbuser:secret/db", "postgresql://h1:5432,dbuser:***/db"),
@@ -448,6 +534,7 @@ class TestRedactionHelper:
         ids=[
             "single-segment-password",
             "password-with-literal-colon",
+            "password-with-colon-and-numeric-tail",
             "password-then-comma-tail",
             "password-with-literal-comma",
             "valid-entry-before-password",

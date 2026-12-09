@@ -168,24 +168,182 @@ class TestPostgresDsn:
         with pytest.raises(ValueError, match="invalid port"):
             PostgresDsn("postgresql://host:99999/db")
 
-    def test_invalid_port_error_sanitizes_password_and_exception_chain(self) -> None:
-        """Direct construction does not retain CPython's password-bearing port error."""
+    def test_subclass_default_port_resolves_every_endpoint(self) -> None:
+        """Postgres subclasses keep the documented default_port override contract."""
+
+        class CustomPostgresDsn(PostgresDsn):
+            default_port = 6543
+
+        dsn = CustomPostgresDsn("postgresql://h1,h2:5433/db")
+
+        assert dsn.hosts == (("h1", 6543), ("h2", 5433))
+        assert dsn.port == 6543
+
+    def test_multi_host_libpq_dsn_accepted(self) -> None:
+        """A libpq multi-host DSN loads, keeping host/port aligned to the primary."""
+        url = (
+            "postgresql://user:pass@primary.db.internal:5432,"
+            "replica.db.internal:5432/app?target_session_attrs=read-write"
+        )
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        dsn = Config.load_from_dict({"DATABASE_URL": url}).database_url
+
+        assert str(dsn) == url
+        assert dsn.hosts == (("primary.db.internal", 5432), ("replica.db.internal", 5432))
+        assert dsn.host == "primary.db.internal"
+        assert dsn.port == 5432
+        assert dsn.path == "/app"
+        assert dsn.database == "app"
+        assert dsn.username == "user"
+        assert dsn.password == "pass"
+        assert dsn.query == "target_session_attrs=read-write"
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("postgresql://h1:5432,h2:5433/db", (("h1", 5432), ("h2", 5433))),
+            ("postgresql://h1,h2/db", (("h1", 5432), ("h2", 5432))),
+            ("postgresql://h1:5433,h2/db", (("h1", 5433), ("h2", 5432))),
+            ("postgresql://h1:0,h2/db", (("h1", 0), ("h2", 5432))),
+            ("postgresql://[::1],[2001:db8::1]/db", (("::1", 5432), ("2001:db8::1", 5432))),
+            ("postgresql://h1:5432,[::1]:5433/db", (("h1", 5432), ("::1", 5433))),
+            (
+                "postgresql://[fe80::1%25eth0]:5432,h2/db",
+                (("fe80::1%25eth0", 5432), ("h2", 5432)),
+            ),
+            (
+                "postgresql://%2Fvar%2Frun%2Fpostgresql/db",
+                (("%2Fvar%2Frun%2Fpostgresql", 5432),),
+            ),
+            (
+                "postgresql://%2Ftmp%2Fpostgres%2Csocket/db",
+                (("%2Ftmp%2Fpostgres%2Csocket", 5432),),
+            ),
+            ("postgresql://localhost/mydb", (("localhost", 5432),)),
+        ],
+        ids=[
+            "explicit-ports",
+            "default-ports",
+            "mixed-ports",
+            "explicit-zero-port",
+            "multi-ipv6",
+            "hostname-and-ipv6",
+            "ipv6-zone-id",
+            "percent-encoded-socket",
+            "percent-encoded-comma-in-socket",
+            "single-host",
+        ],
+    )
+    def test_multi_host_endpoints_resolved(
+        self, url: str, expected: tuple[tuple[str, int], ...]
+    ) -> None:
+        """Every endpoint is exposed in URL order with its resolved port."""
+        assert PostgresDsn(url).hosts == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("postgresql://user:p@ss,word@h1:5432,h2:5433/db", (("h1", 5432), ("h2", 5433))),
+            (
+                "postgresql://user:p@ss,word@[::1],[2001:db8::1]/db",
+                (("::1", 5432), ("2001:db8::1", 5432)),
+            ),
+        ],
+        ids=["hostnames", "ipv6"],
+    )
+    def test_password_with_at_and_comma_stays_in_userinfo(
+        self, url: str, expected: tuple[tuple[str, int], ...]
+    ) -> None:
+        """A literal '@' or ',' in the password must not split the host list."""
+        dsn = PostgresDsn(url)
+
+        assert dsn.hosts == expected
+        assert dsn.username == "user"
+        assert dsn.password == "p@ss,word"
+
+    @pytest.mark.parametrize(
+        ("url", "message"),
+        [
+            ("postgresql://h1:,h2/db", "invalid port"),
+            ("postgresql://h1,h2:/db", "invalid port"),
+            ("postgresql://h1:5432,[::1]:/db", "invalid port"),
+            ("postgresql://h1:notaport,h2/db", "invalid port"),
+            ("postgresql://h1:99999,h2/db", "invalid port"),
+            ("postgresql://h1:5432,h2:99999/db", "invalid port"),
+            ("postgresql://h1,,h2/db", "must have a host"),
+            ("postgresql://,h2/db", "must have a host"),
+            ("postgresql://h1,/db", "must have a host"),
+            ("postgresql://h1:5432,h2:5433,:5434/db", "must have a host"),
+            ("postgresql://:5432", "must have a host"),
+            ("postgresql://user:pass@/mydb", "must have a host"),
+            ("postgresql://h1, h2/db", "malformed"),
+            ("postgresql://h1:5432,h2\x00/db", "malformed"),
+            ("postgresql://h1:5432,h2\n/db", "malformed"),
+            ("postgresql://[not-ipv6],h2/db", "malformed"),
+            ("postgresql://h1:5432,[not-ipv6]/db", "malformed"),
+            ("postgresql://[::1]:5432,[not-ipv6]:5433/db", "malformed"),
+            ("postgresql://user:pw\uff1ax@[::1],[2001:db8::1]/db", "malformed"),
+            ("//[::1", "malformed"),
+        ],
+        ids=[
+            "empty-port-first",
+            "empty-port-last",
+            "empty-port-ipv6",
+            "non-numeric-port",
+            "port-out-of-range-first",
+            "port-out-of-range-later",
+            "empty-segment-middle",
+            "empty-segment-first",
+            "empty-segment-last",
+            "missing-host-later",
+            "missing-host-only",
+            "missing-host-after-userinfo",
+            "whitespace-entry",
+            "control-character-entry",
+            "stripped-newline-entry",
+            "malformed-bracket-first",
+            "malformed-bracket-later",
+            "malformed-bracket-after-ipv6",
+            "nfkc-hazard-in-userinfo",
+            "scheme-less-malformed",
+        ],
+    )
+    def test_invalid_authority_rejected_at_construction(self, url: str, message: str) -> None:
+        """Every entry fails closed on structural or port errors."""
+        with pytest.raises(ValueError, match=message) as exc_info:
+            PostgresDsn(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "postgresql://dbuser:s3cr3t-pw/appdb",
+            "postgresql://dbuser:s3cr3t-pw:123/appdb",
+            "postgresql://dbuser:s3cr3t-pw,other/appdb",
+            "postgresql://dbuser:my,s3cr3t-pw/appdb",
+            "postgresql://user:s3cr3t-pw@h1.app:bad,h2.app:5432/appdb",
+            "postgresql://user:s3cr3t-pw@h1.app:5432,[not-ipv6]/appdb",
+        ],
+        ids=[
+            "port-position",
+            "port-position-colon-password-with-numeric-tail",
+            "port-position-comma-tail",
+            "port-position-literal-comma",
+            "userinfo-and-invalid-port",
+            "userinfo-and-malformed-bracket",
+        ],
+    )
+    def test_invalid_port_error_sanitizes_password_and_exception_chain(self, url: str) -> None:
+        """No rejected DSN form leaks its password or a chained cause."""
         secret = "s3cr3t-pw"
 
-        with pytest.raises(ValueError, match="invalid port") as exc_info:
-            PostgresDsn(f"postgresql://dbuser:{secret}/appdb")
-
-        error = exc_info.value
-        assert secret not in str(error)
-        assert error.__cause__ is None
-        assert error.__context__ is None
-
-    def test_multi_host_libpq_uri_rejected_at_construction(self) -> None:
-        """Multi-host libpq netlocs fail eager port validation without leaking credentials."""
-        secret = "s3cr3t-pw"
-
-        with pytest.raises(ValueError, match="invalid port") as exc_info:
-            PostgresDsn(f"postgresql://dbuser:{secret}@h1.app:5432,h2.app:5433/appdb")
+        with pytest.raises(ValueError) as exc_info:
+            PostgresDsn(url)
 
         error = exc_info.value
         assert secret not in str(error)
@@ -334,3 +492,67 @@ class TestUrlDsnProperties:
         assert config.redis1.database == 5
         assert config.redis2.database == 0
         assert config.redis3.database == 0
+
+
+class TestSingleHostEnforcement:
+    """HttpUrl and RedisDsn stay single-host while PostgresDsn accepts a list."""
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url", "message"),
+        [
+            (HttpUrl, "http://h1,h2/path", "malformed"),
+            (HttpUrl, "http://h1:8080,h2:8081/path", "invalid port"),
+            (HttpUrl, "http://user:pass@/path", "must have a host"),
+            (RedisDsn, "redis://h1,h2/0", "malformed"),
+            (RedisDsn, "redis://h1:6379,h2:6380/0", "invalid port"),
+            (RedisDsn, "redis://:6379/0", "must have a host"),
+        ],
+        ids=[
+            "http-host-list",
+            "http-host-list-with-ports",
+            "http-empty-hostname",
+            "redis-host-list",
+            "redis-host-list-with-ports",
+            "redis-empty-hostname",
+        ],
+    )
+    def test_multi_host_or_empty_hostname_rejected(
+        self, dsn_type: type[HttpUrl] | type[RedisDsn], url: str, message: str
+    ) -> None:
+        with pytest.raises(ValueError, match=message):
+            dsn_type(url)
+
+    def test_comma_in_userinfo_is_not_a_host_list(self) -> None:
+        """Commas are legal in the userinfo, so only the host part is checked."""
+        assert HttpUrl("http://u,1:p,w@example.com/path").host == "example.com"
+
+    def test_multi_host_value_rejected_through_load(self) -> None:
+        """A multi-host HTTP value fails coercion, not just direct construction."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field()
+
+        with pytest.raises(TypeCoercionError, match="malformed"):
+            Config.load_from_dict({"API_URL": "http://h1,h2/path"})
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, "http://[::1"),
+            (RedisDsn, "redis://[::1:6379/0"),
+            (HttpUrl, "http://exa\nmple.com/"),
+            (RedisDsn, "redis://ho\nst/0"),
+        ],
+        ids=[
+            "http-unterminated-bracket",
+            "redis-unterminated-bracket",
+            "http-control-character-in-host",
+            "redis-control-character-in-host",
+        ],
+    )
+    def test_malformed_authority_rejected(
+        self, dsn_type: type[HttpUrl] | type[RedisDsn], url: str
+    ) -> None:
+        """Unparseable URLs and control characters in the host fail at construction."""
+        with pytest.raises(ValueError, match="malformed"):
+            dsn_type(url)

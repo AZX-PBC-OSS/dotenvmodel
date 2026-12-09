@@ -229,12 +229,13 @@ def _split_host_port(entry: str) -> tuple[str, str] | None:
     closing = entry.find("]") if entry.startswith("[") else -1
     if entry.startswith("[") and closing < 0:
         return None
-    host, sep, port = entry.rpartition(":")
-    if not sep or len(host) <= closing:
+    separator = entry.find(":", closing + 1)
+    if separator < 0:
         return None
-    # Validate the stdlib port tail, but mask from the first external colon so
-    # a colon-containing password cannot leave its prefix in the host portion.
-    return entry[: entry.find(":", closing + 1)], port
+    # Check the whole tail, not just the stdlib port after its last colon: a
+    # password such as ``pa:123`` must not survive merely because it ends in
+    # digits. Masking starts at the first external colon for the same reason.
+    return entry[:separator], entry[separator + 1 :]
 
 
 def _redact_hostlist(hostlist: str) -> str:

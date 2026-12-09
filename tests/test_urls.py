@@ -261,6 +261,23 @@ class TestUrlProperties:
         assert config.url.username is None
         assert config.url.password is None
 
+    def test_multi_host_parsed_exposes_url_components(self) -> None:
+        """.parsed works on a multi-host DSN, including the IPv6 recovery form."""
+        dsn = PostgresDsn("postgresql://user:pw@[::1],[2001:db8::1]/appdb?sslmode=require")
+
+        parsed = dsn.parsed
+
+        assert parsed.scheme == "postgresql"
+        assert parsed.username == "user"
+        assert parsed.password == "pw"
+        assert parsed.path == "/appdb"
+        assert parsed.query == "sslmode=require"
+        # stdlib's .port is single-host-oriented; endpoints live on .hosts.
+        with pytest.raises(ValueError):
+            _ = parsed.port
+        assert dsn.hosts == (("::1", 5432), ("2001:db8::1", 5432))
+        assert dsn.database == "appdb"
+
 
 class TestDsnConstructorTyping:
     """Constructor calls must infer as the subclass, not BaseDsn.
@@ -280,3 +297,14 @@ class TestDsnConstructorTyping:
         assert str(http) == "http://api.example.com"
         assert str(postgres) == "postgresql://localhost:5432/db"
         assert str(redis) == "redis://localhost:6379/0"
+
+    def test_multi_host_properties_are_publicly_typed(self) -> None:
+        """hosts, host, and port keep their declared types on a multi-host DSN."""
+        dsn: PostgresDsn = PostgresDsn("postgresql://primary:5432,replica:5433/db")
+
+        hosts: tuple[tuple[str, int], ...] = dsn.hosts
+        host: str = dsn.host
+        port: int = dsn.port
+
+        assert hosts == (("primary", 5432), ("replica", 5433))
+        assert (host, port) == hosts[0]
