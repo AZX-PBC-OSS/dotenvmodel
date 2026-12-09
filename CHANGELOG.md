@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.2.0...v1.3.0) (2026-12-09)
+
+
+### Features
+
+* warn on duplicate keys within a single .env file ([#113](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/113)) ([746d1f8](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/746d1f83563809e889707d2213c5ea85bb0d1a51))
+
 ## [1.2.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.1.0...v1.2.0) (2026-12-09)
 
 
