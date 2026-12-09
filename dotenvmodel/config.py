@@ -554,6 +554,11 @@ def _unknown_env_var_names(
     application's own dotfiles with `read_environ=False` and for validating
     dict loads (whose candidates the caller's dict bounds); only loads that
     read the process environment require a root prefix.
+
+    A key named in any class's `extra_ignored_vars` is recognised even though
+    no field reads it, so applications sharing a prefix can exempt their own
+    known variables without disabling the policy. Matching is exact, full,
+    and case-sensitive: entries are not prefixed, globbed, or case-folded.
     """
     if env_source is not None:
         candidates: set[str] = set(env_source)
@@ -563,7 +568,7 @@ def _unknown_env_var_names(
             candidates.update(dotenv_layer.values)
     if schema.prefixes:
         candidates = {name for name in candidates if name.startswith(schema.prefixes)}
-    recognized = schema.env_names
+    recognized = schema.env_names | schema.ignored_vars
     if env_source is not None:
         recognized = recognized | schema.dict_field_names
     return sorted(candidates - recognized)
@@ -584,7 +589,9 @@ def _check_unknown_env_vars(
     nested loads never run it again — no duplicate warnings or errors.
     `warn` logs one names-only warning listing every unknown key, sorted;
     `forbid` appends one `UnknownFieldError` per key to *errors* so they
-    aggregate with field errors like any other validation failure.
+    aggregate with field errors like any other validation failure. Names
+    allowlisted through any class's `extra_ignored_vars` are recognised and
+    never reported.
 
     Args:
         cls: The root config class whose policy governs this load.
@@ -608,8 +615,8 @@ def _check_unknown_env_vars(
     if policy == "warn":
         logger.warning(
             f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
-            f"scope: {', '.join(unknown)}. Remove them, add matching fields, or set "
-            "extra_policy='forbid' to raise instead."
+            f"scope: {', '.join(unknown)}. Remove them, add matching fields, list them "
+            "in extra_ignored_vars, or set extra_policy='forbid' to raise instead."
         )
         return
     errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
@@ -686,6 +693,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             any other validation error. The root class's setting governs its
             whole nested tree, and `warn`/`forbid` need a non-empty
             `env_prefix` whenever the load reads the process environment.
+        extra_ignored_vars: Exact environment variable names to exempt from
+            the `extra_policy` scan (default `frozenset()`, no exemptions).
+            Entries are used exactly as written — full, exact, and
+            case-sensitive, with no prefixing, globs, stripping, or case
+            folding — and accumulate across the nested config tree, so a
+            nested section can exempt a variable in its own prefix. A name a
+            real field already reads is harmless. The declaration itself
+            never becomes a field and never appears in `describe()` output;
+            a non-`frozenset` container, a non-`str` entry, or an
+            empty/whitespace-only entry fails at class-definition time.
 
     Example:
         ```python
@@ -744,6 +761,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # Unknown-key policy for this class's load; the root class's value governs
     # its whole nested tree.
     extra_policy: Literal["ignore", "warn", "forbid"] = "ignore"
+    # Exact env var names exempted from the extra_policy scan. Used as written
+    # (full, exact, case-sensitive) and accumulated across the nested tree;
+    # the metaclass validates the declaration at class-definition time.
+    extra_ignored_vars: frozenset[str] = frozenset()
 
     def _process_field(
         self,

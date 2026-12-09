@@ -515,6 +515,16 @@ class TestFormatDefault:
         field_info = FieldInfo(default=value, sensitive=True)
         assert format_default(field_info, field_type) == "<secret>"
 
+    @pytest.mark.parametrize(
+        ("value", "field_type"),
+        [pytest.param(0, int, id="zero"), pytest.param(False, bool, id="false")],
+    )
+    def test_sensitive_falsy_scalar_defaults_stay_masked(
+        self, value: object, field_type: Any
+    ) -> None:
+        """Only the specified exact-empty values bypass masking, not every falsy value."""
+        assert format_default(FieldInfo(default=value, sensitive=True), field_type) == "<secret>"
+
     def test_sensitive_str_subclass_and_strenum_defaults_stay_masked(self) -> None:
         """Only exact ``str`` emptiness unmasks; subclasses and enums keep the mask."""
 

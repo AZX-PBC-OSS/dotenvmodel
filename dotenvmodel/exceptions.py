@@ -259,8 +259,9 @@ class UnknownFieldError(ValidationError):
     """Raised when `extra_policy="forbid"` finds an unrecognised env var.
 
     The load inspects the variables in its prefix scope and reports every one
-    that no field in the config tree reads — typically a typo (`APP_PROT`
-    instead of `APP_PORT`) or a leftover from a removed field.
+    that no field in the config tree reads and no `extra_ignored_vars` entry
+    exempts — typically a typo (`APP_PROT` instead of `APP_PORT`) or a
+    leftover from a removed field.
 
     The error is **values-free**: `value` is always `None`, and the message
     carries only the variable name, so a secret that happens to sit in an
@@ -293,6 +294,8 @@ class UnknownFieldError(ValidationError):
     See Also:
         - [`ValidationError`][dotenvmodel.exceptions.ValidationError]: Parent class.
         - [`DotEnvConfig.extra_policy`][dotenvmodel.config.DotEnvConfig]: The setting that enables it.
+        - [`DotEnvConfig.extra_ignored_vars`][dotenvmodel.config.DotEnvConfig]: Exempts known
+          non-field variables from the scan.
     """
 
     def __init__(self, env_var_name: str) -> None:
@@ -308,8 +311,8 @@ class UnknownFieldError(ValidationError):
         msg = f"UnknownFieldError: Unknown environment variable '{self.env_var_name}'.\n\n"
         msg += f"Environment variable: {self.env_var_name}\n"
         msg += (
-            "Hint: Remove it, add a matching field, or set extra_policy='ignore' "
-            "to allow variables that no field reads"
+            "Hint: Remove it, add a matching field, list it in extra_ignored_vars, "
+            "or set extra_policy='ignore' to allow variables that no field reads"
         )
         return msg
 

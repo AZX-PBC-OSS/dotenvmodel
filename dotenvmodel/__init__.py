@@ -31,8 +31,10 @@ Public API:
     - `DotEnvConfig.is_cached` / `DotEnvConfig.peek_cached`: Read-only cache
       probes that never trigger `load()`
     - `DotEnvConfig.env_prefix` / `DotEnvConfig.env_selector_var` /
-      `DotEnvConfig.extra_policy`: Class-level settings for env-var prefixing,
-      choosing the cascade environment, and unknown-key handling
+      `DotEnvConfig.extra_policy` / `DotEnvConfig.extra_ignored_vars`:
+      Class-level settings for env-var prefixing, choosing the cascade
+      environment, unknown-key handling, and the exact-name allowlist that
+      exempts known non-field variables from that scan
     - `SecretStr`: String type that hides values in logs
     - `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with validation
     - `Json`: Type for parsing JSON strings

@@ -246,7 +246,8 @@ class TestSensitiveDsnCarveOut:
     ``sensitive=True`` adds no full-value masking there: URL passwords are
     redacted by the DSN type itself, URL-path credentials stay visible, and a
     coercion error's structured ``value`` keeps the raw input. ``describe()``
-    and ``generate_env_example()`` still fully mask a flagged DSN default.
+    and ``generate_env_example()`` fully mask a non-empty flagged DSN default;
+    an exactly empty default renders unmasked.
     """
 
     @pytest.mark.parametrize(

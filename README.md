@@ -17,7 +17,7 @@
 - **File Export**: Save documentation directly to files for integration with build tools and wikis
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
-- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope
+- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names
 - **Validation**: Numeric constraints (ge, le, gt, lt), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
@@ -1263,6 +1263,20 @@ except UnknownFieldError as e:
 
 The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy requires a non-empty `env_prefix` when the load reads the process environment, so unrelated variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
 
+When the prefix is shared with variables the model does not own — an orchestration flag, a runtime toggle, a `${VAR}` interpolation helper — exempt their exact names instead of disabling the policy (matching is exact and case-sensitive, so genuine typos still raise):
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    extra_ignored_vars = frozenset({"APP_LEGACY_FLAG", "APP_BASE_URL"})
+
+    port: int = Field(default=8000)
+    url: str = Field(default="${APP_BASE_URL}/api")
+```
+
+A nested config's `extra_ignored_vars` joins the root load's recognised names, subclasses inherit it through normal class override rules, and an invalid declaration (a non-`frozenset`, a non-`str` entry, or a blank entry) fails at class-definition time. The setting never appears in `get_fields()`, `describe()`, or `generate_env_example()`.
+
 ### Multiple Config Classes with Different Prefixes
 
 ```python
@@ -1366,7 +1380,7 @@ except ConstraintViolationError as e:
 
 ### Unknown Environment Variable
 
-Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches no field. The message and the error carry the key name only — never its value:
+Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches neither a field nor an `extra_ignored_vars` entry. The message and the error carry the key name only — never its value:
 
 ```python
 try:
@@ -1376,7 +1390,7 @@ except UnknownFieldError as e:
     # UnknownFieldError: Unknown environment variable 'APP_PROT'.
     #
     # Environment variable: APP_PROT
-    # Hint: Remove it, add a matching field, or set extra_policy='ignore' to allow variables that no field reads
+    # Hint: Remove it, add a matching field, list it in extra_ignored_vars, or set extra_policy='ignore' to allow variables that no field reads
 ```
 
 ## Advanced Examples
@@ -1614,7 +1628,7 @@ Because the field is a Union rather than a nested section, `describe()` renders 
 
 ### Strict `extra_policy` and Interpolation Helpers
 
-A variable used only as a `${VAR}` interpolation reference inside a checked prefix is not a declared field input, so a strict `extra_policy` (`warn`/`forbid`) reports it as unknown. Keep such helper variables outside the checked prefixes or declare a matching field — see [Strict Unknown-Key Handling](docs/guides/prefixes.md#strict-unknown-key-handling). For the same reason, an `ENV=...` entry inside a dotfile in an unprefixed dotfile-only strict load is reported as unknown: the environment selector resolves from `os.environ` and is never read from dotfiles.
+A variable used only as a `${VAR}` interpolation reference inside a checked prefix is not a declared field input, so a strict `extra_policy` (`warn`/`forbid`) reports it as unknown. List the helper's exact name in the class-level `extra_ignored_vars`, keep it outside the checked prefixes, or declare a matching field — see [Strict Unknown-Key Handling](docs/guides/prefixes.md#strict-unknown-key-handling) and [Exempting Known Variables](docs/guides/prefixes.md#exempting-known-variables). For the same reason, an `ENV=...` entry inside a dotfile in an unprefixed dotfile-only strict load is reported as unknown: the environment selector resolves from `os.environ` and is never read from dotfiles.
 
 ## License
 
