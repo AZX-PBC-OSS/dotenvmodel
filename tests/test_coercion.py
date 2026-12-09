@@ -306,6 +306,17 @@ class TestCoerceLiteral:
             _coerce_literal("field", None, Literal["dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
         assert "cannot be None" in str(exc_info.value)
 
+    def test_coerce_literal_empty_string_allowed(self) -> None:
+        """Empty string is accepted when '' is an allowed Literal member."""
+        result = _coerce_literal("field", "", Literal["", "dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
+        assert result == ""
+
+    def test_coerce_literal_empty_string_rejected_when_not_member(self) -> None:
+        """Empty string is rejected when '' is not an allowed Literal member."""
+        with pytest.raises(TypeCoercionError) as exc_info:
+            _coerce_literal("field", "", Literal["dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
+        assert "must be one of" in str(exc_info.value)
+
 
 class TestCoerceGeneric:
     """Tests for _coerce_generic function."""

@@ -20,6 +20,8 @@ By default (`override=False`), the process environment wins: a real `DATABASE_UR
 
 The `.env` cascade is merged once per load (later, more specific files win within the file layer), and the override policy is applied once against the whole merged layer — the same model Vite and Next.js use.
 
+Precedence is **presence-based**: if a key is present in the winning layer — even with an empty value (`KEY=`) — it masks the losing layer rather than falling through to it. For non-`Optional` scalar fields (such as `int`, `bool`, or `UUID`), that empty winning value then falls back to the field default, or raises `MissingFieldError` if the field is required (see [Empty vs missing values](validation.md)).
+
 !!! info "`load()` never mutates `os.environ`"
 
     Loading is a pure read: dotfile values resolve inside the config instance only and are never injected into the process environment. If another part of your process needs the values in `os.environ` (a library that reads the environment directly, for example), inject them yourself.

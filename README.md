@@ -416,7 +416,7 @@ For `SecretStr` fields, `strip` runs **before** `url_unquote`, so percent-encode
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) Across configuration layers, precedence is still presence-based: an empty value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ### Numeric Validation
 

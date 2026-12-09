@@ -17,6 +17,7 @@ semantics.
 """
 
 import pickle
+import traceback
 from datetime import timedelta
 from pathlib import Path
 from uuid import UUID
@@ -266,14 +267,42 @@ class TestEmptyExternalValueUsesDefault:
     def test_empty_process_environment_value_uses_default(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The process-environment entry point preserves empty values for default fallback."""
+        """The process-environment entry point distinguishes empty delivery from absence."""
 
         class Config(DotEnvConfig):
             port: int = Field(default=8000)
+            label: str = Field(default="fallback")
+            opt_label: str | None = Field(default="fallback")
+            absent_label: str = Field(default="fallback")
 
         monkeypatch.setenv("PORT", "")
+        monkeypatch.setenv("LABEL", "")
+        monkeypatch.setenv("OPT_LABEL", "")
+        monkeypatch.delenv("ABSENT_LABEL", raising=False)
 
-        assert Config.load(read_dotfiles=False).port == 8000
+        config = Config.load(read_dotfiles=False)
+        assert config.port == 8000
+        assert config.label == ""
+        assert config.opt_label is None
+        assert config.absent_label == "fallback"
+
+    def test_empty_dotfile_value_distinguished_from_absent(self, tmp_path: Path) -> None:
+        """A real .env file distinguishes KEY= from an absent key across scalar/str/Optional."""
+        (tmp_path / ".env").write_text("PORT=\nLABEL=\nOPT_LABEL=\n")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+            label: str = Field(default="fallback")
+            opt_label: str | None = Field(default="fallback")
+            absent_label: str = Field(default="fallback")
+            absent_opt: str | None = Field(default="fallback")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+        assert config.port == 8000
+        assert config.label == ""
+        assert config.opt_label is None
+        assert config.absent_label == "fallback"
+        assert config.absent_opt == "fallback"
 
     def test_float_default_applies(self) -> None:
         """An empty value resolves the float default."""
@@ -335,8 +364,27 @@ class TestEmptyExternalValueUsesDefault:
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"PORT": ""})
 
+        assert exc_info.value.value == "${SECRET_TOKEN}"
         assert "supersecret123" not in str(exc_info.value)
         assert "${SECRET_TOKEN}" in str(exc_info.value)
+        assert "supersecret123" not in "".join(traceback.format_exception(exc_info.value))
+        seen: set[int] = set()
+        stack: list[BaseException] = [exc_info.value]
+        while stack:
+            current = stack.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            assert "supersecret123" not in str(current)
+            val = getattr(current, "value", "")
+            assert "supersecret123" not in str(val)
+            assert "supersecret123" not in repr(val)
+            if current.__cause__ is not None:
+                stack.append(current.__cause__)
+            if current.__context__ is not None:
+                stack.append(current.__context__)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
     def test_default_is_validated(self) -> None:
         """The resolved default runs the same constraint checks as any other value."""

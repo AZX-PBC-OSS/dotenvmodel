@@ -61,21 +61,6 @@ def _masked_report_value(value: Any) -> Any:
     return SecretStr("**********")
 
 
-def _mask_template_resolution(error_msg: str, resolved: str) -> str:
-    """Scrub a template's resolved value out of an upstream coercion message.
-
-    Coercion errors quote the offending text (``invalid literal for int()
-    with base 10: 'supersecret123'``), so substituting only the reported
-    ``value`` would still leak a ``${VAR}`` reference's resolved secret
-    through ``error_msg``. Replace it with the same mask the sensitive-field
-    path uses. An empty resolution is skipped — ``str.replace`` on ``""``
-    would splice the mask between every character.
-    """
-    if not resolved:
-        return error_msg
-    return error_msg.replace(resolved, "**********")
-
-
 def _run_sensitive_validator(
     field_name: str,
     value: Any,
@@ -371,10 +356,12 @@ def _resolve_default_value(
 ) -> tuple[Any, str | None]:
     """Resolve a defaulted field's value: default / factory, interpolation, coercion.
 
-    Shared by the missing-value path and the empty-external-value path — an
-    empty external value is "unset" for a non-Optional field, so it resolves
-    exactly like an absent one. The caller validates the result afterwards and
-    is responsible for rejecting required fields (they have no default).
+    Shared by the missing-value path and the empty-external-value path — once
+    layer selection has picked a present empty string ``""`` (which suppresses
+    lower external layers rather than falling through), a non-Optional scalar
+    resolves its field default exactly like an absent key. The caller validates
+    the result afterwards and is responsible for rejecting required fields
+    (they have no default).
 
     A literal str default is a template: its ${VAR} / ${VAR:-default}
     references resolve at load time through interpolate_value, the same entry
@@ -439,26 +426,28 @@ def _resolve_default_value(
     # default_factory=list) are left alone. Validation runs afterwards on the
     # typed value, so constraints fire.
     if isinstance(value, str) and unwrap_optional(field_type) is not str:
-        # Same deferral as the constraint path: a sensitively-typed field masks
-        # itself more strongly.
-        if template is None or is_sensitive_type(field_type):
+        if template is None:
             value = coerce_value(field_name, value, field_type, env_var_name, field_info)
         else:
-            # Report the template, never the resolved value. Chain with
-            # `from None`: the original error carries the resolved value in
-            # both its `value` attribute and its message, so re-raising
-            # `from err` would print the secret in the "direct cause"
-            # traceback section.
+            # Report the template, never the resolved value — even for
+            # sensitive types (e.g. BaseDsn subclasses), because prior to
+            # successful wrapping ``value`` is still a plain str. Carry no
+            # upstream coercion text (which can quote fragments or escaped
+            # forms of the resolved secret), and raise outside the ``except``
+            # block so both ``__cause__`` and ``__context__`` stay ``None``.
+            coercion_failed = False
             try:
                 value = coerce_value(field_name, value, field_type, env_var_name, field_info)
-            except TypeCoercionError as err:
+            except TypeCoercionError:
+                coercion_failed = True
+            if coercion_failed:
                 raise TypeCoercionError(
                     field_name=field_name,
                     value=template,
                     field_type=field_type,
                     env_var_name=env_var_name,
-                    error_msg=_mask_template_resolution(err.error_msg, value),
-                ) from None
+                    error_msg="resolved template value was redacted because coercion failed",
+                )
     return value, template
 
 
@@ -705,6 +694,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 and raw_value == ""
                 and unwrap_optional(field_type) is field_type
             ):
+                logger.debug(
+                    f"{env_var_name}: empty value in winning layer, using the field default"
+                )
                 value, template = _resolve_default_value(
                     field_name,
                     field_type,
@@ -724,18 +716,24 @@ class DotEnvConfig(metaclass=ConfigMeta):
             else:
                 # A str field skips the coercion route above, so the
                 # constraint path needs the same template substitution
-                # rather than inheriting it. `from None` for the same
-                # reason: the original carries the resolved value.
+                # rather than inheriting it. Built-in constraints in
+                # validation.py never embed the field value in constraint or
+                # error_msg, and raising outside the ``except`` block keeps
+                # both ``__cause__`` and ``__context__`` None.
+                constraint_failure: tuple[str, str] | None = None
                 try:
                     validate_field(field_name, value, field_info, env_var_name)
                 except ConstraintViolationError as err:
+                    constraint_failure = (err.constraint, err.error_msg)
+                if constraint_failure is not None:
+                    constraint, error_msg = constraint_failure
                     raise ConstraintViolationError(
                         field_name=field_name,
                         value=template,
-                        constraint=err.constraint,
+                        constraint=constraint,
                         env_var_name=env_var_name,
-                        error_msg=_mask_template_resolution(err.error_msg, str(value)),
-                    ) from None
+                        error_msg=error_msg,
+                    )
 
         # Custom validator hooks: runs even when validate=False (they may
         # transform the value — transformation is part of loading, not
@@ -861,7 +859,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         The dotfile cascade (`.env`, `.env.local`, `.env.{env}`,
         `.env.{env}.local`) is merged once per load with later files
         winning, then the override policy is applied once against the
-        whole merged layer.
+        whole merged layer. Layer precedence is presence-based: a key present
+        in the winning layer (even as `""`) masks lower external layers rather
+        than falling through to them, after which an empty value on a
+        non-`Optional` scalar falls back to the field default (or raises
+        `MissingFieldError` if required).
 
         Every parameter follows explicit argument > environment variable > default:
 

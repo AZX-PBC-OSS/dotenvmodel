@@ -195,6 +195,16 @@ class TestParseableRendering:
             "DATA_DIR"
         ] == str(path)
 
+    def test_bare_json_dict_default_rendered_as_json(self) -> None:
+        class Config(DotEnvConfig):
+            raw_config: Json = Field(default={"nested": {"value": 42}})
+
+        example = Config.generate_env_example()
+        assert '# RAW_CONFIG={"nested": {"value": 42}}' in example
+
+        config = Config.load_from_dict({"RAW_CONFIG": '{"nested": {"value": 42}}'})
+        assert config.raw_config == {"nested": {"value": 42}}
+
 
 class TestEnumCollectionRendering:
     """Enum members inside collections render as their values so examples parse.

@@ -2,7 +2,9 @@
 
 from enum import Enum, IntEnum, IntFlag, auto
 
-from dotenvmodel import DotEnvConfig, Field
+import pytest
+
+from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
 
 
 class TestIntEnum:
@@ -221,6 +223,19 @@ class TestEnumDefaultAndOptional:
 
         config = Config.load_from_dict({})
         assert config.status == Status.PENDING
+
+    def test_enum_default_rejects_empty_string(self) -> None:
+        """Enum rejects an empty external value even when a default is declared."""
+
+        class Status(Enum):
+            PENDING = "pending"
+            ACTIVE = "active"
+
+        class Config(DotEnvConfig):
+            status: Status = Field(default=Status.PENDING)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"STATUS": ""})
 
     def test_optional_enum_none(self) -> None:
         class Status(Enum):

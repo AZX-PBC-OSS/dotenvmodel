@@ -218,6 +218,26 @@ class TestLiteralType:
         with pytest.raises(MissingFieldError):
             Config.load_from_dict({})
 
+    def test_literal_empty_string_accepted_when_member(self) -> None:
+        """Literal accepts an empty value when '' is an allowed member (even with a default)."""
+
+        class Config(DotEnvConfig):
+            prefix: Literal["", "v1", "v2"] = Field(default="v1")
+
+        config = Config.load_from_dict({"PREFIX": ""})
+        assert config.prefix == ""
+
+    def test_literal_empty_string_rejected_when_not_member(self) -> None:
+        """Literal rejects an empty value when '' is not an allowed member, even with a default."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field(default="fast")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"MODE": ""})
+
+        assert "must be one of" in str(exc_info.value).lower()
+
 
 class TestEmptyStringHandling:
     """Test empty string handling for various types."""
