@@ -102,6 +102,7 @@ nav:
       - Loading Configuration: guides/loading.md
       - Environment Prefixes: guides/prefixes.md
       - Configuration Documentation: guides/configuration-docs.md
+      - Testing: guides/testing.md
       - Error Handling: guides/error-handling.md
       - Logging: guides/logging.md
   - API Reference:

@@ -256,7 +256,7 @@ print("✓ .env.example generated")
 
     ```bash
     # Configuration for DatabaseConfig
-    # All variables prefixed with: DB_
+    # Top-level env_prefix: DB_
 
     # Database host address
     # Type: str
@@ -285,7 +285,7 @@ print("✓ .env.example generated")
 
 
     # Configuration for AppConfig
-    # All variables prefixed with: APP_
+    # Top-level env_prefix: APP_
 
     # Session secret key
     # Type: SecretStr | Constraints: min_length=32

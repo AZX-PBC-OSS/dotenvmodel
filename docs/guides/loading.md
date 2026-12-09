@@ -98,6 +98,19 @@ config = AppConfig.load(env="dev")
 2. **String defaults resolve against the fully merged cascade** — every key in the merged dotfile layer is visible to every reference in a default, over the process environment as the fallback
 3. Unresolved references become `""` (python-dotenv semantics: `${VAR}` and `${VAR:-default}` are supported; `$VAR` shorthand is not interpolated)
 
+To keep a literal `${...}` — a filesystem path or password that happens to contain template syntax — double the brace that opens the reference:
+
+```bash
+# .env
+LITERAL_PATH=/srv/${{HOST}/data   # loads as /srv/${HOST}/data, no lookup
+```
+
+`${{X}` is the literal `${X}`, and an unclosed `${{` is a literal `${`. This choice leaves `$${X}` (a literal `$` followed by a reference) working: it still resolves to `$` plus the value. Dollars not followed by `{` are never touched, so `pa$$word` survives unchanged. Generated `.env.example` files use this escape for `Path` defaults containing `${`, so an uncommented example loads back unchanged.
+
+!!! warning "`${{` is not portable"
+
+    The `${{` escape is a dotenvmodel-specific extension: python-dotenv and other dotenv readers have no escape form, so they will not decode it — python-dotenv mangles `/srv/${{HOST}/data` into `/srv//data`. A `.env` file relying on the escape is not portable to other dotenv tooling.
+
 File values resolve once, after the whole cascade is merged:
 
 ```bash
@@ -325,6 +338,10 @@ config = AppConfig.load_from_dict(data, validate=False)
 
     Dictionary keys can be either the env var name (e.g., `"DATABASE_URL"`) or the field name (e.g., `"database_url"`). Env var names take precedence.
 
+!!! warning "Nested overrides must use the emitted env var names"
+
+    For a config with nested sections, key nested overrides by their emitted leaf env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as `"oidc.port"` (as published in `describe()` output) are not accepted input keys — they are silently ignored, as is a nested section's own env var (e.g., `"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable placeholder). A bare field name (`"port"`) resolves independently in the parent and every nested section, so it can set the same field name in more than one section.
+
 !!! note "No hermetic-template mode here"
 
     `load_from_dict()` has no `read_dotfiles` / `read_environ` knobs: its values come from the dict, and a string default's `${VAR}` template resolves against the process environment — documented behavior, unchanged. Callers wanting a hermetic template load (no dotfiles, no process environment in the interpolation base) should use `load(read_dotfiles=False, read_environ=False)` instead.
@@ -488,6 +505,21 @@ def test_prod_config(monkeypatch):
 
     The cache is keyed by the exact class object. `SubA.cached()` and `SubB.cached()` cache independently, and a subclass of a subclass does not inherit its parent's cached instance.
 
+### Inspecting the Cache Without Loading
+
+`is_cached()` and `peek_cached()` read the cache without calling `load()`. They perform no environment or file I/O, inspect only the exact class's own entry, and see an active `cached_override()` instance:
+
+```python
+cached = AppConfig.peek_cached()
+if cached is None:
+    raise RuntimeError("AppConfig must be loaded before URL validation")
+assert_url_is_allowed(cached.base_url)  # runs before any load is triggered
+
+assert AppConfig.is_cached() is True
+```
+
+This is the seam for pre-startup checks that must fail closed without triggering a configuration load. A subclass of a cached class reports `False` / `None` until it has been cached itself.
+
 ### Not a Substitute for Dependency Injection
 
 `cached()` is a single-config-per-process convenience for the common case where there is no DI framework already in place — scripts, simple services, cases where threading a config parameter through every call is impractical. It is **not** a substitute for dependency injection in applications that already have one.
@@ -499,7 +531,8 @@ def test_prod_config(monkeypatch):
 
 ## See Also
 
-- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `LoadParams`, `resolve_load_params()`, `get_env_var()`, `get_env_var_name()`
-- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
+- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
+- [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`
 - [Validation](validation.md) — Constraint validation

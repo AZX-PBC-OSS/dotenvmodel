@@ -393,6 +393,27 @@ class TestFormatDefault:
         result = format_default(field_info, str)
         assert result == '""'
 
+    def test_long_enum_default_truncated_at_medium(self) -> None:
+        from enum import Enum
+
+        class Environment(Enum):
+            DEFAULT = "environment-" + "x" * 40
+
+        result = format_default(FieldInfo(default=Environment.DEFAULT), Environment, truncate=True)
+
+        assert len(result) == TRUNCATE_THRESHOLD_MEDIUM
+        assert result.endswith("...")
+
+    def test_long_dsn_default_truncated_without_exposing_its_password(self) -> None:
+        dsn = PostgresDsn("postgresql://user:secret@localhost/" + "x" * 40)
+
+        result = format_default(FieldInfo(default=dsn), PostgresDsn, truncate=True)
+
+        assert result.startswith('"')
+        assert result.endswith('..."')
+        assert len(result) == TRUNCATE_THRESHOLD_MEDIUM + 2
+        assert "secret" not in result
+
     def test_long_list_default_truncated_at_medium(self) -> None:
         """Joined collection defaults are capped when truncating."""
         field_info = FieldInfo(default=[f"item{i:02d}" for i in range(20)])
@@ -875,9 +896,9 @@ class TestRenderFunctions:
 class TestTableTruncation:
     """Test table rendering with values exceeding column widths."""
 
-    def test_long_env_var_truncation(self) -> None:
-        """Test that very long env variable names are truncated in table."""
-        long_var = "A" * 50  # Exceeds max width of 40
+    def test_long_env_var_not_truncated(self) -> None:
+        """Test that long env variable names stay untruncated in table so identifiers remain copyable."""
+        long_var = "A" * 50  # Exceeds the former 40-char cap
         field = FieldDescription(
             env_var=long_var,
             field_name="test",
@@ -888,8 +909,8 @@ class TestTableTruncation:
             constraints="-",
         )
         output = render_table("Config", "", [field], "\n")
-        # Should be truncated with "..."
-        assert "..." in output
+        assert long_var in output
+        assert "..." not in output
 
     def test_long_type_name_truncation(self) -> None:
         """Test that very long type names are truncated in table."""
@@ -2510,7 +2531,7 @@ class TestEnumSensitiveMemberValues:
 
         assert format_default(FieldInfo(default=KeyEnum.PRIMARY), KeyEnum) == "<secret>"
         assert (
-            format_default(FieldInfo(default=DsnChoice.PROD), DsnChoice)
+            format_default(FieldInfo(default=DsnChoice.PROD), DsnChoice, truncate=False)
             == '"postgresql://deploy:***@localhost:5432/prod"'
         )
 

@@ -1,0 +1,509 @@
+"""Tests for recursive describe output and the public truncate controls.
+
+A nested `DotEnvConfig` field is flattened into its leaves: one row per real
+env var, with the nested class's own `env_prefix` and a dotted `field_name`
+path. `truncate` controls value-level truncation on every public entry point.
+"""
+
+import json
+from enum import Enum
+from pathlib import Path
+
+import pytest
+
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    PostgresDsn,
+    SecretStr,
+    describe_configs,
+    read_env_files,
+)
+from dotenvmodel.describe import describe_single
+from dotenvmodel.describe.formatters import describe_class
+from dotenvmodel.describe.renderers import render_dotenv
+from dotenvmodel.fields import FieldInfo
+
+
+class Section(DotEnvConfig):
+    env_prefix = "APP_SECTION_"
+    port: int = Field(default=10, ge=1, le=100, description="Listening port")
+    label: str = Field(default="section-label", description="Section label")
+
+
+class Outer(DotEnvConfig):
+    env_prefix = "APP_"
+    name: str = Field(default="outer")
+    section: Section = Field(default_factory=Section)
+
+
+class TestRecursiveDescribe:
+    """Nested config sections render as their real, settable env vars."""
+
+    def test_nested_leaves_replace_the_section_row(self) -> None:
+        _, _, fields = describe_class(Outer)
+
+        assert [f.env_var for f in fields] == [
+            "APP_NAME",
+            "APP_SECTION_PORT",
+            "APP_SECTION_LABEL",
+        ]
+        assert [f.field_name for f in fields] == ["name", "section.port", "section.label"]
+        assert [f.type_name for f in fields] == ["str", "int", "str"]
+
+    def test_nested_prefix_is_the_sections_own_not_composed_with_the_parent(self) -> None:
+        _, _, fields = describe_class(Outer)
+
+        port = next(f for f in fields if f.field_name == "section.port")
+        assert port.env_var == "APP_SECTION_PORT"
+        assert "APP_APP_SECTION_PORT" not in {f.env_var for f in fields}
+
+    def test_nested_alias_ignores_the_nested_prefix(self) -> None:
+        class Aliased(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            token: str = Field(default="x", alias="SECTION_TOKEN")
+
+        class WithAlias(DotEnvConfig):
+            section: Aliased = Field(default_factory=Aliased)
+
+        _, _, fields = describe_class(WithAlias)
+
+        assert [f.env_var for f in fields] == ["SECTION_TOKEN"]
+        assert [f.field_name for f in fields] == ["section.token"]
+
+    def test_deeply_nested_leaves_carry_their_full_path(self) -> None:
+        class Middle(DotEnvConfig):
+            inner: Section = Field(default_factory=Section)
+
+        class Top(DotEnvConfig):
+            middle: Middle = Field(default_factory=Middle)
+
+        _, _, fields = describe_class(Top)
+
+        assert [f.field_name for f in fields] == ["middle.inner.port", "middle.inner.label"]
+        assert [f.env_var for f in fields] == ["APP_SECTION_PORT", "APP_SECTION_LABEL"]
+
+    def test_sibling_reuse_of_the_same_section_class_is_allowed(self) -> None:
+        class Siblings(DotEnvConfig):
+            left: Section = Field(default_factory=Section)
+            right: Section = Field(default_factory=Section)
+
+        _, _, fields = describe_class(Siblings)
+
+        assert [f.field_name for f in fields] == [
+            "left.port",
+            "left.label",
+            "right.port",
+            "right.label",
+        ]
+
+    def test_recursive_false_preserves_the_shallow_section_row(self) -> None:
+        _, _, fields = describe_class(Outer, recursive=False)
+
+        assert [f.env_var for f in fields] == ["APP_NAME", "APP_SECTION"]
+        assert [f.field_name for f in fields] == ["name", "section"]
+        assert fields[1].type_name == "Section"
+
+    def test_generate_env_example_emits_the_nested_env_vars(self) -> None:
+        example = Outer.generate_env_example()
+
+        # Every leaf's env var starts with the parent prefix (the nested
+        # prefix extends it), so the header claims the shared prefix.
+        assert "# All variables prefixed with: APP_" in example
+        assert "# APP_SECTION_PORT=10" in example
+        assert '# APP_SECTION_LABEL="section-label"' in example
+        assert "# APP_SECTION=" not in example
+
+    def test_dotenv_header_does_not_claim_nested_leaves_share_the_parent_prefix(self) -> None:
+        class IndependentSection(DotEnvConfig):
+            env_prefix = "INDEPENDENT_"
+            value: str = Field(default="x")
+
+        class Root(DotEnvConfig):
+            env_prefix = "ROOT_"
+            section: IndependentSection = Field(default_factory=IndependentSection)
+
+        example = Root.generate_env_example()
+
+        assert "# Top-level env_prefix: ROOT_" in example
+        assert "# All variables prefixed with:" not in example
+        assert '# INDEPENDENT_VALUE="x"' in example
+
+    def test_nested_secret_defaults_stay_masked_in_env_examples(self) -> None:
+        class SecretSection(DotEnvConfig):
+            env_prefix = "APP_SECRET_"
+            token: SecretStr = Field(default=SecretStr("nested-plaintext"))
+
+        class WithSecret(DotEnvConfig):
+            section: SecretSection = Field(default_factory=SecretSection)
+
+        example = WithSecret.generate_env_example()
+
+        assert "nested-plaintext" not in example
+        assert "# APP_SECRET_TOKEN=your_secret_here" in example
+
+    def test_generate_env_example_recursive_false_emits_the_opaque_section(self) -> None:
+        example = Outer.generate_env_example(recursive=False)
+
+        assert "# APP_SECTION=" in example
+        assert "APP_SECTION_PORT" not in example
+
+    def test_optional_nested_section_stays_a_scalar_leaf(self) -> None:
+        """`Optional[Nested]` is a Union, so it is not a section at runtime either."""
+
+        class MaybeOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        _, _, fields = describe_class(MaybeOuter)
+
+        assert [f.env_var for f in fields] == ["APP_SECTION"]
+        assert fields[0].type_name == "Section | None"
+
+    def test_nested_leaf_uses_the_owning_classes_strip_default(self) -> None:
+        class StrippingSection(DotEnvConfig):
+            env_prefix = "APP_STRIP_"
+            strip_strings = True
+            value: str = Field(default="x")
+
+        class PlainOuter(DotEnvConfig):
+            section: StrippingSection = Field(default_factory=StrippingSection)
+
+        _, _, fields = describe_class(PlainOuter)
+
+        assert "strip" in fields[0].constraints
+
+    def test_parent_strip_default_does_not_leak_into_a_nested_section(self) -> None:
+        class PlainSection(DotEnvConfig):
+            env_prefix = "APP_PLAIN_"
+            value: str = Field(default="x")
+
+        class StrippingOuter(DotEnvConfig):
+            strip_strings = True
+            section: PlainSection = Field(default_factory=PlainSection)
+
+        _, _, fields = describe_class(StrippingOuter)
+
+        assert "strip" not in fields[0].constraints
+
+    def test_json_output_flattens_nested_fields_with_the_existing_schema(self) -> None:
+        data = json.loads(Outer.describe(output_format="json"))
+
+        assert [f["field_name"] for f in data["fields"]] == [
+            "name",
+            "section.port",
+            "section.label",
+        ]
+        assert set(data["fields"][0]) == {
+            "env_var",
+            "field_name",
+            "type_name",
+            "required",
+            "default",
+            "description",
+            "constraints",
+            "separator",
+        }
+
+    def test_describe_classmethod_forwards_recursive(self) -> None:
+        output = Outer.describe(output_format="json", recursive=False)
+
+        assert [f["field_name"] for f in json.loads(output)["fields"]] == ["name", "section"]
+
+    def test_describe_single_forwards_recursive(self) -> None:
+        output = describe_single(Outer, output_format="json", recursive=False)
+
+        assert [f["field_name"] for f in json.loads(output)["fields"]] == ["name", "section"]
+
+    def test_describe_configs_json_forwards_recursive(self) -> None:
+        data = json.loads(describe_configs([Outer], output_format="json"))
+        shallow = json.loads(describe_configs([Outer], output_format="json", recursive=False))
+
+        assert "section.port" in {f["field_name"] for f in data[0]["fields"]}
+        assert [f["field_name"] for f in shallow[0]["fields"]] == ["name", "section"]
+
+    def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A cycle is unreachable through class definitions, so the schema is supplied directly.
+
+        A forward reference stays a string annotation, so no pair of classes can
+        express `A -> B -> A` through `_fields`. The guard exists for
+        defensive safety; this injects the cyclic schema onto the local test
+        classes (auto-reverting) to pin that it fails loudly rather than
+        recursing.
+        """
+
+        class NodeA(DotEnvConfig):
+            pass
+
+        class NodeB(DotEnvConfig):
+            pass
+
+        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
+        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
+
+        with pytest.raises(
+            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+        ):
+            describe_class(NodeA)
+
+    def test_describe_does_not_emit_get_fields_only_unloadable_rows(self) -> None:
+        """Describe must agree with runtime loading and never emit get_fields()-only rows."""
+
+        class OverriddenSection(DotEnvConfig):
+            env_prefix = "APP_SEC_"
+            port: int = Field(default=10)
+
+            @classmethod
+            def get_fields(cls) -> dict[str, tuple[type, FieldInfo]]:
+                fields = super().get_fields()
+                fields["section_only"] = (str, FieldInfo(default="ghost"))
+                return fields
+
+        class OverriddenRoot(DotEnvConfig):
+            env_prefix = "APP_"
+            host: str = Field(default="localhost")
+            section: OverriddenSection = Field(default_factory=OverriddenSection)
+
+            @classmethod
+            def get_fields(cls) -> dict[str, tuple[type, FieldInfo]]:
+                fields = super().get_fields()
+                fields["documented_only"] = (str, FieldInfo(default="ghost"))
+                return fields
+
+        # Public get_fields() keeps the subclass override; runtime loading ignores it.
+        assert "documented_only" in OverriddenRoot.get_fields()
+        assert "section_only" in OverriddenSection.get_fields()
+
+        loaded = OverriddenRoot.load_from_dict(
+            {
+                "APP_HOST": "prod.internal",
+                "APP_SEC_PORT": "99",
+                "APP_DOCUMENTED_ONLY": "ignored",
+                "APP_SEC_SECTION_ONLY": "ignored",
+            }
+        )
+        assert loaded.host == "prod.internal"
+        assert loaded.section.port == 99
+        assert not hasattr(loaded, "documented_only")
+        assert not hasattr(loaded.section, "section_only")
+
+        described = json.loads(OverriddenRoot.describe(output_format="json"))
+        emitted_env_vars = [field["env_var"] for field in described["fields"]]
+        assert emitted_env_vars == ["APP_HOST", "APP_SEC_PORT"]
+
+        example = OverriddenRoot.generate_env_example()
+        assert "APP_DOCUMENTED_ONLY" not in example
+        assert "APP_SEC_SECTION_ONLY" not in example
+
+    def test_emitted_nested_env_vars_load_back_through_both_entry_points(
+        self, tmp_path: Path
+    ) -> None:
+        """Env vars describe()/generate_env_example() emit must load back with non-default values."""
+
+        class CredSection(DotEnvConfig):
+            env_prefix = "APP_CRED_"
+            username: str = Field(default="unset")
+            token: str = Field(default="unset", alias="CRED_TOKEN")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            host: str = Field(default="unset")
+            cred: CredSection = Field(default_factory=CredSection)
+
+        _, _, fields = describe_class(Root)
+        emitted = [f.env_var for f in fields]
+        assert emitted == ["APP_HOST", "APP_CRED_USERNAME", "CRED_TOKEN"]
+
+        # Non-default values keyed by exactly the emitted env var names, so a
+        # failed load cannot be masked by the fields' defaults.
+        values = {"APP_HOST": "prod.internal", "APP_CRED_USERNAME": "ci", "CRED_TOKEN": "tok-1"}
+
+        from_dict = Root.load_from_dict(values)
+        assert (from_dict.host, from_dict.cred.username, from_dict.cred.token) == (
+            "prod.internal",
+            "ci",
+            "tok-1",
+        )
+
+        # Same env vars, this time through a real .env file: the generated
+        # example's key names must be the ones a load actually reads.
+        (tmp_path / ".env").write_text("\n".join(f"{k}={values[k]}" for k in emitted) + "\n")
+
+        from_env = Root.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert (from_env.host, from_env.cred.username, from_env.cred.token) == (
+            "prod.internal",
+            "ci",
+            "tok-1",
+        )
+
+
+class TestTruncate:
+    """`truncate` defaults per format and overrides it on every entry point."""
+
+    @staticmethod
+    def _config() -> type[DotEnvConfig]:
+        class Config(DotEnvConfig):
+            value: str = Field(
+                default="x" * 40,
+                description="y" * 60,
+            )
+
+        return Config
+
+    def test_none_keeps_the_per_format_default(self) -> None:
+        config = self._config()
+
+        assert "x" * 40 not in config.describe(output_format="table")
+        assert "x" * 40 not in config.describe(output_format="markdown")
+        # Full-value formats do not truncate unless asked.
+        for output_format in ("json", "dotenv", "html"):
+            output = config.describe(output_format=output_format)
+            assert "x" * 40 in output
+            assert "y" * 60 in output
+
+    def test_false_renders_full_values_in_every_format(self) -> None:
+        config = self._config()
+
+        for output_format in ("table", "markdown", "json", "dotenv", "html"):
+            output = config.describe(output_format=output_format, truncate=False)
+            assert "x" * 40 in output, output_format
+            assert "y" * 60 in output, output_format
+
+    def test_true_forces_truncation_in_full_value_formats(self) -> None:
+        config = self._config()
+
+        for output_format in ("json", "dotenv", "html"):
+            output = config.describe(output_format=output_format, truncate=True)
+            assert "x" * 40 not in output, output_format
+            assert "y" * 60 not in output, output_format
+            assert "..." in output, output_format
+
+    def test_true_forces_path_default_truncation_in_every_format(self) -> None:
+        path = Path("/tmp") / ("segment-" + "x" * 40)
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=path)
+
+        for output_format in ("table", "markdown", "json", "dotenv", "html"):
+            output = Config.describe(output_format=output_format, truncate=True)
+            ellipsis = r"\.\.\." if output_format == "markdown" else "..."
+            assert str(path) not in output, output_format
+            assert ellipsis in output, output_format
+
+    def test_explicit_flag_controls_constraints_in_every_format(self) -> None:
+        pattern = "a" * 40
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="x", regex=pattern)
+
+        for output_format in ("table", "markdown", "json", "dotenv", "html"):
+            assert pattern in Config.describe(output_format=output_format, truncate=False)
+            assert pattern not in Config.describe(output_format=output_format, truncate=True)
+
+    def test_describe_configs_forwards_truncate_to_json(self) -> None:
+        config = self._config()
+
+        untruncated = json.loads(describe_configs([config], output_format="json"))
+        truncated = json.loads(describe_configs([config], output_format="json", truncate=True))
+
+        assert untruncated[0]["fields"][0]["description"] == "y" * 60
+        assert truncated[0]["fields"][0]["description"].endswith("...")
+
+    def test_describe_configs_forwards_false_to_the_table_renderer(self) -> None:
+        config = self._config()
+
+        output = describe_configs([config], truncate=False)
+
+        assert "x" * 40 in output
+        assert "y" * 60 in output
+
+    def test_truncated_dotenv_quoted_dsn_and_path_remain_parseable(self, tmp_path: Path) -> None:
+        """Truncating quoted DSN and Path defaults must keep emitted dotenv lines parseable."""
+
+        class DsnChoice(Enum):
+            PROD = PostgresDsn("postgresql://user:secret@localhost:5432/" + "x" * 40)
+
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(
+                default=PostgresDsn("postgresql://user:secret@localhost:5432/" + "x" * 40)
+            )
+            enum_dsn: DsnChoice = Field(default=DsnChoice.PROD)
+            quoted_path_early: Path = Field(
+                default=Path("/srv/dir #1/" + "segment-" * 6 + "file.txt")
+            )
+            quoted_path_late: Path = Field(default=Path("/srv/" + "segment-" * 6 + "file #1.txt"))
+
+        dotenv_output = Config.describe(output_format="dotenv", truncate=True)
+        assert "secret" not in dotenv_output
+
+        expected_keys = ("DSN", "ENUM_DSN", "QUOTED_PATH_EARLY", "QUOTED_PATH_LATE")
+        uncommented = [
+            line[2:]
+            for line in dotenv_output.splitlines()
+            if any(line.startswith(f"# {key}=") for key in expected_keys)
+        ]
+        assert len(uncommented) == len(expected_keys)
+
+        (tmp_path / ".env").write_text("\n".join(uncommented) + "\n", encoding="utf-8")
+        layer = read_env_files(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert set(layer.values) == set(expected_keys)
+        for key in expected_keys:
+            assert layer.values[key].endswith("..."), key
+        assert layer.values["QUOTED_PATH_EARLY"].startswith("/srv/dir #1/")
+        assert "secret" not in layer.values["DSN"]
+        assert "secret" not in layer.values["ENUM_DSN"]
+
+    def test_describe_class_dotenv_defaults_to_untruncated(self, tmp_path: Path) -> None:
+        """Lower-level describe_class(..., dotenv=True) matches public dotenv untruncated default."""
+        long_path = Path("/srv/dir#1/" + "segment-" * 6 + "file.txt")
+
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(
+                default=PostgresDsn("postgresql://user:secret@localhost:5432/" + "x" * 40)
+            )
+            data_dir: Path = Field(default=long_path)
+
+        class_name, prefix, fields = describe_class(Config, dotenv=True)
+        _, _, explicit_full = describe_class(Config, truncate=False, dotenv=True)
+
+        assert [f.default for f in fields] == [f.default for f in explicit_full]
+
+        dotenv_output = render_dotenv(class_name, prefix, fields, "\n")
+        uncommented = [
+            line[2:]
+            for line in dotenv_output.splitlines()
+            if line.startswith(("# DSN=", "# DATA_DIR="))
+        ]
+        (tmp_path / ".env").write_text("\n".join(uncommented) + "\n", encoding="utf-8")
+        layer = read_env_files(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert layer.values["DATA_DIR"] == str(long_path)
+        assert layer.values["DSN"] == "postgresql://user:***@localhost:5432/" + "x" * 40
+
+    def test_default_table_keeps_full_nested_env_vars_while_truncating_values(self) -> None:
+        """Default table keeps full env-var identifiers so nested leaves do not collide."""
+
+        class PoolSettings(DotEnvConfig):
+            env_prefix = "APP_DATABASE_CONNECTION_POOL_"
+            max_overflow_size: int = Field(default=10, description="d" * 60)
+            max_overflow_size_retries: str = Field(default="v" * 40, description="e" * 60)
+
+        class AppConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            pool: PoolSettings = Field(default_factory=PoolSettings)
+
+        output = AppConfig.describe()
+
+        col0_cells = [
+            line.split("|")[1].strip()
+            for line in output.splitlines()
+            if line.startswith("|") and not line.startswith("| ENV Variable")
+        ]
+        assert col0_cells == [
+            "APP_DATABASE_CONNECTION_POOL_MAX_OVERFLOW_SIZE",
+            "APP_DATABASE_CONNECTION_POOL_MAX_OVERFLOW_SIZE_RETRIES",
+        ]
+        assert "d" * 60 not in output
+        assert "v" * 40 not in output
+        assert "..." in output

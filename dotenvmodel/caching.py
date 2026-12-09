@@ -1,7 +1,8 @@
 """Cached singleton-instance machinery for DotEnvConfig subclasses.
 
 Provides the internal implementation behind ``DotEnvConfig.cached()``,
-``DotEnvConfig.reset_cached()``, and ``DotEnvConfig.cached_override()``.
+``DotEnvConfig.reset_cached()``, ``DotEnvConfig.cached_override()``,
+``DotEnvConfig.is_cached()``, and ``DotEnvConfig.peek_cached()``.
 The public API lives on ``DotEnvConfig`` itself as thin classmethod wrappers
 that preserve concrete-subclass typing (``Self``); this module operates on
 plain ``type[DotEnvConfig]`` / ``DotEnvConfig`` and is not part of the
@@ -42,6 +43,11 @@ Thread safety:
     (e.g. ``thread.join()``) that touches the cache — the joining thread
     holds the lock while the joined thread waits for it, deadlocking
     both.
+
+    The introspection probes ``is_cached()`` / ``peek_cached()`` are
+    deliberately lock-free: they are transient point-in-time observations
+    (also ``True``/non-``None`` while a ``cached_override()`` block is
+    active), not primitives for check-then-act synchronization.
 """
 
 from __future__ import annotations

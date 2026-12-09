@@ -1,0 +1,220 @@
+# Testing Configuration
+
+Configuration tests should be hermetic: they must not depend on the developer's
+shell, a repository `.env` file, or the order tests run in. Field values live
+on each config object; only `cached()` adds process-wide state, with the scoped
+override covered below. The same handful of seams make every test deterministic:
+
+- `load_from_dict()` for a fixed set of values
+- `cached_override()` for a scoped singleton replacement
+- `is_cached()` / `peek_cached()` for reading cache state without loading
+- `tmp_path` plus the `read_dotfiles` / `read_environ` knobs for the file cascade
+
+## Unit tests with `load_from_dict()`
+
+`load_from_dict()` is the deterministic constructor. It takes the values
+explicitly, skips the environment and dotfile cascade as field-value sources,
+and still coerces, validates, and runs `post_load()` exactly like `load()`:
+
+```python
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Settings(DotEnvConfig):
+    database_url: str = Field()
+    port: int = Field(default=8000, ge=1, le=65535)
+    debug: bool = Field(default=False)
+
+
+def test_settings_parse_the_expected_types() -> None:
+    settings = Settings.load_from_dict(
+        {
+            "DATABASE_URL": "sqlite:///:memory:",
+            "PORT": "9000",
+            "DEBUG": "true",
+        }
+    )
+
+    assert settings.port == 9000
+    assert settings.debug is True
+```
+
+Keys may be written as the environment variable name (`"PORT"`, prefix
+included) or as the Python field name (`"port"`); the env-var spelling is
+checked first, so it wins when both are present. Pass `validate=False` when a
+test needs to exercise parsing without constraints.
+
+For a config with nested sections, key nested overrides by their emitted leaf
+env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as
+`"oidc.port"` (as published in `describe()` output) are not accepted input
+keys — they are silently ignored, as is a nested section's own env var (e.g.,
+`"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable
+placeholder). A bare field name (`"port"`) resolves independently in the
+parent and every nested section, so it can set the same field name in more
+than one section.
+
+A field default containing a `${VAR}` template still resolves against
+`os.environ`, because that is the documented `load()` behavior for string
+defaults. A test that must be hermetic around templates should use
+`load(read_dotfiles=False, read_environ=False)` with the value supplied
+another way.
+
+!!! warning "Bare construction is not a loaded config"
+
+    `Settings()` runs no `load()` and applies no field defaults — every field
+    is `None` until a load path populates it. A test that constructs a config
+    directly and asserts on a default is testing the metaclass, not your
+    configuration:
+
+    ```python
+    assert Settings().port is None  # NOT 8000
+    settings = Settings.load_from_dict({"DATABASE_URL": "sqlite:///:memory:"})
+    assert settings.port == 8000
+    ```
+
+## Scoped singleton overrides
+
+If the application calls `Settings.cached()`, a test that changes values must
+control that singleton. `cached_override()` replaces it for the duration of a
+`with` block and restores the previous state on exit — even when the block
+raises — so it cannot leak into the next test:
+
+```python
+def test_startup_uses_the_test_database() -> None:
+    test_settings = Settings.load_from_dict({"DATABASE_URL": "sqlite:///:memory:"})
+
+    with Settings.cached_override(test_settings):
+        assert Settings.cached() is test_settings
+        run_startup()
+    # The previous cached() state (or its absence) is restored here.
+```
+
+For blanket cache isolation across a test module, clear the cache before and
+after each test in an autouse fixture instead:
+
+```python
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_settings_cache():
+    Settings.reset_cached()
+    yield
+    Settings.reset_cached()
+```
+
+`reset_cached()` only affects the exact class it is called on; subclasses keep
+their own caches.
+
+## Probing the cache without loading
+
+`is_cached()` and `peek_cached()` inspect only the class's own cache entry.
+They perform no environment or file I/O and never call `load()`, which makes
+them safe in a pre-startup check that must fail closed without triggering a
+load:
+
+```python
+def test_url_check_runs_against_the_loaded_settings() -> None:
+    assert Settings.is_cached() is False
+
+    with Settings.cached_override(
+        Settings.load_from_dict({"DATABASE_URL": "postgresql://localhost/app"})
+    ):
+        loaded = Settings.peek_cached()
+        assert loaded is not None
+        assert loaded.database_url.startswith("postgresql://")
+```
+
+Both probes read the cache installed by `cached_override()`, and a subclass of
+a cached class reports its own cold cache (`False` / `None`) until it has been
+cached itself.
+
+## Cascade integration tests
+
+When the behaviour under test *is* the cascade — file precedence, environment
+name selection, interpolation — give the load a private directory and explicit
+knobs instead of mutating the process environment:
+
+```python
+from pathlib import Path
+
+import pytest
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+
+
+def test_env_specific_file_beats_the_base_file(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("APP_PORT=8000\n")
+    (tmp_path / ".env.test").write_text("APP_PORT=9000\n")
+
+    settings = Settings.load(
+        env="test",
+        env_dir=tmp_path,
+        read_dotfiles=True,
+        read_environ=False,
+        load_local=False,
+    )
+
+    assert settings.port == 9000
+```
+
+- `env_dir=tmp_path` keeps file discovery inside the test's own directory.
+- `env="test"` selects `.env.test`; the example also pins `read_dotfiles=True`
+  and `load_local=False` so ambient `DOTENV_*` knobs cannot change the fixture.
+  Pass `load_local=True` when a test is about `.local` precedence.
+- `read_environ=False` excludes the process environment as a value source, so
+  an ambient `APP_PORT` cannot beat the fixture. The `ENV` / `DOTENV_*` knobs
+  still resolve from the environment.
+- `read_dotfiles=False` skips file discovery entirely when a test is only
+  about environment variables and defaults.
+
+Use `monkeypatch.setenv()` for process-environment values and
+`monkeypatch.delenv(..., raising=False)` for absence. `monkeypatch` automatically
+restores the previous environment when the test ends, so no manual snapshot is
+needed.
+
+For interpolation tests, write both keys into the same fixture file and let the
+real parser resolve them — that exercises the same code path production uses:
+
+```python
+def test_value_interpolates_an_earlier_key(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("HOST=db.internal\nDSN=postgres://${HOST}/app\n")
+
+    class Dsn(DotEnvConfig):
+        dsn: str = Field(default="")
+
+    loaded = Dsn.load(
+        env="test",
+        env_dir=tmp_path,
+        read_dotfiles=True,
+        read_environ=False,
+        load_local=False,
+    )
+    assert loaded.dsn == "postgres://db.internal/app"
+```
+
+## Avoid these patterns
+
+- **Global `os.environ` save/restore.** Hand-rolled snapshot/teardown is easy to
+  get wrong and hides what a test actually depends on. Use `load_from_dict()` or
+  `monkeypatch`; use `tmp_path` for files.
+- **Pydantic test idioms.** dotenvmodel is Pydantic-style, not Pydantic: there is
+  no `BaseSettings`, `SettingsConfigDict`, or `model_config`, so there is nothing
+  to patch there. Configure the load through the documented arguments and knobs.
+- **Reading private state to assert behaviour.** Prefer a load result, a
+  `describe()` output, a cache probe, or a caught `ValidationError` over poking
+  at internals.
+
+## See Also
+
+- [Loading Configuration](loading.md) — the layer model and every behavior knob
+- [Configuration Documentation](configuration-docs.md) — `describe()` and
+  `generate_env_example()` for documentation tests
+- [Validation](validation.md) — asserting on `ValidationError` and
+  `ConstraintViolationError`
+- [Error Handling](error-handling.md) — the exception hierarchy

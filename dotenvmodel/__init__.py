@@ -28,12 +28,21 @@ Public API:
     - `DotEnvConfig.cached` / `DotEnvConfig.reset_cached` / `DotEnvConfig.cached_override`:
       Process-wide thread-safe singleton accessor, its reset, and a scoped
       self-restoring override for test isolation
+    - `DotEnvConfig.is_cached` / `DotEnvConfig.peek_cached`: Read-only cache
+      probes that never trigger `load()`
     - `SecretStr`: String type that hides values in logs
     - `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with validation
     - `Json`: Type for parsing JSON strings
     - `LoadParams`: Frozen record of resolved load parameters (env, override,
       env_dir, read_dotfiles, read_environ, load_local), as returned by
       `DotEnvConfig.loaded_with()`
+    - `resolve_load_params`: Resolve every load knob through the
+      argument > environment variable > default tiers
+    - `resolve_env_value`: Apply the process-env / dotfile / default
+      precedence rule to one variable without loading a config
+    - `FieldInfo`: Field metadata, as returned by `DotEnvConfig.get_fields()`
+    - `get_env_var_name`: Compute a field's env var name, honouring its alias
+      and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
       process environment
     - `DotenvLayer`: The merged-cascade record (values, base_dir, files)
@@ -63,8 +72,15 @@ from dotenvmodel.exceptions import (
     TypeCoercionError,
     ValidationError,
 )
-from dotenvmodel.fields import Field, Required, ValidatorContext, field_validator
-from dotenvmodel.loading import DotenvLayer, LoadParams, read_env_files
+from dotenvmodel.fields import Field, FieldInfo, Required, ValidatorContext, field_validator
+from dotenvmodel.loading import (
+    DotenvLayer,
+    LoadParams,
+    get_env_var_name,
+    read_env_files,
+    resolve_env_value,
+    resolve_load_params,
+)
 from dotenvmodel.logging_config import configure_logging, disable_logging
 from dotenvmodel.types import (
     HttpUrl,
@@ -81,6 +97,7 @@ __all__ = [
     "DotEnvModelError",
     "DotenvLayer",
     "Field",
+    "FieldInfo",
     "HttpUrl",
     "Json",
     "LoadParams",
@@ -99,5 +116,8 @@ __all__ = [
     "disable_logging",
     "field_validator",
     "generate_env_example",
+    "get_env_var_name",
     "read_env_files",
+    "resolve_env_value",
+    "resolve_load_params",
 ]

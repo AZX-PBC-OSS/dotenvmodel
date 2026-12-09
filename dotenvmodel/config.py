@@ -13,11 +13,14 @@ from typing import Any, ClassVar, Literal, Self, cast, get_origin
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._schema import is_nested_config_type
 from dotenvmodel.caching import (
     acquire_cached,
     begin_override,
     clear_cached,
     end_override,
+    get_cached,
+    has_cached,
 )
 from dotenvmodel.coercion import apply_strip, coerce_value, is_string_like_type, unwrap_optional
 from dotenvmodel.exceptions import (
@@ -34,6 +37,7 @@ from dotenvmodel.loading import (
     get_env_var_name,
     interpolate_value,
     read_env_files,
+    resolve_env_value,
     resolve_load_params,
 )
 from dotenvmodel.metaclass import ConfigMeta
@@ -356,42 +360,6 @@ def _layer_for(params: LoadParams) -> DotenvLayer | None:
     )
 
 
-def _resolve_raw_value(
-    env_var_name: str,
-    dotenv_layer: DotenvLayer | None,
-    override: bool,
-    read_environ: bool,
-) -> str | None:
-    """Resolve one field's raw value across the process-env and dotfile layers.
-
-    With ``override`` False (the default) the process environment wins;
-    with ``override`` True the merged dotfile layer wins. The losing layer
-    is the fallback, and ``None`` (field default) only when both are unset.
-    With ``read_environ`` False the process environment is not consulted
-    at all — the dotfile layer is the only external source, and ``override``
-    becomes moot.
-    """
-    # The single gate excluding os.environ from per-field lookup. Every
-    # caller must pass read_environ explicitly; a forgotten thread is a
-    # loud TypeError here, not a silent environ leak.
-    os_value = os.getenv(env_var_name) if read_environ else None
-    file_value = dotenv_layer.values.get(env_var_name) if dotenv_layer is not None else None
-    if override:
-        value, source = (
-            (file_value, "dotfile layer") if file_value is not None else (os_value, "process env")
-        )
-    else:
-        value, source = (
-            (os_value, "process env") if os_value is not None else (file_value, "dotfile layer")
-        )
-    # Log the source only, never the value — a raw value may be a secret.
-    if value is not None:
-        logger.debug(f"{env_var_name}: resolved from {source}")
-    else:
-        logger.debug(f"{env_var_name}: unset in every layer, using the field default")
-    return value
-
-
 class DotEnvConfig(metaclass=ConfigMeta):
     """Base class for type-safe environment configuration.
 
@@ -538,7 +506,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # rather than raising MissingFieldError. "Required" is expressed
         # on the nested class's own fields instead. See
         # TestRequiredNestedConfigField below for the pinned behavior.
-        if isinstance(field_type, type) and issubclass(field_type, DotEnvConfig):
+        if is_nested_config_type(field_type):
             nested = field_type()
             nested._load_fields(
                 env_source,
@@ -769,7 +737,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 if raw_value is None:
                     raw_value = env_source.get(field_name)
             else:
-                raw_value = _resolve_raw_value(env_var_name, dotenv_layer, override, read_environ)
+                raw_value = resolve_env_value(
+                    env_var_name,
+                    dotenv_layer=dotenv_layer,
+                    override=override,
+                    read_environ=read_environ,
+                )
 
             try:
                 value = self._process_field(
@@ -1113,7 +1086,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Args:
             data: Dictionary mapping environment variable names (or field names) to
                 string values. Keys can be either the env var name (e.g., "DATABASE_URL")
-                or the field name (e.g., "database_url") — env var names take precedence
+                or the field name (e.g., "database_url") — env var names take precedence.
+                For a config with nested sections, key nested overrides by their emitted
+                leaf env var names (e.g., "APP_OIDC_PORT"); dotted identities such as
+                "oidc.port" (as published in describe() output) and a nested section's
+                own env var (e.g., "APP_OIDC" as emitted by recursive=False describe
+                output) are not accepted keys and are silently ignored. A bare field
+                name ("port") resolves independently in the parent and every nested
+                section, so it can set the same field name in more than one section
             validate: Whether to perform validation (default True). Set to False
                 to skip validation for performance or testing edge cases
 
@@ -1271,6 +1251,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         See Also:
             - [`load`][dotenvmodel.config.DotEnvConfig.load]: One-shot loading.
+            - [`is_cached`][dotenvmodel.config.DotEnvConfig.is_cached]: Check
+              the cache without loading it.
+            - [`peek_cached`][dotenvmodel.config.DotEnvConfig.peek_cached]:
+              Read the cached instance without loading it.
             - [`reset_cached`][dotenvmodel.config.DotEnvConfig.reset_cached]:
               Clear the cache for this class.
             - [`cached_override`][dotenvmodel.config.DotEnvConfig.cached_override]:
@@ -1280,6 +1264,80 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Self,
             acquire_cached(cls, env, override, env_dir, read_dotfiles, read_environ, load_local),
         )
+
+    @classmethod
+    def is_cached(cls) -> bool:
+        """Return whether this exact class has a cached `cached()` instance.
+
+        A read-only probe: it inspects this class's own cache entry, performs
+        no environment or file I/O, and never calls `load()`. Safe to call
+        before startup to decide whether a config has already been loaded.
+        Only the exact class is inspected — a subclass of a cached class
+        reports `False` until it has been cached itself. Also returns `True`
+        while a `cached_override()` block is active (the override instance is
+        the cached instance for the block's duration). Both this probe and
+        `peek_cached()` are deliberately lock-free, transient point-in-time
+        observations — not for check-then-act synchronization.
+
+        When to use:
+            - Pre-startup checks that need to fail closed before a config is
+              loaded (e.g. an allow-list check that must not trigger I/O)
+            - Tests that assert on cache state without loading
+
+        Returns:
+            `True` if this class has its own cached instance, `False` otherwise.
+
+        Example:
+            ```python
+            assert AppConfig.is_cached() is False
+            config = AppConfig.cached()
+            assert AppConfig.is_cached() is True
+            ```
+
+        See Also:
+            - [`peek_cached`][dotenvmodel.config.DotEnvConfig.peek_cached]: Get
+              the instance without loading it.
+            - [`reset_cached`][dotenvmodel.config.DotEnvConfig.reset_cached]:
+              Clear the cache for this class.
+        """
+        return has_cached(cls)
+
+    @classmethod
+    def peek_cached(cls) -> Self | None:
+        """Return this class's cached instance without loading one.
+
+        A read-only probe: it reads the instance `cached()` already stored,
+        performs no environment or file I/O, and never calls `load()`. Returns
+        `None` when this exact class has not been cached. While a
+        `cached_override()` block is active, the override instance is
+        returned. A subclass of a cached class gets `None` until it has been
+        cached itself. Like `is_cached()`, this is a deliberately lock-free,
+        transient point-in-time observation — not for check-then-act
+        synchronization.
+
+        When to use:
+            - Reading an already-loaded config in pre-startup checks that must
+              not trigger `load()` (e.g. an SSRF allow-list that fails closed)
+            - Asserting on cache state in tests without loading
+
+        Returns:
+            The cached instance, or `None` if this class is not cached.
+
+        Example:
+            ```python
+            cached = AppConfig.peek_cached()
+            if cached is None:
+                raise RuntimeError("AppConfig must be loaded before URL validation")
+            check_url(cached.base_url)
+            ```
+
+        See Also:
+            - [`is_cached`][dotenvmodel.config.DotEnvConfig.is_cached]: Boolean
+              form of the same probe.
+            - [`cached`][dotenvmodel.config.DotEnvConfig.cached]: Loads on
+              first call.
+        """
+        return cast(Self | None, get_cached(cls))
 
     @classmethod
     def reset_cached(cls) -> None:
@@ -1495,6 +1553,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Returns a copy of the fields dictionary to prevent external modification.
 
+        This is an inspection helper only: `describe()`, `generate_env_example()`,
+        `load()`, `load_from_dict()`, and `reload()` read the metaclass-assembled
+        `_fields` registry directly, so overriding `get_fields()` affects its own
+        callers only and does not alter schema rendering or loading.
+
         Returns:
             Dictionary mapping field names to tuples of (type, FieldInfo)
 
@@ -1516,6 +1579,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         output_format: Literal["table", "markdown", "json", "html", "dotenv"] = "table",
         output: str | Path | None = None,
         line_ending: str | None = None,
+        *,
+        truncate: bool | None = None,
+        recursive: bool = True,
     ) -> str:
         """
         Generate documentation describing this configuration class.
@@ -1528,6 +1594,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             output: Optional file path to save the output to
             line_ending: Line ending to use (e.g., "\\n", "\\r\\n", "\\r").
                 If None, uses platform default (os.linesep)
+            truncate: Whether to truncate long values, descriptions, and
+                constraints. `None` (the default) truncates for `table` and
+                `markdown` and renders full values for `json`, `dotenv`, and
+                `html`; `True` forces truncation everywhere; `False` renders
+                full values everywhere, including the table's column widths.
+            recursive: Whether to descend into nested `DotEnvConfig` fields
+                (default `True`). Nested leaves are flattened with dotted
+                `field_name` paths and each renders its own env var, computed
+                with the nested class's own `env_prefix`. `False` preserves
+                the shallow one-row-per-field output.
 
         Returns:
             Formatted string describing the configuration
@@ -1552,18 +1628,28 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
             # Use Windows line endings
             AppConfig.describe(output_format="markdown", line_ending="\\r\\n")
+
+            # Render every value in full, even in the table format
+            AppConfig.describe(truncate=False)
             ```
         """
         from dotenvmodel.describe import describe_single
 
         return describe_single(
-            cls, output_format=output_format, output=output, line_ending=line_ending
+            cls,
+            output_format=output_format,
+            output=output,
+            line_ending=line_ending,
+            truncate=truncate,
+            recursive=recursive,
         )
 
     @classmethod
     def generate_env_example(
         cls,
         output: str | Path | None = None,
+        *,
+        recursive: bool = True,
     ) -> str:
         """
         Generate a .env.example file for onboarding new developers.
@@ -1576,6 +1662,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Args:
             output: Optional file path to save the .env.example to (e.g., ".env.example")
+            recursive: Whether to descend into nested `DotEnvConfig` fields
+                (default `True`) and emit each nested leaf's real env var.
 
         Returns:
             .env.example file content
@@ -1610,4 +1698,4 @@ class DotEnvConfig(metaclass=ConfigMeta):
         """
         from dotenvmodel.describe import generate_env_example
 
-        return generate_env_example(cls, output=output)
+        return generate_env_example(cls, output=output, recursive=recursive)

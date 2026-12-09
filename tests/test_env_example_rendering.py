@@ -12,8 +12,12 @@ import os
 import subprocess
 import sys
 from enum import Enum
+from pathlib import Path
+
+import pytest
 
 from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json
 
 
@@ -128,6 +132,68 @@ class TestParseableRendering:
 
         example = Config.generate_env_example()
         assert '# FLAGS={"beta": true}' in example
+
+    def test_path_default_renders_plain_in_dotenv_and_repr_in_display_formats(self) -> None:
+        """A `.env` value must load back, so the dotenv form drops the `Path(...)` wrapper."""
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=Path("/data"))
+
+        example = Config.generate_env_example()
+        assert "# DATA_DIR=/data" in example
+        assert "Path(" not in example
+
+        assert "Path('/data')" in Config.describe(output_format="table")
+        assert "Path\\('/data'\\)" in Config.describe(output_format="markdown")
+        assert "Path('/data')" in Config.describe(output_format="json")
+        assert "Path('/data')" in Config.describe(output_format="html")
+
+        config = Config.load_from_dict({"DATA_DIR": "/data"})
+        assert config.data_dir == Path("/data")
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            Path("/tmp/service data #primary"),
+            Path("'/tmp/service data'"),
+            Path("/tmp/${HOME}/service data"),
+            Path("/tmp/${HOME}/a #b"),
+            Path("/tmp/service data\t"),
+            Path('/tmp/service "primary"'),
+            Path("/tmp/service\nprimary"),
+            Path("C:\\Program Files\\Acme #1\\${HOME}\\"),
+        ],
+        ids=[
+            "comment-character",
+            "single-quotes",
+            "interpolation-syntax",
+            "interpolation-and-comment",
+            "trailing-tab",
+            "double-quotes",
+            "newline",
+            "windows-backslashes-comment-and-interpolation",
+        ],
+    )
+    def test_path_default_with_dotenv_syntax_round_trips_through_env_file(
+        self, tmp_path: Path, path: Path
+    ) -> None:
+        """The generated value must survive dotenv parsing, not just direct dict coercion."""
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=path, resolve_path=False)
+
+        example = Config.generate_env_example()
+        value_line = next(line for line in example.splitlines() if line.startswith("# DATA_DIR="))
+        (tmp_path / ".env").write_text(value_line.removeprefix("# ") + "\n")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert config.data_dir == path
+        # The generated line itself must supply the value — not the field's
+        # identical default: parse the written .env directly.
+        assert read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values[
+            "DATA_DIR"
+        ] == str(path)
 
 
 class TestEnumCollectionRendering:

@@ -18,8 +18,10 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._redaction import redact_url_password
+from dotenvmodel._schema import leaf_fields
 from dotenvmodel.coercion import is_string_like_type
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
+from dotenvmodel.loading import _escape_interpolation
 from dotenvmodel.types import BaseDsn, SecretStr, is_sensitive_type
 
 if TYPE_CHECKING:
@@ -27,9 +29,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(LOGGER_NAME)
 
-# Maximum column widths to prevent unbounded table growth
+# Maximum column widths to prevent unbounded table growth.
+# Column 0 (ENV Variable) is intentionally uncapped so long or nested
+# environment variable names stay copyable and never collide on a shared prefix.
 MAX_WIDTHS = {
-    0: 40,  # ENV Variable
     1: 30,  # Type
     2: 8,  # Required
     3: 25,  # Default
@@ -71,7 +74,7 @@ class FieldDescription:
 
     Attributes:
         env_var: The environment variable name (with prefix applied)
-        field_name: The Python field name
+        field_name: The Python field name, or dotted path for a nested leaf
         type_name: Human-readable type string (e.g., "list[str]")
         required: Whether the field is required
         default: Formatted default value string (e.g., "8000", "None", "-")
@@ -448,12 +451,11 @@ def _render_collection_item(item: Any) -> str:
 
 
 def _bounded(rendered: str, truncate: bool) -> str:
-    """Cap a joined/JSON default at ``TRUNCATE_THRESHOLD_MEDIUM`` when truncating.
+    """Cap a rendered default at ``TRUNCATE_THRESHOLD_MEDIUM`` when truncating.
 
     Truncated display formats (table, markdown) bound collection renders
-    the way the repr path always has; the dotenv format renders
-    untruncated so ``.env.example`` values stay complete and
-    round-trippable.
+    the way the repr path always has. The dotenv format opts out by default;
+    explicitly forcing truncation can make an example incomplete.
     """
     if truncate and len(rendered) > TRUNCATE_THRESHOLD_MEDIUM:
         return rendered[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
@@ -465,11 +467,14 @@ def _render_default_value(
     field_info: FieldInfo,
     field_type: TypeForm[Any],
     truncate: bool,
+    *,
+    dotenv: bool,
 ) -> str:
     """Render a default value in the format dotenvmodel itself parses back.
 
     Split out from ``format_default`` so the whole rendering pipeline can
-    be guarded by its never-crash handler.
+    be guarded by its never-crash handler. ``dotenv`` selects the ``.env``
+    file form rather than the display form (see the ``Path`` branch).
     """
     if value is None:
         return "None"
@@ -481,18 +486,20 @@ def _render_default_value(
         if isinstance(member_value, SecretStr):
             return "<secret>"
         if isinstance(member_value, BaseDsn):
-            # Match the scalar DSN default render: quoted, password redacted.
-            return f'"{_format_enum_member_value(member_value)}"'
-        return str(member_value)
+            # Match the scalar DSN default render: password redacted, bounded
+            # before surrounding quotes so forced truncation stays parseable.
+            return f'"{_bounded(_format_enum_member_value(member_value), truncate)}"'
+        return _bounded(str(member_value), truncate)
 
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
     # (e.g. `PostgresDsn | RedisDsn | None`) so nested defaults are redacted.
     if _is_type_in_union(field_type, SecretStr):
         return "<secret>"
 
-    # DSN defaults may embed credentials; redact the password before display.
+    # DSN defaults may embed credentials; redact the password before bounding
+    # and add surrounding quotes afterwards so truncated dotenv lines stay valid.
     if _is_type_in_union(field_type, BaseDsn) and isinstance(value, str):
-        return f'"{redact_url_password(str.__str__(value))}"'
+        return f'"{_bounded(redact_url_password(str.__str__(value)), truncate)}"'
 
     if _is_json_typed(field_type) and isinstance(value, (list, dict)):
         return _bounded(json.dumps(value), truncate)
@@ -532,7 +539,20 @@ def _render_default_value(
         return str(value)
 
     if isinstance(value, Path):
-        return f"Path({str(value)!r})"
+        # Display formats annotate the type: `Path('/data')`. A `.env` file
+        # needs the value an uncommented line can load back, so the dotenv
+        # form is the plain path string. Two adjustments keep it literal:
+        # a `${` in the path would be interpolated on reload, so the
+        # doubled-brace escape is emitted; and dotenv-significant
+        # characters (quotes, `#`, line breaks, surrounding whitespace) are
+        # JSON-quoted so the parser returns them as data.
+        path = str(value)
+        if dotenv:
+            path = _bounded(_escape_interpolation(path), truncate)
+            if path != path.strip() or any(char in path for char in ('"', "'", "#", "\n", "\r")):
+                return json.dumps(path, ensure_ascii=False)
+            return path
+        return _bounded(f"Path({path!r})", truncate)
 
     # Collections render exactly as _coerce_list/_coerce_dict parse them
     # back; empty collections render as an empty value (not "[]", which
@@ -564,7 +584,13 @@ def _render_default_value(
     return repr_str
 
 
-def format_default(field_info: FieldInfo, field_type: TypeForm[Any], truncate: bool = True) -> str:
+def format_default(
+    field_info: FieldInfo,
+    field_type: TypeForm[Any],
+    truncate: bool | None = None,
+    *,
+    dotenv: bool = False,
+) -> str:
     """Format a field's default value for display.
 
     Renders values in the format dotenvmodel itself parses so generated
@@ -576,12 +602,17 @@ def format_default(field_info: FieldInfo, field_type: TypeForm[Any], truncate: b
     (e.g. a non-serializable ``Json[...]`` default), logs a warning and
     returns the ``SET_PER_ENVIRONMENT`` placeholder instead. Warnings
     carry the exception type only — messages can embed secret values.
-    When ``truncate`` is true, joined/JSON renders are capped at
-    ``TRUNCATE_THRESHOLD_MEDIUM``; the dotenv format renders untruncated
-    so example values stay complete.
+    When ``truncate`` is ``None`` (the default), it resolves to ``not dotenv``
+    so dotenv output defaults to full values while display output truncates.
+    When truncating, joined/JSON/DSN/Path renders are capped at
+    ``TRUNCATE_THRESHOLD_MEDIUM``. With ``dotenv`` true, a ``Path`` default
+    renders as its path string instead of ``Path(...)``, quoted when dotenv
+    syntax requires it.
     """
     if field_info.default is _MISSING and field_info.default_factory is None:
         return "-"
+
+    effective_truncate = (not dotenv) if truncate is None else truncate
 
     if field_info.default_factory is not None:
         factory = field_info.default_factory
@@ -601,7 +632,9 @@ def format_default(field_info: FieldInfo, field_type: TypeForm[Any], truncate: b
         value = field_info.default
 
     try:
-        return _render_default_value(value, field_info, field_type, truncate)
+        return _render_default_value(
+            value, field_info, field_type, effective_truncate, dotenv=dotenv
+        )
     except Exception as exc:
         # The rendering pipeline must never crash generation (a broken
         # repr, an unserializable Json default, an exotic __str__). Log
@@ -616,45 +649,64 @@ def format_default(field_info: FieldInfo, field_type: TypeForm[Any], truncate: b
 
 def describe_class(
     config_cls: type[DotEnvConfig],
-    truncate: bool = True,
+    truncate: bool | None = None,
+    *,
+    recursive: bool = True,
+    dotenv: bool = False,
 ) -> tuple[str, str, list[FieldDescription]]:
     """Extract field descriptions from a config class.
+
+    Args:
+        config_cls: The class to describe.
+        truncate: Whether to truncate long values, descriptions, and
+            constraints. ``None`` (the default) resolves to ``not dotenv``, so
+            ``dotenv=True`` defaults to untruncated output matching public
+            dotenv rendering while display callers keep truncation enabled.
+        recursive: Whether to descend into nested `DotEnvConfig` fields. When
+            true, leaves are flattened with dotted `field_name` paths and the
+            nested field itself is not rendered as a row.
+        dotenv: Render values for a `.env` file rather than for display. Only
+            the `Path` branch changes shape (see `_render_default_value`);
+            other defaults containing `${` are emitted unescaped, so an
+            uncommented line interpolates them on reload unless the default
+            is a literal `str` — the one kind `load()` interpolates too.
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)
     """
-    from dotenvmodel.loading import get_env_var_name
-
+    effective_truncate = (not dotenv) if truncate is None else truncate
     class_name = config_cls.__name__
     prefix = getattr(config_cls, "env_prefix", "")
-    class_strip_strings = getattr(config_cls, "strip_strings", False)
     fields: list[FieldDescription] = []
 
-    for field_name, (field_type, field_info) in config_cls.get_fields().items():
-        env_var = get_env_var_name(field_name, field_info.alias, prefix)
-        type_name = format_type_name(field_type)
-        default_str = format_default(field_info, field_type, truncate=truncate)
-        constraints_str = format_constraints(
-            field_info,
-            truncate=truncate,
-            field_type=field_type,
-            class_strip_strings=class_strip_strings,
+    for leaf in leaf_fields(config_cls, recursive=recursive):
+        default_str = format_default(
+            leaf.field_info,
+            leaf.field_type,
+            truncate=effective_truncate,
+            dotenv=dotenv,
         )
-        description = field_info.description or "-"
+        constraints_str = format_constraints(
+            leaf.field_info,
+            truncate=effective_truncate,
+            field_type=leaf.field_type,
+            class_strip_strings=leaf.class_strip_strings,
+        )
+        description = leaf.field_info.description or "-"
 
-        if truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
+        if effective_truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
             description = description[: TRUNCATE_THRESHOLD_LONG - 3] + "..."
 
         fields.append(
             FieldDescription(
-                env_var=env_var,
-                field_name=field_name,
-                type_name=type_name,
-                required=field_info.required,
+                env_var=leaf.env_var,
+                field_name=leaf.field_name,
+                type_name=format_type_name(leaf.field_type),
+                required=leaf.field_info.required,
                 default=default_str,
                 description=description,
                 constraints=constraints_str,
-                separator=field_info.separator,
+                separator=leaf.field_info.separator,
             )
         )
 

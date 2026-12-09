@@ -41,8 +41,16 @@ def render_table(
     prefix: str,
     fields: list[FieldDescription],
     line_ending: str,
+    *,
+    truncate: bool = True,
 ) -> str:
-    """Render fields as ASCII table with dynamic column widths."""
+    """Render fields as ASCII table with dynamic column widths.
+
+    With ``truncate`` true (the default) prose and value columns are capped at
+    their ``MAX_WIDTHS`` entry while column 0 (``ENV Variable``) stays full
+    width so variable names remain copyable and unambiguous. With ``truncate``
+    false every column grows to fit its content.
+    """
     if not fields:
         return f"{class_name}{line_ending}{'=' * len(class_name)}{line_ending}{line_ending}No fields defined.{line_ending}"
 
@@ -57,9 +65,10 @@ def render_table(
         widths[4] = max(widths[4], len(f.description))
         widths[5] = max(widths[5], len(f.constraints))
 
-    for i, max_width in MAX_WIDTHS.items():
-        if i < len(widths):
-            widths[i] = min(widths[i], max_width)
+    if truncate:
+        for i, max_width in MAX_WIDTHS.items():
+            if i < len(widths):
+                widths[i] = min(widths[i], max_width)
 
     lines: list[str] = []
 
@@ -82,7 +91,7 @@ def render_table(
     for f in fields:
         required_str = "Yes" if f.required else "No"
 
-        env_var = _truncate(_sanitize_for_table(f.env_var), widths[0])
+        env_var = _sanitize_for_table(f.env_var)
         type_name = _truncate(_sanitize_for_table(f.type_name), widths[1])
         default = _truncate(_sanitize_for_table(f.default), widths[3])
         description = _truncate(_sanitize_for_table(f.description), widths[4])
@@ -179,7 +188,10 @@ def render_dotenv(
 
     lines.append(f"# Configuration for {class_name}")
     if prefix:
-        lines.append(f"# All variables prefixed with: {prefix}")
+        if all(field.env_var.startswith(prefix) for field in fields):
+            lines.append(f"# All variables prefixed with: {prefix}")
+        else:
+            lines.append(f"# Top-level env_prefix: {prefix}")
     lines.append("")
 
     for field in fields:
