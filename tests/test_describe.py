@@ -2705,3 +2705,118 @@ class TestDescribeInheritedStrip:
         assert repr(",") in constraints
         # Should NOT show bare "strip" (which would mean True/whitespace mode)
         assert constraints.count("strip") == 1
+
+
+class TestDescribeValueFidelityOptions:
+    """Effective interpolation and URL-unquote opt-outs are rendered."""
+
+    def test_class_level_interpolation_opt_out_shown(self) -> None:
+        """interpolate_values=False with field interpolate=None shows interpolate=False."""
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+            signing_key: str = Field(default="${BASE}/x")
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "interpolate=False" in fields[0].constraints
+
+    def test_field_interpolation_pin_over_class_opt_out_not_shown(self) -> None:
+        """Field(interpolate=True) with interpolate_values=False renders nothing."""
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+            signing_key: str = Field(default="${BASE}/x", interpolate=True)
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "interpolate" not in fields[0].constraints
+
+    def test_default_interpolation_not_shown(self) -> None:
+        """Default interpolation renders no marker."""
+
+        class Config(DotEnvConfig):
+            signing_key: str = Field(default="x")
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "interpolate" not in fields[0].constraints
+
+    def test_field_level_interpolation_opt_out_shown(self) -> None:
+        """Field(interpolate=False) shows interpolate=False without a class opt-out."""
+
+        class Config(DotEnvConfig):
+            signing_key: str = Field(default="${BASE}/x", interpolate=False)
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "interpolate=False" in fields[0].constraints
+
+    def test_class_level_url_unquote_opt_out_shown_for_secret_field(self) -> None:
+        """url_unquote_secrets=False shows url_unquote=False on a SecretStr field."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+            api_key: SecretStr = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "url_unquote=False" in fields[0].constraints
+
+    def test_field_level_url_unquote_opt_out_shown(self) -> None:
+        """Field(url_unquote=False) shows url_unquote=False without a class opt-out."""
+
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field(url_unquote=False)
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "url_unquote=False" in fields[0].constraints
+
+    def test_class_level_url_unquote_opt_out_shown_for_secret_collection(self) -> None:
+        """Secret collection elements use the same effective URL-unquote setting."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+            api_keys: list[SecretStr] = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "url_unquote=False" in fields[0].constraints
+
+    def test_url_unquote_default_not_shown(self) -> None:
+        """Default URL-unquoting renders no marker."""
+
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "url_unquote" not in fields[0].constraints
+
+    def test_field_url_unquote_pin_over_class_opt_out_not_shown(self) -> None:
+        """Field(url_unquote=True) overrides the class opt-out in rendered metadata."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+            api_key: SecretStr = Field(url_unquote=True)
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "url_unquote" not in fields[0].constraints
+
+    def test_url_unquote_opt_out_not_shown_for_plain_string(self) -> None:
+        """A SecretStr-only coercion option is not advertised on a plain string."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+            endpoint: str = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+        assert "url_unquote" not in fields[0].constraints
+
+    def test_parent_opt_outs_not_shown_for_nested_config(self) -> None:
+        """A nested config's own fields resolve its settings, not its parent's."""
+
+        class Inner(DotEnvConfig):
+            pass
+
+        class Outer(DotEnvConfig):
+            interpolate_values: bool = False
+            url_unquote_secrets: bool = False
+            inner: Inner = Field(default_factory=Inner)
+
+        _, _, fields = describe_class(Outer, truncate=False)
+        assert "interpolate" not in fields[0].constraints
+        assert "url_unquote" not in fields[0].constraints

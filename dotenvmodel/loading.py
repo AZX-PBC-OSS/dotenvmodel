@@ -72,7 +72,10 @@ class DotenvLayer:
             interpolation can take the text exactly as the files wrote it
             while its siblings see `values`. Excluded from equality and
             hashing (`compare=False`); with `interpolate=False` it is the
-            same dict as `values`.
+            same dict as `values`. A non-empty snapshot is used exclusively
+            for raw lookups; an empty one means none was captured (e.g. a
+            hand-built layer omitting it), so `values` serves as the literal
+            view.
 
     Note:
         `repr()` is masked by design: it shows key names and counts, never
@@ -317,7 +320,10 @@ def resolve_env_value(
         interpolate: Which dotfile view to read — the interpolated merged
             values (default `True`) or the pre-interpolation merged text
             (`False`). A layer read with `interpolate=False` holds the literal
-            text in both views.
+            text in both views. When a layer carries a raw snapshot
+            (`raw_values` non-empty), `interpolate=False` reads it exclusively;
+            an empty snapshot means none was captured (e.g. a hand-built layer
+            omitting it), so `values` is the literal view.
 
     Returns:
         The winning raw value, or None when no layer has the variable.
@@ -348,8 +354,12 @@ def resolve_env_value(
     environ_value = None
     if effective_read_environ:
         environ_value = (os.environ if environ is None else environ).get(env_var_name)
+    # A reader-produced layer always carries a raw snapshot; a hand-built one
+    # may omit it, in which case `values` is the best available literal view.
     file_value = (
-        (dotenv_layer.values if interpolate else dotenv_layer.raw_values).get(env_var_name)
+        (
+            dotenv_layer.values if interpolate else dotenv_layer.raw_values or dotenv_layer.values
+        ).get(env_var_name)
         if dotenv_layer is not None
         else None
     )

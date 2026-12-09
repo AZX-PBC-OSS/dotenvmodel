@@ -1446,13 +1446,14 @@ class TestReadEnvFilesInterpolateSwitch:
     """The reader always keeps the pre-interpolation text, and can skip the pass."""
 
     def test_raw_values_hold_the_text_before_interpolation(self, tmp_path: Path) -> None:
-        """`values` is resolved while `raw_values` keeps what the file wrote."""
-        (tmp_path / ".env").write_text("HOST=db.internal\nURL=postgres://${HOST}/app\n")
+        """The raw snapshot keeps the merged cascade's text before interpolation."""
+        (tmp_path / ".env").write_text("HOST=db.internal\nURL=postgres://${HOST}/base\n")
+        (tmp_path / ".env.local").write_text("URL=postgres://${HOST}/local\n")
 
         layer = read_env_files(env="dev", env_dir=tmp_path)
 
-        assert layer.values["URL"] == "postgres://db.internal/app"
-        assert layer.raw_values["URL"] == "postgres://${HOST}/app"
+        assert layer.values["URL"] == "postgres://db.internal/local"
+        assert layer.raw_values["URL"] == "postgres://${HOST}/local"
         assert layer.raw_values["HOST"] == "db.internal"
 
     def test_interpolate_false_skips_the_whole_layer_pass(self, tmp_path: Path) -> None:
@@ -1511,6 +1512,21 @@ class TestResolveEnvValueInterpolation:
             == "postgres://${HOST}/app"
         )
 
+    def test_raw_view_keeps_present_empty_and_absent_keys_distinct(self, tmp_path: Path) -> None:
+        """The raw view keeps a present empty value, an absent key, and raw text distinct."""
+        (tmp_path / ".env").write_text("HOST=db.internal\nURL=postgres://${HOST}/app\nEMPTY=\n")
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+
+        assert resolve_env_value("EMPTY", dotenv_layer=layer, read_environ=False, interpolate=False) == ""
+        assert (
+            resolve_env_value("ABSENT", dotenv_layer=layer, read_environ=False, interpolate=False)
+            is None
+        )
+        assert (
+            resolve_env_value("URL", dotenv_layer=layer, read_environ=False, interpolate=False)
+            == "postgres://${HOST}/app"
+        )
+
     def test_missing_key_returns_none(self, tmp_path: Path) -> None:
         (tmp_path / ".env").write_text("OTHER=1\n")
         layer = read_env_files(env="dev", env_dir=tmp_path)
@@ -1520,6 +1536,61 @@ class TestResolveEnvValueInterpolation:
     def test_no_layer_returns_none(self) -> None:
         """A load that read no dotfiles has no dotfile value to offer."""
         assert resolve_env_value("ANYTHING", dotenv_layer=None, read_environ=False) is None
+
+    def test_hand_built_layer_without_raw_values_uses_values_when_interpolation_is_disabled(
+        self,
+    ) -> None:
+        """A hand-built layer omitting raw_values treats values as its literal view."""
+        layer = DotenvLayer(
+            values={"TOKEN": "${RAW}", "EMPTY": ""},
+            base_dir=Path("."),
+            files=(),
+        )
+
+        assert (
+            resolve_env_value("TOKEN", dotenv_layer=layer, read_environ=False, interpolate=False)
+            == "${RAW}"
+        )
+        assert (
+            resolve_env_value("EMPTY", dotenv_layer=layer, read_environ=False, interpolate=False)
+            == ""
+        )
+        assert (
+            resolve_env_value("ABSENT", dotenv_layer=layer, read_environ=False, interpolate=False)
+            is None
+        )
+
+    def test_hand_built_layer_feeds_opted_out_config_fields_through_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Opted-out config fields use a hand-built layer's values instead of defaults."""
+        import dotenvmodel.config as config_module
+
+        monkeypatch.delenv("TOKEN", raising=False)
+        monkeypatch.delenv("EMPTY", raising=False)
+        monkeypatch.delenv("ABSENT", raising=False)
+
+        layer = DotenvLayer(
+            values={"TOKEN": "${RAW}", "EMPTY": ""},
+            base_dir=tmp_path,
+            files=(),
+        )
+
+        def _fake_read_env_files(*_args: object, **_kwargs: object) -> DotenvLayer:
+            return layer
+
+        monkeypatch.setattr(config_module, "read_env_files", _fake_read_env_files)
+
+        class Config(DotEnvConfig):
+            token: str = Field(default="fallback", interpolate=False)
+            empty: str = Field(default="fallback", interpolate=False)
+            absent: str = Field(default="fallback", interpolate=False)
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.token == "${RAW}"
+        assert config.empty == ""
+        assert config.absent == "fallback"
 
 
 class TestPackageRootExports:

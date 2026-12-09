@@ -395,3 +395,16 @@ class TestStrDefaultQuoting:
 
         example = Config.generate_env_example()
         assert '# NAME="a,b"' in example
+
+
+class TestValueFidelityExampleRendering:
+    """A generated example labels a field whose value is not interpolated."""
+
+    def test_interpolation_opt_out_is_labelled(self) -> None:
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+            signing_key: str = Field(default="${BASE}/x")
+
+        example = Config.generate_env_example()
+        assert "# Type: str | Constraints: interpolate=False" in example
+        assert '# SIGNING_KEY="${BASE}/x"' in example

@@ -820,6 +820,24 @@ class TestInterpolationOptOut:
         assert Interpolating.load_from_dict({"OPAQUE": "${BASE}/v1"}).opaque == "${BASE}/v1"
         assert OptedOut.load_from_dict({"OPAQUE": "${BASE}/v1"}).opaque == "${BASE}/v1"
 
+    def test_subclass_setting_overrides_parent_for_inherited_field(self, tmp_path: Path) -> None:
+        """An inherited field resolves against the subclass, not its defining class."""
+        (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
+
+        class Base(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        class Child(Base):
+            interpolate_values: bool = True
+
+        config = Child.load(env_dir=tmp_path)
+        parent = Base.load(env_dir=tmp_path)
+
+        assert config.opaque == "value"
+        assert parent.opaque == "${BASE}"
+
     def test_nested_class_controls_its_own_fields(self, tmp_path: Path) -> None:
         """A nested config's setting governs its fields, not its parent's."""
         (tmp_path / ".env").write_text("TOKEN=t0k\nOPAQUE=${TOKEN}\nPLAIN=${TOKEN}\n")

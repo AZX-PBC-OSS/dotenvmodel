@@ -45,8 +45,8 @@ Public API:
       and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
       process environment
-    - `DotenvLayer`: The merged-cascade record (values, raw_values, base_dir,
-      files) returned by `read_env_files()`
+    - `DotenvLayer`: The merged-cascade record (values, base_dir, files,
+      raw_values) returned by `read_env_files()`
     - `resolve_env_value`: Read one variable from a `DotenvLayer`, either
       interpolated or as the files wrote it
     - `describe_configs`: Generate docs for multiple config classes

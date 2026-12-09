@@ -228,6 +228,23 @@ class TestUrlUnquoteClassLevelDefault:
 
         assert config.api_key.get_secret_value() == "a%2Fb"
 
+    def test_subclass_setting_overrides_parent_for_inherited_field(self) -> None:
+        """An inherited field resolves against the subclass, not its defining class."""
+
+        class Base(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        class Child(Base):
+            url_unquote_secrets: bool = True
+
+        config = Child.load_from_dict({"API_KEY": "a%2Fb"})
+        parent = Base.load_from_dict({"API_KEY": "a%2Fb"})
+
+        assert config.api_key.get_secret_value() == "a/b"
+        assert parent.api_key.get_secret_value() == "a%2Fb"
+
     def test_parent_setting_does_not_reach_nested_fields(self) -> None:
         """Each nested config class resolves its own setting."""
 

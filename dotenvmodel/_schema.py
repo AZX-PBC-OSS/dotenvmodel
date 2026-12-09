@@ -43,6 +43,10 @@ class LeafField:
             `env_prefix`.
         class_strip_strings: The owning class's `strip_strings` default,
             needed to render the field's effective strip mode.
+        class_url_unquote_secrets: The owning class's `url_unquote_secrets`
+            default, needed to render the field's effective URL-unquoting mode.
+        class_interpolate_values: The owning class's `interpolate_values`
+            default, needed to render the field's effective interpolation mode.
     """
 
     field_name: str
@@ -50,6 +54,8 @@ class LeafField:
     field_info: FieldInfo
     env_var: str
     class_strip_strings: bool
+    class_url_unquote_secrets: bool = True
+    class_interpolate_values: bool = True
 
 
 def leaf_fields(
@@ -105,6 +111,8 @@ def _walk(
     # runtime loading would ignore (e.g. a `get_fields()` override's extras).
     prefix = config_cls.env_prefix
     class_strip_strings = config_cls.strip_strings
+    class_url_unquote_secrets = config_cls.url_unquote_secrets
+    class_interpolate_values = config_cls.interpolate_values
     for field_name, (field_type, field_info) in config_cls._fields.items():
         if recursive and is_nested_config_type(field_type):
             if field_type in ancestors:
@@ -126,4 +134,6 @@ def _walk(
             field_info=field_info,
             env_var=get_env_var_name(field_name, field_info.alias, prefix),
             class_strip_strings=class_strip_strings,
+            class_url_unquote_secrets=class_url_unquote_secrets,
+            class_interpolate_values=class_interpolate_values,
         )
