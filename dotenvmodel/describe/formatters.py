@@ -489,6 +489,22 @@ def _bounded(rendered: str, truncate: bool) -> str:
     return rendered
 
 
+def _is_empty_default(value: object) -> bool:
+    """True when a default value is exactly empty, so it carries no secret material.
+
+    Emptiness is exact (``== ""``, never ``.strip()``): a whitespace-only
+    string still carries secret material and must stay masked. The checks
+    are type-guarded rather than a bare ``value == ""`` so an exotic
+    ``__eq__`` cannot crash rendering, and custom ``str`` subclasses or
+    ``StrEnum`` members are never inadvertently unmasked.
+    """
+    if isinstance(value, SecretStr):
+        return value.get_secret_value() == ""
+    if type(value) is str:
+        return value == ""
+    return isinstance(value, (list, set, tuple, dict)) and not value
+
+
 def _render_default_value(
     value: Any,
     field_info: FieldInfo,
@@ -506,11 +522,14 @@ def _render_default_value(
     if value is None:
         return "None"
 
-    # An opt-in sensitive field never renders its value, whatever form the
-    # default takes (scalar, collection, Enum member). The `<secret>`
+    # An opt-in sensitive field never renders secret material, whatever form
+    # the default takes (scalar, collection, Enum member). The `<secret>`
     # sentinel is the describe-side convention shared with SecretStr/DSN
-    # defaults and drives the `.env.example` placeholder line.
-    if field_info.sensitive:
+    # defaults and drives the `.env.example` placeholder line. An exactly
+    # empty default ("", empty SecretStr, or an empty collection) carries
+    # no secret material, so it falls through and renders like any other
+    # empty default of its type.
+    if field_info.sensitive and not _is_empty_default(value):
         return "<secret>"
 
     if isinstance(value, Enum):
@@ -528,6 +547,10 @@ def _render_default_value(
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
     # (e.g. `PostgresDsn | RedisDsn | None`) so nested defaults are redacted.
     if _is_type_in_union(field_type, SecretStr):
+        # An empty SecretStr default carries no secret material; anything
+        # else (including whitespace-only) stays masked.
+        if _is_empty_default(value):
+            return '""'
         return "<secret>"
 
     # DSN defaults may embed credentials; redact the password before bounding

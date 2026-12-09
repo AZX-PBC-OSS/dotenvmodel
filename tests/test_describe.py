@@ -1,6 +1,9 @@
 """Tests for describe functionality."""
 
 import json
+from collections.abc import Callable
+from enum import StrEnum
+from typing import Any
 
 import pytest
 
@@ -481,6 +484,79 @@ class TestFormatDefault:
         """Empty collections reveal nothing; the empty render wins over masking."""
         field_info = FieldInfo(default_factory=list)
         assert format_default(field_info, list[SecretStr]) == ""
+
+    def test_sensitive_empty_string_default_renders_unmasked(self) -> None:
+        """An exactly empty sensitive str default renders like a plain empty str."""
+        assert format_default(FieldInfo(default="", sensitive=True), str) == '""'
+        factory_default = format_default(FieldInfo(default_factory=lambda: "", sensitive=True), str)
+        assert factory_default == format_default(FieldInfo(default=""), str) == '""'
+
+    def test_sensitive_empty_secretstr_default_renders_unmasked(self) -> None:
+        """An empty SecretStr default renders as the empty string, not a mask."""
+        assert format_default(FieldInfo(default=""), SecretStr) == '""'
+        assert format_default(FieldInfo(default=SecretStr("")), SecretStr) == '""'
+
+    @pytest.mark.parametrize(
+        ("value", "field_type"),
+        [
+            pytest.param("   ", str, id="whitespace-str"),
+            pytest.param(SecretStr(" "), SecretStr, id="single-space-secretstr"),
+            pytest.param(SecretStr("   "), SecretStr, id="whitespace-secretstr"),
+            pytest.param("tok", str, id="non-empty-str"),
+            pytest.param(SecretStr("x"), SecretStr, id="non-empty-secretstr"),
+            pytest.param(["a"], list[str], id="non-empty-list"),
+            pytest.param({"k": "v"}, dict[str, str], id="non-empty-dict"),
+        ],
+    )
+    def test_sensitive_default_carrying_secret_material_masks(
+        self, value: object, field_type: Any
+    ) -> None:
+        """Whitespace-only and non-empty sensitive defaults stay strictly masked."""
+        field_info = FieldInfo(default=value, sensitive=True)
+        assert format_default(field_info, field_type) == "<secret>"
+
+    def test_sensitive_str_subclass_and_strenum_defaults_stay_masked(self) -> None:
+        """Only exact ``str`` emptiness unmasks; subclasses and enums keep the mask."""
+
+        class Token(str):
+            pass
+
+        class Mode(StrEnum):
+            OFF = ""
+
+        assert format_default(FieldInfo(default=Token(""), sensitive=True), Token) == "<secret>"
+        assert format_default(FieldInfo(default=Mode.OFF, sensitive=True), Mode) == "<secret>"
+
+    def test_sensitive_default_with_exotic_eq_masks_without_crashing(self) -> None:
+        """Emptiness detection never evaluates ``value == ""`` on arbitrary objects."""
+
+        class ExplodingEq:
+            def __eq__(self, other: object) -> bool:
+                raise AssertionError("equality must not run while formatting a default")
+
+        field_info = FieldInfo(default=ExplodingEq(), sensitive=True)
+        assert format_default(field_info, object) == "<secret>"
+
+    @pytest.mark.parametrize(
+        ("field_type", "factory"),
+        [
+            pytest.param(list[str], list, id="list"),
+            pytest.param(set[str], set, id="set"),
+            pytest.param(tuple[str, ...], tuple, id="tuple"),
+            pytest.param(dict[str, str], dict, id="dict"),
+        ],
+    )
+    def test_sensitive_empty_collection_defaults_render_empty(
+        self, field_type: Any, factory: Callable[[], object]
+    ) -> None:
+        """Empty sensitive collections render '' across every collection kind."""
+        field_info = FieldInfo(default_factory=factory, sensitive=True)
+        assert format_default(field_info, field_type) == ""
+
+    def test_sensitive_empty_json_default_renders_empty_json(self) -> None:
+        """An empty Json[list] sensitive default keeps the JSON rendering."""
+        field_info = FieldInfo(default_factory=list, sensitive=True)
+        assert format_default(field_info, Json[list]) == "[]"
 
 
 class TestDescribeClassmethod:
