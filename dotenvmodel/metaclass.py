@@ -321,8 +321,8 @@ class ConfigMeta(type):
                 )
 
         # extra_policy drives whether an unknown key warns, raises, or is
-        # ignored; a typo ("forbide") would otherwise silently behave like
-        # no policy was set.
+        # ignored; a typo ("forbide") would otherwise fall through to the
+        # strictest branch and reject keys the author meant to allow.
         if "extra_policy" in namespace and namespace["extra_policy"] not in (
             "ignore",
             "warn",

@@ -118,6 +118,18 @@ class TestSelectorLoad:
 
         assert Config.load(read_dotfiles=False).loaded_with().env == "prod"
 
+    def test_invalid_selector_value_is_rejected_at_load(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_selector_var = SELECTOR_VAR
+            value: str = Field(default="default")
+
+        monkeypatch.setenv(SELECTOR_VAR, "../etc")
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            Config.load(read_dotfiles=False)
+
     def test_selector_is_read_with_read_environ_false(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

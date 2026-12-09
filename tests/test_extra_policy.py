@@ -26,14 +26,13 @@ from dotenvmodel.exceptions import ConstraintViolationError
 
 @pytest.fixture(autouse=True)
 def _isolate_prefixed_environ(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep this module's ``APP_`` scans independent of the developer's shell.
+    """Strip ambient ``APP_*`` variables so ``APP_``-scoped tests stay isolated.
 
-    Every test here loads a class whose prefix scope is ``APP_``, and the
-    strict policies read ``os.environ`` — an ambient ``APP_ENV`` or
-    ``APP_PORT`` would silently join the scan (and, under ``forbid``, fail a
-    load the test expects to succeed). Each test sets exactly the keys it
-    exercises; anything else under the prefix is removed and restored by
-    ``monkeypatch`` after the test.
+    The module's ``APP_``-prefixed scans read ``os.environ`` — an ambient
+    ``APP_ENV`` or ``APP_PORT`` would silently join the scan (and, under
+    ``forbid``, fail a load the test expects to succeed). Each test sets
+    exactly the keys it exercises; anything else under the prefix is removed
+    and restored by ``monkeypatch`` after the test.
     """
     for name in list(os.environ):
         if name.startswith("APP_"):
@@ -75,7 +74,9 @@ def _nested_configs(
 
 
 class TestIgnorePolicy:
-    def test_default_policy_performs_no_scan(self, monkeypatch, caplog) -> None:
+    def test_unknown_prefixed_variable_is_ignored_without_warning(
+        self, monkeypatch, caplog
+    ) -> None:
         """An unknown prefixed variable is simply invisible under the default policy."""
         config_cls = _simple_config()
 
@@ -390,6 +391,21 @@ class TestCandidateScope:
 
         assert config_cls.load(env_dir=tmp_path, read_environ=False).port == 1111
 
+    def test_interpolation_helper_in_prefix_scope_is_reported(self, tmp_path: Path) -> None:
+        """A ``${VAR}`` helper inside the checked prefix is not a declared field input."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            url: str = Field(default="${APP_BASE_URL}/api")
+
+        (tmp_path / ".env").write_text("APP_BASE_URL=https://example.com\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert exc_info.value.env_var_name == "APP_BASE_URL"
+
     def test_dict_load_only_inspects_the_dict(self, monkeypatch) -> None:
         config_cls = _simple_config(policy="forbid")
         monkeypatch.setenv("APP_TYPO", "1")
@@ -406,13 +422,15 @@ class TestPrefixRequirement:
         with pytest.raises(ValueError, match="env_prefix"):
             Strict.load(read_dotfiles=False)
 
-    def test_strict_policy_without_prefix_is_rejected_by_load_from_dict(self) -> None:
+    def test_strict_policy_without_prefix_is_rejected_by_reload(self) -> None:
         class Strict(DotEnvConfig):
-            extra_policy = "warn"
+            extra_policy = "forbid"
             port: int = Field(default=1)
 
+        config = Strict.load_from_dict({}, validate=False)
+
         with pytest.raises(ValueError, match="env_prefix"):
-            Strict.load_from_dict({})
+            config.reload(read_dotfiles=False, read_environ=True)
 
     def test_dotfile_only_load_needs_no_prefix(self, tmp_path: Path) -> None:
         class Strict(DotEnvConfig):
@@ -445,12 +463,48 @@ class TestPrefixRequirement:
 
         assert App.load_from_dict({"APP_PORT": "2"}).port == 2
 
-    def test_validate_false_bypasses_the_prefix_requirement(self) -> None:
+    def test_dict_load_without_prefix_loads_and_interpolates_from_environ(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Strict(DotEnvConfig):
+            extra_policy = "forbid"
+            port: int = Field(default=1)
+            url: str = Field(default="${DOTENVMODEL_TEST_BASE}/api")
+
+        monkeypatch.setenv("DOTENVMODEL_TEST_BASE", "https://example.com")
+        monkeypatch.setenv("DOTENVMODEL_AMBIENT_UNRELATED", "ignored")
+
+        config = Strict.load_from_dict({"PORT": "2"})
+
+        assert config.port == 2
+        assert config.url == "https://example.com/api"
+
+    def test_dict_load_without_prefix_enforces_warn_policy(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Strict(DotEnvConfig):
+            extra_policy = "warn"
+            port: int = Field(default=1)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = Strict.load_from_dict({"PORT": "2", "BOGUS": "secret-val"})
+
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert config.port == 2
+        assert len(warnings) == 1
+        assert "BOGUS" in warnings[0].getMessage()
+        assert "secret-val" not in warnings[0].getMessage()
+
+    def test_dict_load_without_prefix_enforces_forbid_policy(self) -> None:
         class Strict(DotEnvConfig):
             extra_policy = "forbid"
             port: int = Field(default=1)
 
-        assert Strict.load_from_dict({"port": "2"}, validate=False).port == 2
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Strict.load_from_dict({"PORT": "2", "BOGUS": "secret-val"})
+
+        assert exc_info.value.env_var_name == "BOGUS"
+        assert "secret-val" not in str(exc_info.value)
 
 
 class TestPolicyClassSetting:

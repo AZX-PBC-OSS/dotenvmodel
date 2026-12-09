@@ -184,6 +184,10 @@ def acquire_cached(
         RuntimeError: If ``cached()`` is called reentrantly for *cls* from
             within that class's own load path (including via a circular
             cross-class hook chain that collapses back onto *cls*).
+        ValueError: Propagated from the cold-path ``cls.load()`` call: an
+            invalid resolved environment name, or a strict ``extra_policy``
+            with no root ``env_prefix`` when the load reads the process
+            environment. The warm path never raises it.
     """
     cached = get_cached(cls)
     if cached is not None:

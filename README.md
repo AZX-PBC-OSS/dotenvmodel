@@ -615,7 +615,7 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 Five behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
-- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`).
+- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`) — note `read_env_files()` has no class context, so it does not consult `env_selector_var`.
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
 - **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).
@@ -624,7 +624,7 @@ Every load behavior knob resolves through argument > environment variable > defa
 
 | Parameter | Env var | Default |
 |---|---|---|
-| `env` | `ENV` | `"dev"` |
+| `env` | `ENV`, or the class's `env_selector_var` when set | `"dev"` |
 | `env_dir` | `DOTENV_DIR` | current working directory |
 | `override` | `DOTENV_OVERRIDE` | `False` |
 | `read_dotfiles` | `DOTENV_READ_DOTFILES` | `True` |
@@ -1609,6 +1609,10 @@ config.nested  # None — the override above is silently ignored
 **Workaround**: give the nested field a non-Optional type with `default_factory`, as in [Nested Configuration](#nested-configuration) above. If the nested config is conditionally absent in your app, model that with a `bool`/enum field inside the nested config itself rather than making the field Optional.
 
 Because the field is a Union rather than a nested section, `describe()` renders it as a single scalar row instead of expanding the nested class's fields, and the unknown-key schema walk treats it as a leaf too: `extra_policy = "warn"`/`"forbid"` does not recognise the Optional nested class's own variables, so they are reported as unknown when they fall inside a prefix the tree scans.
+
+### Strict `extra_policy` and Interpolation Helpers
+
+A variable used only as a `${VAR}` interpolation reference inside a checked prefix is not a declared field input, so a strict `extra_policy` (`warn`/`forbid`) reports it as unknown. Keep such helper variables outside the checked prefixes or declare a matching field — see [Strict Unknown-Key Handling](docs/guides/prefixes.md#strict-unknown-key-handling). For the same reason, an `ENV=...` entry inside a dotfile in an unprefixed dotfile-only strict load is reported as unknown: the environment selector resolves from `os.environ` and is never read from dotfiles.
 
 ## License
 
