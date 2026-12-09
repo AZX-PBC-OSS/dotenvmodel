@@ -14,13 +14,15 @@ from uuid import UUID
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.exceptions import TypeCoercionError
-from dotenvmodel.types import SecretStr, is_sensitive_type
+from dotenvmodel.types import BaseDsn, SecretStr, is_sensitive_type
 
 if TYPE_CHECKING:
     from dotenvmodel.fields import FieldInfo
 
 logger = logging.getLogger(LOGGER_NAME)
+_REDACTED_VALUE = SecretStr("**********")
 
 
 def unwrap_optional(field_type: TypeForm[Any]) -> TypeForm[Any]:
@@ -54,6 +56,13 @@ def _contains_sensitive_type(field_type: TypeForm[Any]) -> bool:
     return is_sensitive_type(field_type) or any(
         _contains_sensitive_type(arg) for arg in get_args(field_type)
     )
+
+
+def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
+    """Mask ``value`` when ``field_type`` carries sensitive data."""
+    if value is not None and _contains_sensitive_type(field_type):
+        return _REDACTED_VALUE
+    return value
 
 
 def is_string_like_type(field_type: TypeForm[Any]) -> bool:
@@ -166,7 +175,7 @@ def coerce_value(
             )
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
+                value=_coercion_error_value(value, field_type),
                 error_msg=f"Union types with multiple non-None types are not supported. "
                 f"Use Optional[T] or T | None for nullable fields. Got: Union[{type_names}]",
                 field_type=field_type,
@@ -180,7 +189,7 @@ def coerce_value(
             )
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
+                value=_coercion_error_value(value, field_type),
                 error_msg=f"Union types with multiple non-None types are not supported. "
                 f"Got non-None types: {type_names}",
                 field_type=field_type,
@@ -310,7 +319,7 @@ def coerce_value(
                 error_msg = str(e)
             raise TypeCoercionError(
                 field_name=field_name,
-                value=SecretStr("**********"),
+                value=_REDACTED_VALUE,
                 error_msg=error_msg,
                 field_type=field_type,
                 env_var_name=env_var_name,
@@ -325,7 +334,7 @@ def coerce_value(
             # If we get here, the type is not supported
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
+                value=_coercion_error_value(value, field_type),
                 error_msg=f"Unsupported type: {field_type}",
                 field_type=field_type,
                 env_var_name=env_var_name,
@@ -383,13 +392,17 @@ def _coerce_enum(
         if name.upper() == value_upper:
             return member
 
-    # No match found - provide helpful error
-    valid_values = [str(m.value) for m in field_type]
+    # No match found - provide helpful error (redacting sensitive member values)
+    has_sensitive_member = any(isinstance(m.value, (SecretStr, BaseDsn)) for m in field_type)
+    valid_values = [
+        redact_url_password(str.__str__(m.value)) if isinstance(m.value, BaseDsn) else str(m.value)
+        for m in field_type
+    ]
     valid_names = [m.name for m in field_type]
 
     raise TypeCoercionError(
         field_name=field_name,
-        value=value,
+        value=_REDACTED_VALUE if has_sensitive_member else value,
         error_msg=(
             f"Invalid {field_type.__name__} value. "
             f"Must be one of: {', '.join(valid_values)} "
@@ -487,7 +500,7 @@ def _coerce_generic(
 
     raise TypeCoercionError(
         field_name=field_name,
-        value=value,
+        value=_coercion_error_value(value, field_type),
         error_msg=f"Unsupported generic type: {origin}",
         field_type=field_type,
         env_var_name=env_var_name,
@@ -535,7 +548,7 @@ def _coerce_list(
             reported_item = "**********" if sensitive else item
             raise TypeCoercionError(
                 field_name=field_name,
-                value=SecretStr("**********") if sensitive else value,
+                value=_REDACTED_VALUE if sensitive else value,
                 error_msg=f"Failed to coerce list element '{reported_item}': {e.error_msg}",
                 field_type=list,
                 env_var_name=env_var_name,
@@ -594,7 +607,7 @@ def _coerce_dict(
             reported_pair = "**********" if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,
-                value=SecretStr("**********") if sensitive else value,
+                value=_REDACTED_VALUE if sensitive else value,
                 error_msg=f"Invalid dict format. Expected 'key=value', got: {reported_pair}",
                 field_type=dict,
                 env_var_name=env_var_name,
@@ -622,7 +635,7 @@ def _coerce_dict(
             reported_pair = "**********" if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,
-                value=SecretStr("**********") if sensitive else value,
+                value=_REDACTED_VALUE if sensitive else value,
                 error_msg=f"Failed to coerce dict pair '{reported_pair}': {e.error_msg}",
                 field_type=dict,
                 env_var_name=env_var_name,

@@ -301,14 +301,14 @@ Collection types are parsed from comma-separated strings by default. Use the `se
         |--------|---------|
         | `90` | 90 seconds |
         | `90s` | 90 seconds |
-        | `1h30m` | 1 hour 30 minutes |
+        | `1h30m` or `1h 30m` | 1 hour 30 minutes |
         | `2d` | 2 days |
         | `500ms` | 500 milliseconds |
         | `1w` | 1 week |
-        | `1d2h30m` | 1 day 2 hours 30 minutes |
+        | `1d2h30m` or `1d 2h 30m` | 1 day 2 hours 30 minutes |
 
     !!! note "The whole string must parse"
-        Trailing or embedded characters are rejected rather than ignored: `1hour` and `1h; rm -rf /` raise `TypeCoercionError` instead of silently becoming one hour. Out-of-range durations (e.g. `1e20` seconds) also raise `TypeCoercionError`.
+        Optional whitespace is allowed around the value and between `<amount><unit>` components, but trailing or embedded non-duration characters are rejected rather than ignored: `1hour` and `1h; rm -rf /` raise `TypeCoercionError` instead of silently becoming one hour. Out-of-range durations (e.g. `1e20` seconds) also raise `TypeCoercionError`.
 
 ---
 
@@ -429,19 +429,21 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property.
 
 !!! note "Port validation"
-    A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
+    DSNs use standard single-host URL syntax (`urllib.parse.urlparse`). A malformed or out-of-range port (anything outside `0`–`65535`) — including non-standard multi-host netlocs such as `postgresql://h1:5432,h2:5433/db` — is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
 ---
 
 ## JSON Parsing
 
-Use `Json[T]` to parse JSON strings into Python objects. The inner type parameter controls validation:
+Use `Json[T]` to parse JSON strings into Python objects. Always pass a type parameter (`Json[T]`, not bare `Json`); the inner type controls shape validation:
 
 - `Json[dict]` / `Json[dict[K, V]]` — validates the parsed result is a dict (element types are not checked)
 - `Json[list]` / `Json[list[T]]` — validates the parsed result is a list (element types are not checked)
-- Other inner types are accepted but not deeply validated
+- `Json[Any]` (and other inner types) — accepts any valid JSON value without shape validation
 
 ```python
+from typing import Any
+
 from dotenvmodel import DotEnvConfig, Field
 from dotenvmodel.types import Json
 
@@ -453,8 +455,8 @@ class Config(DotEnvConfig):
     # JSON array
     allowed_roles: Json[list[str]] = Field()
 
-    # JSON without type validation
-    raw_config: Json = Field()
+    # JSON without shape validation
+    raw_config: Json[Any] = Field()
 ```
 
 ```bash
@@ -468,6 +470,7 @@ RAW_CONFIG={"nested": {"value": 42}}
 config = Config.load()
 assert config.feature_flags == {"new_ui": True, "beta_api": False}
 assert config.allowed_roles == ["admin", "user", "guest"]
+assert config.raw_config == {"nested": {"value": 42}}
 ```
 
 !!! tip "Json vs comma-separated lists"

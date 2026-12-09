@@ -1,5 +1,7 @@
 """Tests for JSON type parsing."""
 
+from typing import Any
+
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
@@ -185,3 +187,24 @@ class TestJsonType:
         config = Config.load_from_dict({"DATA": '{"value": null, "name": "test"}'})
         assert config.data["value"] is None
         assert config.data["name"] == "test"
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ('{"nested": {"value": 42}}', {"nested": {"value": 42}}),
+            ("[1, 2, 3]", [1, 2, 3]),
+            ('"hello"', "hello"),
+            ("42", 42),
+            ("true", True),
+        ],
+    )
+    def test_json_any_accepts_arbitrary_json_without_shape_validation(
+        self, raw: str, expected: Any
+    ) -> None:
+        """Json[Any] parses any valid JSON value without enforcing dict/list shape."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json[Any] = Field()
+
+        config = Config.load_from_dict({"RAW_CONFIG": raw})
+        assert config.raw_config == expected

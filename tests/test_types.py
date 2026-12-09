@@ -357,7 +357,7 @@ class TestTimedeltaType:
         assert parse_timedelta(f"{milliseconds}ms") == timedelta(seconds=milliseconds / 1000)
 
     def test_timedelta_preserves_case_insensitive_units_and_outer_whitespace(self) -> None:
-        """Unit parsing remains case-insensitive and ignores only surrounding whitespace."""
+        """Unit parsing remains case-insensitive and ignores surrounding whitespace."""
 
         class Config(DotEnvConfig):
             span: timedelta = Field()
@@ -365,7 +365,26 @@ class TestTimedeltaType:
         config = Config.load_from_dict({"SPAN": " \t1H30M\r\n"})
         assert config.span == timedelta(hours=1, minutes=30)
 
-    @pytest.mark.parametrize("raw", ["1hour", "1h; rm -rf /", "30m extra", "   "])
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("1h 30m", timedelta(hours=1, minutes=30)),
+            ("1d 2h 30m", timedelta(days=1, hours=2, minutes=30)),
+            ("1h\t30m", timedelta(hours=1, minutes=30)),
+        ],
+    )
+    def test_timedelta_allows_whitespace_between_components(
+        self, raw: str, expected: timedelta
+    ) -> None:
+        """Whitespace-separated duration components remain supported."""
+
+        class Config(DotEnvConfig):
+            span: timedelta = Field()
+
+        config = Config.load_from_dict({"SPAN": raw})
+        assert config.span == expected
+
+    @pytest.mark.parametrize("raw", ["1hour", "1h; rm -rf /", "30m extra", "1 h", "1h 30", "   "])
     def test_timedelta_rejects_unconsumed_input(self, raw: str) -> None:
         """The whole string must be a duration; a discarded tail or blank input is rejected."""
 

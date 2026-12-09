@@ -17,12 +17,13 @@ value. Use ``SecretStr`` for values that must never appear in serialized output.
 
 import logging
 import traceback
+from enum import Enum
 
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field, MultipleValidationErrors, TypeCoercionError
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
+from dotenvmodel.types import BaseDsn, PostgresDsn, RedisDsn, SecretStr
 
 SECRET = "s3cr3t-pw"
 DSN = f"postgresql://dbuser:{SECRET}@db.example.com:5432/appdb"
@@ -191,6 +192,82 @@ class TestDsnCoercionErrorRedaction:
             Config.load_from_dict({"DATABASES": bad})
 
         self._assert_password_masked(exc_info.value)
+
+    @pytest.mark.parametrize("optional", [False, True], ids=["non-optional", "optional"])
+    def test_union_dsn_coercion_error_masks_password(self, optional: bool) -> None:
+        """Unsupported multi-member DSN unions must not echo port-position secrets."""
+        if optional:
+
+            class Config(DotEnvConfig):
+                dsn: PostgresDsn | RedisDsn | None = Field()
+
+            config_cls: type[DotEnvConfig] = Config
+        else:
+
+            class NonOptionalConfig(DotEnvConfig):
+                dsn: PostgresDsn | RedisDsn = Field()
+
+            config_cls = NonOptionalConfig
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"DSN": bad})
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_unsupported_sensitive_generic_masks_secret(self) -> None:
+        """Unsupported generics holding SecretStr or BaseDsn mask raw input."""
+
+        class Config(DotEnvConfig):
+            tokens: frozenset[SecretStr] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"TOKENS": f"tok1,{SECRET}"})
+
+        err = exc_info.value
+        assert "Unsupported generic type" in err.error_msg
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_unsupported_custom_dsn_subclass_masks_password(self) -> None:
+        """An unsupported BaseDsn subclass still masks its raw input on coercion error."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            endpoint: CustomDsn = Field()
+
+        bad = f"custom://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": bad})
+
+        err = exc_info.value
+        assert "Unsupported type" in err.error_msg
+        self._assert_password_masked(err)
+
+    def test_enum_with_dsn_members_masks_passwords_on_coercion_error(self) -> None:
+        """Enum coercion errors mask both DSN member passwords and sensitive input."""
+        member_secret = "m3mb3r-pw"
+
+        class DbEndpoint(Enum):
+            PRIMARY = PostgresDsn(f"postgresql://dbuser:{member_secret}@db.example.com/appdb")
+
+        class Config(DotEnvConfig):
+            endpoint: DbEndpoint = Field()
+
+        bad = f"postgresql://dbuser:{SECRET}/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": bad})
+
+        err = exc_info.value
+        assert member_secret not in str(err)
+        assert member_secret not in err.error_msg
+        self._assert_password_masked(err)
 
 
 class TestDsnDefaultRedactionInDocs:

@@ -171,6 +171,18 @@ class TestPostgresDsn:
         assert error.__cause__ is None
         assert error.__context__ is None
 
+    def test_multi_host_libpq_uri_rejected_at_construction(self) -> None:
+        """Multi-host libpq netlocs fail eager port validation without leaking credentials."""
+        secret = "s3cr3t-pw"
+
+        with pytest.raises(ValueError, match="invalid port") as exc_info:
+            PostgresDsn(f"postgresql://dbuser:{secret}@h1.app:5432,h2.app:5433/appdb")
+
+        error = exc_info.value
+        assert secret not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
 
 class TestRedisDsn:
     """Test RedisDsn type."""

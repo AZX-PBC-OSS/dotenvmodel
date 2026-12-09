@@ -79,10 +79,6 @@ dev = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-# Ruff formats Python fences inside *.md by default, and these agent-process
-# docs hold deliberately non-conforming illustrative snippets. Scoped to
-# markdown so any Python added under .shipwright/ stays linted and formatted.
-extend-exclude = [".shipwright/**/*.md"]
 
 [tool.ruff.lint]
 select = [

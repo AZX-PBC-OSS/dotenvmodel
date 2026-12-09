@@ -466,10 +466,14 @@ else:
               result is a dict (element types are not checked)
             - `Json[list]` and `Json[list[T]]` validate that the parsed result
               is a list (element types are not checked)
-            - Other inner types are accepted but not deeply validated
+            - `Json[Any]` (and other inner types) accept any valid JSON value
+              without shape validation; `Json` must always be parameterized
 
         Example:
             ```python
+            from typing import Any
+
+
             class Config(DotEnvConfig):
                 # JSON object
                 feature_flags: Json[dict[str, bool]] = Field()
@@ -479,13 +483,14 @@ else:
                 allowed_roles: Json[list[str]] = Field()
                 # Environment: ALLOWED_ROLES=["admin", "user", "guest"]
 
-                # JSON without type validation
-                raw_config: Json = Field()
+                # JSON without shape validation
+                raw_config: Json[Any] = Field()
                 # Environment: RAW_CONFIG={"nested": {"value": 42}}
 
             config = Config.load()
             assert config.feature_flags == {"new_ui": True, "beta_api": False}
             assert config.allowed_roles == ["admin", "user", "guest"]
+            assert config.raw_config == {"nested": {"value": 42}}
             ```
 
         See Also:
@@ -526,9 +531,10 @@ def _invalid_timedelta(value: str) -> ValueError:
 def _duration_seconds(text: str, original: str) -> float:
     """Sum the seconds in a stripped duration string.
 
-    The whole string must be consumed: either one plain number, or a run of
-    ``<amount><unit>`` components. Trailing or embedded garbage is rejected
-    instead of silently dropped (``"1hour"`` must not parse as one hour).
+    The whole string must be consumed: either one plain number, or a sequence
+    of ``<amount><unit>`` components optionally separated by whitespace.
+    Trailing or embedded non-duration characters are rejected instead of
+    silently dropped (``"1hour"`` must not parse as one hour).
     """
     if _SECONDS.fullmatch(text):
         return float(text)
@@ -538,7 +544,8 @@ def _duration_seconds(text: str, original: str) -> float:
 
     total = 0.0
     pos = 0
-    while pos < len(text):
+    length = len(text)
+    while pos < length:
         match = _DURATION_TOKEN.match(text, pos)
         if match is None:
             raise _invalid_timedelta(original)
@@ -548,6 +555,8 @@ def _duration_seconds(text: str, original: str) -> float:
         # multiplying by 0.001 can move the result across a rounding boundary.
         total += amount / 1000 if unit == "ms" else amount * _UNIT_SECONDS[unit]
         pos = match.end()
+        while pos < length and text[pos].isspace():
+            pos += 1
     return total
 
 
@@ -560,8 +569,8 @@ def parse_timedelta(value: str) -> timedelta:
 
     Supports formats like:
         - Plain seconds: "90", "1.5", "1e2" (scientific notation)
-        - With units: "1h30m", "90s", "1.5h", "2d"
-        - Combined: "1d2h30m"
+        - With units: "1h30m", "1h 30m", "90s", "1.5h", "2d"
+        - Combined: "1d2h30m", "1d 2h 30m"
 
     Units (case-insensitive):
         - ms: milliseconds
@@ -571,8 +580,9 @@ def parse_timedelta(value: str) -> timedelta:
         - d: days
         - w: weeks
 
-    The entire string must be a valid duration (surrounding whitespace is
-    ignored); trailing characters such as "1hour" are rejected.
+    The entire string must be a valid duration (surrounding whitespace and
+    whitespace between components are allowed); trailing or embedded
+    non-duration characters such as "1hour" are rejected.
 
     Args:
         value: Duration string (e.g., "90", "1h30m", "2d")
