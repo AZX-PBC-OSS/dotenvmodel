@@ -220,6 +220,70 @@ class TestPrecedence:
 
         assert Config.load(env_dir=tmp_path).value == "default"
 
+    @pytest.mark.parametrize(
+        ("override", "env_val", "file_val", "expected_source"),
+        [
+            (False, "", "8080", "process env"),
+            (True, "8080", "", "dotfile layer"),
+        ],
+        ids=["override_false_env_empty_masks_file", "override_true_file_empty_masks_env"],
+    )
+    def test_empty_winning_layer_masks_losing_layer_and_logs_default_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        override: bool,
+        env_val: str,
+        file_val: str,
+        expected_source: str,
+    ) -> None:
+        """Presence wins first; an empty winning scalar masks lower layers and logs default fallback."""
+        monkeypatch.setenv("PORT", env_val)
+        (tmp_path / ".env").write_text(f"PORT={file_val}\n")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            config = Config.load(env_dir=tmp_path, override=override)
+
+        assert config.port == 8000
+        port_records = [
+            r.message for r in caplog.records if r.levelno == logging.DEBUG and "PORT" in r.message
+        ]
+        assert len(port_records) >= 2
+        assert expected_source in port_records[0]
+        assert "default" in port_records[1].lower()
+        assert "8000" not in port_records[1]
+        assert "8080" not in port_records[1]
+
+    @pytest.mark.parametrize(
+        ("override", "env_val", "file_val"),
+        [
+            (False, "", "8080"),
+            (True, "8080", ""),
+        ],
+        ids=["override_false_env_empty_masks_file", "override_true_file_empty_masks_env"],
+    )
+    def test_empty_winning_layer_masks_losing_layer_for_required_field(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        override: bool,
+        env_val: str,
+        file_val: str,
+    ) -> None:
+        """Presence wins first; an empty winning scalar raises MissingFieldError instead of falling through."""
+        monkeypatch.setenv("PORT", env_val)
+        (tmp_path / ".env").write_text(f"PORT={file_val}\n")
+
+        class Config(DotEnvConfig):
+            port: int = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load(env_dir=tmp_path, override=override)
+
 
 class TestCascadeLayer:
     """Inside the file layer, later (more specific) files win."""

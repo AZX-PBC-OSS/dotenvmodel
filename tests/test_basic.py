@@ -62,7 +62,7 @@ class TestBasicTypes:
         class Config(DotEnvConfig):
             debug: bool = Field()
 
-        for value in ["false", "False", "FALSE", "0", "no", "NO", "off", "OFF", "f", "n", ""]:
+        for value in ["false", "False", "FALSE", "0", "no", "NO", "off", "OFF", "f", "n"]:
             config = Config.load_from_dict({"DEBUG": value})
             assert config.debug is False
 

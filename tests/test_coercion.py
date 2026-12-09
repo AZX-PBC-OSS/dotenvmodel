@@ -41,6 +41,32 @@ class TestCoerceValue:
         result = coerce_value("test_field", "", float, "TEST_FIELD")
         assert result is None
 
+    # pyright mistypes the Json[...] alias expressions as GenericAlias, which
+    # its provisional TypeForm support rejects — the casts assert the runtime type.
+    @pytest.mark.parametrize(
+        ("field_type", "expected"),
+        [
+            pytest.param(cast("TypeForm[Any]", Json[list]), [], id="json-list"),
+            pytest.param(cast("TypeForm[Any]", Json[list[str]]), [], id="json-list-of-str"),
+            pytest.param(cast("TypeForm[Any]", Json[dict]), {}, id="json-dict"),
+            pytest.param(
+                cast("TypeForm[Any]", Json[dict[str, int]]), {}, id="json-dict-of-str-int"
+            ),
+        ],
+    )
+    def test_coerce_empty_string_to_empty_json_container(
+        self, field_type: TypeForm[Any], expected: object
+    ) -> None:
+        """An empty value fills a JSON container shape, matching the collection types."""
+        result = coerce_value("test_field", "", field_type, "TEST_FIELD")
+        assert result == expected
+        assert type(result) is type(expected)
+
+    def test_coerce_empty_string_to_none_for_scalar_json(self) -> None:
+        """A scalar Json[T] has no container shape: empty still coerces to None."""
+        result = coerce_value("test_field", "", cast("TypeForm[Any]", Json[int]), "TEST_FIELD")
+        assert result is None
+
     def test_coerce_string_type(self) -> None:
         """Test coercing to string type."""
         result = coerce_value("test_field", "hello", str, "TEST_FIELD")
@@ -279,6 +305,17 @@ class TestCoerceLiteral:
         with pytest.raises(TypeCoercionError) as exc_info:
             _coerce_literal("field", None, Literal["dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
         assert "cannot be None" in str(exc_info.value)
+
+    def test_coerce_literal_empty_string_allowed(self) -> None:
+        """Empty string is accepted when '' is an allowed Literal member."""
+        result = _coerce_literal("field", "", Literal["", "dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
+        assert result == ""
+
+    def test_coerce_literal_empty_string_rejected_when_not_member(self) -> None:
+        """Empty string is rejected when '' is not an allowed Literal member."""
+        with pytest.raises(TypeCoercionError) as exc_info:
+            _coerce_literal("field", "", Literal["dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
+        assert "must be one of" in str(exc_info.value)
 
 
 class TestCoerceGeneric:

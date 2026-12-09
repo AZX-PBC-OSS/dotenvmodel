@@ -24,6 +24,15 @@ class TestEmptyItemsInCollections:
         config = Config.load_from_dict({"NUMBERS": "1,,3"})
         assert config.numbers == [1, 3]
 
+    def test_list_bool_maps_empty_items_to_false(self) -> None:
+        """An empty item inside list[bool] is False; only a whole empty value is unset."""
+
+        class Config(DotEnvConfig):
+            flags: list[bool] = Field()
+
+        config = Config.load_from_dict({"FLAGS": "true,,false"})
+        assert config.flags == [True, False, False]
+
     def test_list_str_with_only_empty_items(self) -> None:
         """Test list[str] with only empty items."""
 

@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
+from dotenvmodel import DotEnvConfig, Field, MissingFieldError, TypeCoercionError
 from dotenvmodel.types import Json
 
 
@@ -208,3 +208,112 @@ class TestJsonType:
 
         config = Config.load_from_dict({"RAW_CONFIG": raw})
         assert config.raw_config == expected
+
+    def test_json_none_inner_type(self) -> None:
+        """Json[None] remains a supported scalar annotation."""
+
+        class Config(DotEnvConfig):
+            data: Json[None] = Field(default=None)
+
+        config = Config.load_from_dict({"DATA": "null"})
+        assert config.data is None
+
+    def test_bare_json_parses_unvalidated_values(self) -> None:
+        """Bare Json parses arbitrary JSON payloads without container type checks."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json = Field()
+
+        assert Config.load_from_dict({"RAW_CONFIG": '{"nested": {"value": 42}}'}).raw_config == {
+            "nested": {"value": 42}
+        }
+        assert Config.load_from_dict({"RAW_CONFIG": '[1, "two", true]'}).raw_config == [
+            1,
+            "two",
+            True,
+        ]
+        assert Config.load_from_dict({"RAW_CONFIG": "42"}).raw_config == 42
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"RAW_CONFIG": "{invalid}"})
+        assert "Invalid JSON format" in str(exc_info.value)
+
+    def test_bare_json_optional_behavior(self) -> None:
+        """Optional bare Json yields None on missing/empty and parses non-empty values."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json | None = Field()
+
+        assert Config.load_from_dict({}).raw_config is None
+        assert Config.load_from_dict({"RAW_CONFIG": ""}).raw_config is None
+        assert Config.load_from_dict({"RAW_CONFIG": '{"a": 1}'}).raw_config == {"a": 1}
+        assert Config.load_from_dict({"RAW_CONFIG": "42"}).raw_config == 42
+
+    @pytest.mark.parametrize("external_data", [{}, {"RAW_CONFIG": ""}], ids=["missing", "empty"])
+    def test_bare_json_required_missing_or_empty_raises(
+        self, external_data: dict[str, str]
+    ) -> None:
+        """Required bare Json raises MissingFieldError when missing or empty."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict(external_data)
+
+
+class TestJsonEmptyValue:
+    """An empty external value fills a JSON container shape instead of None."""
+
+    def test_json_list_empty_value_is_empty_list(self) -> None:
+        """Json[list] keeps its declared list shape when the value is empty."""
+
+        class Config(DotEnvConfig):
+            allowed_roles: Json[list[str]] = Field()
+
+        config = Config.load_from_dict({"ALLOWED_ROLES": ""})
+        assert config.allowed_roles == []
+        assert isinstance(config.allowed_roles, list)
+
+    def test_json_dict_empty_value_is_empty_dict(self) -> None:
+        """Json[dict] keeps its declared dict shape when the value is empty."""
+
+        class Config(DotEnvConfig):
+            feature_flags: Json[dict[str, bool]] = Field()
+
+        config = Config.load_from_dict({"FEATURE_FLAGS": ""})
+        assert config.feature_flags == {}
+        assert isinstance(config.feature_flags, dict)
+
+    def test_empty_value_does_not_invoke_default_factory(self) -> None:
+        """An empty JSON collection comes from the value, never the factory."""
+        factory_calls: list[str] = []
+
+        def factory() -> list[str]:
+            factory_calls.append("called")
+            return ["from-factory"]
+
+        class Config(DotEnvConfig):
+            allowed_roles: Json[list[str]] = Field(default_factory=factory)
+
+        config = Config.load_from_dict({"ALLOWED_ROLES": ""})
+        assert config.allowed_roles == []
+        assert factory_calls == []
+
+    def test_scalar_json_empty_value_uses_default(self) -> None:
+        """A scalar Json[T] has no container shape, so it falls back to its default."""
+
+        class Config(DotEnvConfig):
+            retries: Json[int] = Field(default=3)
+
+        config = Config.load_from_dict({"RETRIES": ""})
+        assert config.retries == 3
+
+    def test_bare_json_empty_value_uses_default(self) -> None:
+        """Bare Json has no container shape, so an empty value resolves its default."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json = Field(default='{"fallback": true}')
+
+        config = Config.load_from_dict({"RAW_CONFIG": ""})
+        assert config.raw_config == {"fallback": True}

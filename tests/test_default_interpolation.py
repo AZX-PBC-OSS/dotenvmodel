@@ -11,6 +11,7 @@ unchanged default machinery — str-default coercion for non-str types,
 validation, and secret masking.
 """
 
+import traceback
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -22,10 +23,34 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    HttpUrl,
+    PostgresDsn,
+    RedisDsn,
     SecretStr,
     TypeCoercionError,
 )
 from dotenvmodel.loading import read_env_files
+
+
+def _assert_secret_absent_from_chain(exc: BaseException, secret: str) -> None:
+    """Walk the full __cause__/__context__ graph and assert *secret* never appears."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        assert secret not in str(current)
+        value = getattr(current, "value", "")
+        assert secret not in str(value)
+        assert secret not in repr(value)
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
 
 
 class TestInterpolateValueContract:
@@ -391,8 +416,11 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load(env_dir=tmp_path)
 
+        assert exc_info.value.value == "${SECRET_TOKEN}"
         assert "supersecret123" not in str(exc_info.value)
         assert "${SECRET_TOKEN}" in str(exc_info.value)
+        assert "supersecret123" not in "".join(traceback.format_exception(exc_info.value))
+        _assert_secret_absent_from_chain(exc_info.value, "supersecret123")
 
     def test_constraint_failure_does_not_leak_a_secret_pulled_in_by_a_template(
         self, tmp_path: Path
@@ -411,8 +439,97 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         with pytest.raises(ConstraintViolationError) as exc_info:
             Config.load(env_dir=tmp_path)
 
+        assert exc_info.value.value == "${SECRET_TOKEN}"
         assert "supersecret123" not in str(exc_info.value)
         assert "${SECRET_TOKEN}" in str(exc_info.value)
+        assert "supersecret123" not in "".join(traceback.format_exception(exc_info.value))
+        _assert_secret_absent_from_chain(exc_info.value, "supersecret123")
+
+    @pytest.mark.parametrize("external_data", [{}, {"DB": ""}], ids=["missing", "empty"])
+    @pytest.mark.parametrize("dsn_kind", ["postgres", "http", "redis"])
+    def test_sensitive_dsn_template_coercion_failure_masks_resolved_secret(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        external_data: dict[str, str],
+        dsn_kind: str,
+    ) -> None:
+        """Interpolated DSN defaults mask the resolved secret when coercion fails."""
+        secret = "supersecret-no-scheme"
+        monkeypatch.setenv("DB_URL", secret)
+
+        class PostgresConfig(DotEnvConfig):
+            db: PostgresDsn = Field(default="${DB_URL}")
+
+        class HttpConfig(DotEnvConfig):
+            db: HttpUrl = Field(default="${DB_URL}")
+
+        class RedisConfig(DotEnvConfig):
+            db: RedisDsn = Field(default="${DB_URL}")
+
+        config_cls: type[DotEnvConfig] = {
+            "postgres": PostgresConfig,
+            "http": HttpConfig,
+            "redis": RedisConfig,
+        }[dsn_kind]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict(external_data)
+
+        assert exc_info.value.value == "${DB_URL}"
+        assert "${DB_URL}" in str(exc_info.value)
+        assert secret not in str(exc_info.value)
+        assert secret not in "".join(traceback.format_exception(exc_info.value))
+        _assert_secret_absent_from_chain(exc_info.value, secret)
+
+    @pytest.mark.parametrize(
+        ("case", "env_value", "leaked_fragment", "expected_template"),
+        [
+            ("list_fragment", "supersecret123", "supersecret123", "1,${SECRET_TOKEN}"),
+            ("dict_fragment", "supersecret123", "supersecret123", "ok=1,bad=${SECRET_TOKEN}"),
+            ("escaped_newline", "super\nsecret", "super\\nsecret", "${SECRET_TOKEN}"),
+            ("dsn_scheme_fragment", "supersecret://host", "supersecret", "${SECRET_TOKEN}"),
+        ],
+        ids=["list_fragment", "dict_fragment", "escaped_newline", "dsn_scheme_fragment"],
+    )
+    def test_template_coercion_failure_does_not_leak_fragments_or_escaped_values(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        env_value: str,
+        leaked_fragment: str,
+        expected_template: str,
+    ) -> None:
+        """Template coercion failures carry no upstream error text that could leak fragments."""
+        monkeypatch.setenv("SECRET_TOKEN", env_value)
+
+        class ListConfig(DotEnvConfig):
+            ports: list[int] = Field(default="1,${SECRET_TOKEN}")
+
+        class DictConfig(DotEnvConfig):
+            limits: dict[str, int] = Field(default="ok=1,bad=${SECRET_TOKEN}")
+
+        class EscapedIntConfig(DotEnvConfig):
+            port: int = Field(default="${SECRET_TOKEN}")
+
+        class DsnSchemeConfig(DotEnvConfig):
+            db: PostgresDsn = Field(default="${SECRET_TOKEN}")
+
+        config_cls: type[DotEnvConfig] = {
+            "list_fragment": ListConfig,
+            "dict_fragment": DictConfig,
+            "escaped_newline": EscapedIntConfig,
+            "dsn_scheme_fragment": DsnSchemeConfig,
+        }[case]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({})
+
+        assert exc_info.value.value == expected_template
+        assert expected_template in str(exc_info.value)
+        assert leaked_fragment not in exc_info.value.error_msg
+        assert leaked_fragment not in str(exc_info.value)
+        assert leaked_fragment not in "".join(traceback.format_exception(exc_info.value))
+        _assert_secret_absent_from_chain(exc_info.value, leaked_fragment)
 
 
 class TestDefaultFormsAndRefresh:

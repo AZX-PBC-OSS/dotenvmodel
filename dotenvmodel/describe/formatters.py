@@ -22,7 +22,7 @@ from dotenvmodel._schema import leaf_fields
 from dotenvmodel.coercion import is_string_like_type
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
 from dotenvmodel.loading import _escape_interpolation
-from dotenvmodel.types import BaseDsn, SecretStr, is_sensitive_type
+from dotenvmodel.types import _NOT_JSON, BaseDsn, SecretStr, _json_inner_type, is_sensitive_type
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -386,13 +386,10 @@ def _is_type_in_union(field_type: TypeForm[Any] | types.UnionType, target: type)
 def _is_json_typed(field_type: TypeForm[Any] | types.UnionType) -> bool:
     """True if any member of ``field_type`` is a runtime ``Json[...]`` type.
 
-    Mirrors the coercion-side detection (``__name__`` starts with
-    ``"Json["``) so example rendering matches what ``coerce_value`` parses.
+    Uses the same detection ``coerce_value`` does so example rendering matches
+    what it parses.
     """
-    return any(
-        isinstance(m, type) and getattr(m, "__name__", "").startswith("Json[")
-        for m in _union_members(field_type)
-    )
+    return any(_json_inner_type(m) is not _NOT_JSON for m in _union_members(field_type))
 
 
 def _is_sensitive_collection(field_type: TypeForm[Any] | types.UnionType) -> bool:

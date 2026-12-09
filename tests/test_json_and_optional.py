@@ -8,6 +8,7 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    MissingFieldError,
     TypeCoercionError,
 )
 from dotenvmodel.types import Json
@@ -210,13 +211,32 @@ class TestLiteralType:
 
     def test_literal_required_field_missing(self) -> None:
         """Test Literal field that is required and missing."""
-        from dotenvmodel import MissingFieldError
 
         class Config(DotEnvConfig):
             mode: Literal["fast", "slow"] = Field()
 
         with pytest.raises(MissingFieldError):
             Config.load_from_dict({})
+
+    def test_literal_empty_string_accepted_when_member(self) -> None:
+        """Literal accepts an empty value when '' is an allowed member (even with a default)."""
+
+        class Config(DotEnvConfig):
+            prefix: Literal["", "v1", "v2"] = Field(default="v1")
+
+        config = Config.load_from_dict({"PREFIX": ""})
+        assert config.prefix == ""
+
+    def test_literal_empty_string_rejected_when_not_member(self) -> None:
+        """Literal rejects an empty value when '' is not an allowed member, even with a default."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field(default="fast")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"MODE": ""})
+
+        assert "must be one of" in str(exc_info.value).lower()
 
 
 class TestEmptyStringHandling:
@@ -231,14 +251,14 @@ class TestEmptyStringHandling:
         config = Config.load_from_dict({"VALUE": ""})
         assert config.value is None
 
-    def test_empty_string_for_bool_is_false(self) -> None:
-        """Test empty string is False for bool."""
+    def test_empty_string_for_required_bool_fails(self) -> None:
+        """An empty external value is unset, so a required bool is missing."""
 
         class Config(DotEnvConfig):
             flag: bool = Field()
 
-        config = Config.load_from_dict({"FLAG": ""})
-        assert config.flag is False
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"FLAG": ""})
 
     def test_empty_string_for_required_int_fails(self) -> None:
         """Test empty string for required int field fails."""
@@ -247,8 +267,6 @@ class TestEmptyStringHandling:
             count: int = Field()
 
         # Empty string should result in None, which fails validation for required field
-        from dotenvmodel import MissingFieldError
-
         with pytest.raises(MissingFieldError):
             Config.load_from_dict({"COUNT": ""})
 

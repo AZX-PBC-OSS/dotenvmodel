@@ -90,11 +90,31 @@ class TestBooleanEdgeCases:
         config = Config.load_from_dict({"DEBUG": "tRuE"})
         assert config.debug is True
 
-    def test_empty_string_is_false(self) -> None:
+    def test_empty_string_uses_false_default(self) -> None:
+        """An empty value is unset, so a defaulted bool keeps its False default."""
+
         class Config(DotEnvConfig):
             debug: bool = Field(default=False)
 
         config = Config.load_from_dict({"DEBUG": ""})
+        assert config.debug is False
+
+    def test_empty_string_uses_true_default(self) -> None:
+        """An empty value is unset, so a defaulted bool keeps its True default."""
+
+        class Config(DotEnvConfig):
+            debug: bool = Field(default=True)
+
+        config = Config.load_from_dict({"DEBUG": ""})
+        assert config.debug is True
+
+    def test_whitespace_only_value_is_false(self) -> None:
+        """Whitespace is explicit content, not an empty value: it still parses as false."""
+
+        class Config(DotEnvConfig):
+            debug: bool = Field(default=True)
+
+        config = Config.load_from_dict({"DEBUG": "  "})
         assert config.debug is False
 
 

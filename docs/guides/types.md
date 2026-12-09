@@ -64,7 +64,9 @@ For the complete API reference, see [Types API](../api-reference/types.md).
     Booleans accept multiple string formats (case-insensitive):
 
     - **True:** `"true"`, `"1"`, `"yes"`, `"on"`, `"t"`, `"y"`
-    - **False:** `"false"`, `"0"`, `"no"`, `"off"`, `"f"`, `"n"`, `""`
+    - **False:** `"false"`, `"0"`, `"no"`, `"off"`, `"f"`, `"n"`
+
+    An empty value (`DEBUG=`) is unset rather than false: a required `bool` raises `MissingFieldError`, and a `bool` with a default keeps that default.
 
     ```python
     class Config(DotEnvConfig):
@@ -435,11 +437,13 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
 ## JSON Parsing
 
-Use `Json[T]` to parse JSON strings into Python objects. Always pass a type parameter (`Json[T]`, not bare `Json`); the inner type controls shape validation:
+Use `Json[T]` (or bare `Json`) to parse JSON strings into Python objects. The inner type controls shape validation:
 
 - `Json[dict]` / `Json[dict[K, V]]` — validates the parsed result is a dict (element types are not checked)
 - `Json[list]` / `Json[list[T]]` — validates the parsed result is a list (element types are not checked)
-- `Json[Any]` (and other inner types) — accepts any valid JSON value without shape validation
+- Bare `Json`, `Json[Any]`, and other inner types — accepts any valid JSON value without shape validation
+
+An empty value (`ALLOWED_ROLES=`) parses as an empty collection for the container shapes — `Json[list]`/`Json[list[T]]` become `[]` and `Json[dict]`/`Json[dict[K, V]]` become `{}` — without invoking a `default_factory`. Bare `Json` and scalar `Json[T]` fields have no container shape, so they follow the defaulted-scalar rule instead.
 
 ```python
 from typing import Any

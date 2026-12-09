@@ -466,8 +466,8 @@ else:
               result is a dict (element types are not checked)
             - `Json[list]` and `Json[list[T]]` validate that the parsed result
               is a list (element types are not checked)
-            - `Json[Any]` (and other inner types) accept any valid JSON value
-              without shape validation; `Json` must always be parameterized
+            - Bare `Json`, `Json[Any]`, and other inner types accept any valid
+              JSON value without shape validation
 
         Example:
             ```python
@@ -498,6 +498,26 @@ else:
         """
 
         pass
+
+
+_NOT_JSON = object()
+
+
+def _json_inner_type(field_type: object) -> Any:
+    """Return the inner type of a runtime ``Json`` or ``Json[T]`` annotation, or ``_NOT_JSON``.
+
+    Bare ``Json`` returns ``None`` (unvalidated JSON). ``_JsonMeta.__getitem__``
+    creates a class named ``Json[T]`` carrying the inner type in
+    ``__inner_type__``. A distinct sentinel keeps bare ``Json`` and ``Json[None]``
+    distinguishable from non-Json annotations. Coercion and describe rendering
+    share this detection so they agree on which annotations are Json-typed and
+    what they parse to.
+    """
+    if field_type is Json:
+        return None
+    if isinstance(field_type, type) and field_type.__name__.startswith("Json["):
+        return getattr(field_type, "__inner_type__", None)
+    return _NOT_JSON
 
 
 # A plain seconds value: optional sign, digits with an optional fraction,
