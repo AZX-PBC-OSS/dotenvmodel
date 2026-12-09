@@ -532,6 +532,97 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         assert leaked_fragment not in "".join(traceback.format_exception(exc_info.value))
         _assert_secret_absent_from_chain(exc_info.value, leaked_fragment)
 
+    def test_list_template_coercion_failure_hides_resolved_elements(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A list template coercion error must not disclose resolved elements or retain __context__."""
+        monkeypatch.setenv("TEMPLATE_LIST_SECRET", "secret_elem_a,secret_elem_b")
+
+        class Config(DotEnvConfig):
+            nums: list[int] = Field(default="${TEMPLATE_LIST_SECRET}")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({})
+
+        err = exc_info.value
+        assert err.value == "${TEMPLATE_LIST_SECRET}"
+        assert "${TEMPLATE_LIST_SECRET}" in str(err)
+        assert "redacted" in err.error_msg
+        assert "secret_elem_a" not in err.error_msg
+        assert "secret_elem_b" not in err.error_msg
+        assert "secret_elem_a" not in str(err)
+        assert "secret_elem_b" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("raw_env", "leaked_fragment"),
+        [
+            pytest.param("k1=secret_val,k2=2", "secret_val", id="multi-pair-bad-value"),
+            pytest.param("k1=secret_val", "secret_val", id="single-pair-bad-value"),
+            pytest.param("secret_pair,k2=2", "secret_pair", id="missing-equals"),
+        ],
+    )
+    def test_dict_template_coercion_failure_hides_resolved_pairs(
+        self, monkeypatch: pytest.MonkeyPatch, raw_env: str, leaked_fragment: str
+    ) -> None:
+        """A dict template coercion error must not disclose resolved pairs/values or retain __context__."""
+        monkeypatch.setenv("TEMPLATE_DICT_SECRET", raw_env)
+
+        class Config(DotEnvConfig):
+            mapping: dict[str, int] = Field(default="${TEMPLATE_DICT_SECRET}")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({})
+
+        err = exc_info.value
+        assert err.value == "${TEMPLATE_DICT_SECRET}"
+        assert "${TEMPLATE_DICT_SECRET}" in str(err)
+        assert leaked_fragment not in err.error_msg
+        assert leaked_fragment not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
+    def test_template_constraint_failure_clears_exception_chain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A template constraint error must preserve the template and leave the exception chain empty."""
+        monkeypatch.setenv("TEMPLATE_CONSTRAINT_SECRET", "supersecret123")
+
+        class Config(DotEnvConfig):
+            name: str = Field(default="${TEMPLATE_CONSTRAINT_SECRET}", min_length=99)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        err = exc_info.value
+        assert err.value == "${TEMPLATE_CONSTRAINT_SECRET}"
+        assert "${TEMPLATE_CONSTRAINT_SECRET}" in str(err)
+        assert err.constraint == "min_length=99"
+        assert "String must be at least 99 characters long" in str(err)
+        assert "supersecret123" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
+    def test_template_constraint_text_survives_a_short_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A one-character resolution must not be scrubbed out of the constraint text."""
+        monkeypatch.setenv("TEMPLATE_SHORT_VALUE", "1")
+
+        class Config(DotEnvConfig):
+            name: str = Field(default="${TEMPLATE_SHORT_VALUE}", min_length=10)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        err = exc_info.value
+        assert err.value == "${TEMPLATE_SHORT_VALUE}"
+        assert err.constraint == "min_length=10"
+        assert err.error_msg == "String must be at least 10 characters long"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
 
 class TestDefaultFormsAndRefresh:
     """Which defaults are templates, and when they re-resolve."""

@@ -164,9 +164,9 @@ def field_validator(
         A `ValueError`/`TypeError` raised by the hook is wrapped in
         `ConstraintViolationError` (`constraint="validator=<method name>"`)
         in either mode; other exceptions propagate unchanged. For sensitive
-        fields (`SecretStr`, DSN types) any failure is masked generically —
-        including `mode="before"` hooks, which see the raw plaintext — so
-        the secret cannot leak through the hook's error text.
+        fields (`SecretStr`, DSN types, or `Field(sensitive=True)`) any failure
+        is masked generically — including `mode="before"` hooks, which see the
+        raw plaintext — so the secret cannot leak through the hook's error text.
 
     Inheritance:
         Hooks are inherited. Redefining a same-named method in a subclass
@@ -431,6 +431,8 @@ class FieldInfo:
             literal string defaults; `Field(interpolate=None)` stores the
             fallback `True` and inherits the class-level `interpolate_values`
             setting at load time
+        sensitive: Whether the field's value is masked in errors, ``repr()``,
+            ``describe()``, and generated `.env.example` output (default False)
         required: Whether the field is required (computed from default)
 
     See Also:
@@ -467,6 +469,7 @@ class FieldInfo:
     _interpolate_inherited: bool
     resolve_path: bool
     require_exists: bool
+    sensitive: bool
     required: bool
 
     def __init__(
@@ -507,6 +510,8 @@ class FieldInfo:
         # Path options
         resolve_path: bool = True,
         require_exists: bool = False,
+        # Display/security options
+        sensitive: bool = False,
     ) -> None:
         # Validate that only one default mechanism is used
         if default is not _MISSING and default is not ... and default_factory is not None:
@@ -582,6 +587,10 @@ class FieldInfo:
                 raise TypeError(
                     f"{option_name} must be bool or None, got {type(option_value).__name__}"
                 )
+
+        # Validate the sensitive display flag
+        if not isinstance(sensitive, bool):
+            raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
 
         # Validate contradictory constraints
         if ge is not None and le is not None and ge > le:
@@ -660,6 +669,9 @@ class FieldInfo:
         # Path options
         self.resolve_path = resolve_path
         self.require_exists = require_exists
+
+        # Display/security options
+        self.sensitive = sensitive
 
         # Mark if field is required
         self.required = default is _MISSING and default_factory is None
@@ -745,7 +757,9 @@ class FieldInfo:
     def __repr__(self) -> str:
         parts = []
         if self.default is not _MISSING:
-            parts.append(f"default={self.default!r}")
+            # A sensitive field's literal default is masked; the raw value
+            # lives on the descriptor and is only withheld from display.
+            parts.append("default=<secret>" if self.sensitive else f"default={self.default!r}")
         if self.default_factory is not None:
             parts.append(f"default_factory={self.default_factory!r}")
         if self.alias:
@@ -790,6 +804,8 @@ class FieldInfo:
             parts.append(f"url_unquote={self.url_unquote!r}")
         if self.interpolate is not True:
             parts.append(f"interpolate={self.interpolate!r}")
+        if self.sensitive:
+            parts.append("sensitive=True")
 
         return f"FieldInfo({', '.join(parts)})"
 
@@ -820,6 +836,7 @@ def Field(
     interpolate: bool | None = None,
     resolve_path: bool = True,
     require_exists: bool = False,
+    sensitive: bool = False,
 ) -> Any:
     """Define a configuration field with validation and default values.
 
@@ -891,10 +908,11 @@ def Field(
             value and a `ValidatorContext`; its return value becomes the final field
             value (built-in constraints are NOT re-run on a transformed value).
             Runs even when `validate=False`, but never on None values. A `ValueError`
-            or `TypeError` from the hook is wrapped in `ConstraintViolationError`
-            (for SecretStr fields, with a generic message so the hook's text cannot
-            leak the secret); raising `ConstraintViolationError` directly passes
-            through with your custom message.
+            or `TypeError` from the hook is wrapped in `ConstraintViolationError`.
+            For sensitive fields (`SecretStr`, DSN types, or `sensitive=True`), any
+            hook exception is masked with a generic message and no exception chain;
+            raising `ConstraintViolationError` directly passes through with your
+            custom message only for non-sensitive fields.
             Example: `validator=lambda v, ctx: v.lower()`
         min_items: Minimum number of items in a collection (list, set, tuple, dict).
             Example: `min_items=1` ensures at least one item
@@ -919,6 +937,12 @@ def Field(
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.
             Default False.
+        sensitive: Mask this field's value in error messages, `repr()`,
+            `describe()`, and generated `.env.example` output, without changing
+            its runtime type. Use it for secrets declared as a plain `str` (or
+            another plain type) instead of `SecretStr`. Default False. Masking
+            covers display and validation paths only: `dict()`, `post_load()`
+            values, and traceback frame locals are outside the guarantee.
 
     Returns:
         FieldInfo instance containing field metadata. Used by the `DotEnvConfig`
@@ -932,8 +956,8 @@ def Field(
         TypeError: If numeric constraints (`ge`, `le`, `gt`, `lt`) are not
             int, float, or Decimal, if `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
-            a bytes pattern is also rejected), or if `url_unquote` /
-            `interpolate` are neither a bool nor None
+            a bytes pattern is also rejected), if `url_unquote` / `interpolate`
+            are neither a bool nor None, or if `sensitive` is not a bool
 
     Example:
         ```python
@@ -1017,4 +1041,5 @@ def Field(
         interpolate=interpolate,
         resolve_path=resolve_path,
         require_exists=require_exists,
+        sensitive=sensitive,
     )

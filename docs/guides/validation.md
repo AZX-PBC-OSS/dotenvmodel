@@ -266,13 +266,13 @@ Semantics:
 - The hook receives the **coerced** value. A `SecretStr` stays wrapped — use `get_secret_value()` to inspect the plaintext.
 - Runs **after** built-in constraints, on non-`None` values only, and even with `validate=False` (transformation is part of loading, not validation).
 - Built-in constraints are **not** re-run on a transformed value (pydantic "after"-mode semantics).
-- For sensitive fields (`SecretStr`, DSN types), returning a plain `str` re-wraps it in the declared type so the secret stays masked in `repr`.
+- For sensitive fields (`SecretStr`, DSN types, or `Field(sensitive=True)`), a plain `str` result from a hook is re-wrapped in a declared `SecretStr`/DSN type so the secret stays masked in `repr`; a `sensitive=True` plain-type field keeps its declared type, since the mask is applied only on display paths.
 - Returning `None` on a non-`Optional` field raises `TypeCoercionError`.
 - A `ValueError` or `TypeError` from the hook is wrapped in `ConstraintViolationError` with `constraint="validator=<fn name>"`.
 - Raise `ConstraintViolationError` directly for a fully custom message on non-sensitive fields (passed through untouched).
 
 !!! warning "Sensitive-field leak prevention"
-    For sensitive fields (`SecretStr`, DSN types), **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's exception text is never embedded in the error or its `__cause__`/`__context__` chain, so a carelessly written hook cannot leak the secret or URL password into logs. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
+    For sensitive fields (`SecretStr`, DSN types, or `Field(sensitive=True)`), **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's exception text is never embedded in the error or its `__cause__`/`__context__` chain, so a carelessly written hook cannot leak the secret or URL password into logs. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
 
 ---
 
@@ -340,7 +340,7 @@ A hook returning `None` (valid only for `Optional` fields) ends the chain — la
 ### Errors, secrets, and inheritance
 
 - A `ValueError`/`TypeError` from a hook is wrapped in `ConstraintViolationError` with `constraint="validator=<method name>"` and aggregates into `MultipleValidationErrors` like any other failure; other exceptions propagate unchanged.
-- For sensitive fields (`SecretStr`, DSN types) any hook failure is masked generically — including `before` hooks, which see the raw plaintext — exactly like the inline `validator=` path.
+- For sensitive fields (`SecretStr`, DSN types, or `Field(sensitive=True)`) any hook failure is masked generically — including `before` hooks, which see the raw plaintext — exactly like the inline `validator=` path.
 - Hooks are inherited. Redefining a same-named method in a subclass **replaces** that hook; redefining it without the decorator removes it. The parent class's hooks are never affected, and hooks survive a field being redeclared with a fresh `Field(...)` (whose other parameters reset per redeclaration).
 - A decorator naming a field that doesn't exist (on the class or any base) fails at class definition time with a `ValueError`.
 - A hook wrapped in `@property` (or any descriptor hiding the decorated function) fails at class definition time with a `TypeError` — it would otherwise silently wire nothing. Supported forms are a plain method, `@staticmethod`/`@classmethod`, or a module-level function assigned in the class body.
@@ -422,7 +422,7 @@ Semantics:
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
 
 !!! warning "Keep secrets out of error messages"
-    The library redacts the `value` attribute for `SecretStr`/DSN fields when formatting raised errors, but it cannot mask prose you write. Never embed secret values in `error_msg` — and don't interpolate them into exceptions raised from the hook either, since those propagate unmasked.
+    The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN/`Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 !!! note "When the hook does not run"
     `post_load()` does not run on bare `Cls()` construction (no load path is involved), and it does not run if any field fails to load. On `reload()` the hook re-runs against the freshly reloaded state; if it (or field validation) fails mid-reload, the instance may be **partially reloaded** — the same caveat as field errors during reload.

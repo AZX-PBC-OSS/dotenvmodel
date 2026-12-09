@@ -2,7 +2,7 @@
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field
 
 
 class TestInheritance:
@@ -80,7 +80,6 @@ class TestInheritance:
 
     def test_inheritance_with_validation(self) -> None:
         """Test inherited fields maintain validation constraints."""
-        from dotenvmodel import ConstraintViolationError
 
         class BaseConfig(DotEnvConfig):
             port: int = Field(ge=1, le=65535)
@@ -127,3 +126,65 @@ class TestInheritance:
         )
         assert config.value == "custom_value"
         assert config.other == "custom_other"
+
+
+class TestSensitiveInheritance:
+    """``sensitive=True`` follows inheritance but not a fresh ``Field(...)``."""
+
+    def test_inherited_field_keeps_masking(self) -> None:
+        """A subclass that does not redeclare the field keeps the mask."""
+
+        class BaseConfig(DotEnvConfig):
+            token: str = Field(sensitive=True)
+
+        class AppConfig(BaseConfig):
+            other: str = Field(default="visible")
+
+        rendered = repr(AppConfig.load_from_dict({"TOKEN": "hunter2-inherited"}))
+
+        assert "token='**********'" in rendered
+        assert "hunter2-inherited" not in rendered
+        assert "other='visible'" in rendered
+
+    def test_inherited_field_keeps_error_masking(self) -> None:
+        """Constraint errors on an inherited sensitive field stay masked."""
+
+        class BaseConfig(DotEnvConfig):
+            token: str = Field(sensitive=True, min_length=100)
+
+        class AppConfig(BaseConfig):
+            pass
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            AppConfig.load_from_dict({"TOKEN": "hunter2-inherited"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert "hunter2-inherited" not in str(err)
+
+    def test_fresh_field_redeclaration_resets_sensitive(self) -> None:
+        """Redeclaring with a fresh ``Field(...)`` drops ``sensitive`` unless repeated."""
+
+        class BaseConfig(DotEnvConfig):
+            token: str = Field(sensitive=True)
+
+        class AppConfig(BaseConfig):
+            token: str = Field()
+
+        config = AppConfig.load_from_dict({"TOKEN": "hunter2-reset"})
+
+        assert "token='hunter2-reset'" in repr(config)
+
+    def test_redeclaration_can_repeat_sensitive(self) -> None:
+        """Passing ``sensitive=True`` again keeps the mask after redeclaration."""
+
+        class BaseConfig(DotEnvConfig):
+            token: str = Field(sensitive=True)
+
+        class AppConfig(BaseConfig):
+            token: str = Field(sensitive=True)
+
+        rendered = repr(AppConfig.load_from_dict({"TOKEN": "hunter2-repeated"}))
+
+        assert "token='**********'" in rendered
+        assert "hunter2-repeated" not in rendered

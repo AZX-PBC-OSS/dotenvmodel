@@ -22,9 +22,20 @@ This policy covers the dotenvmodel Python package and its CI/CD pipeline. Vulner
 
 We follow coordinated disclosure. Once a fix is released, we will publish a GitHub Security Advisory with credit to the reporter (unless they prefer to remain anonymous).
 
-## Residual Secret-Exposure Channels
+## Secret-Handling Boundary
 
-dotenvmodel masks secrets in the common display paths (`repr`, error messages, and exception chains for `SecretStr` and DSN-typed fields). Two residual channels remain by design and are the caller's responsibility to mitigate:
+dotenvmodel masks secrets on the common display and error paths for `SecretStr` fields, DSN-typed fields, and fields declared with `Field(sensitive=True)`:
 
+- constraint, sensitive plain-field coercion, and validator-hook errors — the reported `value`, the message, and the `__cause__`/`__context__` chain; DSN-formatted errors retain their existing URL-password redaction and diagnostics,
+- `repr(config)` and a sensitive literal default in `repr(FieldInfo)`,
+- `describe()` (table, markdown, JSON, and HTML) and `generate_env_example()`.
+
+The guarantee is per surface for DSN types. On `repr(config)` and load-time error `value`/message, `sensitive=True` adds no full-value masking to a DSN field: what applies there is the DSN type's own URL redaction — userinfo, query-string, and fragment credentials render as `***` — plus masked `value` (`SecretStr('**********')`) with the scheme/host diagnostic on a coercion error. That redaction does not cover a credential in the URL *path* (a webhook token such as `https://hooks.example.com/services/T00/B00/XXXXXXXX`) or a value that is not URL-shaped at all. On the documentation and metadata surfaces — `describe()`, `generate_env_example()`, `repr(FieldInfo)` — `sensitive=True` does fully mask a DSN default (`<secret>`, `# KEY=your_secret_here`, `default=<secret>`). Use `SecretStr` (or a plain `str` with `sensitive=True`) when the secret is not the userinfo password.
+
+Masking is a display guarantee, not a container. The runtime value is unchanged and stays readable to your code. The following are **outside** the guarantee and are the caller's responsibility to mitigate:
+
+- **`dict()`.** `DotEnvConfig.dict()` returns the live field values. A `sensitive=True` field declared as a plain type therefore appears there in cleartext; mask or omit it before serializing or logging the result.
+- **`post_load()`.** The hook receives real values and may derive, store, or interpolate them. The library does not inspect what the hook produces, including any `value` or `error_msg` you return, or exception text the hook raises.
+- **Inherited `sensitive=True` after redeclaration.** A subclass that inherits a sensitive field keeps the masking, but redeclaring that field with a fresh `Field(...)` resets `sensitive` to `False` unless you pass `sensitive=True` again. Re-declaring to change another parameter silently re-exposes the value on every display and error surface.
 - **Traceback frame locals.** When a load-time error is raised, library internals hold the raw env value in local variables (e.g. `raw_value` in `_process_field`); validator-hook errors additionally hold the coerced value in `_run_field_validator`/`_run_sensitive_validator` frame locals. The merged dotfile layer is in the same boat: `DotenvLayer.__repr__` is masked (key names and counts only), but a layer reference in frame locals (`dotenv_layer` in `_load_fields`) hands the `values` dict itself — every merged value in cleartext, including process-env values pulled in via `${VAR}` interpolation — to locals-capturing tools. Error-reporting tools that capture locals will record these — Sentry with `include_locals=True`, `pytest --showlocals`, or rich tracebacks. Do not enable local capture for processes that load configs containing secrets.
-- **`FieldInfo.__repr__`.** `FieldInfo.__repr__` prints `default` values verbatim (the raw default stored on the descriptor, before load-time coercion). A `str` default supplied for a `SecretStr` field is visible in `repr(field_info)` and in `describe()`/`generate_env_example()` introspection. Do not log `FieldInfo` reprs, or pass secret defaults as `SecretStr(...)` instances (which mask themselves) rather than plain strings.
+- **`FieldInfo` metadata other than a literal default.** `FieldInfo.__repr__` masks a `sensitive=True` field's literal default, and `SecretStr`/DSN default instances mask themselves, but `choices`, `description`, `regex`, and `alias` are printed verbatim. A plain-string default for a `SecretStr`/DSN field is also visible unless the field sets `sensitive=True`. Do not put secrets in field metadata.

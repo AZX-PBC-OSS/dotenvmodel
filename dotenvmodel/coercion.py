@@ -13,7 +13,7 @@ from uuid import UUID
 
 from typing_extensions import TypeForm
 
-from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.exceptions import TypeCoercionError
 from dotenvmodel.types import _NOT_JSON, BaseDsn, SecretStr, _json_inner_type, is_sensitive_type
@@ -293,11 +293,12 @@ def coerce_value(
                 try:
                     path = path.expanduser().resolve()
                 except (OSError, RuntimeError) as e:
+                    sensitive = field_info is not None and field_info.sensitive
                     logger.warning(
                         "Failed to resolve path for field '%s' (value=%s): %s. Using raw path.",
                         field_name,
-                        value,
-                        e,
+                        SENSITIVE_MASK if sensitive else value,
+                        type(e).__name__ if sensitive else e,
                     )
             if field_info and field_info.require_exists and not path.exists():
                 raise TypeCoercionError(
