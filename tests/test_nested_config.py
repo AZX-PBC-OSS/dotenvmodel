@@ -84,6 +84,33 @@ class TestNestedConfigOverrides:
         assert isinstance(config.nested, Nested)
         assert config.nested.port == 10
 
+    def test_dotted_nested_key_is_silently_ignored(self) -> None:
+        # Dotted describe() identities ("nested.port") are not accepted
+        # load_from_dict() keys; they are silently ignored rather than
+        # overriding the nested leaf.
+        class OuterWithPort(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=20)
+            nested: Nested = Field(default_factory=Nested)
+
+        config = OuterWithPort.load_from_dict({"nested.port": "55"})
+
+        assert config.port == 20
+        assert config.nested.port == 10
+
+    def test_bare_shared_field_name_sets_both_parent_and_nested_levels(self) -> None:
+        # A bare Python field name ("port") resolves independently in the parent
+        # and every nested section, setting both to the supplied non-default value.
+        class OuterWithPort(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=20)
+            nested: Nested = Field(default_factory=Nested)
+
+        config = OuterWithPort.load_from_dict({"port": "55"})
+
+        assert config.port == 55
+        assert config.nested.port == 55
+
 
 class TestNestedConfigValidation:
     def test_invalid_nested_field_raises_constraint_violation(self) -> None:

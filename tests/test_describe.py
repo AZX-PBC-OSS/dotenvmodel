@@ -409,8 +409,9 @@ class TestFormatDefault:
 
         result = format_default(FieldInfo(default=dsn), PostgresDsn, truncate=True)
 
-        assert len(result) == TRUNCATE_THRESHOLD_MEDIUM
-        assert result.endswith("...")
+        assert result.startswith('"')
+        assert result.endswith('..."')
+        assert len(result) == TRUNCATE_THRESHOLD_MEDIUM + 2
         assert "secret" not in result
 
     def test_long_list_default_truncated_at_medium(self) -> None:
@@ -895,9 +896,9 @@ class TestRenderFunctions:
 class TestTableTruncation:
     """Test table rendering with values exceeding column widths."""
 
-    def test_long_env_var_truncation(self) -> None:
-        """Test that very long env variable names are truncated in table."""
-        long_var = "A" * 50  # Exceeds max width of 40
+    def test_long_env_var_not_truncated(self) -> None:
+        """Test that long env variable names stay untruncated in table so identifiers remain copyable."""
+        long_var = "A" * 50  # Exceeds the former 40-char cap
         field = FieldDescription(
             env_var=long_var,
             field_name="test",
@@ -908,8 +909,8 @@ class TestTableTruncation:
             constraints="-",
         )
         output = render_table("Config", "", [field], "\n")
-        # Should be truncated with "..."
-        assert "..." in output
+        assert long_var in output
+        assert "..." not in output
 
     def test_long_type_name_truncation(self) -> None:
         """Test that very long type names are truncated in table."""

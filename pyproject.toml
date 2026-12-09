@@ -79,7 +79,6 @@ dev = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-extend-exclude = [".shipwright"]  # agent-harness state dir, not repo code
 
 [tool.ruff.lint]
 select = [

@@ -46,9 +46,10 @@ def render_table(
 ) -> str:
     """Render fields as ASCII table with dynamic column widths.
 
-    With ``truncate`` true (the default) every cell is capped at the
-    corresponding ``MAX_WIDTHS`` entry. With ``truncate`` false the columns
-    grow to fit their content, so full values stay readable.
+    With ``truncate`` true (the default) prose and value columns are capped at
+    their ``MAX_WIDTHS`` entry while column 0 (``ENV Variable``) stays full
+    width so variable names remain copyable and unambiguous. With ``truncate``
+    false every column grows to fit its content.
     """
     if not fields:
         return f"{class_name}{line_ending}{'=' * len(class_name)}{line_ending}{line_ending}No fields defined.{line_ending}"
@@ -90,7 +91,7 @@ def render_table(
     for f in fields:
         required_str = "Yes" if f.required else "No"
 
-        env_var = _truncate(_sanitize_for_table(f.env_var), widths[0])
+        env_var = _sanitize_for_table(f.env_var)
         type_name = _truncate(_sanitize_for_table(f.type_name), widths[1])
         default = _truncate(_sanitize_for_table(f.default), widths[3])
         description = _truncate(_sanitize_for_table(f.description), widths[4])

@@ -29,9 +29,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(LOGGER_NAME)
 
-# Maximum column widths to prevent unbounded table growth
+# Maximum column widths to prevent unbounded table growth.
+# Column 0 (ENV Variable) is intentionally uncapped so long or nested
+# environment variable names stay copyable and never collide on a shared prefix.
 MAX_WIDTHS = {
-    0: 40,  # ENV Variable
     1: 30,  # Type
     2: 8,  # Required
     3: 25,  # Default
@@ -485,8 +486,9 @@ def _render_default_value(
         if isinstance(member_value, SecretStr):
             return "<secret>"
         if isinstance(member_value, BaseDsn):
-            # Match the scalar DSN default render: quoted, password redacted.
-            return _bounded(f'"{_format_enum_member_value(member_value)}"', truncate)
+            # Match the scalar DSN default render: password redacted, bounded
+            # before surrounding quotes so forced truncation stays parseable.
+            return f'"{_bounded(_format_enum_member_value(member_value), truncate)}"'
         return _bounded(str(member_value), truncate)
 
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
@@ -494,9 +496,10 @@ def _render_default_value(
     if _is_type_in_union(field_type, SecretStr):
         return "<secret>"
 
-    # DSN defaults may embed credentials; redact the password before display.
+    # DSN defaults may embed credentials; redact the password before bounding
+    # and add surrounding quotes afterwards so truncated dotenv lines stay valid.
     if _is_type_in_union(field_type, BaseDsn) and isinstance(value, str):
-        return _bounded(f'"{redact_url_password(str.__str__(value))}"', truncate)
+        return f'"{_bounded(redact_url_password(str.__str__(value)), truncate)}"'
 
     if _is_json_typed(field_type) and isinstance(value, (list, dict)):
         return _bounded(json.dumps(value), truncate)
@@ -545,12 +548,11 @@ def _render_default_value(
         # JSON-quoted so the parser returns them as data.
         path = str(value)
         if dotenv:
-            path = _escape_interpolation(path)
+            path = _bounded(_escape_interpolation(path), truncate)
             if path != path.strip() or any(char in path for char in ('"', "'", "#", "\n", "\r")):
-                path = json.dumps(path, ensure_ascii=False)
-        else:
-            path = f"Path({path!r})"
-        return _bounded(path, truncate)
+                return json.dumps(path, ensure_ascii=False)
+            return path
+        return _bounded(f"Path({path!r})", truncate)
 
     # Collections render exactly as _coerce_list/_coerce_dict parse them
     # back; empty collections render as an empty value (not "[]", which
@@ -585,7 +587,7 @@ def _render_default_value(
 def format_default(
     field_info: FieldInfo,
     field_type: TypeForm[Any],
-    truncate: bool = True,
+    truncate: bool | None = None,
     *,
     dotenv: bool = False,
 ) -> str:
@@ -600,13 +602,17 @@ def format_default(
     (e.g. a non-serializable ``Json[...]`` default), logs a warning and
     returns the ``SET_PER_ENVIRONMENT`` placeholder instead. Warnings
     carry the exception type only — messages can embed secret values.
-    When ``truncate`` is true, joined/JSON renders are capped at
+    When ``truncate`` is ``None`` (the default), it resolves to ``not dotenv``
+    so dotenv output defaults to full values while display output truncates.
+    When truncating, joined/JSON/DSN/Path renders are capped at
     ``TRUNCATE_THRESHOLD_MEDIUM``. With ``dotenv`` true, a ``Path`` default
     renders as its path string instead of ``Path(...)``, quoted when dotenv
     syntax requires it.
     """
     if field_info.default is _MISSING and field_info.default_factory is None:
         return "-"
+
+    effective_truncate = (not dotenv) if truncate is None else truncate
 
     if field_info.default_factory is not None:
         factory = field_info.default_factory
@@ -626,7 +632,9 @@ def format_default(
         value = field_info.default
 
     try:
-        return _render_default_value(value, field_info, field_type, truncate, dotenv=dotenv)
+        return _render_default_value(
+            value, field_info, field_type, effective_truncate, dotenv=dotenv
+        )
     except Exception as exc:
         # The rendering pipeline must never crash generation (a broken
         # repr, an unserializable Json default, an exotic __str__). Log
@@ -641,7 +649,7 @@ def format_default(
 
 def describe_class(
     config_cls: type[DotEnvConfig],
-    truncate: bool = True,
+    truncate: bool | None = None,
     *,
     recursive: bool = True,
     dotenv: bool = False,
@@ -651,7 +659,9 @@ def describe_class(
     Args:
         config_cls: The class to describe.
         truncate: Whether to truncate long values, descriptions, and
-            constraints.
+            constraints. ``None`` (the default) resolves to ``not dotenv``, so
+            ``dotenv=True`` defaults to untruncated output matching public
+            dotenv rendering while display callers keep truncation enabled.
         recursive: Whether to descend into nested `DotEnvConfig` fields. When
             true, leaves are flattened with dotted `field_name` paths and the
             nested field itself is not rendered as a row.
@@ -664,6 +674,7 @@ def describe_class(
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)
     """
+    effective_truncate = (not dotenv) if truncate is None else truncate
     class_name = config_cls.__name__
     prefix = getattr(config_cls, "env_prefix", "")
     fields: list[FieldDescription] = []
@@ -672,18 +683,18 @@ def describe_class(
         default_str = format_default(
             leaf.field_info,
             leaf.field_type,
-            truncate=truncate,
+            truncate=effective_truncate,
             dotenv=dotenv,
         )
         constraints_str = format_constraints(
             leaf.field_info,
-            truncate=truncate,
+            truncate=effective_truncate,
             field_type=leaf.field_type,
             class_strip_strings=leaf.class_strip_strings,
         )
         description = leaf.field_info.description or "-"
 
-        if truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
+        if effective_truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
             description = description[: TRUNCATE_THRESHOLD_LONG - 3] + "..."
 
         fields.append(

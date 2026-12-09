@@ -89,8 +89,8 @@ def test_startup_uses_the_test_database() -> None:
     # The previous cached() state (or its absence) is restored here.
 ```
 
-For a blanket teardown between test modules, clear the cache in an autouse
-fixture instead:
+For blanket cache isolation across a test module, clear the cache before and
+after each test in an autouse fixture instead:
 
 ```python
 import pytest
@@ -98,6 +98,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _reset_settings_cache():
+    Settings.reset_cached()
     yield
     Settings.reset_cached()
 ```

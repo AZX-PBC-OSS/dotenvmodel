@@ -6,13 +6,22 @@ path. `truncate` controls value-level truncation on every public entry point.
 """
 
 import json
+from enum import Enum
 from pathlib import Path
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, SecretStr, describe_configs
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    PostgresDsn,
+    SecretStr,
+    describe_configs,
+    read_env_files,
+)
 from dotenvmodel.describe import describe_single
 from dotenvmodel.describe.formatters import describe_class
+from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.fields import FieldInfo
 
 
@@ -407,3 +416,94 @@ class TestTruncate:
 
         assert "x" * 40 in output
         assert "y" * 60 in output
+
+    def test_truncated_dotenv_quoted_dsn_and_path_remain_parseable(self, tmp_path: Path) -> None:
+        """Truncating quoted DSN and Path defaults must keep emitted dotenv lines parseable."""
+
+        class DsnChoice(Enum):
+            PROD = PostgresDsn("postgresql://user:secret@localhost:5432/" + "x" * 40)
+
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(
+                default=PostgresDsn("postgresql://user:secret@localhost:5432/" + "x" * 40)
+            )
+            enum_dsn: DsnChoice = Field(default=DsnChoice.PROD)
+            quoted_path_early: Path = Field(
+                default=Path("/srv/dir #1/" + "segment-" * 6 + "file.txt")
+            )
+            quoted_path_late: Path = Field(default=Path("/srv/" + "segment-" * 6 + "file #1.txt"))
+
+        dotenv_output = Config.describe(output_format="dotenv", truncate=True)
+        assert "secret" not in dotenv_output
+
+        expected_keys = ("DSN", "ENUM_DSN", "QUOTED_PATH_EARLY", "QUOTED_PATH_LATE")
+        uncommented = [
+            line[2:]
+            for line in dotenv_output.splitlines()
+            if any(line.startswith(f"# {key}=") for key in expected_keys)
+        ]
+        assert len(uncommented) == len(expected_keys)
+
+        (tmp_path / ".env").write_text("\n".join(uncommented) + "\n", encoding="utf-8")
+        layer = read_env_files(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert set(layer.values) == set(expected_keys)
+        for key in expected_keys:
+            assert layer.values[key].endswith("..."), key
+        assert layer.values["QUOTED_PATH_EARLY"].startswith("/srv/dir #1/")
+        assert "secret" not in layer.values["DSN"]
+        assert "secret" not in layer.values["ENUM_DSN"]
+
+    def test_describe_class_dotenv_defaults_to_untruncated(self, tmp_path: Path) -> None:
+        """Lower-level describe_class(..., dotenv=True) matches public dotenv untruncated default."""
+        long_path = Path("/srv/dir#1/" + "segment-" * 6 + "file.txt")
+
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(
+                default=PostgresDsn("postgresql://user:secret@localhost:5432/" + "x" * 40)
+            )
+            data_dir: Path = Field(default=long_path)
+
+        class_name, prefix, fields = describe_class(Config, dotenv=True)
+        _, _, explicit_full = describe_class(Config, truncate=False, dotenv=True)
+
+        assert [f.default for f in fields] == [f.default for f in explicit_full]
+
+        dotenv_output = render_dotenv(class_name, prefix, fields, "\n")
+        uncommented = [
+            line[2:]
+            for line in dotenv_output.splitlines()
+            if line.startswith(("# DSN=", "# DATA_DIR="))
+        ]
+        (tmp_path / ".env").write_text("\n".join(uncommented) + "\n", encoding="utf-8")
+        layer = read_env_files(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert layer.values["DATA_DIR"] == str(long_path)
+        assert layer.values["DSN"] == "postgresql://user:***@localhost:5432/" + "x" * 40
+
+    def test_default_table_keeps_full_nested_env_vars_while_truncating_values(self) -> None:
+        """Default table keeps full env-var identifiers so nested leaves do not collide."""
+
+        class PoolSettings(DotEnvConfig):
+            env_prefix = "APP_DATABASE_CONNECTION_POOL_"
+            max_overflow_size: int = Field(default=10, description="d" * 60)
+            max_overflow_size_retries: str = Field(default="v" * 40, description="e" * 60)
+
+        class AppConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            pool: PoolSettings = Field(default_factory=PoolSettings)
+
+        output = AppConfig.describe()
+
+        col0_cells = [
+            line.split("|")[1].strip()
+            for line in output.splitlines()
+            if line.startswith("|") and not line.startswith("| ENV Variable")
+        ]
+        assert col0_cells == [
+            "APP_DATABASE_CONNECTION_POOL_MAX_OVERFLOW_SIZE",
+            "APP_DATABASE_CONNECTION_POOL_MAX_OVERFLOW_SIZE_RETRIES",
+        ]
+        assert "d" * 60 not in output
+        assert "v" * 40 not in output
+        assert "..." in output
