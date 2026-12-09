@@ -457,12 +457,22 @@ class TestRedactionHelper:
     def test_non_url_string_returned_unchanged(self) -> None:
         assert redact_url_password("just-a-plain-value") == "just-a-plain-value"
 
+    def test_unparseable_non_anchored_url_still_masks_userinfo(self) -> None:
+        # The malformed scheme-less authority takes the non-anchored fallback;
+        # its query contains an embedded URL whose password still needs masking.
+        value = "//[::1?redirect=postgresql://user:pw@host/db"
+        assert redact_url_password(value) == "//[::1?redirect=postgresql://user:***@host/db"
+
     @pytest.mark.parametrize(
         ("url", "expected"),
         [
             (
                 "postgresql://user:my pass@[::1],[2001:db8::1]/db",
                 "postgresql://user:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                " postgresql://user:my pass@[::1],[2001:db8::1]/db",
+                " postgresql://user:***@[::1],[2001:db8::1]/db",
             ),
             (
                 "postgresql://user:pa:ss@[::1],[2001:db8::1]/db",
@@ -481,7 +491,7 @@ class TestRedactionHelper:
                 "postgresql://user:***@[::1],[2001:db8::1]/db",
             ),
         ],
-        ids=["space", "colon", "semicolon", "at-sign", "newline"],
+        ids=["space", "leading-space", "colon", "semicolon", "at-sign", "newline"],
     )
     def test_unparseable_multi_host_password_masked_whole(self, url: str, expected: str) -> None:
         # urlparse() rejects the multi-bracket netloc, so the anchored fallback
@@ -517,6 +527,9 @@ class TestRedactionHelper:
             ("postgresql://dbuser:secret/db", "postgresql://dbuser:***/db"),
             ("postgresql://dbuser:pa:ss/db", "postgresql://dbuser:***/db"),
             ("postgresql://dbuser:pa:123/db", "postgresql://dbuser:***/db"),
+            ("postgresql://dbuser:12\n34/db", "postgresql://dbuser:***/db"),
+            ("//dbuser:12\n34/db", "//dbuser:***/db"),
+            (" //dbuser:12\n34/db", "//dbuser:***/db"),
             ("postgresql://dbuser:secret,other/db", "postgresql://dbuser:***/db"),
             ("postgresql://dbuser:my,secret/db", "postgresql://dbuser:***/db"),
             ("postgresql://h1:5432,dbuser:secret/db", "postgresql://h1:5432,dbuser:***/db"),
@@ -535,6 +548,9 @@ class TestRedactionHelper:
             "single-segment-password",
             "password-with-literal-colon",
             "password-with-colon-and-numeric-tail",
+            "numeric-password-with-newline",
+            "network-path-numeric-password-with-newline",
+            "leading-space-network-path-numeric-password-with-newline",
             "password-then-comma-tail",
             "password-with-literal-comma",
             "valid-entry-before-password",

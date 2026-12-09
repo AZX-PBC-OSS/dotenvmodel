@@ -309,8 +309,9 @@ class BaseDsn(str):
         Parsing goes through the same hook construction used, so a DSN form a
         subclass supports (a multi-host `PostgresDsn`, for example) parses here
         too. The result is the raw `ParseResult`: stdlib `parsed.port` is
-        single-host-oriented and can raise on a multi-host DSN; use `hosts` for
-        those endpoints.
+        single-host-oriented and on a multi-host DSN can raise, return `None`,
+        or report another endpoint's port; `parsed.hostname` can likewise be the
+        combined host list. Use `hosts` for those endpoints.
         """
         return type(self)._parse_url(str.__str__(self))
 
@@ -519,8 +520,9 @@ class PostgresDsn(BaseDsn):
 
     Note:
         `.parsed` returns the raw `urllib.parse.ParseResult`, whose `.port` is
-        single-host-oriented and can raise on a multi-host DSN. Use `.hosts`
-        for endpoints.
+        single-host-oriented and on a multi-host DSN can raise, return `None`,
+        or report another endpoint's port. Its `.hostname` can likewise be the
+        combined host list. Use `.hosts` for endpoints.
 
     See Also:
         - [`BaseDsn`][dotenvmodel.types.BaseDsn]: Base class with all properties.

@@ -120,9 +120,10 @@ _SEPARATORS = re.compile(r"[-_.]+")
 # last '@' before the path, so an unescaped '@' in the password is fully masked.
 # It cannot cross whitespace, so anchored URLs use _redact_authority instead.
 _USERINFO_PW = re.compile(r"(://[^:/?#@\s]*:)[^/?#\s]+(@)")
-# Anchored ``scheme://`` prefix: only strings that really start with a URL get
-# authority-aware masking; prose with an embedded URL keeps ``_USERINFO_PW``.
-_ANCHORED_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+# Anchored ``scheme://`` prefix after the leading C0/space characters that
+# urlsplit ignores. Prose with an embedded URL keeps ``_USERINFO_PW``.
+_ANCHORED_SCHEME = re.compile(r"^[\x00-\x20]*[A-Za-z][A-Za-z0-9+.-]*://")
+_NETWORK_PATH = re.compile(r"^[\x00-\x20]*//")
 # Where urllib.parse ends the authority after stripping ASCII tabs/newlines
 # (``;`` is not a separator, it is data).
 _AUTHORITY_TERMINATORS = frozenset("/?#")
@@ -325,7 +326,7 @@ def redact_url_password(value: str) -> str:
     Masks the userinfo password (``user:pass@host`` -> ``user:***@host``,
     including the scheme-less typo form ``user:pass@host`` with no ``//`` and
     unparseable multi-host URLs whose password contains spaces), a credential
-    sitting in an authority's port position (``dbuser:secret`` -> ``dbuser:***``),
+    sitting in an authority's invalid port position (``dbuser:secret`` -> ``dbuser:***``),
     and the value of any sensitive key in the query string, fragment, or
     ``;``-params component (e.g. ``?password=`` / ``#access_token=`` /
     ``/path;password=``). Host, port, and non-sensitive parameters are
@@ -345,8 +346,29 @@ def redact_url_password(value: str) -> str:
         # userinfo, port-position, or query/fragment secret may leak.
         return _redact_malformed_url(prefix_masked)
 
-    netloc = _redact_authority(parsed.netloc)
-    changed = prefix_masked != value or netloc != parsed.netloc
+    # urlsplit removes ASCII tabs/newlines before exposing netloc. Redact the
+    # corresponding raw authority instead: otherwise a port-position credential
+    # such as ``12\n34`` looks like valid port 1234 and the original secret is
+    # returned untouched. A scheme-less network-path reference has the same
+    # raw authority boundary, but a ``://`` in a path is not one.
+    raw_netloc = parsed.netloc
+    if parsed.netloc:
+        authority_start: int | None = None
+        network_path = _NETWORK_PATH.match(prefix_masked)
+        if network_path:
+            authority_start = network_path.end()
+        else:
+            _, separator, rest = prefix_masked.partition("://")
+            if separator:
+                authority_start = len(prefix_masked) - len(rest)
+        if authority_start is not None:
+            raw_netloc = prefix_masked[
+                authority_start : _authority_end(prefix_masked, authority_start)
+            ]
+
+    netloc = _redact_authority(raw_netloc)
+    authority_changed = netloc != raw_netloc
+    changed = prefix_masked != value or authority_changed
 
     params, params_changed = (
         _redact_pairs(parsed.params) if parsed.params else (parsed.params, False)
@@ -360,4 +382,8 @@ def redact_url_password(value: str) -> str:
     if not changed:
         return value
 
+    # With no authority credential, keep the stdlib-normalized netloc used by
+    # the existing query/fragment-only redaction path.
+    if not authority_changed:
+        netloc = parsed.netloc
     return parsed._replace(netloc=netloc, params=params, query=query, fragment=fragment).geturl()

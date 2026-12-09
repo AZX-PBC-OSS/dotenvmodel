@@ -438,8 +438,9 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     An entry without a port resolves to `5432`, and `str(config.database_url)`
     stays the raw connection string for drivers. `.parsed` returns the raw
-    `urllib.parse.ParseResult`, whose `.port` is single-host-oriented and can
-    raise on a multi-host DSN; use `hosts` for endpoints.
+    `urllib.parse.ParseResult`, whose `.port` is single-host-oriented and on a
+    multi-host DSN can raise, return `None`, or report another endpoint's port;
+    `.hostname` can likewise be the combined host list. Use `hosts` for endpoints.
 
 === "RedisDsn"
 
@@ -472,6 +473,8 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
     `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`).
+
+    All DSN types reject C0 control characters in a `scheme://` authority. In particular, stdlib parsing removes tabs and newlines that would otherwise remain in the raw string passed to a driver.
 
     `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`).
 

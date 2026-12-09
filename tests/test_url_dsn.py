@@ -285,6 +285,9 @@ class TestPostgresDsn:
             ("postgresql://[not-ipv6],h2/db", "malformed"),
             ("postgresql://h1:5432,[not-ipv6]/db", "malformed"),
             ("postgresql://[::1]:5432,[not-ipv6]:5433/db", "malformed"),
+            ("postgresql://[::1]junk:5432,h2/db", "malformed"),
+            ("postgresql://[::1]junk,h2/db", "malformed"),
+            ("postgresql://[::1],h2\uff1a5432/db", "malformed"),
             ("postgresql://user:pw\uff1ax@[::1],[2001:db8::1]/db", "malformed"),
             ("//[::1", "malformed"),
         ],
@@ -307,6 +310,9 @@ class TestPostgresDsn:
             "malformed-bracket-first",
             "malformed-bracket-later",
             "malformed-bracket-after-ipv6",
+            "bracketed-host-with-junk-suffix",
+            "bracketed-host-with-junk-suffix-without-port",
+            "nfkc-hazard-in-later-host",
             "nfkc-hazard-in-userinfo",
             "scheme-less-malformed",
         ],
@@ -519,8 +525,11 @@ class TestSingleHostEnforcement:
     def test_multi_host_or_empty_hostname_rejected(
         self, dsn_type: type[HttpUrl] | type[RedisDsn], url: str, message: str
     ) -> None:
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(ValueError, match=message) as exc_info:
             dsn_type(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
     def test_comma_in_userinfo_is_not_a_host_list(self) -> None:
         """Commas are legal in the userinfo, so only the host part is checked."""
@@ -554,5 +563,8 @@ class TestSingleHostEnforcement:
         self, dsn_type: type[HttpUrl] | type[RedisDsn], url: str
     ) -> None:
         """Unparseable URLs and control characters in the host fail at construction."""
-        with pytest.raises(ValueError, match="malformed"):
+        with pytest.raises(ValueError, match="malformed") as exc_info:
             dsn_type(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
