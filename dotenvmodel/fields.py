@@ -424,7 +424,13 @@ class FieldInfo:
         max_items: Maximum items in a collection
         uuid_version: Required UUID version (1, 3, 4, or 5)
         separator: Delimiter for parsing list/set/tuple/dict from string (default ",")
-        url_unquote: Whether to URL-unquote SecretStr values (default True)
+        url_unquote: Whether to URL-unquote SecretStr values; `Field(url_unquote=None)`
+            stores the fallback `True` and inherits the class-level
+            `url_unquote_secrets` setting at load time
+        interpolate: Whether `${VAR}` references are resolved in dotfile values and
+            literal string defaults; `Field(interpolate=None)` stores the
+            fallback `True` and inherits the class-level `interpolate_values`
+            setting at load time
         required: Whether the field is required (computed from default)
 
     See Also:
@@ -455,7 +461,10 @@ class FieldInfo:
     max_items: int | None
     uuid_version: int | None
     separator: str
-    url_unquote: bool
+    _url_unquote: bool
+    _url_unquote_inherited: bool
+    _interpolate: bool
+    _interpolate_inherited: bool
     resolve_path: bool
     require_exists: bool
     required: bool
@@ -492,7 +501,9 @@ class FieldInfo:
         # Collection parsing
         separator: str = ",",
         # SecretStr options
-        url_unquote: bool = True,
+        url_unquote: bool | None = None,
+        # Value fidelity options
+        interpolate: bool | None = None,
         # Path options
         resolve_path: bool = True,
         require_exists: bool = False,
@@ -560,6 +571,18 @@ class FieldInfo:
         if validator is not None and not callable(validator):
             raise TypeError(f"validator must be callable, got {type(validator).__name__}")
 
+        # Validate the tri-state value-fidelity options: None inherits the
+        # class-level setting, anything else must be a real bool so a
+        # misspelled string such as "false" cannot silently read as truthy.
+        for option_name, option_value in (
+            ("url_unquote", url_unquote),
+            ("interpolate", interpolate),
+        ):
+            if option_value is not None and not isinstance(option_value, bool):
+                raise TypeError(
+                    f"{option_name} must be bool or None, got {type(option_value).__name__}"
+                )
+
         # Validate contradictory constraints
         if ge is not None and le is not None and ge > le:
             raise ValueError(f"ge ({ge}) cannot be greater than le ({le})")
@@ -624,8 +647,15 @@ class FieldInfo:
         # Collection parsing
         self.separator = separator
 
-        # SecretStr options
-        self.url_unquote = url_unquote
+        # SecretStr options. `url_unquote` stays a plain bool for introspection;
+        # the private flag records whether the class-level setting applies,
+        # which `with_class_defaults()` resolves per load.
+        self._url_unquote = True if url_unquote is None else url_unquote
+        self._url_unquote_inherited = url_unquote is None
+
+        # Value fidelity options, tri-state on the same pattern
+        self._interpolate = True if interpolate is None else interpolate
+        self._interpolate_inherited = interpolate is None
 
         # Path options
         self.resolve_path = resolve_path
@@ -633,6 +663,60 @@ class FieldInfo:
 
         # Mark if field is required
         self.required = default is _MISSING and default_factory is None
+
+    @property
+    def url_unquote(self) -> bool:
+        """The public option value; assigning it pins the field instead of inheriting."""
+        return self._url_unquote
+
+    @url_unquote.setter
+    def url_unquote(self, value: bool) -> None:
+        if not isinstance(value, bool):
+            raise TypeError(f"url_unquote must be bool, got {type(value).__name__}")
+        self._url_unquote = value
+        self._url_unquote_inherited = False
+
+    @property
+    def interpolate(self) -> bool:
+        """The public option value; assigning it pins the field instead of inheriting."""
+        return self._interpolate
+
+    @interpolate.setter
+    def interpolate(self, value: bool) -> None:
+        if not isinstance(value, bool):
+            raise TypeError(f"interpolate must be bool, got {type(value).__name__}")
+        self._interpolate = value
+        self._interpolate_inherited = False
+
+    def with_class_defaults(self, *, url_unquote: bool, interpolate: bool) -> "FieldInfo":
+        """Resolve inherited field options against their class-level settings.
+
+        `url_unquote` and `interpolate` are tri-state at the `Field()` level:
+        unset inherits the class setting, an explicit value wins. Resolving
+        here — once per field per load, against the class actually being
+        loaded — is what gives each nested config and each subclass its own
+        class-level settings, and it hands the coercion pipeline a snapshot
+        whose `url_unquote` is already the effective value.
+
+        Args:
+            url_unquote: The loading class's `url_unquote_secrets` setting.
+            interpolate: The loading class's `interpolate_values` setting.
+
+        Returns:
+            This same object when every option already holds its effective
+            value (the common case — a shallow copy would buy nothing), else
+            a copy carrying the resolved values.
+        """
+        effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
+        effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
+        if self.url_unquote == effective_url_unquote and self.interpolate == effective_interpolate:
+            return self
+        resolved = copy.copy(self)
+        resolved._url_unquote = effective_url_unquote
+        resolved._interpolate = effective_interpolate
+        resolved._url_unquote_inherited = False
+        resolved._interpolate_inherited = False
+        return resolved
 
     def get_default(self) -> Any:
         """Get the default value for this field.
@@ -702,6 +786,10 @@ class FieldInfo:
             parts.append(f"uuid_version={self.uuid_version}")
         if self.separator != ",":  # Only show if non-default
             parts.append(f"separator={self.separator!r}")
+        if self.url_unquote is not True:
+            parts.append(f"url_unquote={self.url_unquote!r}")
+        if self.interpolate is not True:
+            parts.append(f"interpolate={self.interpolate!r}")
 
         return f"FieldInfo({', '.join(parts)})"
 
@@ -728,7 +816,8 @@ def Field(
     max_items: int | None = None,
     uuid_version: int | None = None,
     separator: str = ",",
-    url_unquote: bool = True,
+    url_unquote: bool | None = None,
+    interpolate: bool | None = None,
     resolve_path: bool = True,
     require_exists: bool = False,
 ) -> Any:
@@ -815,8 +904,17 @@ def Field(
             Example: `uuid_version=4` ensures the UUID is version 4
         separator: Delimiter for parsing list/set/tuple/dict from a string.
             Default is comma (","). Example: `separator=";"` for semicolon-delimited
-        url_unquote: Whether to URL-unquote SecretStr values (default True).
-            Useful when secrets come from URL-encoded env vars.
+        url_unquote: Whether to URL-unquote `SecretStr` values. Useful when
+            secrets come from URL-encoded env vars. `None` (default) inherits
+            the class-level `url_unquote_secrets`; `True` / `False` pin it for
+            this field.
+        interpolate: Whether `${VAR}` / `${VAR:-default}` references in dotfile
+            values and in this field's literal string default are resolved.
+            `None` (default) inherits the class-level `interpolate_values`;
+            `True` / `False` pin it for this field. Use `False` when the value
+            is opaque — a token, password, or JSON blob containing `$` — and
+            `$` text must survive byte-for-byte. Values from the process
+            environment and `load_from_dict()` are never interpolated.
         resolve_path: Whether to resolve Path values (expanduser + resolve).
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.
@@ -833,8 +931,9 @@ def Field(
             is not 1/3/4/5, or if `strip` is an empty string
         TypeError: If numeric constraints (`ge`, `le`, `gt`, `lt`) are not
             int, float, or Decimal, if `starts_with`/`ends_with` are not str,
-            or if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
-            a bytes pattern is also rejected)
+            if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
+            a bytes pattern is also rejected), or if `url_unquote` /
+            `interpolate` are neither a bool nor None
 
     Example:
         ```python
@@ -915,6 +1014,7 @@ def Field(
         uuid_version=uuid_version,
         separator=separator,
         url_unquote=url_unquote,
+        interpolate=interpolate,
         resolve_path=resolve_path,
         require_exists=require_exists,
     )

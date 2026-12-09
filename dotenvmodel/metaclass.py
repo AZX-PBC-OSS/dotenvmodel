@@ -73,6 +73,13 @@ def _is_optional_type(field_type: type) -> bool:
     return False
 
 
+# Annotations that configure field processing for the whole class instead of
+# defining fields. They are skipped by field discovery and keep their value as
+# ordinary class attributes, readable by `load()` and inherited by subclasses.
+_BOOL_CLASS_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
+_CLASS_SETTINGS = frozenset(("env_prefix", *_BOOL_CLASS_SETTINGS))
+
+
 def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]:
     """Extract annotations from a class namespace dict.
 
@@ -281,18 +288,19 @@ class ConfigMeta(type):
                 base_fields = cast("dict[str, tuple[type, FieldInfo]]", base._fields)
                 fields.update(base_fields)
 
-        # Eagerly validate a class-level strip_strings setting: a non-bool
-        # value is rejected at class-definition time so it can never silently
-        # produce char-set stripping (e.g. "true" -> strips t/r/u/e chars) or
-        # be treated as truthy (e.g. 1). Only a value present in THIS class's
-        # namespace is checked; inherited values were validated at their own
-        # definition time.
-        if "strip_strings" in namespace and not isinstance(namespace["strip_strings"], bool):
-            raise TypeError(
-                f"strip_strings must be a bool, got "
-                f"{type(namespace['strip_strings']).__name__}: "
-                f"{namespace['strip_strings']!r}"
-            )
+        # Eagerly validate the class-level boolean settings: a non-bool value
+        # is rejected at class-definition time so it can never silently
+        # produce char-set stripping (e.g. "true" -> strips t/r/u/e chars),
+        # be treated as truthy (e.g. 1), or switch a fidelity option the wrong
+        # way. Only a value present in THIS class's namespace is checked;
+        # inherited values were validated at their own definition time.
+        for setting in _BOOL_CLASS_SETTINGS:
+            if setting in namespace and not isinstance(namespace[setting], bool):
+                raise TypeError(
+                    f"{setting} must be a bool, got "
+                    f"{type(namespace[setting]).__name__}: "
+                    f"{namespace[setting]!r}"
+                )
 
         # A pydantic validator decorator in the class body would never run;
         # fail fast instead of silently dropping a validation hook.
@@ -305,7 +313,7 @@ class ConfigMeta(type):
             if field_name.startswith("_"):
                 continue
             # Class-level settings, not fields
-            if field_name in ("env_prefix", "strip_strings"):
+            if field_name in _CLASS_SETTINGS:
                 continue
 
             field_value = namespace.get(field_name, _MISSING)

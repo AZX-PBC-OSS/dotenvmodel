@@ -375,7 +375,8 @@ def _resolve_default_value(
     results are built programmatically and stay verbatim. The "${" membership
     check keeps ordinary defaults off the interpolation path entirely;
     resolution re-runs on every load()/reload(), so a changed environment
-    re-resolves the template.
+    re-resolves the template. When ``field_info.interpolate`` is False, literal
+    string defaults stay verbatim.
 
     Args:
         field_name: Name of the field
@@ -395,7 +396,12 @@ def _resolve_default_value(
     """
     template: str | None = None
     value = field_info.get_default()
-    if field_info.default_factory is None and isinstance(value, str) and "${" in value:
+    if (
+        field_info.interpolate
+        and field_info.default_factory is None
+        and isinstance(value, str)
+        and "${" in value
+    ):
         # ChainMap gives the layer-over-environ lookup order without copying
         # the process environment.
         if read_environ:
@@ -476,6 +482,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `False`). When `True`, raw values of `str`/`SecretStr` (and their
             Optional forms and `str` subclasses) are whitespace-stripped before
             coercion. Per-field `Field(strip=...)` overrides this setting.
+        url_unquote_secrets: Whether `SecretStr` values are URL-unquoted
+            (default `True`). When `False`, percent-encoded secrets reach the
+            field byte-for-byte. Per-field `Field(url_unquote=...)` overrides
+            this setting.
+        interpolate_values: Whether `${VAR}` / `${VAR:-default}` references
+            are resolved in dotfile values and in literal string defaults
+            (default `True`). When `False`, those fields receive the text as
+            written. Per-field `Field(interpolate=...)` overrides this
+            setting. Values from the process environment and
+            `load_from_dict()` are never interpolated either way.
 
     Example:
         ```python
@@ -524,6 +540,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     _cached_instance: ClassVar["DotEnvConfig | None"]
     env_prefix: str = ""  # Class-level prefix for environment variables (default: no prefix)
     strip_strings: bool = False  # Class-level default for stripping string values
+    # Class-level defaults for the per-field value-fidelity options; each
+    # resolves at load time, so a nested config and a subclass use their own.
+    url_unquote_secrets: bool = True
+    interpolate_values: bool = True
 
     def _process_field(
         self,
@@ -545,7 +565,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Args:
             field_name: Name of the field
             field_type: Type annotation for the field
-            field_info: Field metadata
+            field_info: Field metadata, with the class-level `url_unquote` /
+                `interpolate` defaults already resolved into it by
+                `_load_fields`
             raw_value: Raw string value from environment (or None)
             env_var_name: Environment variable name for error messages
             env_source: The source passed to the enclosing `_load_fields` call
@@ -773,7 +795,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 when no dotfiles were read (dict loads, or
                 read_dotfiles=False). Only consulted when env_source is
                 None: each field resolves process env first unless
-                `override`, falling back to the other layer.
+                `override`, falling back to the other layer. A field whose
+                effective `interpolate` is False reads the layer's verbatim
+                merged text instead of its interpolated values.
             override: Whether the dotfile layer beats the process
                 environment (only meaningful alongside a dotenv_layer, with
                 env_source None).
@@ -789,10 +813,21 @@ class DotEnvConfig(metaclass=ConfigMeta):
         """
         cls = self.__class__
         prefix = cls.env_prefix
+        url_unquote_default = cls.url_unquote_secrets
+        interpolate_default = cls.interpolate_values
         errors: list[ValidationError] = []
 
         for field_name, (field_type, field_info) in cls._fields.items():
-            env_var_name = get_env_var_name(field_name, field_info.alias, prefix)
+            # Resolve the tri-state fidelity options against this class's
+            # settings once per field. Resolving against the class actually
+            # being loaded (not the class that defined the field) is what gives
+            # every nested config and every subclass its own settings — the
+            # same rule `_process_field` applies to the strip mode.
+            resolved_info = field_info.with_class_defaults(
+                url_unquote=url_unquote_default,
+                interpolate=interpolate_default,
+            )
+            env_var_name = get_env_var_name(field_name, resolved_info.alias, prefix)
 
             if env_source is not None:
                 raw_value = env_source.get(env_var_name)
@@ -804,13 +839,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     dotenv_layer=dotenv_layer,
                     override=override,
                     read_environ=read_environ,
+                    interpolate=resolved_info.interpolate,
                 )
 
             try:
                 value = self._process_field(
                     field_name,
                     field_type,
-                    field_info,
+                    resolved_info,
                     raw_value,
                     env_var_name,
                     env_source=env_source,

@@ -1,6 +1,9 @@
-"""Tests for url_unquote parameter on SecretStr fields."""
+"""Tests for the url_unquote SecretStr option and url_unquote_secrets setting."""
 
-from dotenvmodel import DotEnvConfig, Field
+import pytest
+
+from dotenvmodel import DotEnvConfig, Field, Required
+from dotenvmodel.fields import FieldInfo
 from dotenvmodel.types import SecretStr
 
 
@@ -139,3 +142,219 @@ class TestUrlUnquote:
         config = Config.load_from_dict({"PASSWORD": "p%40ss%3Aw%2Frd%21%23%24"})
 
         assert config.password.get_secret_value() == "p@ss:w/rd!#$"
+
+
+class TestUrlUnquoteClassLevelDefault:
+    """`url_unquote_secrets` sets the default for every SecretStr field on a class."""
+
+    def test_class_level_false_leaves_percent_encoded_secret_untouched(self) -> None:
+        """url_unquote_secrets=False stops decoding for fields that do not opt in."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        config = Config.load_from_dict({"API_KEY": "key%40123%3A456"})
+
+        assert config.api_key.get_secret_value() == "key%40123%3A456"
+
+    def test_class_level_false_applies_to_required_fields(self) -> None:
+        """A required SecretStr field with no Field() arguments inherits the setting."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Required
+
+        config = Config.load_from_dict({"API_KEY": "key%40123"})
+
+        assert config.api_key.get_secret_value() == "key%40123"
+
+    def test_class_level_true_decodes(self) -> None:
+        """url_unquote_secrets=True is the documented default behaviour."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = True
+
+            api_key: SecretStr = Field()
+
+        config = Config.load_from_dict({"API_KEY": "key%40123"})
+
+        assert config.api_key.get_secret_value() == "key@123"
+
+    def test_class_default_is_true(self) -> None:
+        """The base class keeps URL-unquoting on, so existing users see no change."""
+        assert DotEnvConfig.url_unquote_secrets is True
+
+    def test_field_true_beats_class_level_false(self) -> None:
+        """Field(url_unquote=True) decodes even when the class opted out."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            pinned: SecretStr = Field(url_unquote=True)
+            inherited: SecretStr = Field()
+
+        config = Config.load_from_dict({"PINNED": "a%2Fb", "INHERITED": "a%2Fb"})
+
+        assert config.pinned.get_secret_value() == "a/b"
+        assert config.inherited.get_secret_value() == "a%2Fb"
+
+    def test_field_false_beats_class_level_true(self) -> None:
+        """Field(url_unquote=False) preserves encoding despite a class-level True."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = True
+
+            opaque: SecretStr = Field(url_unquote=False)
+            inherited: SecretStr = Field()
+
+        config = Config.load_from_dict({"OPAQUE": "a%2Fb", "INHERITED": "a%2Fb"})
+
+        assert config.opaque.get_secret_value() == "a%2Fb"
+        assert config.inherited.get_secret_value() == "a/b"
+
+    def test_setting_is_inherited_by_a_subclass(self) -> None:
+        """A subclass keeps its parent's setting without restating it."""
+
+        class Base(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+        class Child(Base):
+            api_key: SecretStr = Field()
+
+        config = Child.load_from_dict({"API_KEY": "a%2Fb"})
+
+        assert config.api_key.get_secret_value() == "a%2Fb"
+
+    def test_subclass_setting_overrides_parent_for_inherited_field(self) -> None:
+        """An inherited field resolves against the subclass, not its defining class."""
+
+        class Base(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        class Child(Base):
+            url_unquote_secrets: bool = True
+
+        # Load Base before Child so resolving Base's False default against the
+        # shared FieldInfo would corrupt Child if with_class_defaults() mutated in place.
+        parent = Base.load_from_dict({"API_KEY": "a%2Fb"})
+        config = Child.load_from_dict({"API_KEY": "a%2Fb"})
+
+        assert parent.api_key.get_secret_value() == "a%2Fb"
+        assert config.api_key.get_secret_value() == "a/b"
+
+    def test_parent_setting_does_not_reach_nested_fields(self) -> None:
+        """Each nested config class resolves its own setting."""
+
+        class Inner(DotEnvConfig):
+            api_key: SecretStr = Field()
+
+        class Outer(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            own: SecretStr = Field()
+            inner: Inner = Field()
+
+        config = Outer.load_from_dict({"OWN": "a%2Fb", "API_KEY": "a%2Fb"})
+
+        assert config.own.get_secret_value() == "a%2Fb"
+        assert config.inner.api_key.get_secret_value() == "a/b"
+
+    def test_applies_through_the_process_environment_load_path(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The setting reaches a real `load()`, not just `load_from_dict()`."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        monkeypatch.setenv("API_KEY", "key%40123")
+        config = Config.load()
+
+        assert config.api_key.get_secret_value() == "key%40123"
+
+    def test_not_discovered_as_a_field(self) -> None:
+        """The metaclass must not turn the class setting into an env-var field."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        assert "url_unquote_secrets" not in Config.get_fields()
+        assert Config.url_unquote_secrets is False
+
+
+@pytest.mark.parametrize("bad_value", ["false", 0], ids=["str", "int"])
+def test_url_unquote_secrets_rejects_non_bool_at_class_definition(bad_value: object) -> None:
+    """A non-bool class setting fails where it is written, not at load time."""
+    with pytest.raises(TypeError) as exc_info:
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    assert "url_unquote_secrets" in str(exc_info.value)
+    assert "bool" in str(exc_info.value).lower()
+
+
+class TestUrlUnquoteFieldOption:
+    """The `Field(url_unquote=...)` tri-state option."""
+
+    def test_unset_keeps_a_public_bool_on_field_info(self) -> None:
+        """FieldInfo.url_unquote never reads None, so introspection stays typed."""
+
+        assert FieldInfo(url_unquote=None).url_unquote is True
+        assert FieldInfo().url_unquote is True
+        assert FieldInfo(url_unquote=False).url_unquote is False
+
+    def test_assigning_the_public_bool_pins_the_field_option(self) -> None:
+        """Existing callers can adjust FieldInfo metadata without a private inheritance flag."""
+
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field()
+
+        Config.get_fields()["api_key"][1].url_unquote = False
+
+        config = Config.load_from_dict({"API_KEY": "a%2Fb"})
+
+        assert config.api_key.get_secret_value() == "a%2Fb"
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [None, "false", 0, 1],
+        ids=["none", "truthy-str", "int-zero", "int-one"],
+    )
+    def test_setter_rejects_non_bool_and_preserves_inheritance(self, bad_value: object) -> None:
+        """Runtime assignment via get_fields() rejects every non-bool without mutating state."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            api_key: SecretStr = Field()
+
+        field_info = Config.get_fields()["api_key"][1]
+
+        with pytest.raises(TypeError) as exc_info:
+            field_info.url_unquote = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+        assert "url_unquote" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()
+        # Failed assignment must neither alter the stored value nor break class inheritance.
+        assert field_info.url_unquote is True
+        config = Config.load_from_dict({"API_KEY": "a%2Fb"})
+        assert config.api_key.get_secret_value() == "a%2Fb"
+
+    @pytest.mark.parametrize("bad_value", ["false", 0], ids=["str", "int"])
+    def test_non_bool_rejected(self, bad_value: object) -> None:
+        """A non-bool option would read as truthy; reject it at Field() time."""
+        with pytest.raises(TypeError) as exc_info:
+            Field(url_unquote=bad_value)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert "url_unquote" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()

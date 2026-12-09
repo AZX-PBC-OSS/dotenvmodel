@@ -31,6 +31,28 @@ class TestSecretStrInCollections:
         config = Config.load_from_dict({"KEYS": "key%2B1"})
         assert config.keys[0].get_secret_value() == "key%2B1"
 
+    def test_class_level_url_unquote_false_applies_to_list_elements(self) -> None:
+        """The class setting reaches element coercion, not just the field wrapper."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            keys: list[SecretStr] = Field(default_factory=list)
+
+        config = Config.load_from_dict({"KEYS": "key%2B1,key%2D2"})
+        assert [key.get_secret_value() for key in config.keys] == ["key%2B1", "key%2D2"]
+
+    def test_class_level_url_unquote_false_applies_to_dict_values(self) -> None:
+        """Dict value coercion resolves the same effective setting."""
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets: bool = False
+
+            secrets: dict[str, SecretStr] = Field(default_factory=dict)
+
+        config = Config.load_from_dict({"SECRETS": "key=value%2B1"})
+        assert config.secrets["key"].get_secret_value() == "value%2B1"
+
 
 class TestPathInCollections:
     """Test that resolve_path works for Path inside collections."""

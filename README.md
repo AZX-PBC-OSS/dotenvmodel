@@ -414,6 +414,24 @@ For `SecretStr` fields, `strip` runs **before** `url_unquote`, so percent-encode
 
 > **Warning — use linear-time regex patterns.** Both the `regex` constraint and `strip` with an `re.Pattern` run developer-supplied patterns against env values, which can be operator-controlled. Avoid patterns with nested quantifiers (e.g. `(a+)+`, `(a*)*`) that can cause catastrophic backtracking (ReDoS). Prefer anchored, linear-time patterns.
 
+### Secret Value Fidelity
+
+Two tri-state options disable dotenvmodel's secret-altering transformations, each with a class-level default and a per-field pin:
+
+```python
+class Config(DotEnvConfig):
+    url_unquote_secrets: bool = False  # keep SecretStr values percent-encoded
+    interpolate_values: bool = True  # default: resolve ${VAR} references
+
+    api_key: SecretStr = Field()  # "p%40ss" stays encoded
+    encoded_key: SecretStr = Field(url_unquote=True)  # this one is URL-encoded
+    signing_key: SecretStr = Field(interpolate=False)  # "${...}" stays literal
+```
+
+`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded, so nested configs and subclasses use their own.
+
+Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape sequences, `export` prefixes, and inline comments are processed by `python-dotenv` before dotenvmodel sees the string, so quote `.env` values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). Stripping also remains independent: set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class. See [Secret Value Fidelity](docs/guides/fields.md#secret-value-fidelity) and [Opting Out of Interpolation](docs/guides/loading.md#opting-out-of-interpolation) in the guides.
+
 ## Validation
 
 > **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) Across configuration layers, precedence is still presence-based: an empty value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.

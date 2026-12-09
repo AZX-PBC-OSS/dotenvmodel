@@ -49,7 +49,8 @@ class Config(DotEnvConfig):
 | `max_items` | `int \| None` | Maximum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `uuid_version` | `int \| None` | Required UUID version (`1`, `3`, `4`, or `5`). |
 | `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
-| `url_unquote` | `bool` | Whether to URL-unquote `SecretStr` values. Default: `True`. |
+| `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
+| `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
 | `resolve_path` | `bool` | Whether to resolve `Path` values (`expanduser` + `resolve`). Default: `True`. |
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
 
@@ -234,6 +235,43 @@ class Config(DotEnvConfig):
 
 !!! warning "Use linear-time regex patterns"
     Both the `regex` constraint and `strip` with an `re.Pattern` run developer-supplied patterns against env values, which can be operator-controlled. Avoid patterns with nested quantifiers (e.g. `(a+)+`, `(a*)*`) that can cause catastrophic backtracking (ReDoS). Prefer anchored, linear-time patterns.
+
+---
+
+## Secret Value Fidelity
+
+Two options disable dotenvmodel's transformations for opaque secrets. Both are tri-state: `None` (the default) inherits the class-level setting, `True` / `False` pin the field.
+
+| Option | Class setting | Default | Effect |
+|---|---|---|---|
+| `url_unquote` | `url_unquote_secrets` | `True` | URL-decode `SecretStr` raw values (`urllib.parse.unquote`). |
+| `interpolate` | `interpolate_values` | `True` | Resolve `${VAR}` / `${VAR:-default}` references in dotfile values and in the field's own literal string default. |
+
+```python
+class Config(DotEnvConfig):
+    # Class-wide: secrets are opaque, so do not URL-decode them
+    url_unquote_secrets: bool = False
+
+    # "p%40ss" stays percent-encoded
+    api_key: SecretStr = Field()
+
+    # ... except this one, whose provider really does encode it
+    encoded_key: SecretStr = Field(url_unquote=True)
+
+    # A token containing "${...}" text survives untouched
+    signing_key: SecretStr = Field(interpolate=False)
+```
+
+Both settings resolve at load time against the class actually being loaded, so a nested config and a subclass each use their own — the same rule [String Stripping](#string-stripping) follows.
+
+!!! note "Scope: parsed values and independent stripping"
+    These opt-outs suppress only URL-unquoting and `${VAR}` interpolation; fidelity starts from `python-dotenv`'s parsed value. Quotes, escape sequences, `export` prefixes, and inline comments are still processed by `python-dotenv` when reading `.env` files, so quote values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). [String Stripping](#string-stripping) also remains independent — set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class.
+
+!!! note "Interpolation opt-out covers both template paths"
+    `interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default. It does not change where a value comes from: process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated in either mode. See [Variable Interpolation](loading.md#variable-interpolation).
+
+!!! note "URL-unquoting follows the value into collections"
+    `list[SecretStr]`, `set[SecretStr]`, `tuple[SecretStr, ...]`, and `dict[str, SecretStr]` elements all use the effective `url_unquote` setting — field-level or class-level.
 
 ---
 

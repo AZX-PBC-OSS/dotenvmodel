@@ -4,7 +4,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -63,9 +63,19 @@ class DotenvLayer:
         values: Merged key/value pairs; a later (more specific) file wins,
             and bare keys (`KEY` with no `=`) are left unset — python-dotenv's
             `load_dotenv()` skips them too, so a bare key never satisfies a
-            field with `""`.
+            field with `""`. Each value is interpolated unless the reader was
+            called with `interpolate=False`.
         base_dir: The directory the cascade was read from.
         files: The files that existed and were read, in cascade order.
+        raw_values: The same keys holding the merged text *before* the
+            `${VAR}` interpolation pass, so a field that opted out of
+            interpolation can take the text exactly as the files wrote it
+            while its siblings see `values`. Excluded from equality and
+            hashing (`compare=False`); with `interpolate=False` it is the
+            same dict as `values`. A non-empty snapshot is used exclusively
+            for raw lookups; an empty one means none was captured (e.g. a
+            hand-built layer omitting it), so `values` serves as the literal
+            view.
 
     Note:
         `repr()` is masked by design: it shows key names and counts, never
@@ -77,6 +87,7 @@ class DotenvLayer:
     values: dict[str, str]
     base_dir: Path
     files: tuple[Path, ...]
+    raw_values: dict[str, str] = field(default_factory=dict, compare=False)
 
     def __repr__(self) -> str:
         """Key names and counts only — merged values may be secrets."""
@@ -271,6 +282,7 @@ def resolve_env_value(
     override: bool | None = None,
     read_environ: bool | None = None,
     environ: Mapping[str, str] | None = None,
+    interpolate: bool = True,
 ) -> str | None:
     """Resolve one variable across the process environment and the dotfile layer.
 
@@ -305,6 +317,13 @@ def resolve_env_value(
             When None, falls back to `params.read_environ`, then `True`.
         environ: Mapping to read instead of `os.environ`; ignored entirely
             when the effective `read_environ` is false.
+        interpolate: Which dotfile view to read — the interpolated merged
+            values (default `True`) or the pre-interpolation merged text
+            (`False`). A layer read with `interpolate=False` holds the literal
+            text in both views. When a layer carries a raw snapshot
+            (`raw_values` non-empty), `interpolate=False` reads it exclusively;
+            an empty snapshot means none was captured (e.g. a hand-built layer
+            omitting it), so `values` is the literal view.
 
     Returns:
         The winning raw value, or None when no layer has the variable.
@@ -335,7 +354,15 @@ def resolve_env_value(
     environ_value = None
     if effective_read_environ:
         environ_value = (os.environ if environ is None else environ).get(env_var_name)
-    file_value = dotenv_layer.values.get(env_var_name) if dotenv_layer is not None else None
+    # A reader-produced layer always carries a raw snapshot; a hand-built one
+    # may omit it, in which case `values` is the best available literal view.
+    file_value = (
+        (
+            dotenv_layer.values if interpolate else dotenv_layer.raw_values or dotenv_layer.values
+        ).get(env_var_name)
+        if dotenv_layer is not None
+        else None
+    )
 
     if effective_override:
         value, source = (
@@ -501,6 +528,7 @@ def read_env_files(
     env_dir: Path | str | None = None,
     load_local: bool | None = None,
     read_environ: bool | None = None,
+    interpolate: bool = True,
 ) -> DotenvLayer:
     """Read the cascading .env files and merge them — purely, without touching os.environ.
 
@@ -533,6 +561,14 @@ def read_env_files(
     it is not portable to other dotenv tooling. Bare keys (`KEY` with no `=`)
     are left unset, matching `load_dotenv()`, which skips them.
 
+    The merged text before that pass is always kept in `raw_values`, so an
+    opt-out can read the files' text verbatim (`DotEnvConfig.interpolate_values
+    = False` or `Field(interpolate=False)` does this per field).
+    `interpolate=False` is the whole-layer escape hatch: `values` then holds
+    the same literal text and no pass runs, so a field that would otherwise
+    interpolate also receives the file text as written — the reader never
+    records the reference base, so nothing can re-interpolate later.
+
     Probing order:
         1. `.env` (base configuration)
         2. `.env.local` (local base overrides — only when `load_local`)
@@ -564,10 +600,17 @@ def read_env_files(
             `DOTENV_READ_ENVIRON` itself) still resolves from the process
             environment, since `read_environ` excludes it as a value
             source only
+        interpolate: Whether to run the `${VAR}` interpolation pass over the
+            merged layer at all (default `True`). When False, `values` holds
+            the merged text exactly as the files wrote it; `raw_values`
+            always does, and `read_environ` has no effect — there is no
+            pass left for it to seed. This is a whole-cascade switch for
+            direct callers; per-field opt-outs read `raw_values` instead
+            (see `resolve_env_value`)
 
     Returns:
-        A `DotenvLayer` with the merged values, the base directory, and
-        the files that were read
+        A `DotenvLayer` with the merged values, the base directory, the
+        files that were read, and the pre-interpolation merged text
 
     Raises:
         ValueError: If `env` contains invalid characters (only alphanumeric,
@@ -588,10 +631,14 @@ def read_env_files(
 
         # Interpolate against the dotfiles only, never the process environment
         layer = read_env_files(env="prod", read_environ=False)
+
+        # Keep the file text verbatim for every key
+        layer = read_env_files(env="prod", interpolate=False)
         ```
 
     See Also:
         - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Loads config, applying its override policy against this layer.
+        - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read one key from a layer, interpolated or as written.
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get a single env var by field name.
     """
     resolved_env = resolve_env_name(env)
@@ -662,6 +709,10 @@ def read_env_files(
         else:
             logger.debug(f"{file_path} not found (skipping)")
 
+    # The merged text before the pass is the single source for opted-out
+    # fields. `_interpolate` returns a new dict, so this stays untouched.
+    raw_values = values
+
     # Interpolate in one pass over the merged layer, progressively in
     # merged-key order: a ${VAR} reference sees the keys defined earlier
     # in the merge (with their already-resolved values) over the environ
@@ -675,7 +726,8 @@ def read_env_files(
     # / ${VAR:-default} only; $VAR shorthand is not interpolated; ${{VAR}
     # escapes to a literal ${VAR}), and no None values entered the merge, so
     # none leave — every output is a str.
-    values = _interpolate(values, environ=os.environ if resolved_read_environ else {})
+    if interpolate:
+        values = _interpolate(raw_values, environ=os.environ if resolved_read_environ else {})
 
     if loaded_files:
         logger.info(
@@ -685,7 +737,9 @@ def read_env_files(
     else:
         logger.warning(f"No .env files found in {base_dir}")
 
-    return DotenvLayer(values=values, base_dir=base_dir, files=tuple(loaded_files))
+    return DotenvLayer(
+        values=values, base_dir=base_dir, files=tuple(loaded_files), raw_values=raw_values
+    )
 
 
 def get_env_var(field_name: str, alias: str | None = None, prefix: str | None = None) -> str | None:

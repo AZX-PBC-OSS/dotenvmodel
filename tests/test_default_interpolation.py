@@ -29,6 +29,7 @@ from dotenvmodel import (
     SecretStr,
     TypeCoercionError,
 )
+from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import read_env_files
 
 
@@ -697,3 +698,244 @@ class TestDocumentationRendering:
         # default — both interpolate against the same base, so they agree.
         assert config.api_url == "http://roundtrip.internal/api"
         assert config.fallback_url == config.api_url
+
+
+class TestInterpolationOptOut:
+    """`interpolate=False` keeps `${VAR}` text exactly as the source wrote it."""
+
+    def test_field_opt_out_keeps_the_dotfile_reference_literal(self, tmp_path: Path) -> None:
+        """A sibling field still resolves from the same layer."""
+        (tmp_path / ".env").write_text(
+            "BASE=http://base.internal\nOPAQUE=${BASE}/v1\nPLAIN=${BASE}/v1\n"
+        )
+
+        class Config(DotEnvConfig):
+            opaque: str = Field(interpolate=False)
+            plain: str = Field()
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.opaque == "${BASE}/v1"
+        assert config.plain == "http://base.internal/v1"
+
+    def test_class_level_opt_out_applies_to_every_field(self, tmp_path: Path) -> None:
+        """interpolate_values=False is the class-wide default."""
+        (tmp_path / ".env").write_text("BASE=http://base.internal\nOPAQUE=${BASE}/v1\n")
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.opaque == "${BASE}/v1"
+
+    def test_field_true_beats_class_level_false(self, tmp_path: Path) -> None:
+        """Field(interpolate=True) resolves even when the class opted out."""
+        (tmp_path / ".env").write_text("BASE=http://base.internal\nPINNED=${BASE}/v1\n")
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+
+            pinned: str = Field(interpolate=True)
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.pinned == "http://base.internal/v1"
+
+    def test_field_false_beats_class_level_true(self, tmp_path: Path) -> None:
+        """Field(interpolate=False) wins over the default class setting."""
+        (tmp_path / ".env").write_text("BASE=http://base.internal\nOPAQUE=${BASE}/v1\n")
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = True
+
+            opaque: str = Field(interpolate=False)
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.opaque == "${BASE}/v1"
+
+    def test_string_default_template_stays_literal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The opt-out covers literal string defaults, not just dotfile values."""
+        monkeypatch.setenv("HOST", "api.internal")
+
+        class Config(DotEnvConfig):
+            pinned: str = Field(default="http://${HOST}/v1", interpolate=True)
+            opaque: str = Field(default="http://${HOST}/v1", interpolate=False)
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.pinned == "http://api.internal/v1"
+        assert config.opaque == "http://${HOST}/v1"
+
+    def test_class_level_opt_out_covers_both_paths_for_a_field(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One setting suppresses the dotfile value's references and its own default's."""
+        (tmp_path / ".env").write_text("BASE=http://base.internal\nOPAQUE=${BASE}/v1\n")
+        monkeypatch.setenv("BASE", "http://from-env")
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+            from_default: str = Field(default="${BASE}/v1")
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.opaque == "${BASE}/v1"
+        assert config.from_default == "${BASE}/v1"
+
+    def test_opting_out_does_not_change_which_layer_wins(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Precedence stays independent of interpolation."""
+        (tmp_path / ".env").write_text("OPAQUE=from-file-${BASE}\n")
+        monkeypatch.setenv("OPAQUE", "from-env")
+
+        class Config(DotEnvConfig):
+            opaque: str = Field(interpolate=False)
+
+        assert Config.load(env_dir=tmp_path).opaque == "from-env"
+        assert Config.load(env_dir=tmp_path, override=True).opaque == "from-file-${BASE}"
+
+    def test_process_environment_and_dict_values_stay_verbatim(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Only dotfile text and string defaults are ever templates."""
+        monkeypatch.setenv("OPAQUE", "${BASE}/v1")
+
+        class Interpolating(DotEnvConfig):
+            opaque: str = Field()
+
+        class OptedOut(DotEnvConfig):
+            opaque: str = Field(interpolate=False)
+
+        assert Interpolating.load(read_dotfiles=False).opaque == "${BASE}/v1"
+        assert OptedOut.load(read_dotfiles=False).opaque == "${BASE}/v1"
+        assert Interpolating.load_from_dict({"OPAQUE": "${BASE}/v1"}).opaque == "${BASE}/v1"
+        assert OptedOut.load_from_dict({"OPAQUE": "${BASE}/v1"}).opaque == "${BASE}/v1"
+
+    def test_subclass_setting_overrides_parent_for_inherited_field(self, tmp_path: Path) -> None:
+        """An inherited field resolves against the subclass, not its defining class."""
+        (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
+
+        class Base(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        class Child(Base):
+            interpolate_values: bool = True
+
+        # Load Base before Child so resolving Base's False default against the
+        # shared FieldInfo would corrupt Child if with_class_defaults() mutated in place.
+        parent = Base.load(env_dir=tmp_path)
+        config = Child.load(env_dir=tmp_path)
+
+        assert parent.opaque == "${BASE}"
+        assert config.opaque == "value"
+
+    def test_nested_class_controls_its_own_fields(self, tmp_path: Path) -> None:
+        """A nested config's setting governs its fields, not its parent's."""
+        (tmp_path / ".env").write_text("TOKEN=t0k\nOPAQUE=${TOKEN}\nPLAIN=${TOKEN}\n")
+
+        class Inner(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        class Outer(DotEnvConfig):
+            plain: str = Field()
+            inner: Inner = Field()
+
+        config = Outer.load(env_dir=tmp_path)
+
+        assert config.plain == "t0k"
+        assert config.inner.opaque == "${TOKEN}"
+
+    def test_not_discovered_as_a_field(self) -> None:
+        """The metaclass must not turn the class setting into an env-var field."""
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        assert "interpolate_values" not in Config.get_fields()
+        assert Config.interpolate_values is False
+
+    def test_class_default_is_true(self) -> None:
+        """Existing users keep interpolated values."""
+        assert DotEnvConfig.interpolate_values is True
+
+    def test_unset_keeps_a_public_bool_on_field_info(self) -> None:
+        """FieldInfo.interpolate never reads None, so introspection stays typed."""
+        assert FieldInfo(interpolate=None).interpolate is True
+        assert FieldInfo().interpolate is True
+        assert FieldInfo(interpolate=False).interpolate is False
+
+    def test_assigning_the_public_bool_pins_the_field_option(self, tmp_path: Path) -> None:
+        """Direct FieldInfo metadata assignment opts out just like Field(interpolate=False)."""
+        (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
+
+        class Config(DotEnvConfig):
+            opaque: str = Field()
+
+        Config.get_fields()["opaque"][1].interpolate = False
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.opaque == "${BASE}"
+
+    @pytest.mark.parametrize(
+        "bad_value",
+        [None, "false", 0, 1],
+        ids=["none", "truthy-str", "int-zero", "int-one"],
+    )
+    def test_setter_rejects_non_bool_and_preserves_inheritance(
+        self, tmp_path: Path, bad_value: object
+    ) -> None:
+        """Runtime assignment via get_fields() rejects every non-bool without mutating state."""
+        (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
+
+        class Config(DotEnvConfig):
+            interpolate_values: bool = False
+
+            opaque: str = Field()
+
+        field_info = Config.get_fields()["opaque"][1]
+
+        with pytest.raises(TypeError) as exc_info:
+            field_info.interpolate = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+        assert "interpolate" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()
+        # Failed assignment must neither alter the stored value nor break class inheritance.
+        assert field_info.interpolate is True
+        config = Config.load(env_dir=tmp_path)
+        assert config.opaque == "${BASE}"
+
+    @pytest.mark.parametrize("bad_value", ["false", 0], ids=["str", "int"])
+    def test_non_bool_field_option_rejected(self, bad_value: object) -> None:
+        """A non-bool option would read as truthy; reject it at Field() time."""
+        with pytest.raises(TypeError) as exc_info:
+            Field(interpolate=bad_value)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert "interpolate" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()
+
+    @pytest.mark.parametrize("bad_value", ["false", 0], ids=["str", "int"])
+    def test_non_bool_class_setting_rejected(self, bad_value: object) -> None:
+        """A non-bool class setting fails where it is written, not at load time."""
+        with pytest.raises(TypeError) as exc_info:
+
+            class Config(DotEnvConfig):
+                interpolate_values = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+        assert "interpolate_values" in str(exc_info.value)
+        assert "bool" in str(exc_info.value).lower()

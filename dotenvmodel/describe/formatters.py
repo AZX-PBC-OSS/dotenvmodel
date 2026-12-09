@@ -18,7 +18,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel._schema import leaf_fields
+from dotenvmodel._schema import is_nested_config_type, leaf_fields
 from dotenvmodel.coercion import is_string_like_type
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
 from dotenvmodel.loading import _escape_interpolation
@@ -360,6 +360,17 @@ def format_constraints(
         elif isinstance(effective_strip, re.Pattern):
             constraints.append(f"strip({effective_strip.pattern!r})")
 
+    # Value-fidelity opt-outs change how the written text is read. Render
+    # them only where loading applies them: nested configs resolve their own
+    # fields, and URL decoding applies to SecretStr values and collections.
+    if not field_info.interpolate or not field_info.url_unquote:
+        is_nested_config = field_type is not None and is_nested_config_type(field_type)
+
+        if not is_nested_config and not field_info.interpolate:
+            constraints.append(f"interpolate={field_info.interpolate}")
+        if not field_info.url_unquote and _url_unquote_applies_to(field_type):
+            constraints.append(f"url_unquote={field_info.url_unquote}")
+
     if field_info.validator is not None:
         constraints.append(f"validator={_validator_name(field_info.validator)}")
 
@@ -381,6 +392,22 @@ def _union_members(field_type: TypeForm[Any] | types.UnionType) -> list[Any]:
 def _is_type_in_union(field_type: TypeForm[Any] | types.UnionType, target: type) -> bool:
     """True if any member of ``field_type`` is a subclass of ``target``."""
     return any(isinstance(m, type) and issubclass(m, target) for m in _union_members(field_type))
+
+
+def _url_unquote_applies_to(field_type: TypeForm[Any] | types.UnionType | None) -> bool:
+    """Whether coercion applies ``url_unquote`` to this type or its elements."""
+    if field_type is None:
+        # Direct format_constraints() callers historically omit the type.
+        return True
+
+    for member in _union_members(field_type):
+        if member is SecretStr:
+            return True
+        if get_origin(member) in (list, set, tuple, dict) and any(
+            _url_unquote_applies_to(arg) for arg in get_args(member)
+        ):
+            return True
+    return False
 
 
 def _is_json_typed(field_type: TypeForm[Any] | types.UnionType) -> bool:
@@ -545,7 +572,8 @@ def _render_default_value(
         # JSON-quoted so the parser returns them as data.
         path = str(value)
         if dotenv:
-            path = _bounded(_escape_interpolation(path), truncate)
+            rendered = _escape_interpolation(path) if field_info.interpolate else path
+            path = _bounded(rendered, truncate)
             if path != path.strip() or any(char in path for char in ('"', "'", "#", "\n", "\r")):
                 return json.dumps(path, ensure_ascii=False)
             return path
@@ -677,14 +705,21 @@ def describe_class(
     fields: list[FieldDescription] = []
 
     for leaf in leaf_fields(config_cls, recursive=recursive):
+        # Resolve the tri-state options against the leaf's owning class the
+        # way the loader will, so defaults and constraints reflect the
+        # effective values even for nested config sections.
+        resolved_info = leaf.field_info.with_class_defaults(
+            url_unquote=leaf.class_url_unquote_secrets,
+            interpolate=leaf.class_interpolate_values,
+        )
         default_str = format_default(
-            leaf.field_info,
+            resolved_info,
             leaf.field_type,
             truncate=effective_truncate,
             dotenv=dotenv,
         )
         constraints_str = format_constraints(
-            leaf.field_info,
+            resolved_info,
             truncate=effective_truncate,
             field_type=leaf.field_type,
             class_strip_strings=leaf.class_strip_strings,

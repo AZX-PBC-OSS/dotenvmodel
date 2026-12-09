@@ -39,14 +39,15 @@ Public API:
     - `resolve_load_params`: Resolve every load knob through the
       argument > environment variable > default tiers
     - `resolve_env_value`: Apply the process-env / dotfile / default
-      precedence rule to one variable without loading a config
+      precedence rule to one variable without loading a config (interpolated
+      or raw dotfile view)
     - `FieldInfo`: Field metadata, as returned by `DotEnvConfig.get_fields()`
     - `get_env_var_name`: Compute a field's env var name, honouring its alias
       and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
       process environment
-    - `DotenvLayer`: The merged-cascade record (values, base_dir, files)
-      returned by `read_env_files()`
+    - `DotenvLayer`: The merged-cascade record (values, base_dir, files,
+      raw_values) returned by `read_env_files()`
     - `describe_configs`: Generate docs for multiple config classes
     - `generate_env_example`: Generate .env.example files
     - `configure_logging`, `disable_logging`: Logging utilities
