@@ -115,10 +115,17 @@ _CREDENTIAL_PREFIXES = frozenset(
 # Split camelCase and ACRONYMBoundaries (HMACKey -> HMAC, Key).
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SEPARATORS = re.compile(r"[-_.]+")
-# Fallback for unparseable URLs: mask the userinfo password (scheme://user:PW@).
-# The password class allows '@'/':' and backtracks to the last '@' before the
-# path, so an unescaped '@' in the password is still fully masked.
+# Regex fallback for non-anchored/embedded URLs: mask the userinfo password
+# (scheme://user:PW@). The password class allows '@'/':' and backtracks to the
+# last '@' before the path, so an unescaped '@' in the password is fully masked.
+# It cannot cross whitespace, so anchored URLs use _redact_authority instead.
 _USERINFO_PW = re.compile(r"(://[^:/?#@\s]*:)[^/?#\s]+(@)")
+# Anchored ``scheme://`` prefix: only strings that really start with a URL get
+# authority-aware masking; prose with an embedded URL keeps ``_USERINFO_PW``.
+_ANCHORED_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+# Where urllib.parse ends the authority after stripping ASCII tabs/newlines
+# (``;`` is not a separator, it is data).
+_AUTHORITY_TERMINATORS = frozenset("/?#")
 # Scheme-less userinfo (the forgot-the-scheme typo: ``dbuser:pw@host/db``).
 # urlparse reads ``dbuser`` as the scheme there, so the netloc path never
 # fires; anchored at the start so prose with colons is left alone.
@@ -201,11 +208,123 @@ def _redact_pairs(component: str) -> tuple[str, bool]:
     return ("&".join(parts), changed) if changed else (component, False)
 
 
+def _is_valid_port(text: str) -> bool:
+    """True for ASCII digits numerically in 0..65535, ignoring leading zeros."""
+    if not (text.isascii() and text.isdigit()):
+        return False
+    # Leading zeros are legal in a port, and ``int`` rejects very long digit
+    # strings, so trim zeros before the range check.
+    significant = text.lstrip("0")
+    return len(significant) <= 5 and (not significant or int(significant) <= 65535)
+
+
+def _split_host_port(entry: str) -> tuple[str, str] | None:
+    """Split one authority entry into ``(host, port)``; None when portless.
+
+    Bracketed IPv6 literals keep their colons inside the brackets, so only a
+    colon after ``]`` can introduce a port. An unterminated bracket (the
+    ``http://[::1`` typo) has no unambiguous port position and is left for the
+    caller.
+    """
+    closing = entry.find("]") if entry.startswith("[") else -1
+    if entry.startswith("[") and closing < 0:
+        return None
+    host, sep, port = entry.rpartition(":")
+    if not sep or len(host) <= closing:
+        return None
+    # Validate the stdlib port tail, but mask from the first external colon so
+    # a colon-containing password cannot leave its prefix in the host portion.
+    return entry[: entry.find(":", closing + 1)], port
+
+
+def _redact_hostlist(hostlist: str) -> str:
+    """Mask a port-position credential in a comma-separated host list.
+
+    ``urllib.parse`` reads everything after the last ``:`` of an entry as its
+    port, so a password mistakenly pasted there (``dbuser:secret``) is a
+    non-empty, non-numeric port. Mask that entry and its whole comma tail.
+    """
+    entries = hostlist.split(",")
+    for index, entry in enumerate(entries):
+        split = _split_host_port(entry)
+        if split is None:
+            continue
+        host, port = split
+        if port and not _is_valid_port(port):
+            return ",".join((*entries[:index], f"{host}:{_MASK}"))
+    return hostlist
+
+
+def _redact_authority(authority: str) -> str:
+    """Mask any credential carried by a URL authority.
+
+    ``urllib.parse`` splits userinfo at the last ``@``, so splitting the same
+    way keeps a password containing ``@`` (or ``:``, ``;``, spaces) whole.
+    The host list is checked too: even with userinfo present, a stray password
+    can occupy a port slot (``user@host:secret``), and with no userinfo at all
+    (``dbuser:secret``) that is the only place it can be. A non-empty port that
+    is not a valid 0..65535 integer masks its entry and comma tail, so single-
+    and multi-host password typos both fail closed.
+    """
+    userinfo, at, hostlist = authority.rpartition("@")
+    if at:
+        username, colon, password = userinfo.partition(":")
+        if colon and password:
+            userinfo = f"{username}:{_MASK}"
+    return f"{userinfo}{at}{_redact_hostlist(hostlist)}"
+
+
+def _authority_end(value: str, start: int) -> int:
+    """Index where the authority beginning at ``start`` ends."""
+    for index in range(start, len(value)):
+        if value[index] in _AUTHORITY_TERMINATORS:
+            return index
+    return len(value)
+
+
+def _redact_params_query_fragment(value: str) -> str:
+    """Redact sensitive ``;``-params, query, and fragment values in ``value``."""
+    head, fragment_sep, fragment = value.partition("#")
+    head, query_sep, query = head.partition("?")
+    head, params_sep, params = head.partition(";")
+    if params_sep:
+        params = _redact_pairs(params)[0]
+    if query_sep:
+        query = _redact_pairs(query)[0]
+    if fragment_sep:
+        fragment = _redact_pairs(fragment)[0]
+    return head + params_sep + params + query_sep + query + fragment_sep + fragment
+
+
+def _redact_malformed_url(value: str) -> str:
+    """Redact a URL ``urlparse`` rejects (bad IPv6, NFKC netloc, ...).
+
+    ``urlparse`` cannot split these, so an anchored ``scheme://`` authority is
+    sliced by hand and masked with ``_redact_authority`` (which tolerates the
+    spaces and ``@``/``:``/``;`` characters that made parsing fail). A
+    non-anchored string or an embedded URL in the tail keeps the
+    ``_USERINFO_PW`` regex. Pair redaction runs after authority masking, so a
+    semicolon in a password is already hidden while params without a path are
+    still redacted.
+    """
+    match = _ANCHORED_SCHEME.match(value)
+    if not match:
+        return _redact_params_query_fragment(_USERINFO_PW.sub(rf"\1{_MASK}\2", value))
+
+    start = match.end()
+    end = _authority_end(value, start)
+    authority = _redact_authority(value[start:end])
+    tail = _USERINFO_PW.sub(rf"\1{_MASK}\2", value[end:])
+    return _redact_params_query_fragment(value[:start] + authority + tail)
+
+
 def redact_url_password(value: str) -> str:
     """Return ``value`` with any URL credential replaced by ``***``.
 
     Masks the userinfo password (``user:pass@host`` -> ``user:***@host``,
-    including the scheme-less typo form ``user:pass@host`` with no ``//``)
+    including the scheme-less typo form ``user:pass@host`` with no ``//`` and
+    unparseable multi-host URLs whose password contains spaces), a credential
+    sitting in an authority's port position (``dbuser:secret`` -> ``dbuser:***``),
     and the value of any sensitive key in the query string, fragment, or
     ``;``-params component (e.g. ``?password=`` / ``#access_token=`` /
     ``/path;password=``). Host, port, and non-sensitive parameters are
@@ -221,29 +340,12 @@ def redact_url_password(value: str) -> str:
     try:
         parsed = urlparse(prefix_masked)
     except ValueError:
-        # Malformed URL (e.g. bad IPv6). urlparse can't help, but neither the
-        # userinfo password nor a query/fragment secret may leak, so mask the
-        # userinfo by regex and redact the (splittable) query and fragment.
-        masked = _USERINFO_PW.sub(rf"\1{_MASK}\2", prefix_masked)
-        head, hsep, frag = masked.partition("#")
-        head, qsep, query = head.partition("?")
-        head, psep, params = head.partition(";")
-        if psep:
-            params = _redact_pairs(params)[0]
-        if qsep:
-            query = _redact_pairs(query)[0]
-        if hsep:
-            frag = _redact_pairs(frag)[0]
-        return head + psep + params + qsep + query + hsep + frag
+        # Malformed URL (e.g. bad IPv6). urlparse cannot split it, but no
+        # userinfo, port-position, or query/fragment secret may leak.
+        return _redact_malformed_url(prefix_masked)
 
-    netloc = parsed.netloc
-    changed = prefix_masked != value
-
-    if parsed.password:
-        userinfo, _, hostpart = netloc.rpartition("@")
-        username = userinfo.partition(":")[0]
-        netloc = f"{username}:{_MASK}@{hostpart}"
-        changed = True
+    netloc = _redact_authority(parsed.netloc)
+    changed = prefix_masked != value or netloc != parsed.netloc
 
     params, params_changed = (
         _redact_pairs(parsed.params) if parsed.params else (parsed.params, False)
