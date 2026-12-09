@@ -66,7 +66,7 @@ For the complete API reference, see [Types API](../api-reference/types.md).
     - **True:** `"true"`, `"1"`, `"yes"`, `"on"`, `"t"`, `"y"`
     - **False:** `"false"`, `"0"`, `"no"`, `"off"`, `"f"`, `"n"`
 
-    An empty value (`DEBUG=`) is unset rather than false: a required `bool` raises `MissingFieldError`, and a `bool` with a default keeps that default.
+    An empty value (`DEBUG=`) is unset rather than false: a required `bool` raises `MissingFieldError`, and a `bool` with a default keeps that default. A whitespace-only value (`DEBUG="   "`) is unset too, independently of `strip_strings`.
 
     ```python
     class Config(DotEnvConfig):
@@ -447,7 +447,7 @@ Use `Json[T]` (or bare `Json`) to parse JSON strings into Python objects. The in
 - `Json[list]` / `Json[list[T]]` — validates the parsed result is a list (element types are not checked)
 - Bare `Json`, `Json[Any]`, and other inner types — accepts any valid JSON value without shape validation
 
-An empty value (`ALLOWED_ROLES=`) parses as an empty collection for the container shapes — `Json[list]`/`Json[list[T]]` become `[]` and `Json[dict]`/`Json[dict[K, V]]` become `{}` — without invoking a `default_factory`. Bare `Json` and scalar `Json[T]` fields have no container shape, so they follow the defaulted-scalar rule instead.
+An empty value (`ALLOWED_ROLES=`) parses as an empty collection for the container shapes — `Json[list]`/`Json[list[T]]` become `[]` and `Json[dict]`/`Json[dict[K, V]]` become `{}` — without invoking a `default_factory`. Bare `Json` and scalar `Json[T]` fields have no container shape, so they follow the defaulted-scalar rule instead — and a whitespace-only value takes the same unset path for them, while the container shapes reject it as invalid JSON.
 
 ```python
 from typing import Any

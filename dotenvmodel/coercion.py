@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Final, Literal, Union, get_args, get_origin
 from uuid import UUID
 
 from typing_extensions import TypeForm
@@ -23,6 +23,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(LOGGER_NAME)
 _REDACTED_VALUE = SecretStr("**********")
+
+# Scalar types whose empty external value ("") means "unset" rather than a
+# value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
+# IntEnum is an int) and a custom str subclass keep their own coercion of a
+# blank string.
+_NON_STRING_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
+    (bool, int, float, Decimal, UUID, datetime, timedelta, Path)
+)
 
 
 def unwrap_optional(field_type: TypeForm[Any]) -> TypeForm[Any]:
@@ -86,6 +94,36 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     if origin is Literal:
         return all(isinstance(arg, str) for arg in get_args(unwrapped))
     return False
+
+
+def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type treats a blank external value as unset.
+
+    An empty external value (``""``) already means "unset" for the scalar
+    types in :data:`_NON_STRING_SCALAR_TYPES`, and for bare ``Json`` /
+    ``Json[T]`` (which have no container shape to fill). Callers normalize a
+    whitespace-only external value to ``""`` so it takes the same unset path
+    instead of reaching coercion.
+
+    Container ``Json[list]`` / ``Json[dict]`` are excluded so they keep their
+    declared shape (embedded and optional forms included). String-like types
+    retain their configured stripping, while ``Enum`` / ``IntEnum`` and
+    ``Literal`` retain their existing member validation without this unset
+    normalization.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True if a blank external value is unset for this field type
+    """
+    unwrapped = unwrap_optional(field_type)
+    if isinstance(unwrapped, type) and unwrapped in _NON_STRING_SCALAR_TYPES:
+        return True
+    inner_type = _json_inner_type(unwrapped)
+    if inner_type is _NOT_JSON:
+        return False
+    return (get_origin(inner_type) or inner_type) not in (list, dict)
 
 
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
@@ -259,10 +297,6 @@ def coerce_value(
 
     # Handle basic and special types using match/case
     match field_type:
-        case type() if field_type is str:
-            # Already handled above, but keep for completeness
-            return value
-
         case type() if field_type is int:
             try:
                 return int(value)

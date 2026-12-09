@@ -317,3 +317,91 @@ class TestJsonEmptyValue:
 
         config = Config.load_from_dict({"RAW_CONFIG": ""})
         assert config.raw_config == {"fallback": True}
+
+
+class TestJsonWhitespaceOnlyValue:
+    """A whitespace-only external value is unset for bare and scalar Json, like ""."""
+
+    @pytest.mark.parametrize("strip_strings", [False, True], ids=["default_strip", "class_strip"])
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_scalar_json_whitespace_value_uses_default(self, raw: str, strip_strings: bool) -> None:
+        """Bare Json, Json[Any] and scalar Json[T] have no shape to fill and fall back."""
+        strip_default = strip_strings
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = strip_default
+
+            retries: Json[int] = Field(default=3)
+            settings: Json[Any] = Field(default={"fallback": True})
+            raw_config: Json = Field(default='{"fallback": true}')
+
+        config = Config.load_from_dict({"RETRIES": raw, "SETTINGS": raw, "RAW_CONFIG": raw})
+
+        assert config.retries == 3
+        assert config.settings == {"fallback": True}
+        assert config.raw_config == {"fallback": True}
+
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_optional_scalar_json_whitespace_value_is_none(self, raw: str) -> None:
+        """Optional bare, Any, and scalar Json forms resolve whitespace to None."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json | None = Field()
+            settings: Json[Any] | None = Field()
+            retries: Json[int] | None = Field()
+
+        config = Config.load_from_dict({"RAW_CONFIG": raw, "SETTINGS": raw, "RETRIES": raw})
+
+        assert config.raw_config is None
+        assert config.settings is None
+        assert config.retries is None
+
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_required_bare_json_whitespace_value_is_missing(self, raw: str) -> None:
+        """A required bare Json treats a whitespace-only value as missing."""
+
+        class Config(DotEnvConfig):
+            raw_config: Json = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"RAW_CONFIG": raw})
+
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_container_json_whitespace_value_is_rejected(self, raw: str) -> None:
+        """Container Json shapes keep their declared shape and reject blanks as invalid JSON."""
+
+        class ListConfig(DotEnvConfig):
+            allowed_roles: Json[list[str]] = Field()
+
+        class DictConfig(DotEnvConfig):
+            feature_flags: Json[dict[str, bool]] = Field()
+
+        class BareListConfig(DotEnvConfig):
+            allowed_roles: Json[list] = Field()
+
+        class BareDictConfig(DotEnvConfig):
+            feature_flags: Json[dict] = Field()
+
+        with pytest.raises(TypeCoercionError):
+            ListConfig.load_from_dict({"ALLOWED_ROLES": raw})
+        with pytest.raises(TypeCoercionError):
+            DictConfig.load_from_dict({"FEATURE_FLAGS": raw})
+        with pytest.raises(TypeCoercionError):
+            BareListConfig.load_from_dict({"ALLOWED_ROLES": raw})
+        with pytest.raises(TypeCoercionError):
+            BareDictConfig.load_from_dict({"FEATURE_FLAGS": raw})
+
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_optional_container_json_whitespace_value_is_rejected(self, raw: str) -> None:
+        """Optional container Json retains its invalid-JSON failure instead of becoming None."""
+
+        class ListConfig(DotEnvConfig):
+            allowed_roles: Json[list[str]] | None = Field()
+
+        class DictConfig(DotEnvConfig):
+            feature_flags: Json[dict[str, bool]] | None = Field()
+
+        with pytest.raises(TypeCoercionError):
+            ListConfig.load_from_dict({"ALLOWED_ROLES": raw})
+        with pytest.raises(TypeCoercionError):
+            DictConfig.load_from_dict({"FEATURE_FLAGS": raw})

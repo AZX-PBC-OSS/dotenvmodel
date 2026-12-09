@@ -73,6 +73,15 @@ class TestHttpUrl:
 
         assert "URL must have a host" in str(exc_info.value)
 
+    def test_whitespace_only_value_is_not_unset(self) -> None:
+        """A DSN retains its validation failure instead of resolving its default."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field(default="https://fallback.example.com")
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"API_URL": "   "})
+
 
 class TestPostgresDsn:
     """Test PostgresDsn type."""

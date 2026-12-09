@@ -228,9 +228,14 @@ class TestPrecedence:
         ("override", "env_val", "file_val", "expected_source"),
         [
             (False, "", "8080", "process env"),
+            (False, "   ", "8080", "process env"),
             (True, "8080", "", "dotfile layer"),
         ],
-        ids=["override_false_env_empty_masks_file", "override_true_file_empty_masks_env"],
+        ids=[
+            "override_false_env_empty_masks_file",
+            "override_false_env_whitespace_masks_file",
+            "override_true_file_empty_masks_env",
+        ],
     )
     def test_empty_winning_layer_masks_losing_layer_and_logs_default_fallback(
         self,
@@ -266,9 +271,14 @@ class TestPrecedence:
         ("override", "env_val", "file_val"),
         [
             (False, "", "8080"),
+            (False, "   ", "8080"),
             (True, "8080", ""),
         ],
-        ids=["override_false_env_empty_masks_file", "override_true_file_empty_masks_env"],
+        ids=[
+            "override_false_env_empty_masks_file",
+            "override_false_env_whitespace_masks_file",
+            "override_true_file_empty_masks_env",
+        ],
     )
     def test_empty_winning_layer_masks_losing_layer_for_required_field(
         self,
@@ -287,6 +297,22 @@ class TestPrecedence:
 
         with pytest.raises(MissingFieldError):
             Config.load(env_dir=tmp_path, override=override)
+
+    @pytest.mark.parametrize("strip_strings", [False, True], ids=["default_strip", "class_strip"])
+    def test_whitespace_only_winning_layer_masks_file_for_optional_field(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, strip_strings: bool
+    ) -> None:
+        """A whitespace-only process-env value masks a concrete dotfile value and resolves None."""
+        monkeypatch.setenv("PORT", "   ")
+        (tmp_path / ".env").write_text("PORT=8080\n")
+        strip_default = strip_strings
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = strip_default
+
+            port: int | None = Field(default=8000)
+
+        assert Config.load(env_dir=tmp_path).port is None
 
 
 class TestCascadeLayer:

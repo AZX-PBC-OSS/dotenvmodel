@@ -47,6 +47,20 @@ class TestIntEnum:
         config = Config.load_from_dict({"COLOR": "green"})
         assert config.color == Color.GREEN
 
+    def test_int_enum_whitespace_only_value_is_not_unset(self) -> None:
+        """An IntEnum is an int subclass but keeps its own coercion, whitespace included."""
+
+        class Color(IntEnum):
+            RED = 1
+            GREEN = 2
+            BLUE = 3
+
+        class Config(DotEnvConfig):
+            color: Color = Field(default=Color.GREEN)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"COLOR": "   "})
+
 
 class TestIntFlagCombined:
     """Test IntFlag with combined values."""
@@ -236,6 +250,19 @@ class TestEnumDefaultAndOptional:
 
         with pytest.raises(TypeCoercionError):
             Config.load_from_dict({"STATUS": ""})
+
+    def test_enum_default_rejects_whitespace_only_string(self) -> None:
+        """Enum keeps whitespace as content, so a blank value is not treated as unset."""
+
+        class Status(Enum):
+            PENDING = "pending"
+            ACTIVE = "active"
+
+        class Config(DotEnvConfig):
+            status: Status = Field(default=Status.PENDING)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"STATUS": "   "})
 
     def test_optional_enum_none(self) -> None:
         class Status(Enum):

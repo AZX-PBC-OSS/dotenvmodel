@@ -1,6 +1,8 @@
 """Tests for empty items in collections."""
 
-from dotenvmodel import DotEnvConfig, Field
+import pytest
+
+from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
 
 
 class TestEmptyItemsInCollections:
@@ -131,3 +133,32 @@ class TestEmptyItemsInCollections:
 
         config = Config.load_from_dict({"VALUES": "a,,,b"})
         assert config.values == ["a", "", "", "b"]
+
+    def test_whitespace_only_value_is_a_single_blank_item(self) -> None:
+        """Sequence and set types retain their existing blank-item coercion."""
+
+        class StrConfig(DotEnvConfig):
+            values: list[str] = Field()
+
+        class BoolConfig(DotEnvConfig):
+            flags: list[bool] = Field()
+
+        class SetConfig(DotEnvConfig):
+            values: set[str] = Field()
+
+        class TupleConfig(DotEnvConfig):
+            values: tuple[str, ...] = Field()
+
+        assert StrConfig.load_from_dict({"VALUES": "   "}).values == [""]
+        assert BoolConfig.load_from_dict({"FLAGS": "   "}).flags == [False]
+        assert SetConfig.load_from_dict({"VALUES": "   "}).values == {""}
+        assert TupleConfig.load_from_dict({"VALUES": "   "}).values == ("",)
+
+    def test_whitespace_only_dict_value_uses_pair_parser(self) -> None:
+        """A dict still requires key=value pairs rather than treating whitespace as unset."""
+
+        class Config(DotEnvConfig):
+            values: dict[str, str] = Field(default_factory=dict)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"VALUES": "   "})

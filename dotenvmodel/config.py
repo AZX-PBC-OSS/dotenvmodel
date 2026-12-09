@@ -22,7 +22,13 @@ from dotenvmodel.caching import (
     get_cached,
     has_cached,
 )
-from dotenvmodel.coercion import apply_strip, coerce_value, is_string_like_type, unwrap_optional
+from dotenvmodel.coercion import (
+    apply_strip,
+    coerce_value,
+    is_non_string_scalar_type,
+    is_string_like_type,
+    unwrap_optional,
+)
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     MissingFieldError,
@@ -881,6 +887,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
                         strip_mode = type(self).strip_strings
                     raw_value = apply_strip(raw_value, strip_mode)
 
+                # A whitespace-only external value is "unset" for a
+                # non-string scalar, exactly like "". Normalizing here
+                # (independently of strip_strings) reuses the empty-value
+                # pipeline below: _coerce_bool would otherwise turn "   "
+                # into False and silently invert a True default, and every
+                # other scalar would raise instead of resolving its default.
+                # Before-hooks above already saw the raw string and may have
+                # replaced it.
+                elif is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
+                    raw_value = ""
+
                 # An empty external value means "unset" (None) for a bool
                 # field, but _coerce_bool maps "" to False. Take the unset path
                 # here instead of changing _coerce_bool, which also serves empty
@@ -1114,10 +1131,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `.env.{env}.local`) is merged once per load with later files
         winning, then the override policy is applied once against the
         whole merged layer. Layer precedence is presence-based: a key present
-        in the winning layer (even as `""`) masks lower external layers rather
-        than falling through to them, after which an empty value on a
-        non-`Optional` scalar falls back to the field default (or raises
-        `MissingFieldError` if required).
+        in the winning layer (even as `""` or whitespace-only) masks lower
+        external layers rather than falling through to them, after which an
+        empty or whitespace-only value on a non-`Optional` non-string scalar
+        falls back to the field default (or raises `MissingFieldError` if
+        required), and an `Optional` one resolves to `None`. Whitespace-only
+        is unset only for non-string scalars. String-like fields retain their
+        configured stripping, collections retain their item/pair parsing, and
+        `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their
+        existing coercion without this whitespace-only unset normalization.
 
         Every parameter follows explicit argument > environment variable > default:
 

@@ -137,8 +137,8 @@ class Config(DotEnvConfig):
 
 # True values: "true", "1", "yes", "on", "t", "y" (case-insensitive)
 # False values: "false", "0", "no", "off", "f", "n" (case-insensitive)
-# An empty value (DEBUG=) is unset: a required bool raises MissingFieldError,
-# a bool with a default keeps that default.
+# An empty or whitespace-only value (DEBUG=, DEBUG="   ") is unset: a required
+# bool raises MissingFieldError, a bool with a default keeps that default.
 ```
 
 **Path**
@@ -446,7 +446,7 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) Across configuration layers, precedence is still presence-based: an empty value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their existing coercion without this whitespace-only unset normalization. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ### Numeric Validation
 
