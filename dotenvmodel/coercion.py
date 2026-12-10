@@ -28,6 +28,9 @@ from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
+    HttpUrl,
+    PostgresDsn,
+    RedisDsn,
     SecretStr,
     _json_inner_type,
     contains_sensitive_type,
@@ -44,6 +47,11 @@ _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
 # a plain ``bool`` field but never selects a member inside a ``Literal``.
 _BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset(("true", "1", "yes", "on", "t", "y"))
 _BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset(("false", "0", "no", "off", "f", "n"))
+
+# Built-in DSN types raise fixed, credential-free construction messages. A
+# user-defined BaseDsn subclass is arbitrary code whose exception prose may
+# embed the rejected value, so it gets a generic diagnostic instead.
+_BUILTIN_DSN_TYPES: Final[frozenset[type[Any]]] = frozenset((HttpUrl, PostgresDsn, RedisDsn))
 
 # Scalar types whose empty external value ("") means "unset" rather than a
 # value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
@@ -251,7 +259,8 @@ def coerce_value(
         - Basic: `str`, `int`, `float`, `bool`, `Path`
         - Collections: `list[T]`, `set[T]`, `tuple[T, ...]`, `dict[K, V]`
         - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
-        - Special: `SecretStr`, `HttpUrl`, `PostgresDsn`, `RedisDsn`, `Json[T]`
+        - Special: `SecretStr`, `BaseDsn` subclasses (including `HttpUrl`,
+          `PostgresDsn`, and `RedisDsn`), `Json[T]`
         - Optional: `T | None`, `Optional[T]`
         - Literal: `Literal["a", "b"]` plus non-string members matched by
           exact type (`Literal[1, 2]`, `Literal[True, False]`,
@@ -449,21 +458,21 @@ def coerce_value(
                 value = unquote(value)
             return dotenv_types.SecretStr(value)
 
-        case type() if field_type in (
-            dotenv_types.HttpUrl,
-            dotenv_types.PostgresDsn,
-            dotenv_types.RedisDsn,
-        ):
-            # The value is a connection string, so it may carry a password in
-            # the userinfo or even in the port position. Keep the construction
-            # error's message (BaseDsn sanitizes the only message that could
-            # quote one) but report the value masked, with an empty exception
-            # chain: neither the raw DSN nor the original __context__ may reach
-            # the caller.
+        case type() if issubclass(field_type, BaseDsn):
+            # A DSN is a connection string, so it may carry a password in the
+            # userinfo or even in the port position. A construction failure
+            # (`ValueError`, BaseDsn's contract) is reported with the value
+            # masked and raised outside the `except` block, so neither the raw
+            # value nor the original exception is attached to the caller's
+            # error.
+            error_msg = f"Invalid {field_type.__name__} value"
             try:
                 return field_type(value)
             except ValueError as e:
-                error_msg = str(e)
+                if field_type in _BUILTIN_DSN_TYPES:
+                    # Built-ins never quote the value; redaction is defence in
+                    # depth for their scheme/host diagnostics.
+                    error_msg = redact_url_password(str(e))
             raise TypeCoercionError(
                 field_name=field_name,
                 value=_REDACTED_VALUE,

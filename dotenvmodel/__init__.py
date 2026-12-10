@@ -36,7 +36,8 @@ Public API:
       environment, unknown-key handling, and the exact-name allowlist that
       exempts known non-field variables from that scan
     - `SecretStr`: String type that hides values in logs
-    - `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with validation
+    - `BaseDsn`, `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with
+      validation and parsed components, including immutable query parameters
     - `Json`: Type for parsing JSON strings
     - `LoadParams`: Frozen record of resolved load parameters (env, override,
       env_dir, read_dotfiles, read_environ, load_local), as returned by
@@ -95,6 +96,7 @@ from dotenvmodel.loading import (
 )
 from dotenvmodel.logging_config import configure_logging, disable_logging
 from dotenvmodel.types import (
+    BaseDsn,
     HttpUrl,
     Json,
     PostgresDsn,
@@ -104,6 +106,7 @@ from dotenvmodel.types import (
 
 __all__ = [
     "LOGGER_NAME",
+    "BaseDsn",
     "ConstraintViolationError",
     "DotEnvConfig",
     "DotEnvModelError",

@@ -12,6 +12,7 @@ The package exports the following public API:
 - [`ValidatorContext`][dotenvmodel.fields.ValidatorContext]: Context passed to `Field(validator=...)` hooks
 - [`field_validator`][dotenvmodel.fields.field_validator]: Decorator attaching a custom validator hook to a field by name, with `mode="before"`/`"after"` control
 - [`SecretStr`][dotenvmodel.types.SecretStr]: String type that hides secrets in logs
+- [`BaseDsn`][dotenvmodel.types.BaseDsn]: Base class for URL/DSN types, for defining custom DSNs with validated schemes and parsed components
 - [`HttpUrl`][dotenvmodel.types.HttpUrl]: HTTP/HTTPS URL type
 - [`PostgresDsn`][dotenvmodel.types.PostgresDsn]: PostgreSQL DSN type
 - [`RedisDsn`][dotenvmodel.types.RedisDsn]: Redis DSN type

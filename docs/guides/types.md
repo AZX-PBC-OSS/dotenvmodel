@@ -420,6 +420,28 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     print(config.database_url.password)  # pass (URL-decoded)
     ```
 
+    SQLAlchemy's driver-qualified schemes are accepted too: `postgresql+asyncpg://`,
+    `postgresql+psycopg://`, `postgresql+psycopg2://`, `postgresql+pg8000://`, and
+    any other `postgresql+<driver>` whose driver starts with a letter and contains
+    only letters and digits (the scheme is lowercased as usual). `.driver` returns
+    the driver name, or `None` for a plain `postgresql://` / `postgres://` DSN:
+
+    ```bash
+    # .env
+    DATABASE_URL=postgresql+asyncpg://user:pass@localhost:5432/mydb
+    ```
+
+    ```python
+    config = Config.load()
+    print(config.database_url.driver)  # asyncpg
+    print(str(config.database_url))  # postgresql+asyncpg://user:pass@localhost:5432/mydb
+    ```
+
+    A driver suffix cannot be empty or use `postgres+<driver>`, a second `+`,
+    `-`, `_`, or a leading digit; those forms are rejected when the DSN is
+    constructed. Multi-host endpoints, Unix socket query endpoints, `str(dsn)`,
+    and password redaction behave exactly as for a plain PostgreSQL scheme.
+
     libpq's comma-separated multi-host form is accepted too, including IPv6
     literals. Every endpoint is validated when the DSN is constructed, `hosts`
     exposes all of them, and `host`/`port` report the primary (first) one:
@@ -495,7 +517,9 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     ```
 
 !!! info "Available properties"
-    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters.
+    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters — and `driver`, the SQLAlchemy driver name or `None`.
+
+    `query_params` is a read-only mapping of the decoded query string: percent escapes are decoded, `+` reads as a space, repeated keys collect into a tuple, and blank values are kept. `?pool=5&tag=a&tag=b` becomes `{"pool": ("5",), "tag": ("a", "b")}`, and neither the mapping nor its tuples can be mutated. A parameter without `=` such as `?flag` is kept with an empty value. For `PostgresDsn`, connection endpoints are resolved per libpq in `hosts` rather than through this generic view.
 
     For `PostgresDsn` and `RedisDsn`, `port` is typed `int` — the default port fills in when the URL omits one — while `HttpUrl.port` is `int | None`.
 
@@ -507,6 +531,32 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     All DSN types reject surrounding whitespace (ASCII or Unicode) and ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw value before parsing: stdlib parsing silently strips some of them while the string passed to a driver or HTTP client keeps them. A `scheme://` authority also rejects any whitespace in its host and port segment (`http://exa mple.test`, `http://example.test: 80`), while spaces inside userinfo (such as a password, e.g. `http://user:my pass@example.test`) remain accepted. If environment variables or secret-manager values may contain leading or trailing whitespace, opt into trimming before DSN validation with `Field(strip=True)` or `strip_strings = True` (see [String Stripping](fields.md#string-stripping)).
 
     `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`). Its query endpoint parameters are validated under the same rules at construction: an empty host (`?host=`, `postgresql://localhost/db?host=`), an empty slot with no `hostaddr=` fallback (`?host=h1,,h2`), a count mismatch (`?host=h1,h2&hostaddr=10.0.0.1`, `?host=h1,h2&port=5432,5433,5434`), a malformed escape or control character, a port outside `0`–`65535`, and a non-IP `hostaddr=` all fail immediately rather than at connect time.
+
+### Custom DSN types
+
+`BaseDsn` is exported from the package root. Subclass it to add a DSN type with
+its own schemes and parsed components; it works as a `DotEnvConfig` field type
+like the built-in ones:
+
+```python
+from dotenvmodel import BaseDsn, DotEnvConfig, Field
+
+
+class GrpcDsn(BaseDsn):
+    allowed_schemes = ("grpc", "grpcs")
+    default_port = 443
+
+
+class Config(DotEnvConfig):
+    grpc_endpoint: GrpcDsn = Field()
+```
+
+Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
+`_validate_authority` for scheme or authority rules beyond the built-ins. A
+construction failure (`ValueError`) on a custom subclass is reported with the
+value masked and a generic `Invalid <Type> value` diagnostic: the subclass's own
+error message is never surfaced, because it may quote the credential-bearing
+input.
 
 ---
 
