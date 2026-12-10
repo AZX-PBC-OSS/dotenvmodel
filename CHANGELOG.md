@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.5.0...v1.6.0) (2026-12-10)
+
+
+### Features
+
+* **config:** allow strict extra_policy on empty-prefix root containers with prefixed child sections ([#136](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/136)) ([4168a21](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/4168a2192fa32492590293c8375ce6c143eb58a2))
+* **loader:** add explicit single-file read_env_file(path) API ([#133](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/133)) ([85f712d](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/85f712d599ceed4afa92c507b31cc718c244cdc3))
+
+
+### Bug Fixes
+
+* **types:** narrow RedisDsn.port to int and reject unsafe DSN whitespace/control characters ([#135](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/135)) ([8f02061](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/8f0206112ea84b700e123310e947f45493c39cb4))
+
 ## [1.5.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.4.1...v1.5.0) (2026-12-10)
 
 
