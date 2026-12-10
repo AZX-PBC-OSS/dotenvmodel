@@ -554,8 +554,9 @@ def _unknown_env_var_names(
     application's own dotfiles with `read_environ=False` and for validating
     dict loads (whose candidates the caller's dict bounds); loads that read
     the process environment are gated by `_check_strict_policy_scope`, which
-    requires a non-empty root `env_prefix`, or prefixed nested sections that
-    cover every leaf.
+    requires a non-empty root `env_prefix`, or an empty-prefix root container
+    with at least one prefixed nested section where every leaf sits under a
+    prefixed section or declares a non-empty `alias`.
 
     A key named in any class's `extra_ignored_vars` is recognised even though
     no field reads it, so applications sharing a prefix can exempt their own
@@ -733,11 +734,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `"ignore"`). `"warn"` logs one names-only warning per load;
             `"forbid"` raises an `UnknownFieldError` per key, aggregated like
             any other validation error. The root class's setting governs its
-            whole nested tree, and `warn`/`forbid` need a non-empty
-            `env_prefix` somewhere in that tree whenever the load reads the
-            process environment — either on the root class or on the nested
-            sections that hold its leaves, so an empty-prefix root container
-            of prefixed child sections works too.
+            whole nested tree, and whenever the load reads the process
+            environment, `warn`/`forbid` require either a non-empty root
+            `env_prefix`, or an empty-prefix root container with at least one
+            prefixed child section where every leaf sits under a prefixed
+            section or declares a non-empty `alias`.
         extra_ignored_vars: Exact environment variable names to exempt from
             the `extra_policy` scan (default `frozenset()`, no exemptions).
             Entries are used exactly as written — full, exact, and

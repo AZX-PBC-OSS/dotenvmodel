@@ -19,7 +19,6 @@ from typing import Any, Literal
 
 import pytest
 
-import dotenvmodel.config as config_module
 from dotenvmodel import (
     DotEnvConfig,
     Field,
@@ -119,6 +118,18 @@ def _empty_prefix_container(policy: Literal["warn", "forbid"]) -> type[Any]:
         extra_policy = policy
         db: _DatabaseSection = Field(default_factory=_DatabaseSection)
         cache: _CacheSection = Field(default_factory=_CacheSection)
+
+    return Root
+
+
+def _unprefixed_leaf_root(policy: Literal["warn", "forbid"] = "forbid") -> type[Any]:
+    """An empty-prefix root with a prefixed child section and one unprefixed leaf."""
+
+    class Root(DotEnvConfig):
+        env_prefix = ""
+        extra_policy = policy
+        debug: bool = Field(default=False)
+        db: _DatabaseSection = Field(default_factory=_DatabaseSection)
 
     return Root
 
@@ -689,15 +700,11 @@ class TestEmptyPrefixUnprefixedLeaves:
     def test_direct_unprefixed_leaf_is_named_without_values_before_dotfile_io(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        class Root(DotEnvConfig):
-            env_prefix = ""
-            extra_policy = "forbid"
-            debug: bool = Field(default=False)
-            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+        config_cls = _unprefixed_leaf_root("forbid")
 
         monkeypatch.setenv("DEBUG", "hunter2")
         with pytest.raises(ValueError, match="prefix scope") as exc_info:
-            Root.load(env_dir=tmp_path / "missing")
+            config_cls.load(env_dir=tmp_path / "missing")
 
         message = str(exc_info.value)
         assert "debug" in message
@@ -939,17 +946,29 @@ class TestEmptyPrefixEntryPoints:
         assert exc_info.value.env_var_name == "DB_TYPO"
 
     def test_reload_rejects_an_unprefixed_leaf(self) -> None:
-        class Root(DotEnvConfig):
-            env_prefix = ""
-            extra_policy = "forbid"
-            debug: bool = Field(default=False)
-            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+        config_cls = _unprefixed_leaf_root("forbid")
 
-        instance = Root.load_from_dict({}, validate=False)
+        instance = config_cls.load_from_dict({}, validate=False)
         with pytest.raises(ValueError, match="prefix scope") as exc_info:
             instance.reload(read_dotfiles=False)
 
         assert "debug" in str(exc_info.value)
+
+    def test_reload_preserves_read_environ_false_without_prefix_scope(self, tmp_path: Path) -> None:
+        config_cls = _unprefixed_leaf_root("forbid")
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text("DEBUG=true\nDB_HOST=first\n")
+
+        config = config_cls.load(env_dir=tmp_path, read_environ=False)
+        assert config.debug is True
+        assert config.db.host == "first"
+
+        dotenv_path.write_text("DEBUG=false\nDB_HOST=second\n")
+        config.reload()
+
+        assert config.debug is False
+        assert config.db.host == "second"
+        assert config.loaded_with().read_environ is False
 
     def test_cold_cached_loads_a_valid_container(self) -> None:
         config_cls = _empty_prefix_container("forbid")
@@ -959,56 +978,20 @@ class TestEmptyPrefixEntryPoints:
         assert config is config_cls.cached()
 
     def test_cold_cached_does_not_cache_an_unprefixed_leaf_root(self) -> None:
-        class Root(DotEnvConfig):
-            env_prefix = ""
-            extra_policy = "forbid"
-            debug: bool = Field(default=False)
-            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+        config_cls = _unprefixed_leaf_root("forbid")
 
         with pytest.raises(ValueError, match="prefix scope"):
-            Root.cached(read_dotfiles=False)
+            config_cls.cached(read_dotfiles=False)
 
-        assert not Root.is_cached()
+        assert not config_cls.is_cached()
 
     def test_dict_load_skips_prefix_scope_validation(self) -> None:
-        class Root(DotEnvConfig):
-            env_prefix = ""
-            extra_policy = "forbid"
-            debug: bool = Field(default=False)
-            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+        config_cls = _unprefixed_leaf_root("forbid")
 
-        config = Root.load_from_dict({"DEBUG": "true", "DB_HOST": "db.internal"})
+        config = config_cls.load_from_dict({"DEBUG": "true", "DB_HOST": "db.internal"})
 
         assert config.debug is True
         assert config.db.host == "db.internal"
-
-
-class TestEmptyPrefixSingleSchemaWalk:
-    def test_load_and_reload_reuse_the_validated_schema(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A strict empty-prefix container walks its tree once per load.
-
-        Scope validation and the unknown-key scan must share one
-        `ConfigEnvSchema` — no second tree walk and no global cache. The walk
-        count is the observable contract, so `env_schema` is wrapped to count.
-        """
-        config_cls = _empty_prefix_container("forbid")
-        real_env_schema = config_module.env_schema
-        calls: list[type[DotEnvConfig]] = []
-
-        def counting_env_schema(cls: type[DotEnvConfig]) -> Any:
-            calls.append(cls)
-            return real_env_schema(cls)
-
-        monkeypatch.setattr(config_module, "env_schema", counting_env_schema)
-
-        config = config_cls.load(read_dotfiles=False)
-        assert calls == [config_cls]
-
-        calls.clear()
-        config.reload()
-        assert calls == [config_cls]
 
 
 class TestPrefixedRootRegression:

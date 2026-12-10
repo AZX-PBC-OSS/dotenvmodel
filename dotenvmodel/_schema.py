@@ -87,7 +87,7 @@ class ConfigEnvSchema:
     dict_field_names: frozenset[str]
     prefixes: tuple[str, ...]
     ignored_vars: frozenset[str]
-    unprefixed_field_names: tuple[str, ...] = ()
+    unprefixed_field_names: tuple[str, ...]
 
 
 def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
