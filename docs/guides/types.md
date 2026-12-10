@@ -450,7 +450,7 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     ```bash
     # .env
-    DATABASE_URL=postgresql://taskq:taskq@/taskq?host=/var/run/postgresql
+    DATABASE_URL=postgresql://user:pass@/mydb?host=/var/run/postgresql
     ```
 
     ```python
@@ -458,7 +458,7 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     print(config.database_url.hosts)  # (('/var/run/postgresql', 5432),)
     print(config.database_url.host)  # /var/run/postgresql
     print(config.database_url.port)  # 5432
-    print(config.database_url.database)  # taskq
+    print(config.database_url.database)  # mydb
     ```
 
     Within a slot `host` wins over `hostaddr` (libpq's `PQhost()`), so

@@ -660,7 +660,7 @@ class TestPostgresDsn:
         class SocketDsn(PostgresDsn):
             require_host = False
 
-        with pytest.raises(ValueError, match="malformed") as exc_info:
+        with pytest.raises(ValueError, match="port count") as exc_info:
             SocketDsn("postgresql:///mydb?port=5432,5433")
 
         assert exc_info.value.__cause__ is None
@@ -689,19 +689,19 @@ class TestPostgresDsn:
         [
             ("postgresql:///db?host=", "must have a host"),
             ("postgresql://localhost/db?host=", "must have a host"),
-            ("postgresql:///db?host=h1,,h2", "must have a host"),
-            ("postgresql:///db?host=h1,", "must have a host"),
-            ("postgresql:///db?host=h1,&hostaddr=10.0.0.1,", "must have a host"),
+            ("postgresql:///db?host=h1,,h2", "empty host entry"),
+            ("postgresql:///db?host=h1,", "empty host entry"),
+            ("postgresql:///db?host=h1,&hostaddr=10.0.0.1,", "empty host entry"),
             (
                 "postgresql:///db?host=h1,,h2&hostaddr=10.0.0.1,,10.0.0.3",
-                "must have a host",
+                "empty host entry",
             ),
-            ("postgresql:///db?hostaddr=127.0.0.1,", "must have a host"),
-            ("postgresql:///db?host=h1,h2&hostaddr=10.0.0.1", "malformed"),
-            ("postgresql:///db?host=h1,h2&port=5432,5433,5434", "malformed"),
-            ("postgresql:///db?host=h1&port=5432,5433", "malformed"),
-            ("postgresql://h1:5433,h2:5434/db?host=h3", "malformed"),
-            ("postgresql://h1:5433,h2/db?host=h3", "malformed"),
+            ("postgresql:///db?hostaddr=127.0.0.1,", "empty host entry"),
+            ("postgresql:///db?host=h1,h2&hostaddr=10.0.0.1", "host and hostaddr"),
+            ("postgresql:///db?host=h1,h2&port=5432,5433,5434", "port count"),
+            ("postgresql:///db?host=h1&port=5432,5433", "port count"),
+            ("postgresql://h1:5433,h2:5434/db?host=h3", "port count"),
+            ("postgresql://h1:5433,h2/db?host=h3", "port count"),
             ("postgresql:///db?host", "malformed"),
             ("postgresql:///db?%68ost", "malformed"),
             ("postgresql:///db?port", "malformed"),
@@ -714,7 +714,7 @@ class TestPostgresDsn:
             ("postgresql:///db?host=h&port=-1", "invalid port"),
             ("postgresql:///db?host=h&port=65536", "invalid port"),
             ("postgresql:///db?host=h&port=\u0661\u0662\u0663", "invalid port"),
-            ("postgresql:///db?host=h&port=999999999999999999999", "invalid port"),
+            (f"postgresql:///db?host=h&port={'9' * 5000}", "invalid port"),
             ("postgresql:///db?host=/var/run/pg\t", "malformed"),
             ("postgresql:///db?host=/var/run/pg\n", "malformed"),
             ("postgresql:///db?host=/var/run/pg\r", "malformed"),

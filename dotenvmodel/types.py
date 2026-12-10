@@ -22,6 +22,9 @@ from dotenvmodel.exceptions import TypeCoercionError
 _MISSING_HOST = "URL must have a host"
 _INVALID_PORT = "URL contains an invalid port; expected an integer from 0 to 65535"
 _MALFORMED_URL = "URL is malformed"
+_EMPTY_HOST_ENTRY = "URL contains an empty host entry"
+_HOST_HOSTADDR_COUNT_MISMATCH = "URL host and hostaddr parameter counts must match"
+_HOST_PORT_COUNT_MISMATCH = "URL port count must be 1 or match the number of hosts"
 
 
 class SecretStr:
@@ -534,10 +537,10 @@ def _decode_libpq_uri_component_or_none(raw: str) -> str | None:
 
     Mirrors libpq's `conninfo_uri_decode`: `+` stays literal (never a space),
     `%XX` escapes must be complete hex pairs, the decoded bytes must be valid
-    UTF-8, and neither raw nor decoded C0 control characters are accepted.
-    Returning `None` instead of raising keeps the caller's fixed-message
-    `raise` outside any `except` block, so no part of the rejected text can
-    chain into the reported error.
+    UTF-8, and neither raw whitespace or C0 control characters nor decoded C0
+    control characters are accepted. Returning `None` instead of raising keeps
+    the caller's fixed-message `raise` outside any `except` block, so no part
+    of the rejected text can chain into the reported error.
     """
     if any(char.isspace() or ord(char) < 0x20 for char in raw):
         return None
@@ -708,14 +711,14 @@ def _resolve_postgres_endpoints(
                 _validate_hostaddr(hostaddr)
 
     if hosts and hostaddrs and len(hosts) != len(hostaddrs):
-        raise ValueError(_MALFORMED_URL)
+        raise ValueError(_HOST_HOSTADDR_COUNT_MISMATCH)
 
     ports = list(_parse_query_port_list(query_port)) if query_port is not None else auth_ports
 
     if not hosts and not hostaddrs:
         # A port list cannot outlive the hosts it would describe.
         if len(ports) > 1:
-            raise ValueError(_MALFORMED_URL)
+            raise ValueError(_HOST_PORT_COUNT_MISMATCH)
         if require_host:
             raise ValueError(_MISSING_HOST)
         hostless_port = ports[0] if len(ports) == 1 and ports[0] is not None else default_port
@@ -725,7 +728,7 @@ def _resolve_postgres_endpoints(
         host or hostaddr for host, hostaddr in zip_longest(hosts, hostaddrs, fillvalue="")
     ]
     if not all(resolved_hosts):
-        raise ValueError(_MISSING_HOST)
+        raise ValueError(_EMPTY_HOST_ENTRY)
 
     if not ports:
         return tuple((host, default_port) for host in resolved_hosts), default_port
@@ -733,7 +736,7 @@ def _resolve_postgres_endpoints(
         broadcast_port = default_port if ports[0] is None else ports[0]
         return tuple((host, broadcast_port) for host in resolved_hosts), default_port
     if len(ports) != len(resolved_hosts):
-        raise ValueError(_MALFORMED_URL)
+        raise ValueError(_HOST_PORT_COUNT_MISMATCH)
     return (
         tuple(
             (host, default_port if port is None else port)
@@ -756,7 +759,7 @@ class PostgresDsn(BaseDsn):
         - When you need to extract database name, username, or password
         - When the connection targets several hosts (failover, read replicas)
         - When the endpoint lives in the query string: a Unix socket
-          (`postgresql:///taskq?host=/var/run/postgresql`), Cloud SQL
+          (`postgresql:///mydb?host=/var/run/postgresql`), Cloud SQL
           (`?host=/cloudsql/proj:region:inst`), or an address override
           (`?hostaddr=`)
 
@@ -828,6 +831,8 @@ class PostgresDsn(BaseDsn):
             raise ValueError(_MALFORMED_URL)
         parsed = _parse_url_or_none(value)
         if parsed is not None:
+            # libpq requires a literal `scheme://` prefix; reject missing-slash
+            # typos (`postgresql:/db?host=...`) that parse with an empty netloc.
             scheme_prefix = f"{parsed.scheme}://"
             if (
                 parsed.scheme in cls.allowed_schemes
@@ -889,9 +894,9 @@ class PostgresDsn(BaseDsn):
     def port(self) -> int:
         """Get the primary endpoint's port, or the hostless/default port.
 
-        For a hostless subclass with `require_host = False`, a query `port=`
-        still applies, so `SocketDsn("postgresql:///mydb?port=5433").port` is
-        5433 while the same DSN without one reports `default_port`.
+        For a subclass with `require_host = False`, a query `port=` still
+        applies to a hostless DSN (for example, `postgresql:///mydb?port=5433`
+        reports `5433`), while the same DSN without one reports `default_port`.
         """
         hosts, hostless_port = self._resolve_endpoints()
         return hosts[0][1] if hosts else hostless_port
