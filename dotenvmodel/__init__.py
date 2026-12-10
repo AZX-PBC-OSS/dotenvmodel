@@ -64,7 +64,7 @@ Public API:
       `MultipleValidationErrors`: Exception hierarchy
 """
 
-__version__ = "1.5.0"  # x-release-please-version
+__version__ = "1.6.0"  # x-release-please-version
 __author__ = "AZX, PBC."
 __email__ = "oss@azx.io"
 __license__ = "MIT"
