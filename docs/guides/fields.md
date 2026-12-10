@@ -90,6 +90,8 @@ DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` form
 
 A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
 
+Two declared types are deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets; and `Enum` types whose members wrap `SecretStr` or DSN instances rely on value-based rendering rather than wholesale type-based masking unless `Field(sensitive=True)` is set.
+
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
 
@@ -331,6 +333,38 @@ class Config(DotEnvConfig):
     # Require the path to exist
     config_file: Path = Field(require_exists=True)
 ```
+
+---
+
+## Class Attributes (`ClassVar`) and Annotation Resolution
+
+Use `ClassVar` or `ClassVar[T]` (including qualified `typing.ClassVar`, runtime aliases, `Annotated`/`Final`-wrapped forms, and PEP 563 string annotations) to declare class-level state that is **not** an environment-backed field:
+
+```python
+from typing import ClassVar
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    VERSION: ClassVar[str] = "2.0"
+    port: int = Field(default=8000)
+```
+
+A `ClassVar` declaration behaves as ordinary Python class state:
+
+- Keeps its class attribute value intact on the class (unlike plain annotated attributes, which become config fields with `None` placeholders on the class).
+- Is excluded from `get_fields()`, `describe()`, and `generate_env_example()`.
+- Is treated as unknown under `extra_policy` if a same-named environment variable is present.
+- Cannot be targeted by `@field_validator` (the metaclass rejects it as an unknown field).
+- Removes an inherited config field when a subclass redeclares that name as `ClassVar`.
+- Never evaluates its inner type argument at runtime, so `ClassVar[TypeCheckingOnly]` succeeds even when `TypeCheckingOnly` is only imported under `if TYPE_CHECKING:`.
+
+### Forward-Reference Annotation Resolution
+
+Forward-reference annotations on real config fields — whether from `from __future__ import annotations` (PEP 563), explicitly quoted strings, or Python 3.14+ lazy annotations — are resolved per field at class-definition time against the defining module's globals, the enclosing function's locals (for locally defined classes), and class-body definitions (such as nested `Enum`s or inner classes).
+
+If a real field's annotation refers to a `TYPE_CHECKING`-only or undefined name, class creation fails fast with a chained `TypeError` naming `ClassName.field_name` instead of deferring the error until `load()`.
 
 ---
 

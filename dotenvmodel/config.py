@@ -741,7 +741,7 @@ def _clone_staging_instance(instance: "DotEnvConfig") -> "DotEnvConfig":
 
 
 def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> None:
-    """Commit a fully staged reload state onto *target* in one replacement step.
+    """Commit a fully staged reload state onto *target*, with bindings replaced together.
 
     ``__dict__`` is replaced wholesale, so field assignments, hook mutations,
     and attributes a ``post_load()`` hook deleted all land together. Each MRO
@@ -758,6 +758,21 @@ def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> Non
                 object.__delattr__(target, name)
         else:
             object.__setattr__(target, name, staged_value)
+
+
+def _clear_staging_instance(staging: "DotEnvConfig") -> None:
+    """Detach all borrowed attributes from *staging* before finalization.
+
+    A subclass implementing ``__del__`` could otherwise release or close
+    resources borrowed during the shallow clone when *staging* is garbage
+    collected. Clearing ``__dict__`` and every MRO slot leaves the caller's
+    live instance as the sole owner of those attributes on both successful
+    and failed reloads.
+    """
+    object.__getattribute__(staging, "__dict__").clear()
+    for name in _iter_slot_names(type(staging)):
+        with suppress(AttributeError):
+            object.__delattr__(staging, name)
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -1498,21 +1513,26 @@ class DotEnvConfig(metaclass=ConfigMeta):
         section, `extra_policy` check, `@field_validator`, and `post_load()`
         runs against an isolated staging clone. Only after all of them
         succeed is this instance's attribute state (`__dict__` plus any
-        `__slots__` bindings) replaced in one step, together with its
-        `loaded_with()` parameters. A failed `reload()` therefore leaves the
-        values, custom attributes, slots, and load parameters this instance
-        already held exactly as they were — the raised error is the only
-        effect on this instance's own bindings.
+        `__slots__` bindings) replaced together with its `loaded_with()`
+        parameters. A failed `reload()` therefore leaves the values, custom
+        attributes, slots, and load parameters this instance already held
+        exactly as they were — the raised error is the only effect on this
+        instance's own bindings.
 
-        Boundaries worth knowing. Hooks run against the staging clone, not
-        this instance. The clone is shallow, so in-place mutation
-        of a *shared* object made while a hook runs is not rolled back — that
-        covers a shared custom attribute, a shared slot value, and a
-        `default_factory` that deliberately returns a shared object (its
-        identity is preserved). External side effects (I/O, registries,
-        caches outside the config) are never rolled back either. And
-        `reload()` is not thread-safe: other threads reading the instance
-        concurrently are not synchronized with the state replacement.
+        Boundaries worth knowing. Both instance-bound `@field_validator`
+        methods and `post_load()` execute against the temporary staging clone
+        during `reload()`, not this instance, and the staging clone's
+        attributes are cleared once `reload()` completes. Hooks must therefore
+        not retain or publish `self` or bound methods of `self` in external
+        registries, caches, or callbacks — register the instance after
+        `load()`/`reload()` returns instead. The clone is shallow, so in-place
+        mutation of a *shared* object made while a hook runs is not rolled
+        back — that covers a shared custom attribute, a shared slot value, and
+        a `default_factory` that deliberately returns a shared object (its
+        identity is preserved). External side effects (I/O, registries, caches
+        outside the config) are never rolled back either. And `reload()` is
+        not thread-safe: other threads reading the instance concurrently are
+        not synchronized with the state replacement.
 
         Args:
             env: Environment name (e.g., "dev", "prod", "test"). If None, uses
@@ -1588,19 +1608,22 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
         staging = _clone_staging_instance(self)
-        staging._load_fields(
-            None,
-            dotenv_layer=dotenv_layer,
-            override=params.override,
-            read_environ=params.read_environ,
-            is_root=True,
-            root_schema=root_schema,
-        )
-        # Loading, validation, and post_load() all ran against the staging
-        # clone; any failure above left this instance untouched.
-        staging._loaded = True
-        staging._load_params = params
-        _commit_staged_state(self, staging)
+        try:
+            staging._load_fields(
+                None,
+                dotenv_layer=dotenv_layer,
+                override=params.override,
+                read_environ=params.read_environ,
+                is_root=True,
+                root_schema=root_schema,
+            )
+            # Loading, validation, and post_load() all ran against the staging
+            # clone; any failure above left this instance untouched.
+            staging._loaded = True
+            staging._load_params = params
+            _commit_staged_state(self, staging)
+        finally:
+            _clear_staging_instance(staging)
 
         logger.info(f"{self.__class__.__name__} configuration reloaded successfully")
         logger.debug(f"Reloaded fields: {', '.join(self._fields.keys())}")
@@ -2021,10 +2044,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
         On a successful `reload()`, its mutations are committed to the
         caller's instance together with the reloaded fields; when it returns
         errors or raises, the reload is discarded and the caller's instance
-        keeps the state it held before the call. The hook sees a shallow
-        staging clone, so mutating a *shared* object in place — a custom
-        attribute, a slot value, or a `default_factory` returning a shared
-        object — is not rolled back on failure.
+        keeps the state it held before the call. During `reload()`, both
+        `post_load()` and instance-bound `@field_validator` methods execute
+        against a temporary shallow staging clone whose attributes are cleared
+        once `reload()` completes: hooks must not retain or publish `self` or
+        bound methods of `self` in external registries, caches, or callbacks
+        (register the instance after `load()`/`reload()` returns instead), and
+        mutating a *shared* object in place — a custom attribute, a slot
+        value, or a `default_factory` returning a shared object — is not
+        rolled back on failure.
 
         Returns:
             `None` or an empty list on success; a list of `ValidationError`

@@ -435,6 +435,14 @@ class TestDeterministicSetRendering:
         example = Config.generate_env_example()
         assert "# TAGS=alpha,mike,zulu" in example
 
+    def test_multi_element_frozenset_default_renders_sorted(self) -> None:
+        class Config(DotEnvConfig):
+            tags: frozenset[str] = Field(default=frozenset({"b", "a"}))
+
+        example = Config.generate_env_example()
+        assert "# TAGS=a,b" in example
+        assert "a,b" in Config.describe()
+
     def test_set_rendering_identical_across_hash_seeds(self) -> None:
         program = (
             "from dotenvmodel import DotEnvConfig, Field\n"

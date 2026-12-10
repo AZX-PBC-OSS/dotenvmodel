@@ -510,6 +510,18 @@ class TestClassVarAnnotations:
 
         _assert_class_state(config_cls, 5)
 
+    def test_bare_forward_ref_classvar(self) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"CONSTANT": ForwardRef("typing_only.ClassVar[int]")},
+                "CONSTANT": 5,
+            },
+        )
+
+        _assert_class_state(config_cls, 5)
+
     def test_classvar_value_is_available_to_later_annotations(self) -> None:
         class Config(DotEnvConfig):
             DEFAULT_MODE: ClassVar = "fast"
@@ -684,13 +696,40 @@ class TestFieldTypeAnnotationFidelity:
 
         assert Config.get_fields()["value"][0] is Config.__type_params__[0]
 
-    def test_annotated_metadata_is_not_stripped_from_get_fields(self) -> None:
+    def test_annotated_string_metadata_is_not_treated_as_forward_reference(self) -> None:
         class Config(DotEnvConfig):
-            value: Annotated[int, "metadata"] = Field(default=1)
+            value: Annotated[int, "not a python type!"] = Field(default=1)
 
         field_type, _ = Config.get_fields()["value"]
 
-        assert typing.get_args(field_type) == (int, "metadata")
+        assert typing.get_origin(field_type) is Annotated
+        assert typing.get_args(field_type) == (int, "not a python type!")
+
+    def test_shadowed_annotated_generic_restores_builtin_type(self) -> None:
+        sentinel: Any = Field(default_factory=list)
+        config_cls: Any = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"int": Annotated[list[sentinel], "meta"]},
+                "int": sentinel,
+            },
+        )
+
+        assert config_cls.get_fields()["int"][0] == list[int]
+        assert config_cls.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+        class ClassSyntax(DotEnvConfig):
+            int: Annotated[list[int], "meta"] = Field(default_factory=list)  # type: ignore[reportGeneralTypeIssues, reportInvalidTypeForm]  # Builtin shadowing is intentional.
+
+        field_type = ClassSyntax.get_fields()["int"][0]
+        inner = (
+            typing.get_args(field_type)[0]
+            if typing.get_origin(field_type) is Annotated
+            else field_type
+        )
+        assert inner == list[int]
+        assert "FieldInfo" not in repr(field_type)
 
     def test_literal_values_are_not_resolved_as_types(self) -> None:
         class Config(DotEnvConfig):

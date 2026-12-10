@@ -318,7 +318,7 @@ A `before` hook may return a non-string: a value that is already an instance of 
 
 The receiver is detected from the first positional parameter's name:
 
-- Plain method — `def hook(self, value, ctx)`: bound to the loading instance
+- Plain method — `def hook(self, value, ctx)`: bound to the loading instance (during `reload()`, bound to a temporary staging clone whose attributes are cleared once `reload()` completes — do not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks; register the instance after `load()`/`reload()` returns instead)
 - `@classmethod` — `def hook(cls, value, ctx)`: bound to the config class
 - `@staticmethod` or module-level function — `def hook(value, ctx)`: no receiver. Decorate the module-level function at module level and assign it inside the class body.
 
@@ -425,7 +425,7 @@ Semantics:
     The library applies sensitive-field redaction to per-field load errors for `SecretStr`, DSN types, collection types holding either, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 !!! note "When the hook does not run"
-    `post_load()` does not run on bare `Cls()` construction (no load path is involved), and it does not run if any field fails to load. On `reload()` the hook runs against an isolated staging clone: its mutations are committed to your instance only if it succeeds, and a failure (returned errors or a raised exception) discards the entire reload, leaving the instance as it was. The clone is shallow, so in-place mutation of an already-shared object (a mutable custom attribute, a slot value, or a `default_factory` returning a shared object) is not rolled back.
+    `post_load()` does not run on bare `Cls()` construction (no load path is involved), and it does not run if any field fails to load. During `reload()`, both `post_load()` and instance-bound `@field_validator` methods execute against a temporary shallow staging clone whose attributes are cleared once `reload()` completes: mutations are committed to your instance only if the reload succeeds, and any failure (returned errors or a raised exception) discards the entire reload, leaving the instance as it was. Do not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks from either hook — register the instance after `load()`/`reload()` returns instead. Because the clone is shallow, in-place mutation of an already-shared object (a mutable custom attribute, a slot value, or a `default_factory` returning a shared object) is not rolled back.
 
 !!! tip "Pattern lineage"
     The hook follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).

@@ -18,6 +18,7 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 @field_validator("tag", mode="before")
@@ -56,15 +57,7 @@ def _assert_hook_failure_masked(err: ConstraintViolationError, constraint: str) 
     assert err.value == "**********"
     assert err.__cause__ is None
     assert err.__context__ is None
-    exc: BaseException | None = err
-    while exc is not None:
-        assert "hunter2" not in str(exc)
-        assert "hunter2" not in repr(exc)
-        assert "hook prose" not in str(exc)
-        assert "hook prose" not in repr(exc)
-        assert "hunter2" not in repr(getattr(exc, "value", ""))
-        assert "hunter2" not in str(getattr(exc, "constraint", ""))
-        exc = exc.__cause__ or exc.__context__
+    assert_secret_absent_from_chain(err, "hunter2", "hook prose")
 
 
 class TestFieldValidatorMotivatingCases:

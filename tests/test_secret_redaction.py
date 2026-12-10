@@ -1196,6 +1196,9 @@ class TestSecretStrExceptionChain:
         assert_secret_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
 
 
+type _TokenAlias = SecretStr
+
+
 class TestSensitiveCollectionRedaction:
     """A collection of ``SecretStr``/DSN values masks wholesale.
 
@@ -1276,6 +1279,16 @@ class TestSensitiveCollectionRedaction:
         assert "api_key=SecretStr('**********')" in rendered
         assert "database_url='postgresql://dbuser:***@db.example.com:5432/appdb'" in rendered
         assert SECRET not in rendered
+
+    def test_type_alias_collection_coercion_error_redacts_secret(self) -> None:
+        class Config(DotEnvConfig):
+            tokens: list[_TokenAlias] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"TOKENS": SECRET})
+
+        assert_secret_absent_from_chain(exc_info.value, SECRET)
+        assert exc_info.value.value == SecretStr("**********")
 
 
 class TestCredentialLeakRegressions:

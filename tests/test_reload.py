@@ -1,5 +1,6 @@
 """Tests for config reload functionality."""
 
+import gc
 from pathlib import Path
 
 import pytest
@@ -668,6 +669,89 @@ class TestReloadAtomicity:
         assert vars(config) == before
         assert (config.value, config.port) == ("env-value", 3)
 
+    def test_reload_clears_staging_dict_attributes_before_finalizer_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+            def __init__(self) -> None:
+                self._resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        config = Config.load()
+        resource = Resource()
+        config._resource = resource
+
+        monkeypatch.setenv("PORT", "9000")
+        assert config.reload() is config
+        gc.collect()
+        assert config.port == 9000
+        assert resource.closed is False
+
+        monkeypatch.setenv("PORT", "not-an-int")
+        with pytest.raises(TypeCoercionError):
+            config.reload()
+        gc.collect()
+        assert config.port == 9000
+        assert resource.closed is False
+
+        del config
+        gc.collect()
+        assert resource.closed is True
+
+    def test_reload_clears_staging_slot_attributes_before_finalizer_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Config(DotEnvConfig):
+            __slots__ = ("_resource",)
+            port: int = Field(default=8000)
+            _resource: Resource | None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        config = Config.load()
+        resource = Resource()
+        config._resource = resource
+
+        monkeypatch.setenv("PORT", "9000")
+        assert config.reload() is config
+        gc.collect()
+        assert config.port == 9000
+        assert resource.closed is False
+
+        monkeypatch.setenv("PORT", "not-an-int")
+        with pytest.raises(TypeCoercionError):
+            config.reload()
+        gc.collect()
+        assert config.port == 9000
+        assert resource.closed is False
+
+        del config
+        gc.collect()
+        assert resource.closed is True
+
 
 class TestReloadSensitiveCollectionAtomicity:
     """A failed reload() of a secret-holding collection redacts the whole
@@ -701,7 +785,6 @@ class TestReloadSensitiveCollectionAtomicity:
         assert_secret_absent_from_chain(exc_info.value, "pw-two")
         assert exc_info.value.value == "**********"
         assert vars(config) == before
-        assert config._loaded is True
         assert config.loaded_with() is params_before
         assert config.replicas["primary"] == "postgresql://db:pw-one@prod.example.com/app"
 

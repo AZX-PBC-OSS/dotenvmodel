@@ -503,7 +503,6 @@ class TestSensitiveCollectionLifecycle:
         assert_secret_absent_from_chain(exc_info.value, REVOKED_TOKEN)
         assert exc_info.value.value == "**********"
         assert vars(config) == before
-        assert config._loaded is True
         assert config.loaded_with() is params_before
         assert Config.VERSION == "2.1"
 

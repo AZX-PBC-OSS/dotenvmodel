@@ -90,6 +90,17 @@ def _is_optional_type(field_type: object) -> bool:
     return False
 
 
+def _apply_optional_default(field_info: FieldInfo, field_type: object) -> None:
+    """Default an Optional field with no explicit default or factory to ``None``."""
+    if (
+        field_info.default is _MISSING
+        and field_info.default_factory is None
+        and _is_optional_type(field_type)
+    ):
+        field_info.default = None
+        field_info.required = False
+
+
 def _restore_shadowed_annotation(
     annotation: Any,
     field_name: str,
@@ -456,8 +467,8 @@ def _needs_hint_resolution(annotation: object) -> bool:
     origin = get_origin(annotation)
     args = get_args(annotation)
     if origin is Annotated:
-        # Only the annotation itself can be unresolved; metadata is arbitrary
-        # user data and resolving would strip the wrapper from get_fields().
+        # Only the first argument is a type annotation; metadata entries are
+        # arbitrary user data, not forward references.
         return bool(args) and _needs_hint_resolution(args[0])
     if origin is Literal:
         return False
@@ -515,13 +526,7 @@ def _resolve_own_field_hints(
             ) from exc
         resolved = hints[field_name]
         field_info = cls._fields[field_name][1]
-        if (
-            field_info.default is _MISSING
-            and field_info.default_factory is None
-            and _is_optional_type(resolved)
-        ):
-            field_info.default = None
-            field_info.required = False
+        _apply_optional_default(field_info, resolved)
         cls._fields[field_name] = (resolved, field_info)
 
 
@@ -782,13 +787,7 @@ class ConfigMeta(type):
 
             if isinstance(field_value, FieldInfo):
                 field_info = field_value
-                if (
-                    field_info.default is _MISSING
-                    and field_info.default_factory is None
-                    and _is_optional_type(field_type)
-                ):
-                    field_info.default = None
-                    field_info.required = False
+                _apply_optional_default(field_info, field_type)
             elif isinstance(field_value, _RequiredSentinel):
                 field_info = FieldInfo()
             elif field_value is _MISSING:

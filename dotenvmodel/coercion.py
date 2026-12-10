@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from dotenvmodel.fields import FieldInfo
 
 logger = logging.getLogger(LOGGER_NAME)
-_REDACTED_VALUE = SecretStr("**********")
+_REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
 
 # Scalar types whose empty external value ("") means "unset" rather than a
 # value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
@@ -601,7 +601,7 @@ def _coerce_list(
                     continue
             result.append(coerced)
         except TypeCoercionError as e:
-            reported_item = "**********" if sensitive else item
+            reported_item = SENSITIVE_MASK if sensitive else item
             raise TypeCoercionError(
                 field_name=field_name,
                 value=_REDACTED_VALUE if sensitive else value,
@@ -660,7 +660,7 @@ def _coerce_dict(
 
     for pair in pairs:
         if "=" not in pair:
-            reported_pair = "**********" if sensitive else pair
+            reported_pair = SENSITIVE_MASK if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,
                 value=_REDACTED_VALUE if sensitive else value,
@@ -688,7 +688,7 @@ def _coerce_dict(
             # For values, we allow None if value_type is Optional
             result[coerced_key] = coerced_val
         except TypeCoercionError as e:
-            reported_pair = "**********" if sensitive else pair
+            reported_pair = SENSITIVE_MASK if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,
                 value=_REDACTED_VALUE if sensitive else value,

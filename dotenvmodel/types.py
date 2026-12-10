@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
-from typing import TYPE_CHECKING, Any, Self, get_args, get_origin, override
+from typing import TYPE_CHECKING, Any, Self, TypeAliasType, get_args, get_origin, override
 from urllib.parse import ParseResult, unquote, urlparse
 from uuid import UUID
 
@@ -1004,16 +1004,37 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
     return inspect.isclass(unwrapped) and issubclass(unwrapped, (SecretStr, BaseDsn))
 
 
+def _contains_sensitive_type(tp: Any, seen: set[int]) -> bool:
+    if inspect.isclass(tp) and issubclass(tp, (SecretStr, BaseDsn)):
+        return True
+    if isinstance(tp, TypeAliasType):
+        alias_id = id(tp)
+        if alias_id in seen:
+            return False
+        seen.add(alias_id)
+        return _contains_sensitive_type(tp.__value__, seen)
+    origin = get_origin(tp)
+    if isinstance(origin, TypeAliasType):
+        alias_id = id(origin)
+        if alias_id not in seen:
+            seen.add(alias_id)
+            if _contains_sensitive_type(origin.__value__, seen):
+                return True
+    return any(_contains_sensitive_type(arg, seen) for arg in get_args(tp))
+
+
 def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
     """True when a declared type holds a sensitive value at any nesting depth.
 
-    Recurses through the type's arguments, so collection wrappers, nested
-    generics, unions, and ``Annotated[...]`` metadata all count:
+    Recurses through the type's arguments and PEP 695 ``type`` aliases (with
+    cycle protection for recursive aliases), so collection wrappers, nested
+    generics, unions, ``Annotated[...]``, and aliases all count:
     ``list[SecretStr]``, ``dict[str, SecretStr]``, ``set[BaseDsn]``,
-    ``list[list[SecretStr]]``, ``list[SecretStr] | None``, and
-    ``Annotated[list[SecretStr], ...]`` are all sensitive. Masking decisions
-    use this on the declared type rather than ``isinstance(value, ...)`` so a
-    value that has not been wrapped yet cannot bypass redaction.
+    ``list[list[SecretStr]]``, ``list[SecretStr] | None``,
+    ``Annotated[list[SecretStr], ...]``, and ``type Token = SecretStr`` are
+    all sensitive. Masking decisions use this on the declared type rather than
+    ``isinstance(value, ...)`` so a value that has not been wrapped yet cannot
+    bypass redaction.
 
     ``Enum`` member values and runtime ``Json[...]`` inner types are
     deliberately not inspected. Enum members keep their value-based rendering;
@@ -1026,9 +1047,7 @@ def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
     Returns:
         True if the type or any type argument is a sensitive type
     """
-    if inspect.isclass(tp) and issubclass(tp, (SecretStr, BaseDsn)):
-        return True
-    return any(contains_sensitive_type(arg) for arg in get_args(tp))
+    return _contains_sensitive_type(tp, set())
 
 
 def is_sensitive_value(value: Any) -> bool:

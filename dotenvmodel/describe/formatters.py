@@ -718,7 +718,7 @@ def _render_default_value(
             truncate,
         )
 
-    if isinstance(value, set):
+    if isinstance(value, (set, frozenset)):
         # Hash order varies with PYTHONHASHSEED; sort the rendered strings
         # so .env.example output is deterministic (no diff churn).
         items = sorted(_render_collection_item(item, dotenv=dotenv) for item in value)

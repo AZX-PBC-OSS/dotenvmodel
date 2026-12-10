@@ -726,6 +726,15 @@ class TestSecretStrType:
             Config.load_from_dict({"JWT_SECRET": "short"})
 
 
+type _SecretToken = SecretStr
+type _PlainToken = str
+type _SecretBox[T] = tuple[T, SecretStr]
+type _PlainBox[T] = list[T]
+type _RecursivePlain = list[_RecursivePlain]
+type _RecursiveSecret = SecretStr | list[_RecursiveSecret]
+type _RecursiveGeneric[T] = T | list[_RecursiveGeneric[T]]
+
+
 class TestContainsSensitiveType:
     """The recursive sensitive-type predicate and its scalar-only sibling.
 
@@ -778,3 +787,16 @@ class TestContainsSensitiveType:
         assert is_sensitive_type(PostgresDsn | None) is True
         assert is_sensitive_type(list[SecretStr]) is False
         assert is_sensitive_type(dict[str, PostgresDsn]) is False
+
+    def test_detects_pep695_type_aliases_and_guards_recursive_cycles(self) -> None:
+        assert contains_sensitive_type(_SecretToken) is True
+        assert contains_sensitive_type(list[_SecretToken]) is True
+        assert contains_sensitive_type(_SecretBox[int]) is True
+        assert contains_sensitive_type(_PlainBox[SecretStr]) is True
+        assert contains_sensitive_type(_RecursiveSecret) is True
+        assert contains_sensitive_type(_RecursiveGeneric[SecretStr]) is True
+
+        assert contains_sensitive_type(_PlainToken) is False
+        assert contains_sensitive_type(_PlainBox[int]) is False
+        assert contains_sensitive_type(_RecursivePlain) is False
+        assert contains_sensitive_type(_RecursiveGeneric[int]) is False
