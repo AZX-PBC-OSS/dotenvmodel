@@ -310,7 +310,7 @@ except DotEnvModelError as e:
     sys.exit(1)
 ```
 
-Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environment name (path-traversal protection) and a strict `extra_policy` without a root `env_prefix` on a load that reads the process environment raise plain built-in `ValueError`s, so `except DotEnvModelError` does not catch them.
+Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environment name (path-traversal protection), and a strict `extra_policy` on a load that reads the process environment without usable prefix scope — no `env_prefix` anywhere in the config tree, or an empty-prefix root container with leaves that would read unprefixed variables — raise plain built-in `ValueError`s, so `except DotEnvModelError` does not catch them.
 
 !!! tip "Catching order"
 

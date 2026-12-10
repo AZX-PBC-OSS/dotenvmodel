@@ -73,12 +73,21 @@ class ConfigEnvSchema:
             visited config class in the tree allowlists through
             `extra_ignored_vars`. They are recognised inputs even though no
             field reads them.
+        unprefixed_field_names: The dotted Python paths of every leaf that
+            resolves an unprefixed environment variable — its owning class
+            has an empty `env_prefix` and it declares no alias (an empty
+            `alias=""` counts as no alias, exactly as `get_env_var_name`
+            treats it) — sorted. These are the leaves a strict `extra_policy`
+            on an empty-prefix root cannot scope, so the tree has none when
+            every leaf belongs to a prefixed nested section or names itself
+            with an alias.
     """
 
     env_names: frozenset[str]
     dict_field_names: frozenset[str]
     prefixes: tuple[str, ...]
     ignored_vars: frozenset[str]
+    unprefixed_field_names: tuple[str, ...]
 
 
 def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
@@ -88,12 +97,16 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
     runtime loading, so unknown-key detection recognises the exact same tree
     and handles nested prefixes (and cyclic definitions) identically. The
     same walk accumulates each visited class's `extra_ignored_vars`, keeping
-    the allowlist scoped to the tree that actually runs.
+    the allowlist scoped to the tree that actually runs, and the dotted names
+    of every leaf that would read an unprefixed variable, so a strict
+    `extra_policy` on an empty-prefix root can reject exactly those leaves
+    from the same pass.
     """
     names: set[str] = set()
     dict_field_names: set[str] = set()
     prefixes: set[str] = set()
     ignored_vars: set[str] = set()
+    unprefixed_field_names: set[str] = set()
 
     # Only the root selector is read for this load. A nested class's selector
     # is inert until that class is loaded directly, so it is not recognised
@@ -108,6 +121,7 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         recursive=True,
         prefixes=prefixes,
         ignored_vars=ignored_vars,
+        unprefixed_field_names=unprefixed_field_names,
     ):
         names.add(leaf.env_var)
         dict_field_names.add(leaf.field_name.rsplit(".", 1)[-1])
@@ -117,6 +131,7 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         dict_field_names=frozenset(dict_field_names),
         prefixes=tuple(sorted(prefixes)),
         ignored_vars=frozenset(ignored_vars),
+        unprefixed_field_names=tuple(sorted(unprefixed_field_names)),
     )
 
 
@@ -168,6 +183,7 @@ def _walk(
     recursive: bool,
     prefixes: set[str] | None = None,
     ignored_vars: set[str] | None = None,
+    unprefixed_field_names: set[str] | None = None,
 ) -> Iterator[LeafField]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
@@ -196,10 +212,16 @@ def _walk(
                 recursive=recursive,
                 prefixes=prefixes,
                 ignored_vars=ignored_vars,
+                unprefixed_field_names=unprefixed_field_names,
             )
             continue
+        dotted_name = ".".join((*path, field_name))
+        # Matches `get_env_var_name`'s truthiness: a falsy alias (including
+        # `alias=""`) leaves the field unprefixed.
+        if unprefixed_field_names is not None and not prefix and not field_info.alias:
+            unprefixed_field_names.add(dotted_name)
         yield LeafField(
-            field_name=".".join((*path, field_name)),
+            field_name=dotted_name,
             field_type=field_type,
             field_info=field_info,
             env_var=get_env_var_name(field_name, field_info.alias, prefix),

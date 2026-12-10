@@ -186,8 +186,11 @@ def acquire_cached(
             cross-class hook chain that collapses back onto *cls*).
         ValueError: Propagated from the cold-path ``cls.load()`` call: an
             invalid resolved environment name, or a strict ``extra_policy``
-            with no root ``env_prefix`` when the load reads the process
-            environment. The warm path never raises it.
+            with no prefix scope when the load reads the process environment
+            (neither a non-empty root ``env_prefix``, nor an empty-prefix root
+            container with at least one prefixed nested section where every
+            leaf sits under a prefixed section or declares a non-empty
+            ``alias``). The warm path never raises it.
     """
     cached = get_cached(cls)
     if cached is not None:
