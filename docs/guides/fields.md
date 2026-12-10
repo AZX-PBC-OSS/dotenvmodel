@@ -265,6 +265,8 @@ class Config(DotEnvConfig):
     literal: str = Field(strip=False)  # per-field override wins
 ```
 
+A nested config section inherits the enclosing section's `strip_strings` unless the nested class — or a base or mixin between it and `DotEnvConfig` — declares its own, so the setting reaches the whole subtree except where a descendant overrides it. A per-field `strip` still wins over both.
+
 !!! note "Stripping is processing, not validation"
     `strip` runs even with `validate=False`, and constraints see the stripped value — `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`.
 
@@ -300,7 +302,7 @@ class Config(DotEnvConfig):
     signing_key: SecretStr = Field(interpolate=False)
 ```
 
-Both settings resolve at load time against the class actually being loaded, so a nested config and a subclass each use their own — the same rule [String Stripping](#string-stripping) follows.
+Both settings resolve at load time against the class actually being loaded: a subclass inherits them normally, and a nested config section inherits the enclosing section's values unless it declares its own — the same rule [String Stripping](#string-stripping) follows. A per-field pin still wins over both.
 
 !!! note "Scope: parsed values and independent stripping"
     These opt-outs suppress only URL-unquoting and `${VAR}` interpolation; fidelity starts from `python-dotenv`'s parsed value. Quotes, escape sequences, `export` prefixes, and inline comments are still processed by `python-dotenv` when reading `.env` files, so quote values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). [String Stripping](#string-stripping) also remains independent — set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class.

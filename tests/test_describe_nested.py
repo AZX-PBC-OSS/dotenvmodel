@@ -173,18 +173,86 @@ class TestRecursiveDescribe:
 
         assert "strip" in fields[0].constraints
 
-    def test_parent_strip_default_does_not_leak_into_a_nested_section(self) -> None:
-        class PlainSection(DotEnvConfig):
+    def test_parent_strip_default_reaches_a_nested_section(self) -> None:
+        """A nested section inherits the parent's strip default unless it declares its own."""
+
+        class InheritingSection(DotEnvConfig):
             env_prefix = "APP_PLAIN_"
+            value: str = Field(default="x")
+
+        class OwnSection(DotEnvConfig):
+            env_prefix = "APP_OWN_"
+            strip_strings = False
             value: str = Field(default="x")
 
         class StrippingOuter(DotEnvConfig):
             strip_strings = True
-            section: PlainSection = Field(default_factory=PlainSection)
+            inheriting: InheritingSection = Field(default_factory=InheritingSection)
+            own: OwnSection = Field(default_factory=OwnSection)
 
         _, _, fields = describe_class(StrippingOuter)
 
-        assert "strip" not in fields[0].constraints
+        assert [field.field_name for field in fields] == ["inheriting.value", "own.value"]
+        assert "strip" in fields[0].constraints
+        assert "strip" not in fields[1].constraints
+
+    def test_policies_reach_three_levels_while_shallow_rows_stay_opaque(self) -> None:
+        """Recursive rows mirror runtime policies; shallow rows remain section-only."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field(default="x")
+            api_key: SecretStr = Field(default=SecretStr("x"))
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            strip_strings = True
+            url_unquote_secrets = False
+            middle: Middle = Field(default_factory=Middle)
+
+        _, _, recursive_rows = describe_class(Root)
+        constraints = {row.field_name: row.constraints for row in recursive_rows}
+        assert "strip" in constraints["middle.leaf.name"]
+        assert "url_unquote=False" in constraints["middle.leaf.api_key"]
+
+        _, _, shallow_rows = describe_class(Root, recursive=False)
+        assert [row.field_name for row in shallow_rows] == ["middle"]
+        assert "strip" not in shallow_rows[0].constraints
+        assert "url_unquote" not in shallow_rows[0].constraints
+
+    def test_one_nested_override_leaves_the_other_policies_inherited(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each setting resolves independently across runtime loading and describe."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            strip_strings = False
+            name: str = Field()
+            api_key: SecretStr = Field()
+            from_default: str = Field(default="${BASE}/v1")
+
+        class Root(DotEnvConfig):
+            strip_strings = True
+            url_unquote_secrets = False
+            interpolate_values = False
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        monkeypatch.setenv("BASE", "resolved")
+        config = Root.load_from_dict({"LEAF_NAME": "  x  ", "LEAF_API_KEY": "a%2Fb"})
+
+        assert config.leaf.name == "  x  "
+        assert config.leaf.api_key.get_secret_value() == "a%2Fb"
+        assert config.leaf.from_default == "${BASE}/v1"
+
+        constraints = {row.field_name: row.constraints for row in describe_class(Root)[2]}
+        assert "strip" not in constraints["leaf.name"]
+        assert "url_unquote=False" in constraints["leaf.api_key"]
+        assert "interpolate=False" in constraints["leaf.from_default"]
 
     def test_json_output_flattens_nested_fields_with_the_existing_schema(self) -> None:
         data = json.loads(Outer.describe(output_format="json"))
@@ -223,7 +291,7 @@ class TestRecursiveDescribe:
         assert [f["field_name"] for f in shallow[0]["fields"]] == ["name", "section"]
 
     def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A cycle is unreachable through class definitions, so the schema is supplied directly.
+        """A direct two-class cycle is rejected during schema walking.
 
         A class-level cycle cannot be resolved when the class is created, so no
         pair of classes can express `A -> B -> A` through `_fields`. The guard

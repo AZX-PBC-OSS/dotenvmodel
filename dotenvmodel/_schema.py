@@ -3,8 +3,9 @@
 Both `describe()` and `extra_policy` need to flatten a `DotEnvConfig` tree
 into the leaf fields `load()` actually reads. A nested `DotEnvConfig` field
 is not an environment variable itself — its own fields are — so this module
-owns the single recursive tree walk and the single nested-section predicate
-(`is_nested_config_type`).
+owns the single recursive tree walk, the single nested-section predicate
+(`is_nested_config_type`), and the single resolution of the class-level
+processing policies a section's fields are loaded with (`SectionPolicies`).
 
 The walk mirrors runtime loading: a nested section resolves through its own
 `env_prefix` (never a composed parent prefix), each field's type aliases are
@@ -30,7 +31,83 @@ if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SectionPolicies:
+    """The class-level value-processing policies in force for one section.
+
+    Each nested `DotEnvConfig` section resolves these once, inheriting from
+    its parent any setting it does not declare itself. Runtime loading and
+    schema walking both consume this one value, so the two can never disagree
+    about how a section's fields are processed.
+
+    Attributes:
+        strip_strings: Whether string-like fields default to whitespace
+            stripping.
+        url_unquote_secrets: Whether `SecretStr` values are URL-unquoted.
+        interpolate_values: Whether `${VAR}` references are resolved in
+            dotfile values and literal string defaults.
+    """
+
+    strip_strings: bool
+    url_unquote_secrets: bool
+    interpolate_values: bool
+
+
+# The class-level settings a section's fields are processed with. Adding one
+# means adding it to `SectionPolicies` and to the resolution below.
+_POLICY_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
+
+
+def resolve_section_policies(
+    config_cls: type[DotEnvConfig],
+    parent_policies: SectionPolicies | None = None,
+) -> SectionPolicies:
+    """Resolve the policies that apply to *config_cls*'s own fields.
+
+    A class loaded on its own (a root load, or a section's standalone load)
+    uses the settings its normal attribute lookup finds. A nested section
+    inherits each setting from *parent_policies* unless the section — or an
+    intermediate base such as a shared mixin — declares that setting itself.
+
+    Args:
+        config_cls: The class whose fields are about to be loaded or walked.
+        parent_policies: The enclosing section's resolved policies, or None
+            when *config_cls* is the root of what is being loaded.
+
+    Returns:
+        The policies in force for *config_cls*'s own fields.
+    """
+    if parent_policies is None:
+        return SectionPolicies(
+            strip_strings=config_cls.strip_strings,
+            url_unquote_secrets=config_cls.url_unquote_secrets,
+            interpolate_values=config_cls.interpolate_values,
+        )
+
+    # Function-local import: config.py imports this module at module scope,
+    # so a module-level config import here would be circular. DotEnvConfig's
+    # own declarations are the base defaults every section already starts
+    # from, so they are not an override of the parent's resolved value.
+    from dotenvmodel.config import DotEnvConfig
+
+    declared: dict[str, bool] = {}
+    for base in config_cls.__mro__:
+        if base is DotEnvConfig:
+            break
+        for setting in _POLICY_SETTINGS:
+            if setting in base.__dict__ and setting not in declared:
+                declared[setting] = base.__dict__[setting]
+
+    return SectionPolicies(
+        strip_strings=declared.get("strip_strings", parent_policies.strip_strings),
+        url_unquote_secrets=declared.get(
+            "url_unquote_secrets", parent_policies.url_unquote_secrets
+        ),
+        interpolate_values=declared.get("interpolate_values", parent_policies.interpolate_values),
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class LeafField:
     """One env-var-bearing field, flattened out of a configuration schema.
 
@@ -42,21 +119,16 @@ class LeafField:
         field_info: The field's metadata.
         env_var: The env var name, computed with the owning class's own
             `env_prefix`.
-        class_strip_strings: The owning class's `strip_strings` default,
-            needed to render the field's effective strip mode.
-        class_url_unquote_secrets: The owning class's `url_unquote_secrets`
-            default, needed to render the field's effective URL-unquoting mode.
-        class_interpolate_values: The owning class's `interpolate_values`
-            default, needed to render the field's effective interpolation mode.
+        policies: The policies in force for the owning section, needed to
+            render the field's effective strip, URL-unquoting, and
+            interpolation modes.
     """
 
     field_name: str
     field_type: Any
     field_info: FieldInfo
     env_var: str
-    class_strip_strings: bool
-    class_url_unquote_secrets: bool = True
-    class_interpolate_values: bool = True
+    policies: SectionPolicies
 
 
 @dataclass(frozen=True)
@@ -191,6 +263,7 @@ def _walk(
     prefixes: set[str] | None = None,
     ignored_vars: set[str] | None = None,
     unprefixed_field_names: set[str] | None = None,
+    parent_policies: SectionPolicies | None = None,
 ) -> Iterator[LeafField]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
@@ -201,9 +274,7 @@ def _walk(
         prefixes.add(prefix)
     if ignored_vars is not None:
         ignored_vars.update(config_cls.extra_ignored_vars)
-    class_strip_strings = config_cls.strip_strings
-    class_url_unquote_secrets = config_cls.url_unquote_secrets
-    class_interpolate_values = config_cls.interpolate_values
+    policies = resolve_section_policies(config_cls, parent_policies)
     for field_name, (field_type, field_info) in config_cls._fields.items():
         resolved_type = resolve_type_aliases(field_type)
         if recursive and is_nested_config_type(resolved_type):
@@ -221,6 +292,7 @@ def _walk(
                 prefixes=prefixes,
                 ignored_vars=ignored_vars,
                 unprefixed_field_names=unprefixed_field_names,
+                parent_policies=policies,
             )
             continue
         dotted_name = ".".join((*path, field_name))
@@ -233,7 +305,5 @@ def _walk(
             field_type=resolved_type,
             field_info=field_info,
             env_var=get_env_var_name(field_name, field_info.alias, prefix),
-            class_strip_strings=class_strip_strings,
-            class_url_unquote_secrets=class_url_unquote_secrets,
-            class_interpolate_values=class_interpolate_values,
+            policies=policies,
         )

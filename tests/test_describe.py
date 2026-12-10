@@ -2964,28 +2964,40 @@ class TestDescribeValueFidelityOptions:
         _, _, fields = describe_class(Config, truncate=False)
         assert "url_unquote" not in fields[0].constraints
 
-    def test_parent_opt_outs_not_shown_for_nested_config(self) -> None:
-        """A nested config's own fields resolve its settings, not its parent's."""
+    def test_parent_opt_outs_reach_nested_fields_unless_overridden(self) -> None:
+        """Recursive describe reflects inherited fidelity opt-outs, shallow rows stay opaque."""
 
         class Inner(DotEnvConfig):
             env_prefix: str = "INNER_"
             secret: SecretStr = Field()
             token: str = Field(default="${BASE}/x")
 
+        class Overriding(DotEnvConfig):
+            env_prefix: str = "OVERRIDING_"
+            interpolate_values: bool = True
+            url_unquote_secrets: bool = True
+            secret: SecretStr = Field()
+
         class Outer(DotEnvConfig):
             interpolate_values: bool = False
             url_unquote_secrets: bool = False
             inner: Inner = Field(default_factory=Inner)
+            overriding: Overriding = Field(default_factory=Overriding)
 
         _, _, shallow_fields = describe_class(Outer, truncate=False, recursive=False)
-        assert "interpolate" not in shallow_fields[0].constraints
-        assert "url_unquote" not in shallow_fields[0].constraints
-
-        _, _, recursive_fields = describe_class(Outer, truncate=False, recursive=True)
-        assert len(recursive_fields) == 2
-        for field in recursive_fields:
+        assert [field.field_name for field in shallow_fields] == ["inner", "overriding"]
+        for field in shallow_fields:
             assert "interpolate" not in field.constraints
             assert "url_unquote" not in field.constraints
+
+        _, _, recursive_fields = describe_class(Outer, truncate=False, recursive=True)
+        constraints = {field.field_name: field.constraints for field in recursive_fields}
+        assert "interpolate=False" in constraints["inner.secret"]
+        assert "url_unquote=False" in constraints["inner.secret"]
+        assert "interpolate=False" in constraints["inner.token"]
+        assert "url_unquote" not in constraints["inner.token"]
+        assert "interpolate" not in constraints["overriding.secret"]
+        assert "url_unquote" not in constraints["overriding.secret"]
 
     def test_nested_section_own_opt_outs_shown_in_recursive_describe(self) -> None:
         """Recursive describe surfaces a nested section's own fidelity opt-outs."""

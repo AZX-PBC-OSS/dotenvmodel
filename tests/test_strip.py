@@ -137,6 +137,157 @@ class TestStripClassLevelDefault:
         assert DotEnvConfig.strip_strings is False
 
 
+class TestStripNestedSections:
+    """A nested section inherits the enclosing section's strip_strings."""
+
+    def test_parent_setting_reaches_nested_fields(self) -> None:
+        """strip_strings=True on the root strips a nested section's raw values."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "x"
+
+    def test_nested_declaration_overrides_parent_true(self) -> None:
+        """A nested class declaring strip_strings=False keeps the padding."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            strip_strings: bool = False
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "  x  "
+
+    def test_nested_declaration_overrides_parent_false(self) -> None:
+        """A nested class declaring strip_strings=True strips under a default parent."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            strip_strings: bool = True
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "x"
+
+    def test_parent_setting_reaches_three_levels(self) -> None:
+        """The policy propagates through every nesting level that stays silent."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            leaf: Leaf = Field()
+
+        class Root(DotEnvConfig):
+            strip_strings: bool = True
+            middle: Middle = Field()
+
+        config = Root.load_from_dict({"LEAF_NAME": "  x  "})
+
+        assert config.middle.leaf.name == "x"
+
+    def test_mid_level_declaration_wins_for_the_levels_below_it(self) -> None:
+        """An intermediate override becomes the inherited value for its own children."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            strip_strings: bool = False
+            leaf: Leaf = Field()
+
+        class Root(DotEnvConfig):
+            strip_strings: bool = True
+            middle: Middle = Field()
+
+        config = Root.load_from_dict({"LEAF_NAME": "  x  "})
+
+        assert config.middle.leaf.name == "  x  "
+
+    def test_inherited_policy_still_yields_to_a_field_pin(self) -> None:
+        """Field(strip=False) opts one field out of the inherited policy."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            stripped: str = Field()
+            pinned: str = Field(strip=False)
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        config = Outer.load_from_dict({"INNER_STRIPPED": "  x  ", "INNER_PINNED": "  x  "})
+
+        assert config.inner.stripped == "x"
+        assert config.inner.pinned == "  x  "
+
+    def test_sibling_sections_resolve_independently(self) -> None:
+        """One section's override leaves its sibling on the inherited policy."""
+
+        class Inheriting(DotEnvConfig):
+            env_prefix = "INH_"
+            name: str = Field()
+
+        class Overriding(DotEnvConfig):
+            env_prefix = "OVR_"
+            strip_strings: bool = False
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inheriting: Inheriting = Field()
+            overriding: Overriding = Field()
+
+        config = Outer.load_from_dict({"INH_NAME": "  x  ", "OVR_NAME": "  x  "})
+
+        assert config.inheriting.name == "x"
+        assert config.overriding.name == "  x  "
+
+    def test_intermediate_mixin_declaration_overrides_the_parent(self) -> None:
+        """A mixin shared by a section counts as that section's own declaration."""
+
+        class NoStrippingMixin:
+            strip_strings: bool = False
+
+        class Inner(NoStrippingMixin, DotEnvConfig):
+            env_prefix = "INNER_"
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "  x  "
+
+    def test_standalone_load_ignores_the_parent_it_is_nested_in(self) -> None:
+        """Loading the child directly uses its own declaration, not the parent's."""
+
+        class Inner(DotEnvConfig):
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field(default_factory=Inner)
+
+        assert Inner.load_from_dict({"NAME": "  x  "}).name == "  x  "
+        assert Outer.load_from_dict({"NAME": "  x  "}).inner.name == "x"
+
+
 class TestStripCharSetForm:
     """Test strip=<str> char-set semantics."""
 
@@ -381,18 +532,6 @@ class TestStripCheapPins:
             name: str = Field(default="  padded  ", strip=True)
 
         assert Config.load_from_dict({}).name == "  padded  "
-
-    def test_parent_strip_strings_not_applied_to_nested_fields(self) -> None:
-        """A parent strip_strings=True does not reach a nested config's str fields."""
-
-        class Inner(DotEnvConfig):
-            name: str = Field(default="  keep  ")
-
-        class Outer(DotEnvConfig):
-            strip_strings: bool = True
-            inner: Inner = Field(default_factory=Inner)
-
-        assert Outer.load_from_dict({}).inner.name == "  keep  "
 
 
 class TestStripFieldInfoValidation:

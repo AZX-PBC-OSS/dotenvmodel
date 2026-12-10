@@ -356,6 +356,27 @@ class TestReload:
         assert params.load_local is True
         assert params.read_environ is True
 
+    def test_reload_keeps_inherited_section_policies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A nested section re-resolves the parent's policies on every load."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        monkeypatch.setenv("INNER_NAME", "  first  ")
+        config = Outer.load(env_dir=tmp_path)
+        assert config.inner.name == "first"
+
+        monkeypatch.setenv("INNER_NAME", "  second  ")
+        monkeypatch.setattr(Outer, "strip_strings", False)
+        assert config.reload().inner.name == "  second  "
+
 
 class TestReloadAtomicity:
     """A failed reload() discards the staged state; a successful one commits it."""

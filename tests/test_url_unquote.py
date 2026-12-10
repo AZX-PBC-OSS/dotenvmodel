@@ -247,22 +247,88 @@ class TestUrlUnquoteClassLevelDefault:
         assert parent.api_key.get_secret_value() == "a%2Fb"
         assert config.api_key.get_secret_value() == "a/b"
 
-    def test_parent_setting_does_not_reach_nested_fields(self) -> None:
-        """Each nested config class resolves its own setting."""
+    def test_parent_setting_reaches_nested_fields_unless_overridden(self) -> None:
+        """A nested section inherits the parent setting unless it declares its own."""
 
-        class Inner(DotEnvConfig):
+        class Inheriting(DotEnvConfig):
+            env_prefix = "INHERITING_"
+            api_key: SecretStr = Field()
+
+        class Overriding(DotEnvConfig):
+            env_prefix = "OVERRIDING_"
+            url_unquote_secrets: bool = True
             api_key: SecretStr = Field()
 
         class Outer(DotEnvConfig):
             url_unquote_secrets: bool = False
 
             own: SecretStr = Field()
-            inner: Inner = Field()
+            inheriting: Inheriting = Field()
+            overriding: Overriding = Field()
 
-        config = Outer.load_from_dict({"OWN": "a%2Fb", "API_KEY": "a%2Fb"})
+        config = Outer.load_from_dict(
+            {
+                "OWN": "a%2Fb",
+                "INHERITING_API_KEY": "a%2Fb",
+                "OVERRIDING_API_KEY": "a%2Fb",
+            }
+        )
 
         assert config.own.get_secret_value() == "a%2Fb"
-        assert config.inner.api_key.get_secret_value() == "a/b"
+        assert config.inheriting.api_key.get_secret_value() == "a%2Fb"
+        assert config.overriding.api_key.get_secret_value() == "a/b"
+
+    def test_nested_declaration_overrides_parent_true(self) -> None:
+        """A nested class declaring False keeps its secrets percent-encoded."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            url_unquote_secrets: bool = False
+            api_key: SecretStr = Field()
+
+        class Outer(DotEnvConfig):
+            url_unquote_secrets: bool = True
+            inner: Inner = Field()
+
+        config = Outer.load_from_dict({"INNER_API_KEY": "a%2Fb"})
+
+        assert config.inner.api_key.get_secret_value() == "a%2Fb"
+
+    def test_parent_setting_reaches_three_levels(self) -> None:
+        """The setting propagates through nested sections that declare nothing."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            api_key: SecretStr = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            leaf: Leaf = Field()
+
+        class Root(DotEnvConfig):
+            url_unquote_secrets: bool = False
+            middle: Middle = Field()
+
+        config = Root.load_from_dict({"LEAF_API_KEY": "a%2Fb"})
+
+        assert config.middle.leaf.api_key.get_secret_value() == "a%2Fb"
+
+    def test_inherited_setting_still_yields_to_a_field_pin(self) -> None:
+        """Field(url_unquote=True) decodes despite the inherited opt-out."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            inherited: SecretStr = Field()
+            pinned: SecretStr = Field(url_unquote=True)
+
+        class Outer(DotEnvConfig):
+            url_unquote_secrets: bool = False
+            inner: Inner = Field()
+
+        config = Outer.load_from_dict({"INNER_INHERITED": "a%2Fb", "INNER_PINNED": "a%2Fb"})
+
+        assert config.inner.inherited.get_secret_value() == "a%2Fb"
+        assert config.inner.pinned.get_secret_value() == "a/b"
 
     def test_applies_through_the_process_environment_load_path(
         self, monkeypatch: pytest.MonkeyPatch

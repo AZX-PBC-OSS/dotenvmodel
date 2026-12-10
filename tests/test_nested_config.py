@@ -98,6 +98,19 @@ class TestNestedConfigOverrides:
         assert config.port == 20
         assert config.nested.port == 10
 
+    def test_same_nested_class_can_load_into_sibling_fields(self) -> None:
+        """Cycle detection tracks the active path, not classes seen anywhere."""
+
+        class Siblings(DotEnvConfig):
+            left: Nested = Field(default_factory=Nested)
+            right: Nested = Field(default_factory=Nested)
+
+        config = Siblings.load_from_dict({"APP_NESTED_PORT": "55"})
+
+        assert config.left is not config.right
+        assert config.left.port == 55
+        assert config.right.port == 55
+
     def test_bare_shared_field_name_sets_both_parent_and_nested_levels(self) -> None:
         # A bare Python field name ("port") resolves independently in the parent
         # and every nested section, setting both to the supplied non-default value.

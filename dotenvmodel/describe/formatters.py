@@ -872,12 +872,13 @@ def describe_class(
     fields: list[FieldDescription] = []
 
     for leaf in leaf_fields(config_cls, recursive=recursive):
-        # Resolve the tri-state options against the leaf's owning class the
-        # way the loader will, so defaults and constraints reflect the
-        # effective values even for nested config sections.
+        # Resolve the tri-state options against the owning section's
+        # policies — the ones the loader resolves for the same class — so
+        # defaults and constraints reflect the effective values even for
+        # nested config sections.
         resolved_info = leaf.field_info.with_class_defaults(
-            url_unquote=leaf.class_url_unquote_secrets,
-            interpolate=leaf.class_interpolate_values,
+            url_unquote=leaf.policies.url_unquote_secrets,
+            interpolate=leaf.policies.interpolate_values,
         )
         default_str = format_default(
             resolved_info,
@@ -889,7 +890,7 @@ def describe_class(
             resolved_info,
             truncate=effective_truncate,
             field_type=leaf.field_type,
-            class_strip_strings=leaf.class_strip_strings,
+            class_strip_strings=leaf.policies.strip_strings,
         )
         description = leaf.field_info.description or "-"
 

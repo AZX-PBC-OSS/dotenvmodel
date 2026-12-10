@@ -440,7 +440,7 @@ class Config(DotEnvConfig):
     signing_key: SecretStr = Field(interpolate=False)  # "${...}" stays literal
 ```
 
-`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded, so nested configs and subclasses use their own.
+`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded: a subclass inherits them, and a nested config section inherits the enclosing section's values unless it declares its own.
 
 Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape sequences, `export` prefixes, and inline comments are processed by `python-dotenv` before dotenvmodel sees the string, so quote `.env` values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). Stripping also remains independent: set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class. See [Secret Value Fidelity](docs/guides/fields.md#secret-value-fidelity) and [Opting Out of Interpolation](docs/guides/loading.md#opting-out-of-interpolation) in the guides.
 
@@ -1332,6 +1332,8 @@ settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 ```
 
 Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)). See [Known Limitations](#known-limitations) for `Optional[NestedConfig]`.
+
+The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both.
 
 ## Error Handling
 

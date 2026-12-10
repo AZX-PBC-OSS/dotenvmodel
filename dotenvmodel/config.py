@@ -14,7 +14,13 @@ from typing import Any, ClassVar, Literal, Self, cast, get_origin
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
-from dotenvmodel._schema import ConfigEnvSchema, env_schema, is_nested_config_type
+from dotenvmodel._schema import (
+    ConfigEnvSchema,
+    SectionPolicies,
+    env_schema,
+    is_nested_config_type,
+    resolve_section_policies,
+)
 from dotenvmodel._typing import (
     TypeAliasResolutionError,
     is_optional_type,
@@ -30,6 +36,7 @@ from dotenvmodel.caching import (
     has_cached,
 )
 from dotenvmodel.coercion import (
+    _is_unusable_json,
     apply_strip,
     coerce_value,
     is_literal_or_enum_type,
@@ -834,16 +841,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
         strip_strings: Default strip mode for string-like fields (default
             `False`). When `True`, raw values of `str`/`SecretStr` (and their
             Optional forms and `str` subclasses) are whitespace-stripped before
-            coercion. Per-field `Field(strip=...)` overrides this setting.
+            coercion. Per-field `Field(strip=...)` overrides this setting. A
+            nested config section inherits it unless the nested class declares
+            its own.
         url_unquote_secrets: Whether `SecretStr` values are URL-unquoted
             (default `True`). When `False`, percent-encoded secrets reach the
             field byte-for-byte. Per-field `Field(url_unquote=...)` overrides
-            this setting.
+            this setting, and a nested config section inherits it unless the
+            nested class declares its own.
         interpolate_values: Whether `${VAR}` / `${VAR:-default}` references
             are resolved in dotfile values and in literal string defaults
             (default `True`). When `False`, those fields receive the text as
             written. Per-field `Field(interpolate=...)` overrides this
-            setting. Values from the process environment and
+            setting, and a nested config section inherits it unless the nested
+            class declares its own. Values from the process environment and
             `load_from_dict()` are never interpolated either way.
         env_selector_var: Absolute name of the process environment variable
             that selects the environment when `load()` gets no explicit `env`
@@ -946,6 +957,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer: DotenvLayer | None = None,
         override: bool = False,
         read_environ: bool,
+        section_policies: SectionPolicies,
+        section_ancestors: "tuple[type[DotEnvConfig], ...]",
     ) -> Any:
         """
         Process a single field: handle missing values, coerce, and validate.
@@ -954,9 +967,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             field_name: Name of the field
             field_type: Type annotation for the field; type aliases are
                 expanded before any other processing
-            field_info: Field metadata, with the class-level `url_unquote` /
-                `interpolate` defaults already resolved into it by
-                `_load_fields`
+            field_info: Field metadata, with the section's effective
+                `url_unquote` / `interpolate` values already resolved into it
+                by `_load_fields`
             raw_value: Raw string value from environment (or None)
             env_var_name: Environment variable name for error messages
             env_source: The source passed to the enclosing `_load_fields` call
@@ -973,6 +986,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ: Whether the process environment is consulted as a
                 value source, forwarded to nested `DotEnvConfig` fields and
                 gating the string-default interpolation base.
+            section_policies: The policies resolved for the class being
+                loaded. Supplies this field's own `strip` default — when
+                `field_info.strip` is unset — and is forwarded as the parent
+                policies of a nested `DotEnvConfig` section.
+            section_ancestors: Classes on the active nested-section path,
+                including the current class. Used to reject a cyclic section
+                declaration before recursively loading it.
 
         Returns:
             Processed and validated value
@@ -1005,6 +1025,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 env_var_name=env_var_name,
             ) from exc
 
+        unwrapped_type = unwrap_optional(field_type)
+        if _is_unusable_json(unwrapped_type):
+            # Unlike a present value, a missing external value never reaches
+            # coerce_value(). Reject the unusable declaration here as well so
+            # a default cannot make it look valid. The unknown payload fails
+            # closed as sensitive, matching coercion's error path.
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=SecretStr(SENSITIVE_MASK),
+                error_msg=f"Unsupported type: {unwrapped_type}",
+                field_type=unwrapped_type,
+                env_var_name=env_var_name,
+            )
+
         # Nested DotEnvConfig fields (e.g. `oidc: OIDCSettings`) are not a
         # scalar to coerce — a nested config resolves its own fields from
         # the same env_source using its own env_prefix, so it must always
@@ -1029,6 +1063,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # on the nested class's own fields instead. See
         # TestRequiredNestedConfigField below for the pinned behavior.
         if is_nested_config_type(field_type):
+            if field_type in section_ancestors:
+                chain = " -> ".join(cls.__name__ for cls in (*section_ancestors, field_type))
+                raise ValueError(
+                    f"cyclic nested configuration: {chain}; a DotEnvConfig class "
+                    "cannot contain itself directly or indirectly"
+                )
             nested = field_type()
             nested._load_fields(
                 env_source,
@@ -1039,6 +1079,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # The root load already applied extra_policy across the whole
                 # tree; a nested load must not scan, warn, or raise again.
                 is_root=False,
+                parent_policies=section_policies,
+                section_ancestors=(*section_ancestors, field_type),
             )
             return nested
 
@@ -1092,7 +1134,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 if is_string_like_type(field_type):
                     strip_mode = field_info.strip
                     if strip_mode is None:
-                        strip_mode = type(self).strip_strings
+                        strip_mode = section_policies.strip_strings
                     raw_value = apply_strip(raw_value, strip_mode)
 
                 # A whitespace-only external value is "unset" for a
@@ -1230,6 +1272,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         read_environ: bool,
         is_root: bool,
         root_schema: ConfigEnvSchema | None = None,
+        parent_policies: SectionPolicies | None = None,
+        section_ancestors: "tuple[type[DotEnvConfig], ...] | None" = None,
     ) -> None:
         """Process all fields from the given source, setting attributes on self.
 
@@ -1263,15 +1307,23 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 validation. Reused for the unknown-key scan instead of walking
                 the tree again; `None` (dict loads, ignored policy, nested
                 calls) computes it only if the policy actually scans.
+            parent_policies: The enclosing section's resolved policies, or
+                None for the root of the load. A nested section inherits each
+                setting it does not declare itself; see
+                `resolve_section_policies`.
+            section_ancestors: Classes on the active nested-section path,
+                including the current class. None initializes the path for a
+                root load; nested calls receive their parent's path.
 
         Raises:
             ValidationError: If any field fails validation. Collects all errors
                 and raises them together.
         """
         cls = self.__class__
+        if section_ancestors is None:
+            section_ancestors = (cls,)
         prefix = cls.env_prefix
-        url_unquote_default = cls.url_unquote_secrets
-        interpolate_default = cls.interpolate_values
+        policies = resolve_section_policies(cls, parent_policies)
         errors: list[ValidationError] = []
 
         if is_root and validate:
@@ -1285,14 +1337,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
 
         for field_name, (field_type, field_info) in cls._fields.items():
-            # Resolve the tri-state fidelity options against this class's
-            # settings once per field. Resolving against the class actually
-            # being loaded (not the class that defined the field) is what gives
-            # every nested config and every subclass its own settings — the
-            # same rule `_process_field` applies to the strip mode.
+            # Resolve the tri-state fidelity options against this section's
+            # policies once per field, so every nested config and every
+            # subclass uses the settings in force for the section it belongs
+            # to — the same resolution `_process_field` uses for strip.
             resolved_info = field_info.with_class_defaults(
-                url_unquote=url_unquote_default,
-                interpolate=interpolate_default,
+                url_unquote=policies.url_unquote_secrets,
+                interpolate=policies.interpolate_values,
             )
             env_var_name = get_env_var_name(field_name, resolved_info.alias, prefix)
 
@@ -1321,6 +1372,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     dotenv_layer=dotenv_layer,
                     override=override,
                     read_environ=read_environ,
+                    section_policies=policies,
+                    section_ancestors=section_ancestors,
                 )
                 setattr(self, field_name, value)
             except ValidationError as e:

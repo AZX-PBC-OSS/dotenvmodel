@@ -141,6 +141,32 @@ class StrictAliasApp(DotEnvConfig):
     db: AliasDatabaseSection = Field(default_factory=AliasDatabase)
 
 
+class AliasPolicySection(DotEnvConfig):
+    """Section reached through an alias; it declares no policies of its own."""
+
+    env_prefix = "ALIAS_POLICY_"
+    name: str = Field()
+    api_key: SecretStr = Field()
+    from_default: str = Field(default="${BASE}/v1")
+
+
+type AliasPolicyAlias = AliasPolicySection
+
+
+class AliasPolicyMiddle(DotEnvConfig):
+    section: AliasPolicyAlias = Field(default_factory=AliasPolicySection)
+
+
+type AliasPolicyMiddleAlias = AliasPolicyMiddle
+
+
+class AliasPolicyApp(DotEnvConfig):
+    strip_strings = True
+    url_unquote_secrets = False
+    interpolate_values = False
+    middle: AliasPolicyMiddleAlias = Field(default_factory=AliasPolicyMiddle)
+
+
 class TestAliasCoercion:
     """Aliased annotations load exactly like the annotations they stand for."""
 
@@ -505,10 +531,14 @@ class TestJsonAliases:
         with pytest.raises(TypeCoercionError, match="cyclic type alias"):
             Config.load_from_dict({"TREE": "1"})
 
-    @pytest.mark.parametrize("value", ["s3cr3t", ""], ids=["nonempty", "empty"])
-    def test_cyclic_json_payload_fails_cleanly(self, value: str) -> None:
-        # A recursive payload under Json[...] has no usable shape. The
-        # declaration is built from source because the payload alias is a
+    @pytest.mark.parametrize(
+        "data",
+        [{"VALUE": "s3cr3t"}, {"VALUE": ""}, {}],
+        ids=["nonempty", "empty", "missing"],
+    )
+    def test_cyclic_json_payload_fails_cleanly(self, data: dict[str, str]) -> None:
+        # A directly self-referential payload under Json[...] has no usable
+        # shape. The declaration is built from source because the alias is a
         # runtime-only cycle, which static tools reject as an annotation.
         namespace: dict[str, Any] = {
             "DotEnvConfig": DotEnvConfig,
@@ -523,11 +553,14 @@ class TestJsonAliases:
         )
 
         with pytest.raises(TypeCoercionError, match="Unsupported type") as exc_info:
-            namespace["Config"].load_from_dict({"VALUE": value})
+            namespace["Config"].load_from_dict(data)
 
         assert "s3cr3t" not in str(exc_info.value)
 
-    def test_optional_cyclic_json_payload_rejects_blank_input(self) -> None:
+    @pytest.mark.parametrize("data", [{"VALUE": ""}, {}], ids=["empty", "missing"])
+    def test_optional_cyclic_json_payload_rejects_missing_or_blank_input(
+        self, data: dict[str, str]
+    ) -> None:
         namespace: dict[str, Any] = {
             "DotEnvConfig": DotEnvConfig,
             "Field": Field,
@@ -541,7 +574,7 @@ class TestJsonAliases:
         )
 
         with pytest.raises(TypeCoercionError, match="Unsupported type") as exc_info:
-            namespace["Config"].load_from_dict({"VALUE": ""})
+            namespace["Config"].load_from_dict(data)
 
         assert "VALUE" in str(exc_info.value)
 
@@ -587,6 +620,40 @@ class TestAliasedNestedConfig:
         # ...and a typo in that section is reported by the same walk.
         with pytest.raises(UnknownFieldError, match="ALIAS_DB_BOGUS"):
             StrictAliasApp.load_from_dict({"ALIAS_DB_BOGUS": "1"})
+
+    def test_aliased_section_cycle_fails_instead_of_recursing(self) -> None:
+        # PEP 695's lazy body makes this cycle declarable without patching the
+        # schema; static checkers reject the declaration itself.
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type SectionAlias = Section\n"
+            "class Section(DotEnvConfig):\n"
+            "    child: SectionAlias = Field()\n",
+            namespace,
+        )
+
+        with pytest.raises(ValueError, match="cyclic nested configuration: Section -> Section"):
+            namespace["Section"].load_from_dict({})
+
+    def test_aliased_section_inherits_the_parent_policies(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("BASE", "resolved")
+
+        config = AliasPolicyApp.load_from_dict(
+            {"ALIAS_POLICY_NAME": "  x  ", "ALIAS_POLICY_API_KEY": "a%2Fb"}
+        )
+
+        assert config.middle.section.name == "x"
+        assert config.middle.section.api_key.get_secret_value() == "a%2Fb"
+        assert config.middle.section.from_default == "${BASE}/v1"
+
+    def test_describe_renders_inherited_policies_for_an_aliased_section(self) -> None:
+        constraints = {row.field_name: row.constraints for row in describe_class(AliasPolicyApp)[2]}
+
+        assert "strip" in constraints["middle.section.name"]
+        assert "url_unquote=False" in constraints["middle.section.api_key"]
+        assert "interpolate=False" in constraints["middle.section.from_default"]
 
 
 class TestAliasFailures:
