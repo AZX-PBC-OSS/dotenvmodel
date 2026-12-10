@@ -387,6 +387,29 @@ class TestDictionaryKeyRendering:
             assert "<secret>=primary" in rendered
         assert "# CREDENTIALS=<secret>=primary" in example
 
+    def test_enum_keys_with_sensitive_values_stay_masked_in_both_modes(self) -> None:
+        class DsnKey(Enum):
+            PRIMARY = PostgresDsn("postgresql://u:hunter2@h:5432/d")
+
+        class SecretKey(Enum):
+            PRIMARY = SecretStr("api-token")
+
+        class Config(DotEnvConfig):
+            services: dict[object, str] = Field(
+                default={DsnKey.PRIMARY: "dsn", SecretKey.PRIMARY: "secret"}
+            )
+
+        example = Config.generate_env_example()
+        table = Config.describe(output_format="table", truncate=False)
+
+        for rendered in (table, example):
+            assert "hunter2" not in rendered
+            assert "api-token" not in rendered
+            assert "DsnKey.PRIMARY" not in rendered
+            assert "SecretKey.PRIMARY" not in rendered
+            assert "postgresql://u:***@h:5432/d=dsn" in rendered
+            assert "<secret>=secret" in rendered
+
     def test_scalar_keys_take_the_dotenv_wire_form_and_round_trip(self, tmp_path: Path) -> None:
         class Config(DotEnvConfig):
             ttl_keyed: dict[timedelta, str] = Field(default={timedelta(minutes=30): "half"})

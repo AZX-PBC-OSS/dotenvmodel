@@ -507,7 +507,7 @@ def _format_timedelta_iso8601(value: timedelta) -> str:
     ``total_seconds()``: that returns a float and rounds away the microsecond
     at the ``timedelta.max`` boundary. ``timedelta`` normalises itself to whole
     days, seconds, and microseconds, so a negative value is a leading ``-`` on
-    the absolute total (matching ``str(timedelta)``'s sign-first form). Days are
+    the absolute total, which the ISO parser negates after parsing. Days are
     the largest unit emitted — the value is already normalised to days, so
     weeks would add nothing — and the ``T`` section is omitted when it would be
     empty (``P2D``).
@@ -587,8 +587,9 @@ def _render_default_value(
     Split out from ``format_default`` so the whole rendering pipeline can
     be guarded by its never-crash handler. ``dotenv`` selects the ``.env``
     file form rather than the display form (see the ``Path`` branch and the
-    ``timedelta``/``datetime``/``Decimal``/``UUID`` scalar branch, which applies
-    top-level and to collection items and ``dict`` keys and values).
+    non-``Json[...]`` scalar branch for
+    ``timedelta``/``datetime``/``Decimal``/``UUID``, which applies top-level
+    and to collection items and ``dict`` keys and values).
     """
     if value is None:
         return "None"
@@ -753,8 +754,9 @@ def format_default(
     When truncating, joined/JSON/DSN/Path renders are capped at
     ``TRUNCATE_THRESHOLD_MEDIUM``. With ``dotenv`` true, a ``Path`` default
     renders as its path string instead of ``Path(...)``, quoted when dotenv
-    syntax requires it, and a ``timedelta``/``datetime``/``Decimal``/``UUID``
-    default renders in the wire form ``coerce_value`` reads back (ISO-8601
+    syntax requires it, and outside ``Json[...]`` fields a
+    ``timedelta``/``datetime``/``Decimal``/``UUID`` default renders in the
+    wire form ``coerce_value`` reads back (ISO-8601
     duration, ISO-8601 timestamp, plain decimal, canonical UUID) —
     top-level and as collection items and ``dict`` keys and values.
     """
@@ -815,9 +817,10 @@ def describe_class(
             true, leaves are flattened with dotted `field_name` paths and the
             nested field itself is not rendered as a row.
         dotenv: Render values for a `.env` file rather than for display. The
-            `Path` branch and the `timedelta`/`datetime`/`Decimal`/`UUID` scalar
-            branch — top-level and for collection items and `dict` keys and
-            values — change shape (see `_render_default_value`); other defaults
+            `Path` branch and the scalar branch for non-`Json[...]`
+            `timedelta`/`datetime`/`Decimal`/`UUID` defaults — top-level and for
+            collection items and `dict` keys and values — change shape (see
+            `_render_default_value`); other defaults
             containing `${` are emitted unescaped, so an uncommented line
             interpolates them on reload unless the default is a literal `str` —
             the one kind `load()` interpolates too.
