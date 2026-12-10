@@ -179,6 +179,11 @@ class TestPostgresDsn:
         assert dsn.hosts == (("h1", 6543), ("h2", 5433))
         assert dsn.port == 6543
 
+        query_dsn = CustomPostgresDsn("postgresql:///db?host=h1,h2&port=,5433")
+
+        assert query_dsn.hosts == (("h1", 6543), ("h2", 5433))
+        assert query_dsn.port == 6543
+
     @pytest.mark.parametrize(
         ("url", "expected_user", "expected_password"),
         [
@@ -490,6 +495,7 @@ class TestPostgresDsn:
             ("postgresql:///db?host=/tmp/my%20pg", (("/tmp/my pg", 5432),)),
             ("postgresql:///db?host=/tmp/a%3Db", (("/tmp/a=b", 5432),)),
             ("postgresql:///db?%68ost=/var/run/postgresql", (("/var/run/postgresql", 5432),)),
+            ("POSTGRESQL:///db?host=/var/run/postgresql", (("/var/run/postgresql", 5432),)),
             ("postgresql:///db?host=127.0.0.1", (("127.0.0.1", 5432),)),
             ("postgresql:///db?host=::1", (("::1", 5432),)),
             ("postgresql:///db?host=fe80::1%25eth0", (("fe80::1%eth0", 5432),)),
@@ -520,6 +526,7 @@ class TestPostgresDsn:
             "encoded-space-in-socket",
             "encoded-equals-in-socket",
             "percent-encoded-key",
+            "uppercase-scheme",
             "ipv4",
             "unbracketed-ipv6",
             "ipv6-zone-id",
@@ -641,6 +648,10 @@ class TestPostgresDsn:
         assert with_query_port.host == ""
         assert with_query_port.port == 5433
 
+        with_zero_query_port = SocketDsn("postgresql:///mydb?port=0")
+        assert with_zero_query_port.hosts == ()
+        assert with_zero_query_port.port == 0
+
         assert SocketDsn("postgresql:///mydb").port == 5432
 
     def test_require_host_false_subclass_rejects_port_list_without_hosts(self) -> None:
@@ -707,6 +718,7 @@ class TestPostgresDsn:
             ("postgresql:///db?host=/var/run/pg\t", "malformed"),
             ("postgresql:///db?host=/var/run/pg\n", "malformed"),
             ("postgresql:///db?host=/var/run/pg\r", "malformed"),
+            ("postgresql://h/db?options=a\tb", "malformed"),
             ("postgresql:///db?host=%00", "malformed"),
             ("postgresql:///db?host=%0a", "malformed"),
             ("postgresql:///db?host=%ZZ", "malformed"),
@@ -753,6 +765,7 @@ class TestPostgresDsn:
             "raw-tab",
             "raw-newline",
             "raw-carriage-return",
+            "unrelated-option-raw-tab",
             "encoded-nul",
             "encoded-newline",
             "malformed-hex-escape",
