@@ -17,13 +17,12 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._typing import (
-    TypeAliasResolutionError,
     _is_runtime_json,
     resolve_type_aliases,
     unwrap_optional,
     unwrap_type_alias,
 )
-from dotenvmodel.exceptions import TypeCoercionError
+from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
 
 # Fixed URL-validation messages. They carry no part of the rejected value, so a
 # credential pasted into a DSN cannot surface through a construction error.

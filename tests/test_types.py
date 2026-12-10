@@ -32,7 +32,7 @@ from dotenvmodel.types import (
 
 
 class EnumWithSensitiveValues(Enum):
-    """Enum members wrapping secrets; the predicate deliberately ignores them."""
+    """Enum members wrapping secrets; ``contains_sensitive_type`` treats them as sensitive."""
 
     API_KEY = SecretStr("sk-enum-secret")
     DSN = PostgresDsn("postgresql://user:hunter2@localhost/db")

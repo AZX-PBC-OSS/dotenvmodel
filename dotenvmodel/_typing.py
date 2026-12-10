@@ -9,9 +9,10 @@ this module first. An aliased annotation then behaves exactly like the
 annotation it stands for.
 
 Expansion uses only public typing APIs (``__value__``, ``__type_params__``,
-subscription, ``get_origin``/``get_args``) and imports nothing from the
-package. That keeps it usable from ``types.py`` without the circular import
-that previously forced a function-local import there.
+subscription, ``get_origin``/``get_args``) and imports only
+:class:`dotenvmodel.exceptions.TypeAliasResolutionError` from the package.
+That keeps it usable from ``types.py`` without the circular import that
+previously forced a function-local import there.
 
 ``Json[...]`` is a runtime class rather than a typing alias: it has no typing
 origin, so it is never fully expanded here. Its payload is still substituted
@@ -44,6 +45,8 @@ from typing import (
 from typing_extensions import TypeAliasType as _TypingExtensionsTypeAliasType  # noqa: UP035
 from typing_extensions import TypeForm
 
+from dotenvmodel.exceptions import TypeAliasResolutionError as TypeAliasResolutionError
+
 # ``typing.TypeAliasType`` (3.12+) and the ``typing_extensions`` backport are
 # distinct classes, so an annotation may be an instance of either. Deduplicate
 # in case a future typing_extensions re-exports the stdlib class.
@@ -64,26 +67,6 @@ type _AliasKey = tuple[int, str, object]
 # objects whose concrete forms (TypeVar, ParamSpec, TypeAliasType, generic
 # alias, forward reference string) are handled dynamically below.
 type _AnnotationNode = Any
-
-
-class TypeAliasResolutionError(TypeError):
-    """Raised when a type alias cannot be expanded into its underlying annotation.
-
-    Attributes:
-        alias_chain: Alias names from the outermost applied alias to the
-            application that failed, so a cycle or a bad specialization names
-            every alias involved.
-        is_cycle: Whether the failure is a recursive alias rather than an
-            evaluation, arity, depth, or rebuild error.
-    """
-
-    def __init__(
-        self, message: str, *, alias_chain: tuple[str, ...], is_cycle: bool = False
-    ) -> None:
-        self.alias_chain = alias_chain
-        self.is_cycle = is_cycle
-        chain = " -> ".join(alias_chain)
-        super().__init__(f"{message}: {chain}" if chain else message)
 
 
 def resolve_type_aliases(field_type: object) -> Any:
@@ -234,12 +217,31 @@ def _as_alias_application(
     return None
 
 
+def _param_default(
+    param: _AnnotationNode, alias_name: str, chain: tuple[str, ...]
+) -> _AnnotationNode:
+    """Read a PEP 696 parameter default, wrapping lazy evaluation failures."""
+    try:
+        return param.__default__
+    except Exception as exc:
+        param_name = getattr(param, "__name__", repr(param))
+        raise TypeAliasResolutionError(
+            f"could not evaluate default for type parameter '{param_name}' of '{alias_name}'",
+            alias_chain=chain,
+        ) from exc
+
+
 def _prepare_expansion(
     alias: _AnnotationNode,
     args: tuple[_AnnotationNode, ...],
     active: tuple[_AliasKey, ...],
 ) -> tuple[_AliasKey, _AnnotationNode, dict[_AnnotationNode, _AnnotationNode]]:
     """Validate one alias application and return its key, body, and parameter map.
+
+    Missing trailing arguments are filled from each parameter's PEP 696 default
+    (``has_default()`` / ``__default__`` on Python 3.13+ and
+    ``typing_extensions``), substituting earlier bound parameters into later
+    defaults before binding them.
 
     Raises:
         TypeAliasResolutionError: If the alias is not fully parameterized, uses
@@ -258,17 +260,40 @@ def _prepare_expansion(
             f"variadic type alias '{name}' is not supported",
             alias_chain=chain,
         )
-    if len(args) != len(params):
-        if not args:
-            raise TypeAliasResolutionError(
-                f"generic type alias '{name}' must be parameterized",
-                alias_chain=chain,
-            )
+    if len(args) > len(params):
         raise TypeAliasResolutionError(
             f"type alias '{name}' takes {len(params)} type argument(s), got {len(args)}",
             alias_chain=chain,
         )
-    key: _AliasKey = (id(alias), name, _hashable_args(args))
+    bindings: dict[_AnnotationNode, _AnnotationNode] = {}
+    resolved_args: list[_AnnotationNode] = []
+    for index, param in enumerate(params):
+        if index < len(args):
+            arg = args[index]
+        else:
+            has_default = getattr(param, "has_default", None)
+            if not (callable(has_default) and has_default()):
+                if not args:
+                    raise TypeAliasResolutionError(
+                        f"generic type alias '{name}' must be parameterized",
+                        alias_chain=chain,
+                    )
+                raise TypeAliasResolutionError(
+                    f"type alias '{name}' takes {len(params)} type argument(s), got {len(args)}",
+                    alias_chain=chain,
+                )
+            default_value = _param_default(param, name, chain)
+            # A PEP 696 default may reference an earlier type parameter
+            # (e.g. ``type Pair[A, B = A] = tuple[A, B]`` or a ParamSpec
+            # default list such as ``[T, str]``).
+            arg = (
+                [_substitute(item, bindings) for item in default_value]
+                if isinstance(default_value, list)
+                else _substitute(default_value, bindings)
+            )
+        bindings[param] = arg
+        resolved_args.append(arg)
+    key: _AliasKey = (id(alias), name, _hashable_args(tuple(resolved_args)))
     if key in active:
         raise TypeAliasResolutionError(
             f"cyclic type alias '{name}'", alias_chain=chain, is_cycle=True
@@ -278,7 +303,7 @@ def _prepare_expansion(
             f"type alias nesting exceeds {_MAX_ALIAS_DEPTH} levels",
             alias_chain=chain,
         )
-    return key, _alias_value(alias, chain), dict(zip(params, args, strict=True))
+    return key, _alias_value(alias, chain), bindings
 
 
 def _alias_value(alias: _AnnotationNode, chain: tuple[str, ...]) -> _AnnotationNode:

@@ -19,13 +19,12 @@ from dotenvmodel._redaction import redact_url_password
 # ``unwrap_optional`` is re-exported here for callers that imported it from
 # this module before it moved to ``dotenvmodel._typing``.
 from dotenvmodel._typing import (
-    TypeAliasResolutionError,
     _is_runtime_json,
     is_optional_type,
     resolve_type_aliases,
     unwrap_optional,
 )
-from dotenvmodel.exceptions import TypeCoercionError
+from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,

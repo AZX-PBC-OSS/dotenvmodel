@@ -492,6 +492,47 @@ class TestReload:
         assert config.section.name == "recovered"
         assert config.section.port == 9090
 
+    def test_direct_nested_reload_observes_ancestor_policy_change(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Direct nested reload() re-resolves live ancestor policies, matching root reload()."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LIVE_LEAF_"
+            name: str = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "LIVE_MID_"
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        class Root(DotEnvConfig):
+            env_prefix = "LIVE_ROOT_"
+            strip_strings: bool = True
+            middle: Middle = Field(default_factory=Middle)
+
+        monkeypatch.setenv("LIVE_LEAF_NAME", "  padded  ")
+        config = Root.load(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "padded"
+
+        # Mutate the ancestor class setting and verify direct nested reload
+        # matches root reload instead of replaying a stale policy snapshot.
+        monkeypatch.setattr(Root, "strip_strings", False)
+        config.middle.leaf.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "  padded  "
+
+        config.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "  padded  "
+
+        # Toggling back to True also propagates through a middle reload and a
+        # subsequent direct leaf reload.
+        monkeypatch.setattr(Root, "strip_strings", True)
+        config.middle.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "padded"
+
+        monkeypatch.setattr(Root, "strip_strings", False)
+        config.middle.leaf.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "  padded  "
+
 
 class TestReloadAtomicity:
     """A failed reload() discards the staged state; a successful one commits it."""

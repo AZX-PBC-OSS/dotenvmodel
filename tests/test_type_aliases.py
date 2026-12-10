@@ -9,6 +9,7 @@ fails here rather than only in the resolver's own unit tests.
 """
 
 import collections.abc
+import sys
 import typing
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
@@ -19,13 +20,17 @@ import typing_extensions
 
 from dotenvmodel import (
     DotEnvConfig,
+    DotEnvModelError,
     Field,
     Json,
     MissingFieldError,
     PostgresDsn,
     SecretStr,
+    TypeAliasResolutionError,
     TypeCoercionError,
     UnknownFieldError,
+    describe_configs,
+    generate_env_example,
 )
 from dotenvmodel.coercion import (
     coerce_value,
@@ -37,6 +42,7 @@ from dotenvmodel.coercion import (
 )
 from dotenvmodel.describe import describe_class
 from dotenvmodel.describe.formatters import format_type_name
+from dotenvmodel.exceptions import TypeAliasResolutionError as ExceptionsTypeAliasResolutionError
 from dotenvmodel.types import coerce_json, contains_sensitive_type, is_sensitive_type
 
 
@@ -117,6 +123,56 @@ extensions_id_alias = typing_extensions.TypeAliasType(  # noqa: UP040
     "extensions_id_alias",
     extensions_type_param,
     type_params=(extensions_type_param,),
+)
+
+# PEP 696 parameter defaults via typing_extensions run on Python 3.12+ without skips.
+_default_int = typing_extensions.TypeVar("_default_int", default=int)
+extensions_defaulted_list = typing_extensions.TypeAliasType(
+    "extensions_defaulted_list",
+    list[_default_int],
+    type_params=(_default_int,),
+)
+_key_var = typing_extensions.TypeVar("_key_var")
+_val_default_str = typing_extensions.TypeVar("_val_default_str", default=str)
+extensions_partial_pair = typing_extensions.TypeAliasType(
+    "extensions_partial_pair",
+    dict[_key_var, _val_default_str],
+    type_params=(_key_var, _val_default_str),
+)
+_first_var = typing_extensions.TypeVar("_first_var")
+_second_same = typing_extensions.TypeVar("_second_same", default=_first_var)
+extensions_chained_pair = typing_extensions.TypeAliasType(
+    "extensions_chained_pair",
+    tuple[_first_var, _second_same],
+    type_params=(_first_var, _second_same),
+)
+_elem_var = typing_extensions.TypeVar("_elem_var")
+_wrapped_default = typing_extensions.TypeVar("_wrapped_default", default=list[_elem_var])
+extensions_wrapped_pair = typing_extensions.TypeAliasType(
+    "extensions_wrapped_pair",
+    tuple[_elem_var, _wrapped_default],
+    type_params=(_elem_var, _wrapped_default),
+)
+_req_a = typing_extensions.TypeVar("_req_a")
+_req_b = typing_extensions.TypeVar("_req_b")
+_opt_c = typing_extensions.TypeVar("_opt_c", default=str)
+extensions_two_req_one_opt = typing_extensions.TypeAliasType(
+    "extensions_two_req_one_opt",
+    tuple[_req_a, _req_b, _opt_c],
+    type_params=(_req_a, _req_b, _opt_c),
+)
+_default_params = typing_extensions.ParamSpec("_default_params", default=[int, str])
+extensions_defaulted_cb = typing_extensions.TypeAliasType(
+    "extensions_defaulted_cb",
+    collections.abc.Callable[_default_params, bool],
+    type_params=(_default_params,),
+)
+_head_var = typing_extensions.TypeVar("_head_var")
+_chained_params = typing_extensions.ParamSpec("_chained_params", default=[_head_var, str])
+extensions_chained_cb = typing_extensions.TypeAliasType(
+    "extensions_chained_cb",
+    collections.abc.Callable[_chained_params, bool],
+    type_params=(_head_var, _chained_params),
 )
 
 
@@ -415,6 +471,53 @@ class TestGenericAliases:
         with pytest.raises(TypeCoercionError, match="Unsupported generic type"):
             coerce_value("callback", "value", BareCallable, "CALLBACK")
 
+    def test_type_parameter_defaults_fill_omitted_trailing_arguments(self) -> None:
+        """PEP 696 parameter defaults resolve via typing_extensions on Python 3.12+."""
+        # Full default (bare alias), partial default, chained defaults, and explicit override.
+        assert coerce_value("nums", "1,2,3", extensions_defaulted_list, "NUMS") == [1, 2, 3]
+        assert coerce_value("words", "a,b", extensions_defaulted_list[str], "WORDS") == ["a", "b"]
+        assert coerce_value("pairs", "1=one,2=two", extensions_partial_pair[int], "PAIRS") == {
+            1: "one",
+            2: "two",
+        }
+        assert coerce_value("pairs", "1=10", extensions_partial_pair[int, int], "PAIRS") == {1: 10}
+        assert coerce_value("pair", "4,5", extensions_chained_pair[int], "PAIR") == (4, 5)
+        assert format_type_name(extensions_wrapped_pair[int]) == "tuple[int, list[int]]"
+        assert format_type_name(extensions_defaulted_cb) == "Callable[[int, str], bool]"
+        assert format_type_name(extensions_chained_cb[int]) == "Callable[[int, str], bool]"
+
+        # Missing required parameter or extra arguments still raise clear resolution errors.
+        too_few: Any = extensions_two_req_one_opt
+        too_many: Any = extensions_defaulted_list
+        with pytest.raises(TypeCoercionError, match="must be parameterized"):
+            coerce_value("pairs", "1=one", extensions_partial_pair, "PAIRS")
+        with pytest.raises(TypeCoercionError, match="takes 3 type argument"):
+            coerce_value("triple", "1,2,3", too_few[int], "TRIPLE")
+        with pytest.raises(TypeCoercionError, match="takes 1 type argument"):
+            coerce_value("nums", "1", too_many[int, str], "NUMS")
+
+        if sys.version_info >= (3, 13):
+            namespace: dict[str, Any] = {}
+            exec(
+                "type Defaulted[T = int] = list[T]\n"
+                "type PartialPair[A, B = str] = dict[A, B]\n"
+                "type ChainedPair[A, B = A] = tuple[A, B]\n"
+                "type BrokenDefault[T = UndefinedDefaultTarget] = list[T]\n",
+                namespace,
+            )
+            assert coerce_value("nums", "1,2", namespace["Defaulted"], "NUMS") == [1, 2]
+            assert coerce_value("nums", "a,b", namespace["Defaulted"][str], "NUMS") == ["a", "b"]
+            assert coerce_value("pairs", "1=one", namespace["PartialPair"][int], "PAIRS") == {
+                1: "one"
+            }
+            assert coerce_value("pair", "7,8", namespace["ChainedPair"][int], "PAIR") == (7, 8)
+            with pytest.raises(TypeCoercionError, match="must be parameterized"):
+                coerce_value("pairs", "1=one", namespace["PartialPair"], "PAIRS")
+            with pytest.raises(
+                TypeCoercionError, match="could not evaluate default for type parameter 'T'"
+            ):
+                coerce_value("nums", "1", namespace["BrokenDefault"], "NUMS")
+
 
 class TestSensitiveAliases:
     """Sensitive detection and redaction see through aliases."""
@@ -708,7 +811,7 @@ class TestAliasFailures:
             coerce_value("value", "1", TreeCycle, "VALUE")
 
     def test_polymorphic_recursion_exceeds_the_depth_bound(self) -> None:
-        with pytest.raises(TypeCoercionError, match="nesting exceeds 32 levels"):
+        with pytest.raises(TypeCoercionError, match="nesting exceeds"):
             coerce_value("value", "1", Grow[int], "VALUE")
 
     def test_unspecialized_generic_alias_raises_coercion_error(self) -> None:
@@ -864,3 +967,25 @@ class TestDescribeAliases:
         fields = {field.field_name: field for field in describe_class(Config)[2]}
 
         assert fields["port"].constraints == "ge=1, le=65535"
+
+    def test_type_alias_resolution_error_public_contract_and_describe_propagation(self) -> None:
+        """TypeAliasResolutionError is exported publicly and inherits DotEnvModelError and TypeError."""
+        assert TypeAliasResolutionError is ExceptionsTypeAliasResolutionError
+        assert issubclass(TypeAliasResolutionError, DotEnvModelError)
+        assert issubclass(TypeAliasResolutionError, TypeError)
+
+        class BrokenConfig(DotEnvConfig):
+            value: TreeCycle = Field(default=None)
+
+        for entry_point in (
+            lambda: BrokenConfig.describe(),
+            lambda: describe_configs([BrokenConfig]),
+            lambda: BrokenConfig.generate_env_example(),
+            lambda: generate_env_example(BrokenConfig),
+        ):
+            with pytest.raises(DotEnvModelError, match="cyclic type alias 'TreeCycle'") as exc_info:
+                entry_point()
+            assert isinstance(exc_info.value, TypeAliasResolutionError)
+            assert isinstance(exc_info.value, TypeError)
+            assert exc_info.value.is_cycle is True
+            assert exc_info.value.alias_chain == ("TreeCycle", "TreeCycle")

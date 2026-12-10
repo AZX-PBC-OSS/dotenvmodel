@@ -22,7 +22,6 @@ from dotenvmodel._schema import (
     resolve_section_policies,
 )
 from dotenvmodel._typing import (
-    TypeAliasResolutionError,
     is_optional_type,
     resolve_type_aliases,
     unwrap_optional,
@@ -48,6 +47,7 @@ from dotenvmodel.exceptions import (
     ConstraintViolationError,
     MissingFieldError,
     MultipleValidationErrors,
+    TypeAliasResolutionError,
     TypeCoercionError,
     UnknownFieldError,
     ValidationError,
@@ -815,6 +815,22 @@ def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> Non
             object.__setattr__(target, name, staged_value)
 
 
+def _resolve_parent_policies(
+    chain: "tuple[type[DotEnvConfig], ...]",
+) -> SectionPolicies | None:
+    """Fold section policies across an ancestor class chain, outermost first.
+
+    Returns ``None`` when *chain* is empty (a root or standalone instance).
+    Re-folding on ``reload()`` rather than replaying a cached snapshot ensures
+    direct nested reloads observe class-level policy changes on any ancestor,
+    matching a root reload.
+    """
+    policies: SectionPolicies | None = None
+    for ancestor in chain:
+        policies = resolve_section_policies(ancestor, policies)
+    return policies
+
+
 def _clear_staging_instance(staging: "DotEnvConfig") -> None:
     """Detach all borrowed attributes from *staging* before finalization.
 
@@ -933,10 +949,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # — a dict load has no environment parameters to record, so
     # loaded_with() raises for its instances.
     _load_params: LoadParams | None = None
-    # Enclosing section's resolved policies when this instance was loaded as
-    # a nested section; None for root/standalone instances. Preserved so
-    # calling reload() on a nested section keeps its inherited policies.
-    _parent_policies: SectionPolicies | None = None
+    # Enclosing section class chain (outermost first) when this instance was
+    # loaded as a nested section; empty for root/standalone instances. Re-folded
+    # on reload() so direct nested reloads observe ancestor policy changes,
+    # matching a root reload().
+    _parent_section_chain: "tuple[type[DotEnvConfig], ...]" = ()
     # Bare annotation only — no assignment. An actual `= None` here would
     # place a real entry in DotEnvConfig.__dict__, making has_cached() treat
     # the base class as already-cached and letting reset_cached() delete the
@@ -977,6 +994,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         override: bool = False,
         read_environ: bool,
         section_policies: SectionPolicies,
+        parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
     ) -> Any:
         """
@@ -1009,6 +1027,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 loaded. Supplies this field's own `strip` default — when
                 `field_info.strip` is unset — and is forwarded as the parent
                 policies of a nested `DotEnvConfig` section.
+            parent_section_chain: Enclosing section classes (outermost first)
+                above the current class, extended with `type(self)` when
+                loading a nested `DotEnvConfig` section so direct nested
+                `reload()` can re-resolve ancestor policies.
             section_ancestors: Classes on the active nested-section path,
                 including the current class. Used to reject a cyclic section
                 declaration before recursively loading it.
@@ -1099,6 +1121,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # tree; a nested load must not scan, warn, or raise again.
                 is_root=False,
                 parent_policies=section_policies,
+                parent_section_chain=(*parent_section_chain, type(self)),
                 section_ancestors=(*section_ancestors, field_type),
             )
             return nested
@@ -1296,6 +1319,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         is_root: bool,
         root_schema: ConfigEnvSchema | None = None,
         parent_policies: SectionPolicies | None = None,
+        parent_section_chain: "tuple[type[DotEnvConfig], ...]" = (),
         section_ancestors: "tuple[type[DotEnvConfig], ...] | None" = None,
     ) -> None:
         """Process all fields from the given source, setting attributes on self.
@@ -1334,6 +1358,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 None for the root of the load. A nested section inherits each
                 setting it does not declare itself; see
                 `resolve_section_policies`.
+            parent_section_chain: Enclosing section classes (outermost first)
+                when loading a nested section, or empty for a root load.
+                Recorded on the instance so direct nested `reload()` re-folds
+                live ancestor policies.
             section_ancestors: Classes on the active nested-section path,
                 including the current class. None initializes the path for a
                 root load; nested calls receive their parent's path.
@@ -1347,7 +1375,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             section_ancestors = (cls,)
         prefix = cls.env_prefix
         policies = resolve_section_policies(cls, parent_policies)
-        self._parent_policies = parent_policies
+        self._parent_section_chain = parent_section_chain
         errors: list[ValidationError] = []
 
         if is_root and validate:
@@ -1397,6 +1425,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     override=override,
                     read_environ=read_environ,
                     section_policies=policies,
+                    parent_section_chain=parent_section_chain,
                     section_ancestors=section_ancestors,
                 )
                 setattr(self, field_name, value)
@@ -1757,6 +1786,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
         staging = _clone_staging_instance(self)
+        parent_policies = _resolve_parent_policies(self._parent_section_chain)
         try:
             staging._load_fields(
                 None,
@@ -1765,7 +1795,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 read_environ=params.read_environ,
                 is_root=True,
                 root_schema=root_schema,
-                parent_policies=self._parent_policies,
+                parent_policies=parent_policies,
+                parent_section_chain=self._parent_section_chain,
             )
             # Loading, validation, and post_load() all ran against the staging
             # clone; any failure above left this instance untouched.
@@ -2365,6 +2396,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Returns:
             Formatted string describing the configuration
 
+        Raises:
+            ValueError: If output_format is not recognized
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded
+
         Example:
             ```python
             class AppConfig(DotEnvConfig):
@@ -2424,6 +2460,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Returns:
             .env.example file content
+
+        Raises:
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded
 
         Example:
             ```python

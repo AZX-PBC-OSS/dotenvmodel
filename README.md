@@ -1362,7 +1362,7 @@ settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 
 Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)). See [Known Limitations](#known-limitations) for `Optional[NestedConfig]`.
 
-The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both.
+The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) if you have nested sections under a root config that sets non-default policies.
 
 ## Error Handling
 
@@ -1600,6 +1600,42 @@ See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for
 - Python 3.12+
 - python-dotenv
 - typing-extensions
+
+## Upgrading to 1.7
+
+### Nested Section Policy Inheritance
+
+Starting in 1.7, nested `DotEnvConfig` sections inherit their enclosing class's processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — unless overridden on the nested class (or an intermediate base/mixin) or per field. Previously, nested sections always evaluated those three settings against `DotEnvConfig`'s own defaults (`strip_strings = False`, `url_unquote_secrets = True`, `interpolate_values = True`), ignoring the parent class.
+
+Review nested configs whose enclosing class sets any non-default policy, because loaded values can change without raising an error:
+
+- **`strip_strings = True` on an enclosing class** now strips string-like fields in nested sections too.
+- **`url_unquote_secrets = False` on an enclosing class** now keeps percent-encoded `SecretStr` values raw in nested sections too.
+- **`interpolate_values = False` on an enclosing class** now disables `${VAR}` interpolation in dotfile values and literal string defaults in nested sections too.
+
+To preserve the previous standalone behavior for a nested section or specific field, opt out explicitly:
+
+```python
+class LegacyNestedSection(DotEnvConfig):
+    env_prefix = "LEGACY_"
+
+    # Restore standalone defaults for the whole nested section:
+    strip_strings: bool = False
+    url_unquote_secrets: bool = True
+    interpolate_values: bool = True
+
+    token: SecretStr = Field()
+    raw_value: str = Field()
+
+
+class SelectiveNestedSection(DotEnvConfig):
+    env_prefix = "NESTED_"
+
+    # Or opt out per field while inheriting the rest:
+    raw_value: str = Field(strip=False)
+    encoded_secret: SecretStr = Field(url_unquote=True)
+    templated: str = Field(default="${BASE}/v1", interpolate=True)
+```
 
 ## Known Limitations
 

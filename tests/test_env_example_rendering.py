@@ -331,6 +331,104 @@ class TestParseableRendering:
 
         assert _generated_value(example, "CHOICE") == "<<set per environment>>"
 
+    def test_bare_enum_defaults_with_lossy_dotenv_syntax_render_placeholder(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Bare Enum defaults with comments or whitespace must not reload as another member."""
+
+        class Choice(Enum):
+            COMMENT = "a # b"
+            PLAIN = "a"
+            WHITESPACE = "   "
+            EMPTY = ""
+
+        class Config(DotEnvConfig):
+            comment_choice: Choice = Field(default=Choice.COMMENT)
+            whitespace_choice: Choice = Field(default=Choice.WHITESPACE)
+            plain_choice: Choice = Field(default=Choice.PLAIN)
+            empty_choice: Choice = Field(default=Choice.EMPTY)
+            optional_empty_choice: Choice | None = Field(default=Choice.EMPTY)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            example = Config.generate_env_example()
+
+        assert _generated_value(example, "COMMENT_CHOICE") == "<<set per environment>>"
+        assert _generated_value(example, "WHITESPACE_CHOICE") == "<<set per environment>>"
+        assert _generated_value(example, "OPTIONAL_EMPTY_CHOICE") == "<<set per environment>>"
+        assert _generated_value(example, "PLAIN_CHOICE") == "a"
+        assert _generated_value(example, "EMPTY_CHOICE") == ""
+        assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+
+        # Writing the non-placeholder lines to a real .env file and loading
+        # confirms safe Enum defaults still round-trip while lossy ones stay
+        # behind the placeholder instead of silently selecting PLAIN or EMPTY.
+        raw = _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({"<<set per environment>>"})
+        )
+        assert raw == {"PLAIN_CHOICE": "a", "EMPTY_CHOICE": ""}
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.comment_choice is Choice.COMMENT
+        assert loaded.whitespace_choice is Choice.WHITESPACE
+        assert loaded.plain_choice is Choice.PLAIN
+        assert loaded.empty_choice is Choice.EMPTY
+        assert loaded.optional_empty_choice is Choice.EMPTY
+
+    def test_enum_collection_defaults_with_lossy_items_render_placeholder(
+        self, tmp_path: Path
+    ) -> None:
+        """Enum collections with comment, padded, empty, or separator items emit placeholders."""
+
+        class Choice(Enum):
+            COMMENT = "a # b"
+            PADDED = " pad "
+            PLAIN = "a"
+            EMPTY = ""
+
+        class Config(DotEnvConfig):
+            with_comment: list[Choice] = Field(default=[Choice.COMMENT, Choice.PLAIN])
+            with_padded: list[Choice] = Field(default=[Choice.PLAIN, Choice.PADDED])
+            with_empty: list[Choice] = Field(default=[Choice.EMPTY])
+            as_dict_key: dict[Choice, str] = Field(default={Choice.COMMENT: "v"})
+            safe_list: list[Choice] = Field(default=[Choice.PLAIN])
+
+        example = Config.generate_env_example()
+
+        for env_var in ("WITH_COMMENT", "WITH_PADDED", "WITH_EMPTY", "AS_DICT_KEY"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+        assert _generated_value(example, "SAFE_LIST") == "a"
+
+        raw = _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({"<<set per environment>>"})
+        )
+        assert raw == {"SAFE_LIST": "a"}
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.safe_list == [Choice.PLAIN]
+
+    def test_non_literal_collection_defaults_with_lossy_dotenv_syntax_render_placeholder(
+        self, tmp_path: Path
+    ) -> None:
+        """Unquoted collection defaults that dotenv would rewrite emit placeholders."""
+
+        class Config(DotEnvConfig):
+            commented_list: list[str] = Field(default=["a # b", "c"])
+            padded_list: list[str] = Field(default=[" pad "])
+            commented_set: set[str] = Field(default={"a # b", "c"})
+            commented_dict: dict[str, str] = Field(default={"k": "a # b"})
+            safe_list: list[str] = Field(default=["a", "c"])
+
+        example = Config.generate_env_example()
+
+        for env_var in ("COMMENTED_LIST", "PADDED_LIST", "COMMENTED_SET", "COMMENTED_DICT"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+        assert _generated_value(example, "SAFE_LIST") == "a,c"
+
+        raw = _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({"<<set per environment>>"})
+        )
+        assert raw == {"SAFE_LIST": "a,c"}
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.safe_list == ["a", "c"]
+
     def test_dotenv_syntax_in_literal_defaults_renders_placeholder(self) -> None:
         """Unquoted dotenv syntax must not select a different declared member on reload."""
 

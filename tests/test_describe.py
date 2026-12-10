@@ -31,6 +31,9 @@ from dotenvmodel.describe.renderers import (
 )
 from dotenvmodel.fields import FieldInfo
 
+type _AliasedPortList = list[int]
+type _AliasedPort = int
+
 
 class TestFormatTypeName:
     """Test type name formatting."""
@@ -1724,6 +1727,14 @@ class TestTypeParsingHints:
         assert "comma-separated" in hint
         assert "1,2,3,4" in hint
 
+    def test_get_type_parsing_hint_aliased_list_int(self) -> None:
+        """Parsing hints expand type aliases to their underlying collection type."""
+        from dotenvmodel.describe.formatters import get_type_parsing_hint
+
+        hint = get_type_parsing_hint(_AliasedPortList, None)
+        assert "comma-separated" in hint
+        assert "1,2,3,4" in hint
+
     def test_get_type_parsing_hint_custom_separator(self) -> None:
         """Test parsing hint shows custom separator."""
         from dotenvmodel.describe.formatters import get_type_parsing_hint
@@ -1797,6 +1808,18 @@ class TestConstraintExamples:
 
         # Should have invalid examples
         assert len(examples["invalid"]) > 0
+        assert any("too small" in ex for ex in examples["invalid"])
+        assert any("too large" in ex for ex in examples["invalid"])
+
+    def test_generate_numeric_constraint_examples_for_aliased_int(self) -> None:
+        """Constraint examples expand type aliases to their underlying numeric type."""
+        from dotenvmodel.fields import FieldInfo
+
+        field_info = FieldInfo(ge=1, le=100)
+        examples = generate_constraint_examples(_AliasedPort, field_info)
+
+        assert "1" in examples["valid"]
+        assert "100" in examples["valid"]
         assert any("too small" in ex for ex in examples["invalid"])
         assert any("too large" in ex for ex in examples["invalid"])
 
