@@ -3,6 +3,7 @@
 import math
 import sys
 import typing
+from collections.abc import Callable
 from typing import Annotated, Any, ClassVar, Final, ForwardRef, Literal
 
 import pytest
@@ -509,6 +510,16 @@ class TestClassVarAnnotations:
 
         _assert_class_state(config_cls, 5)
 
+    def test_classvar_value_is_available_to_later_annotations(self) -> None:
+        class Config(DotEnvConfig):
+            DEFAULT_MODE: ClassVar = "fast"
+            mode: Literal[DEFAULT_MODE] = Field(default=DEFAULT_MODE)  # type: ignore[reportInvalidTypeForm]  # ty: ignore[invalid-type-form]  # Exercise a runtime class constant in an annotation.
+
+        assert Config.DEFAULT_MODE == "fast"
+        assert set(Config.get_fields()) == {"mode"}
+        assert typing.get_args(Config.get_fields()["mode"][0]) == ("fast",)
+        assert Config.load_from_dict({}).mode == "fast"
+
     def test_classvar_descriptor_is_preserved(self) -> None:
         class Descriptor:
             def __set_name__(self, owner: type, name: str) -> None:
@@ -570,6 +581,28 @@ class TestFieldTypeAnnotationFidelity:
 
         assert Config.get_fields()["int"][0] is int
         assert Config.load_from_dict({"INT": "5"}).int == 5
+
+    def test_builtin_named_field_inside_generic_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            int: list[int] = Field(default_factory=list)  # type: ignore[reportGeneralTypeIssues, reportInvalidTypeForm]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] == list[int]
+        assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+    def test_ellipsis_default_keeps_ellipsis_inside_the_annotation(self) -> None:
+        """`...` marks a field required; it is never a shadowed type name."""
+
+        class Variadic(DotEnvConfig):
+            pair: tuple[str, ...] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Ellipsis is the required-field spelling, not a value.
+
+        class Callback(DotEnvConfig):
+            handler: Callable[..., str] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Ellipsis is the required-field spelling, not a value.
+
+        assert Variadic.get_fields()["pair"][0] == tuple[str, ...]
+        assert Variadic.load_from_dict({"PAIR": "a,b"}).pair == ("a", "b")
+        assert Callback.get_fields()["handler"][0] == Callable[..., str]
+        with pytest.raises(MissingFieldError):
+            Variadic.load_from_dict({})
 
     @pytest.mark.parametrize(
         ("annotation", "default", "expected_type"),

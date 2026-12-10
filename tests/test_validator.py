@@ -14,6 +14,7 @@ from dotenvmodel import (
     TypeCoercionError,
 )
 from dotenvmodel.fields import FieldInfo, ValidatorContext
+from tests.conftest import assert_secret_absent_from_chain
 
 
 def check_starts_sk(value: Any, ctx: ValidatorContext) -> Any:
@@ -21,19 +22,6 @@ def check_starts_sk(value: Any, ctx: ValidatorContext) -> Any:
     if not str(value).startswith("sk-"):
         raise ValueError("API key must start with 'sk-'")
     return value
-
-
-def _assert_absent_from_chain(error: BaseException, *needles: str) -> None:
-    """Assert no needle appears anywhere in ``error`` or its cause/context chain."""
-    current: BaseException | None = error
-    while current is not None:
-        for needle in needles:
-            assert needle not in str(current)
-            assert needle not in repr(current)
-            assert needle not in repr(getattr(current, "value", ""))
-            assert needle not in str(getattr(current, "error_msg", ""))
-            assert needle not in str(getattr(current, "constraint", ""))
-        current = current.__cause__ or current.__context__
 
 
 def _config_with_validator(
@@ -509,7 +497,7 @@ class TestValidatorSensitiveHardening:
         assert err.__cause__ is None
         assert err.__context__ is None
         # Exhaustive walk: nothing in the chain carries the secret/text
-        _assert_absent_from_chain(err, "super-secret", "bad secret")
+        assert_secret_absent_from_chain(err, "super-secret", "bad secret")
 
     def test_dsn_hook_error_password_absent_everywhere(self) -> None:
         """A RuntimeError on a DSN field never leaks the URL password."""
@@ -674,7 +662,7 @@ class TestValidatorSensitiveCollections:
         assert err.value == "**********"
         assert err.__cause__ is None
         assert err.__context__ is None
-        _assert_absent_from_chain(err, "hunter2", "hook prose")
+        assert_secret_absent_from_chain(err, "hunter2", "hook prose")
 
 
 class TestValidatorNoneReturn:

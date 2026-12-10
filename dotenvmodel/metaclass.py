@@ -6,6 +6,7 @@ import ast
 import copy
 import inspect
 import sys
+import types
 from typing import (
     Annotated,
     Any,
@@ -13,6 +14,7 @@ from typing import (
     Final,
     ForwardRef,
     Literal,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -86,6 +88,58 @@ def _is_optional_type(field_type: object) -> bool:
     return False
 
 
+def _restore_shadowed_annotation(annotation: Any, field_name: str, assigned: Any) -> Any:
+    """Replace an assigned field value captured where its type was intended.
+
+    Python evaluates an annotated assignment's annotation with the assigned
+    value already in the class namespace: ``int: list[int] = Field()`` can
+    therefore record ``list[FieldInfo(...)]``. Replace that identical value
+    with the field name so normal hint resolution sees the builtin or outer
+    type instead. Complete annotations matching their defaults (for example
+    ``value: type = type``), ``None`` and ``...`` (``value: None = None``,
+    ``pair: tuple[str, ...] = ...``), and user data inside Literal/Annotated
+    metadata must remain unchanged.
+    """
+    if annotation is assigned:
+        if assigned is None or assigned is ...:
+            # `None` and `Ellipsis` are annotation components in their own
+            # right (`None` a type, `...` the variadic marker and the
+            # required-field spelling), never a placeholder shadowing a name.
+            return annotation
+        annotation_name = (
+            assigned if isinstance(assigned, str) else getattr(assigned, "__name__", None)
+        )
+        if annotation_name is None or annotation_name == field_name:
+            return field_name
+        return annotation
+
+    if isinstance(annotation, list):
+        items = [_restore_shadowed_annotation(item, field_name, assigned) for item in annotation]
+        if all(new is old for new, old in zip(items, annotation, strict=True)):
+            return annotation
+        return items
+
+    origin = get_origin(annotation)
+    if origin is Literal:
+        return annotation
+    args = get_args(annotation)
+    if not args:
+        return annotation
+
+    if origin is Annotated:
+        resolved = _restore_shadowed_annotation(args[0], field_name, assigned)
+        if resolved is args[0]:
+            return annotation
+        return Annotated[(resolved, *args[1:])]
+
+    resolved_args = tuple(_restore_shadowed_annotation(arg, field_name, assigned) for arg in args)
+    if all(new is old for new, old in zip(resolved_args, args, strict=True)):
+        return annotation
+    if origin is types.UnionType or origin is Union:
+        return Union[resolved_args]  # noqa: UP007  # Dynamic alias reconstruction.
+    return origin[resolved_args]
+
+
 # Annotations that configure field processing for the whole class instead of
 # defining fields. They are skipped by field discovery and keep their value as
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
@@ -124,7 +178,11 @@ def _validate_extra_ignored_vars(raw: object) -> None:
             )
 
 
-def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]:
+def _get_annotations_from_namespace(
+    namespace: dict[str, Any],
+    module_globals: dict[str, Any],
+    localns: dict[str, Any],
+) -> dict[str, Any]:
     """Extract annotations from a class namespace dict.
 
     On Python 3.14+ (PEP 649/749), annotations are lazily evaluated and
@@ -142,17 +200,23 @@ def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]
 
         annotate_func = annotationlib.get_annotate_from_class_namespace(namespace)
         if annotate_func is not None:
-            # A lazy class annotation closes over the class dictionary. Remove
-            # annotated attributes while evaluating it so a field's assigned
-            # value cannot shadow a builtin or outer type of the same name.
+            # A lazy annotation closes over the class dictionary, where an
+            # assigned field can shadow a type in its own or a later field's
+            # annotation (``int: list[int]``). Remove only actual fields while
+            # evaluating: ClassVar constants, private names, and class settings
+            # remain available as values in annotations such as Literal[NAME].
             annotation_names = annotationlib.call_annotate_function(
                 annotate_func, annotationlib.Format.STRING
             )
-            assigned = {
-                field_name: namespace.pop(field_name)
-                for field_name in annotation_names
+            assigned_names = [
+                field_name
+                for field_name, annotation in annotation_names.items()
                 if field_name in namespace
-            }
+                and not field_name.startswith("_")
+                and field_name not in _CLASS_SETTINGS
+                and not _is_classvar_annotation(annotation, module_globals, namespace, localns)
+            ]
+            assigned = {name: namespace.pop(name) for name in assigned_names}
             try:
                 return annotationlib.call_annotate_function(
                     annotate_func, annotationlib.Format.FORWARDREF
@@ -261,20 +325,6 @@ def _is_textual_wrapper(node: ast.expr, namespaces: tuple[dict[str, Any], ...]) 
     return _head_name(node) in ("Annotated", "Final")
 
 
-def _parse_annotation_string(annotation: str) -> ast.expr | None:
-    """Parse a string annotation to an expression, unwrapping one quoted layer.
-
-    PEP 563 stores ``X: "ClassVar[int]"`` as the string
-    ``"'ClassVar[int]'"``, so a string constant round-trips through the
-    parser twice. Invalid annotation text yields `None` instead of a
-    `SyntaxError`; field hint resolution then reports it against its field.
-    """
-    node = _parse_expression(annotation)
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return _parse_expression(node.value)
-    return node
-
-
 def _parse_expression(source: str) -> ast.expr | None:
     try:
         return ast.parse(source.strip(), mode="eval").body
@@ -287,11 +337,18 @@ def _is_string_classvar(
     namespaces: tuple[dict[str, Any], ...],
 ) -> bool:
     """Whether a string annotation declares a `ClassVar`."""
-    node = _parse_annotation_string(annotation)
+    node = _parse_expression(annotation)
+    while node is not None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            # PEP 563 stores an explicitly quoted annotation as a string
+            # constant, including when it is nested inside Annotated/Final.
+            node = _parse_expression(node.value)
+        elif isinstance(node, ast.Subscript) and _is_textual_wrapper(node.value, namespaces):
+            node = _first_subscript_arg(node)
+        else:
+            break
     if node is None:
         return False
-    while isinstance(node, ast.Subscript) and _is_textual_wrapper(node.value, namespaces):
-        node = _first_subscript_arg(node)
     head = node.value if isinstance(node, ast.Subscript) else node
     resolved = _resolve_head(head, namespaces)
     if resolved is not _NOT_FOUND:
@@ -644,27 +701,16 @@ class ConfigMeta(type):
         if "extra_ignored_vars" in namespace:
             _validate_extra_ignored_vars(namespace["extra_ignored_vars"])
 
-        hints = _get_annotations_from_namespace(namespace)
         module_globals = _module_globals(namespace)
         localns = _defining_frame_locals(namespace)
+        hints = _get_annotations_from_namespace(namespace, module_globals, localns)
         own_fields: set[str] = set()
 
         for field_name, field_type in hints.items():
-            if field_name in namespace and field_type is namespace[field_name]:
-                # Eager annotated assignment can record the value just assigned
-                # to a same-named type (``int: int = Field()``). Re-resolve that
-                # name later with field placeholders excluded. Identity alone is
-                # not enough: ``value: type = type``, ``value: "str" = "str"``,
-                # and ``value: None = None`` already record the intended annotation.
-                annotation_name = (
-                    field_type
-                    if isinstance(field_type, str)
-                    else getattr(field_type, "__name__", None)
+            if field_name in namespace:
+                field_type = _restore_shadowed_annotation(
+                    field_type, field_name, namespace[field_name]
                 )
-                if field_type is not None and (
-                    annotation_name is None or annotation_name == field_name
-                ):
-                    field_type = field_name
             if field_name.startswith("_"):
                 continue
             # Class-level settings, not fields

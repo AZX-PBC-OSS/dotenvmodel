@@ -422,7 +422,7 @@ Semantics:
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
 
 !!! warning "Keep secrets out of error messages"
-    The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN/`Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
+    The library applies sensitive-field redaction to per-field load errors for `SecretStr`, DSN types, collection types holding either, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 !!! note "When the hook does not run"
     `post_load()` does not run on bare `Cls()` construction (no load path is involved), and it does not run if any field fails to load. On `reload()` the hook runs against an isolated staging clone: its mutations are committed to your instance only if it succeeds, and a failure (returned errors or a raised exception) discards the entire reload, leaving the instance as it was. The clone is shallow, so in-place mutation of an already-shared object (a mutable custom attribute, a slot value, or a `default_factory` returning a shared object) is not rolled back.

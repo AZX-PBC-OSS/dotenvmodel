@@ -12,8 +12,16 @@ from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    ValidationError,
+    ValidatorContext,
+    field_validator,
+)
 from dotenvmodel.types import SecretStr
+from tests.conftest import assert_secret_absent_from_chain
 
 if TYPE_CHECKING:
     import typing as typing_only
@@ -237,6 +245,14 @@ class TestStringClassVarAnnotations:
         assert "CONSTANT" not in Config.get_fields()
         assert Config.CONSTANT == 5
 
+    def test_annotated_string_classvar(self) -> None:
+        class Config(DotEnvConfig):
+            # The quoted inner annotation is the input under test.
+            CONSTANT: Annotated["ClassVar[int]", "metadata"] = 5  # noqa: UP037
+
+        assert "CONSTANT" not in Config.get_fields()
+        assert Config.CONSTANT == 5
+
     def test_double_quoted_classvar(self) -> None:
         class Config(DotEnvConfig):
             # The quoted spelling is the input under test; ruff would rather
@@ -411,3 +427,90 @@ class TestUnresolvableFieldAnnotations:
             )
 
         assert isinstance(exc_info.value.__cause__, AttributeError)
+
+
+REVOKED_TOKEN = "hunter2-revoked-token"
+
+
+class TestSensitiveCollectionLifecycle:
+    """A PEP 563 config exercising every sensitive-collection behaviour at once.
+
+    Combines stringified annotations with a `ClassVar` whose inner type is
+    only visible to type checkers, a sensitive `list[SecretStr]` field under
+    a collection constraint and a decorator hook, custom instance state
+    produced by `post_load()`, and the staged exception-atomic `reload()`.
+    """
+
+    def test_load_redact_and_reload_lifecycle(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Config(DotEnvConfig):
+            VERSION: ClassVar[str] = "2.1"
+            # The inner type exists for type checkers only, so the metaclass
+            # must skip this ClassVar before ever resolving its annotation.
+            PROTOCOL: ClassVar[TypeCheckingOnlyType]
+
+            app_name: str = Field(default="svc")
+            tokens: list[SecretStr] = Field(min_items=1, max_items=4)
+
+            @field_validator("tokens")
+            def reject_revoked(
+                self, value: list[SecretStr], ctx: ValidatorContext
+            ) -> list[SecretStr]:
+                for token in value:
+                    if token.get_secret_value() == REVOKED_TOKEN:
+                        # Deliberately leak the plaintext into the hook error;
+                        # the raised violation must not carry it onward.
+                        raise ValueError(f"token revoked: {token.get_secret_value()}")
+                return value
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.token_count = len(self.tokens)
+                return None
+
+        # ClassVar is preserved on the class and excluded from the registry.
+        assert Config.VERSION == "2.1"
+        assert not hasattr(Config, "PROTOCOL")
+        assert set(Config.get_fields()) == {"app_name", "tokens"}
+
+        monkeypatch.setenv("APP_NAME", "gateway")
+        monkeypatch.setenv("TOKENS", "alpha-secret,beta-secret")
+        config = Config.load()
+
+        assert config.app_name == "gateway"
+        assert [t.get_secret_value() for t in config.tokens] == ["alpha-secret", "beta-secret"]
+        assert config.token_count == 2
+
+        # repr() masks the sensitive collection wholesale and never shows
+        # ClassVar state; describe() documents only real fields.
+        rendered = repr(config)
+        assert "tokens='**********'" in rendered
+        assert "alpha-secret" not in rendered
+        assert "VERSION" not in rendered
+
+        table = Config.describe()
+        assert "TOKENS" in table and "APP_NAME" in table
+        assert "VERSION" not in table and "PROTOCOL" not in table
+
+        # A reload failing on the sensitive collection is exception-atomic:
+        # the hook's plaintext never reaches the raised error or its chain,
+        # and every prior binding survives untouched.
+        before = dict(vars(config))
+        params_before = config.loaded_with()
+        monkeypatch.setenv("TOKENS", f"alpha-secret,{REVOKED_TOKEN}")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config.reload()
+
+        assert_secret_absent_from_chain(exc_info.value, REVOKED_TOKEN)
+        assert exc_info.value.value == "**********"
+        assert vars(config) == before
+        assert config._loaded is True
+        assert config.loaded_with() is params_before
+        assert Config.VERSION == "2.1"
+
+        # A subsequent valid reload commits onto the same instance.
+        monkeypatch.setenv("TOKENS", "gamma-secret")
+        assert config.reload() is config
+        assert [t.get_secret_value() for t in config.tokens] == ["gamma-secret"]
+        assert config.app_name == "gateway"
+        assert config.token_count == 1
+        assert Config.VERSION == "2.1"

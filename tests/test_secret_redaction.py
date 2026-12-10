@@ -33,6 +33,7 @@ from dotenvmodel import (
 )
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.types import BaseDsn, PostgresDsn, RedisDsn, SecretStr
+from tests.conftest import assert_secret_absent_from_chain
 
 SECRET = "s3cr3t-pw"
 DSN = f"postgresql://dbuser:{SECRET}@db.example.com:5432/appdb"
@@ -48,18 +49,6 @@ class _DsnConfig(DotEnvConfig):
 
 def _config() -> _DsnConfig:
     return _DsnConfig.load_from_dict({"DATABASE_URL": DSN})
-
-
-def _assert_absent_from_chain(error: BaseException, needle: str) -> None:
-    """Assert ``needle`` appears nowhere in ``error`` or its cause/context chain."""
-    current: BaseException | None = error
-    while current is not None:
-        assert needle not in str(current)
-        assert needle not in repr(current)
-        assert needle not in repr(getattr(current, "value", ""))
-        assert needle not in str(getattr(current, "error_msg", ""))
-        assert needle not in str(getattr(current, "constraint", ""))
-        current = current.__cause__ or current.__context__
 
 
 def _single_field_config(field_type: Any, **field_kwargs: Any) -> type[DotEnvConfig]:
@@ -124,7 +113,7 @@ class TestDsnCoercionErrorRedaction:
     """A DSN that fails coercion must not echo its password in the error."""
 
     def _assert_password_masked(self, error: TypeCoercionError) -> None:
-        _assert_absent_from_chain(error, SECRET)
+        assert_secret_absent_from_chain(error, SECRET)
 
     def test_type_coercion_error_masks_password(self) -> None:
         class Config(DotEnvConfig):
@@ -1204,7 +1193,7 @@ class TestSecretStrExceptionChain:
         assert "super-secret-value-that-is-long" not in rendered
 
     def test_no_plaintext_anywhere_in_chain(self) -> None:
-        _assert_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
+        assert_secret_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
 
 
 class TestSensitiveCollectionRedaction:
@@ -1248,8 +1237,8 @@ class TestSensitiveCollectionRedaction:
         assert err.value == "**********"
         assert err.__cause__ is None
         assert err.__context__ is None
-        _assert_absent_from_chain(err, "tok-one")
-        _assert_absent_from_chain(err, "tok-two")
+        assert_secret_absent_from_chain(err, "tok-one")
+        assert_secret_absent_from_chain(err, "tok-two")
 
     @pytest.mark.parametrize(
         ("field_type", "default"),

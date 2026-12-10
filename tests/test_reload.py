@@ -14,6 +14,8 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
+from dotenvmodel.types import PostgresDsn
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestReload:
@@ -665,3 +667,44 @@ class TestReloadAtomicity:
 
         assert vars(config) == before
         assert (config.value, config.port) == ("env-value", 3)
+
+
+class TestReloadSensitiveCollectionAtomicity:
+    """A failed reload() of a secret-holding collection redacts the whole
+    error chain and preserves every prior binding; a valid one commits."""
+
+    def test_failed_reload_of_dsn_map_redacts_and_preserves_state(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            replicas: dict[str, PostgresDsn] = Field()
+
+            @field_validator("replicas")
+            def reject_loopback(
+                self, value: dict[str, PostgresDsn], ctx: ValidatorContext
+            ) -> dict[str, PostgresDsn]:
+                for name, dsn in value.items():
+                    if "127.0.0.1" in dsn:
+                        # Deliberately leak the password into the hook error;
+                        # the raised violation must not carry it onward.
+                        raise ValueError(f"replica {name} must not be loopback: {dsn}")
+                return value
+
+        monkeypatch.setenv("REPLICAS", "primary=postgresql://db:pw-one@prod.example.com/app")
+        config = Config.load()
+        assert config.replicas == {"primary": "postgresql://db:pw-one@prod.example.com/app"}
+        before = dict(vars(config))
+        params_before = config.loaded_with()
+
+        monkeypatch.setenv("REPLICAS", "primary=postgresql://db:pw-two@127.0.0.1/app")
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config.reload()
+
+        assert_secret_absent_from_chain(exc_info.value, "pw-two")
+        assert exc_info.value.value == "**********"
+        assert vars(config) == before
+        assert config._loaded is True
+        assert config.loaded_with() is params_before
+        assert config.replicas["primary"] == "postgresql://db:pw-one@prod.example.com/app"
+
+        monkeypatch.setenv("REPLICAS", "primary=postgresql://db:pw-three@standby.example.com/app")
+        assert config.reload() is config
+        assert config.replicas == {"primary": "postgresql://db:pw-three@standby.example.com/app"}
