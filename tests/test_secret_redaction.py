@@ -22,7 +22,13 @@ from enum import Enum
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, MultipleValidationErrors, TypeCoercionError
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    MultipleValidationErrors,
+    TypeCoercionError,
+)
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.types import BaseDsn, PostgresDsn, RedisDsn, SecretStr
 
@@ -318,6 +324,22 @@ class TestDsnDefaultRedactionInDocs:
         assert SECRET not in Config.generate_env_example()
         assert SECRET not in Config.describe(output_format="markdown")
 
+    def test_one_slash_scheme_typo_default_masked_in_describe_and_env_example(self) -> None:
+        typo_dsn = f"postgresql:/dbuser:{SECRET}@host/db"
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field(default=typo_dsn)
+
+        env_example = Config.generate_env_example()
+        described_table = Config.describe(output_format="table", truncate=False)
+        described_markdown = Config.describe(output_format="markdown", truncate=False)
+
+        assert SECRET not in env_example
+        assert "postgresql:/dbuser:***@host/db" in env_example
+        assert SECRET not in described_table
+        assert "postgresql:/dbuser:***@host/db" in described_table
+        assert SECRET not in described_markdown
+
 
 class TestMultiHostDsnRedaction:
     """libpq multi-host DSNs redact credentials on every display path."""
@@ -595,6 +617,52 @@ class TestRedactionHelper:
             redact_url_password(f"postgresql://dbuser:{'9' * 5000}/db")
             == "postgresql://dbuser:***/db"
         )
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("postgresql:/dbuser:S3CR3T@host/db", "postgresql:/dbuser:***@host/db"),
+            ("postgresql:/dbuser:my p@ss@host/db", "postgresql:/dbuser:***@host/db"),
+            (
+                "postgresql:/dbuser:S3CR3T@[::1],[2001:db8::1]/db",
+                "postgresql:/dbuser:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                "postgresql:/dbuser:S3CR3T@host/db?password=qsec&sslmode=require",
+                "postgresql:/dbuser:***@host/db?password=***&sslmode=require",
+            ),
+        ],
+        ids=[
+            "basic",
+            "whitespace-and-at-in-password",
+            "multi-host-ipv6",
+            "with-query-secret",
+        ],
+    )
+    def test_one_slash_scheme_typo_masks_userinfo(self, url: str, expected: str) -> None:
+        # A missing second slash moves userinfo into urlparse().path; masking
+        # must still redact the password without losing query redaction.
+        assert redact_url_password(url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "file:/dir:v1/foo",
+            "postgresql:///mydb",
+            "postgresql:/path/u:p@h",
+            "postgresql:/user@host/db",
+            "postgresql:/user:@host/db",
+        ],
+        ids=[
+            "benign-colon-path",
+            "three-slash-empty-authority",
+            "deeper-path-segment",
+            "username-without-password",
+            "empty-password",
+        ],
+    )
+    def test_one_slash_non_userinfo_paths_preserved(self, url: str) -> None:
+        assert redact_url_password(url) == url
 
 
 class TestRedactionInternals:
@@ -966,6 +1034,17 @@ class TestCredentialLeakRegressions:
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"DATABASE_URL": bad})
         assert SECRET not in str(exc_info.value)
+
+    def test_one_slash_scheme_typo_not_leaked_in_error_display(self) -> None:
+        class Config(DotEnvConfig):
+            database_url: str = Field(min_length=999)
+
+        bad = f"postgresql:/dbuser:{SECRET}@host/db"
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        assert SECRET not in str(exc_info.value)
+        assert "postgresql:/dbuser:***@host/db" in str(exc_info.value)
 
     def test_additional_credential_words_masked(self) -> None:
         from dotenvmodel._redaction import _is_sensitive_key

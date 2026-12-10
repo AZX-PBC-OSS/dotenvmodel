@@ -123,6 +123,10 @@ _USERINFO_PW = re.compile(r"(://[^:/?#@\s]*:)[^/?#\s]+(@)")
 # Anchored ``scheme://`` prefix after the leading C0/space characters that
 # urlsplit ignores. Prose with an embedded URL keeps ``_USERINFO_PW``.
 _ANCHORED_SCHEME = re.compile(r"^[\x00-\x20]*[A-Za-z][A-Za-z0-9+.-]*://")
+# Anchored single-slash typo (``postgresql:/user:pw@host/db``), never ``://``
+# or ``:///``. urlparse puts everything after ``:/`` in ``path`` with an empty
+# ``netloc``, so authority redaction would otherwise miss the userinfo.
+_ONE_SLASH_SCHEME = re.compile(r"^[\x00-\x20]*[A-Za-z][A-Za-z0-9+.-]*:/(?!/)")
 _NETWORK_PATH = re.compile(r"^[\x00-\x20]*//")
 # Where urllib.parse ends the authority after stripping ASCII tabs/newlines
 # (``;`` is not a separator, it is data).
@@ -257,22 +261,31 @@ def _redact_hostlist(hostlist: str) -> str:
     return hostlist
 
 
-def _redact_authority(authority: str) -> str:
-    """Mask any credential carried by a URL authority.
+def _redact_userinfo(authority: str) -> str:
+    """Mask any userinfo password in ``authority``, leaving the host list intact.
 
     ``urllib.parse`` splits userinfo at the last ``@``, so splitting the same
     way keeps a password containing ``@`` (or ``:``, ``;``, spaces) whole.
-    The host list is checked too: even with userinfo present, a stray password
-    can occupy a port slot (``user@host:secret``), and with no userinfo at all
-    (``dbuser:secret``) that is the only place it can be. A non-empty port that
-    is not a valid 0..65535 integer masks its entry and comma tail, so single-
-    and multi-host password typos both fail closed.
     """
     userinfo, at, hostlist = authority.rpartition("@")
     if at:
         username, colon, password = userinfo.partition(":")
         if colon and password:
-            userinfo = f"{username}:{_MASK}"
+            return f"{username}:{_MASK}@{hostlist}"
+    return authority
+
+
+def _redact_authority(authority: str) -> str:
+    """Mask any credential carried by a URL authority.
+
+    Masks userinfo via ``_redact_userinfo`` and then checks the host list too:
+    even with userinfo present, a stray password can occupy a port slot
+    (``user@host:secret``), and with no userinfo at all (``dbuser:secret``)
+    that is the only place it can be. A non-empty port that is not a valid
+    0..65535 integer masks its entry and comma tail, so single- and multi-host
+    password typos both fail closed.
+    """
+    userinfo, at, hostlist = _redact_userinfo(authority).rpartition("@")
     return f"{userinfo}{at}{_redact_hostlist(hostlist)}"
 
 
@@ -282,6 +295,28 @@ def _authority_end(value: str, start: int) -> int:
         if value[index] in _AUTHORITY_TERMINATORS:
             return index
     return len(value)
+
+
+def _redact_one_slash_userinfo(value: str) -> str:
+    """Mask userinfo in a one-slash scheme typo (``postgresql:/user:pw@host/db``).
+
+    Only the first segment after ``:/`` is inspected and only for userinfo
+    (``@`` present), never port-position colons, so benign paths like
+    ``file:/dir:v1/foo`` and deeper path segments like ``postgresql:/path/u:p@h``
+    stay untouched.
+    """
+    match = _ONE_SLASH_SCHEME.match(value)
+    if not match:
+        return value
+    start = match.end()
+    end = _authority_end(value, start)
+    segment = value[start:end]
+    if "@" not in segment:
+        return value
+    redacted = _redact_userinfo(segment)
+    if redacted == segment:
+        return value
+    return value[:start] + redacted + value[end:]
 
 
 def _redact_params_query_fragment(value: str) -> str:
@@ -324,9 +359,10 @@ def redact_url_password(value: str) -> str:
     """Return ``value`` with any URL credential replaced by ``***``.
 
     Masks the userinfo password (``user:pass@host`` -> ``user:***@host``,
-    including the scheme-less typo form ``user:pass@host`` with no ``//`` and
-    unparseable multi-host URLs whose password contains spaces), a credential
-    sitting in an authority's invalid port position (``dbuser:secret`` -> ``dbuser:***``),
+    including the scheme-less typo form ``user:pass@host`` with no ``//``,
+    the one-slash typo form ``scheme:/user:pass@host``, and unparseable
+    multi-host URLs whose password contains spaces), a credential sitting in
+    an authority's invalid port position (``dbuser:secret`` -> ``dbuser:***``),
     and the value of any sensitive key in the query string, fragment, or
     ``;``-params component (e.g. ``?password=`` / ``#access_token=`` /
     ``/path;password=``). Host, port, and non-sensitive parameters are
@@ -337,7 +373,9 @@ def redact_url_password(value: str) -> str:
     # mask a leading `user:pw@host/…` up front (anchored + a path/port lookahead
     # so `https://…` and email-shaped `cc:john@example.com` are left alone). Done
     # unconditionally so a later `://` (e.g. in a redirect param) can't skip it.
-    prefix_masked = _SCHEMELESS_PW.sub(rf"\1{_MASK}\2", value)
+    # Follow with the one-slash scheme typo (`scheme:/user:pw@host/…`), where
+    # urlparse would move userinfo into `path` with an empty `netloc`.
+    prefix_masked = _redact_one_slash_userinfo(_SCHEMELESS_PW.sub(rf"\1{_MASK}\2", value))
 
     try:
         parsed = urlparse(prefix_masked)

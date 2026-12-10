@@ -267,12 +267,16 @@ class BaseDsn(str):
         """Validate the authority of a single-host URL.
 
         Rejects an empty hostname (`http://user:pass@/`, `redis://:6379/0`), a
-        port that is not an integer in 0-65535, and a comma-separated host
-        list. Commas remain legal in the userinfo, so
+        comma-separated host list, and a port that is not an integer in
+        0-65535. Commas remain legal in the userinfo, so
         `http://u,1:p,w@example.com/path` is still accepted.
         """
         if cls.require_host and not parsed.hostname:
             raise ValueError(_MISSING_HOST)
+
+        hostlist = parsed.netloc.rpartition("@")[2]
+        if "," in hostlist:
+            raise ValueError(_MALFORMED_URL)
 
         # urlparse validates the port lazily through `.port`, whose ValueError
         # can quote the text occupying the port position. Raise a fixed message
@@ -284,10 +288,6 @@ class BaseDsn(str):
             invalid_port = True
         if invalid_port:
             raise ValueError(_INVALID_PORT)
-
-        hostlist = parsed.netloc.rpartition("@")[2]
-        if "," in hostlist:
-            raise ValueError(_MALFORMED_URL)
 
     def __repr__(self) -> str:
         """Return a redacted ``repr`` with any password masked.
@@ -428,7 +428,9 @@ def _recover_libpq_multi_host(value: str) -> ParseResult | None:
     return placeholder._replace(netloc=raw_netloc)
 
 
-def _parse_postgres_hosts(netloc: str, default_port: int) -> tuple[tuple[str, int], ...]:
+def _parse_postgres_hosts(
+    netloc: str, default_port: int, *, require_host: bool = True
+) -> tuple[tuple[str, int], ...]:
     """Resolve every endpoint in a libpq (possibly multi-host) authority.
 
     The single source of truth for `PostgresDsn.hosts` and for construction-time
@@ -439,12 +441,15 @@ def _parse_postgres_hosts(netloc: str, default_port: int) -> tuple[tuple[str, in
     (`%2Fvar%2Frun%2Fpostgresql`) survive.
 
     Raises:
-        ValueError: when the authority has no host, an empty or whitespace
-            entry, a malformed bracket literal, or an invalid port.
+        ValueError: when the authority has no host (and `require_host` is true),
+            an empty or whitespace entry, a malformed bracket literal, or an
+            invalid port.
     """
     _, _, hostlist = netloc.rpartition("@")
     if not hostlist:
-        raise ValueError(_MISSING_HOST)
+        if require_host:
+            raise ValueError(_MISSING_HOST)
+        return ()
 
     hosts: list[tuple[str, int]] = []
     for entry in hostlist.split(","):
@@ -552,34 +557,49 @@ class PostgresDsn(BaseDsn):
         return recovered
 
     @classmethod
+    def _effective_default_port(cls) -> int:
+        """Return `default_port`, falling back to PostgreSQL's 5432 when unset."""
+        return _POSTGRES_DEFAULT_PORT if cls.default_port is None else cls.default_port
+
+    @classmethod
     @override
     def _validate_authority(cls, parsed: ParseResult) -> None:
         """Validate every endpoint in the (possibly multi-host) authority."""
-        default_port = _POSTGRES_DEFAULT_PORT if cls.default_port is None else cls.default_port
-        _parse_postgres_hosts(parsed.netloc, default_port)
+        _parse_postgres_hosts(
+            parsed.netloc,
+            cls._effective_default_port(),
+            require_host=cls.require_host,
+        )
 
     @property
     def hosts(self) -> tuple[tuple[str, int], ...]:
         """Get every endpoint as an ordered `(host, port)` pair.
 
         A single-host DSN yields a 1-tuple; a multi-host DSN yields one pair per
-        comma-separated entry, in URL order. An entry without a port resolves to
+        comma-separated entry, in URL order; a hostless subclass with
+        `require_host = False` yields `()`. An entry without a port resolves to
         this DSN's `default_port`.
         """
-        default_port = _POSTGRES_DEFAULT_PORT if self.default_port is None else self.default_port
-        return _parse_postgres_hosts(self.parsed.netloc, default_port)
+        cls = type(self)
+        return _parse_postgres_hosts(
+            self.parsed.netloc,
+            cls._effective_default_port(),
+            require_host=cls.require_host,
+        )
 
     @property
     @override
     def host(self) -> str:
-        """Get the primary (first) endpoint's host."""
-        return self.hosts[0][0]
+        """Get the primary (first) endpoint's host, or `""` when hostless."""
+        hosts = self.hosts
+        return hosts[0][0] if hosts else ""
 
     @property
     @override
     def port(self) -> int:
-        """Get the primary (first) endpoint's port."""
-        return self.hosts[0][1]
+        """Get the primary (first) endpoint's port, or `default_port` when hostless."""
+        hosts = self.hosts
+        return hosts[0][1] if hosts else type(self)._effective_default_port()
 
     @property
     def database(self) -> str:

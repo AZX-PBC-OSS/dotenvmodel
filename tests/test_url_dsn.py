@@ -179,6 +179,74 @@ class TestPostgresDsn:
         assert dsn.hosts == (("h1", 6543), ("h2", 5433))
         assert dsn.port == 6543
 
+    @pytest.mark.parametrize(
+        ("url", "expected_user", "expected_password"),
+        [
+            ("postgresql:///mydb", None, None),
+            ("postgresql://user:pass@/mydb", "user", "pass"),
+        ],
+        ids=["empty-authority", "userinfo-only"],
+    )
+    def test_subclass_require_host_false_allows_hostless_urls(
+        self, url: str, expected_user: str | None, expected_password: str | None
+    ) -> None:
+        """Subclasses setting require_host = False accept hostless PostgreSQL URIs."""
+
+        class SocketDsn(PostgresDsn):
+            require_host = False
+
+        dsn = SocketDsn(url)
+
+        assert dsn.hosts == ()
+        assert dsn.host == ""
+        assert dsn.port == 5432
+        assert dsn.database == "mydb"
+        assert dsn.username == expected_user
+        assert dsn.password == expected_password
+
+    @pytest.mark.parametrize(
+        ("override_port", "expected_port"),
+        [
+            (None, 5432),
+            (6432, 6432),
+        ],
+        ids=["none-falls-back-to-postgres-default", "custom-default-port"],
+    )
+    def test_subclass_require_host_false_respects_default_port(
+        self, override_port: int | None, expected_port: int
+    ) -> None:
+        """Hostless Postgres subclasses resolve .port through default_port."""
+
+        class SocketDsn(PostgresDsn):
+            require_host = False
+            default_port = override_port
+
+        dsn = SocketDsn("postgresql:///mydb")
+
+        assert dsn.hosts == ()
+        assert dsn.host == ""
+        assert dsn.port == expected_port
+
+    @pytest.mark.parametrize(
+        ("url", "message"),
+        [
+            ("postgresql://:5432/mydb", "must have a host"),
+            ("postgresql://h1,,h2/mydb", "must have a host"),
+            ("postgresql://h1:/mydb", "invalid port"),
+        ],
+        ids=["port-without-host", "empty-host-segment", "empty-port"],
+    )
+    def test_subclass_require_host_false_still_rejects_malformed_authorities(
+        self, url: str, message: str
+    ) -> None:
+        """Non-empty malformed authorities still fail closed when require_host is False."""
+
+        class SocketDsn(PostgresDsn):
+            require_host = False
+
+        with pytest.raises(ValueError, match=message):
+            SocketDsn(url)
+
     def test_multi_host_libpq_dsn_accepted(self) -> None:
         """A libpq multi-host DSN loads, keeping host/port aligned to the primary."""
         url = (
@@ -278,6 +346,7 @@ class TestPostgresDsn:
             ("postgresql://h1,/db", "must have a host"),
             ("postgresql://h1:5432,h2:5433,:5434/db", "must have a host"),
             ("postgresql://:5432", "must have a host"),
+            ("postgresql:///mydb", "must have a host"),
             ("postgresql://user:pass@/mydb", "must have a host"),
             ("postgresql://h1, h2/db", "malformed"),
             ("postgresql://h1:5432,h2\x00/db", "malformed"),
@@ -303,6 +372,7 @@ class TestPostgresDsn:
             "empty-segment-last",
             "missing-host-later",
             "missing-host-only",
+            "missing-host-empty-authority",
             "missing-host-after-userinfo",
             "whitespace-entry",
             "control-character-entry",
@@ -507,10 +577,10 @@ class TestSingleHostEnforcement:
         ("dsn_type", "url", "message"),
         [
             (HttpUrl, "http://h1,h2/path", "malformed"),
-            (HttpUrl, "http://h1:8080,h2:8081/path", "invalid port"),
+            (HttpUrl, "http://h1:8080,h2:8081/path", "malformed"),
             (HttpUrl, "http://user:pass@/path", "must have a host"),
             (RedisDsn, "redis://h1,h2/0", "malformed"),
-            (RedisDsn, "redis://h1:6379,h2:6380/0", "invalid port"),
+            (RedisDsn, "redis://h1:6379,h2:6380/0", "malformed"),
             (RedisDsn, "redis://:6379/0", "must have a host"),
         ],
         ids=[
@@ -564,6 +634,24 @@ class TestSingleHostEnforcement:
     ) -> None:
         """Unparseable URLs and control characters in the host fail at construction."""
         with pytest.raises(ValueError, match="malformed") as exc_info:
+            dsn_type(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, "http://example.com:notaport/path"),
+            (RedisDsn, "redis://localhost:99999/0"),
+        ],
+        ids=["http-non-numeric-port", "redis-port-out-of-range"],
+    )
+    def test_invalid_port_rejected(
+        self, dsn_type: type[HttpUrl] | type[RedisDsn], url: str
+    ) -> None:
+        """Single-host DSNs reject invalid ports with a sanitized ValueError."""
+        with pytest.raises(ValueError, match="invalid port") as exc_info:
             dsn_type(url)
 
         assert exc_info.value.__cause__ is None
