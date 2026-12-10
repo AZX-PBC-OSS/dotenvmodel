@@ -1,28 +1,102 @@
-"""Rendering of parseable example values for collections and factories.
+"""Rendering of parseable example values for scalars, collections and factories.
 
 ``format_default`` renders values in the format dotenvmodel itself parses:
-factories are invoked once, collections are joined with the field's separator,
-dicts as ``key=value`` pairs, and ``Json`` fields as JSON. An empty collection
-renders as an empty value; a callable repr like ``<<lambda()>>`` never appears.
+``timedelta``, ``datetime``, ``Decimal`` and ``UUID`` defaults take their
+``.env`` wire form in ``.env.example`` output, factories are invoked once,
+collections are joined with the field's separator, dicts as ``key=value``
+pairs, and ``Json`` fields as JSON. Collection items and ``dict`` keys take
+the same scalar wire form, ``Enum`` unwrapping, and ``BaseDsn``/``SecretStr``
+masking, so scalar-containing collections round-trip and sensitive keys never
+reach the output. Display formats keep the 1.x ``str``/``repr`` rendering. An
+empty collection renders as an empty value; a callable repr like
+``<<lambda()>>`` never appears.
 """
 
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from typing import ClassVar, Literal
+from uuid import UUID
 
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel.coercion import coerce_value
+from dotenvmodel.describe.formatters import format_default
+from dotenvmodel.describe.renderers import escape_markdown
 from dotenvmodel.loading import read_env_files
-from dotenvmodel.types import Json
+from dotenvmodel.types import Json, PostgresDsn, SecretStr
 
 
 def _raising_factory() -> list[str]:
     raise RuntimeError("no defaults available")
+
+
+# A generated value line, e.g. ``# TTL=PT30M``. Matches nothing else the dotenv
+# renderer emits: description, ``# Type:``, and ``# Example:`` lines carry no
+# uppercase environment variable directly followed by ``=``.
+_GENERATED_VALUE_LINE = re.compile(r"^# (?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
+
+
+def _generated_value(example: str, env_var: str) -> str:
+    """Return the value the single generated line for *env_var* carries."""
+    values = [
+        match["value"]
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None and match["key"] == env_var
+    ]
+    assert len(values) == 1, f"expected one value line for {env_var} in:\n{example}"
+    return values[0]
+
+
+def _write_generated_env_file(
+    tmp_path: Path, example: str, *, skip_values: frozenset[str] = frozenset()
+) -> dict[str, str]:
+    """Uncomment the generated value lines into a real `.env` and return its raw values.
+
+    Reading the file back confirms the raw text supplied the value, not the
+    field's own default of the same value. A value in *skip_values* stays
+    commented: placeholder lines like the secret sentinel must not be
+    uncommented into a loadable value.
+    """
+    lines = [
+        f"{match['key']}={match['value']}"
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None and match["value"] not in skip_values
+    ]
+    assert lines, f"no value lines in:\n{example}"
+    (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values
+
+
+_DISPLAY_TTL = timedelta(hours=1)
+_DISPLAY_MOMENT = datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+_DISPLAY_PRICE = Decimal("19.99")
+_DISPLAY_IDENT = UUID("12345678-1234-5678-1234-567812345678")
+
+# The 1.x display rendering of each scalar; only `.env.example` departs from it.
+_DISPLAY_DEFAULTS = {
+    "ttl": "1:00:00",
+    "moment": repr(_DISPLAY_MOMENT),
+    "price": repr(_DISPLAY_PRICE),
+    "ident": repr(_DISPLAY_IDENT),
+}
+
+
+class _ScalarDefaults(DotEnvConfig):
+    """Every scalar whose `.env` wire form differs from its display form."""
+
+    ttl: timedelta = Field(default=_DISPLAY_TTL)
+    moment: datetime = Field(default=_DISPLAY_MOMENT)
+    price: Decimal = Field(default=_DISPLAY_PRICE)
+    ident: UUID = Field(default=_DISPLAY_IDENT)
 
 
 class Color(Enum):
@@ -263,6 +337,94 @@ class TestEnumCollectionRendering:
         assert config.palette == {"alert": Color.RED, "ok": Color.GREEN}
 
 
+class TestDictionaryKeyRendering:
+    """``dict`` keys route through the collection item renderer in both modes.
+
+    Rendering a key with a bare ``f"{key}"`` left ``Enum`` keys as
+    ``Color.RED`` (unparseable) and printed loose ``BaseDsn``/``SecretStr``
+    keys raw (a leaked password / joinable asterisks) in both display and
+    dotenv output. Keys now share ``_render_collection_item`` with values.
+    """
+
+    def test_enum_key_unwraps_and_round_trips(self) -> None:
+        class Config(DotEnvConfig):
+            palette: dict[Color, str] = Field(default={Color.RED: "alert", Color.GREEN: "ok"})
+
+        example = Config.generate_env_example()
+        assert "# PALETTE=red=alert,green=ok" in example
+        assert "Color.RED" not in example
+        assert "red=alert,green=ok" in Config.describe(output_format="table", truncate=False)
+
+        loaded = Config.load_from_dict({"PALETTE": "red=alert,green=ok"})
+        assert loaded.palette == {Color.RED: "alert", Color.GREEN: "ok"}
+
+    def test_dsn_key_redacts_password_in_both_modes(self) -> None:
+        dsn = PostgresDsn("postgresql://u:hunter2@h:5432/d")
+
+        class Config(DotEnvConfig):
+            services: dict[object, str] = Field(default={dsn: "primary"})
+
+        example = Config.generate_env_example()
+        table = Config.describe(output_format="table", truncate=False)
+
+        for rendered in (table, example):
+            assert "hunter2" not in rendered
+            assert "postgresql://u:hunter2@h:5432/d" not in rendered
+        assert "# SERVICES=postgresql://u:***@h:5432/d=primary" in example
+        assert "postgresql://u:***@h:5432/d=primary" in table
+
+    def test_secretstr_key_masks_in_both_modes(self) -> None:
+        class Config(DotEnvConfig):
+            credentials: dict[object, str] = Field(default={SecretStr("api-token"): "primary"})
+
+        example = Config.generate_env_example()
+        table = Config.describe(output_format="table", truncate=False)
+
+        for rendered in (table, example):
+            assert "api-token" not in rendered
+            assert "**********" not in rendered
+            assert "<secret>=primary" in rendered
+        assert "# CREDENTIALS=<secret>=primary" in example
+
+    def test_enum_keys_with_sensitive_values_stay_masked_in_both_modes(self) -> None:
+        class DsnKey(Enum):
+            PRIMARY = PostgresDsn("postgresql://u:hunter2@h:5432/d")
+
+        class SecretKey(Enum):
+            PRIMARY = SecretStr("api-token")
+
+        class Config(DotEnvConfig):
+            services: dict[object, str] = Field(
+                default={DsnKey.PRIMARY: "dsn", SecretKey.PRIMARY: "secret"}
+            )
+
+        example = Config.generate_env_example()
+        table = Config.describe(output_format="table", truncate=False)
+
+        for rendered in (table, example):
+            assert "hunter2" not in rendered
+            assert "api-token" not in rendered
+            assert "DsnKey.PRIMARY" not in rendered
+            assert "SecretKey.PRIMARY" not in rendered
+            assert "postgresql://u:***@h:5432/d=dsn" in rendered
+            assert "<secret>=secret" in rendered
+
+    def test_scalar_keys_take_the_dotenv_wire_form_and_round_trip(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl_keyed: dict[timedelta, str] = Field(default={timedelta(minutes=30): "half"})
+            ident_keyed: dict[UUID, str] = Field(
+                default={UUID("12345678-1234-4678-9234-567812345678"): "v4"}
+            )
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["TTL_KEYED"] == "PT30M=half"
+        assert raw["IDENT_KEYED"] == "12345678-1234-4678-9234-567812345678=v4"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl_keyed == {timedelta(minutes=30): "half"}
+        assert loaded.ident_keyed == {UUID("12345678-1234-4678-9234-567812345678"): "v4"}
+
+
 class TestDeterministicSetRendering:
     """Set defaults render sorted, so output does not churn with PYTHONHASHSEED."""
 
@@ -292,6 +454,194 @@ class TestDeterministicSetRendering:
             assert result.returncode == 0, f"child failed:\n{result.stderr}"
             outputs.add(result.stdout)
         assert len(outputs) == 1
+
+
+class DurationChoice(timedelta, Enum):
+    """A ``timedelta`` mixin: mixed-in members are also ``timedelta`` instances."""
+
+    SHORT = (0, 5)
+    HALF_HOUR = (0, 1800)
+
+
+class MomentChoice(datetime, Enum):
+    """A ``datetime`` mixin: mixed-in members are also ``datetime`` instances."""
+
+    EPOCH = (1970, 1, 1, 0, 0, 0, 0, UTC)
+    RELEASE = (2025, 1, 15, 10, 30, 0, 0, UTC)
+
+
+class PriceChoice(Enum):
+    """A plain ``Enum`` wrapping ``Decimal`` values (its members are not ``Decimal``).
+
+    Not a ``Decimal`` mixin: ``Decimal.__deepcopy__`` is positional-only while
+    ``Enum``'s accepts a keyword, which trips a static LSP diagnostic for no
+    runtime benefit. Plain enums wrapping scalars must keep the same
+    ``str(member.value)`` contract.
+    """
+
+    LOW = Decimal("1.50")
+    HIGH = Decimal("2.00")
+
+
+class ServiceConfig(DotEnvConfig):
+    """A realistic config combining every delivered rendering slice.
+
+    Owned by ``TestAssembledRoundTrip``: the assembled end-to-end round-trip
+    needs one config holding all of the field kinds at once, so it lives at
+    module level beside the other shared fixtures.
+    """
+
+    env_prefix = "SERVICE_"
+
+    request_timeout: timedelta = Field(default=timedelta(hours=1, minutes=30))
+    maintenance_window: datetime = Field(default=datetime(2025, 6, 1, 12, 0, tzinfo=UTC))
+    unit_price: Decimal = Field(default=Decimal("19.99"))
+    instance_id: UUID = Field(default=UUID("12345678-1234-5678-1234-567812345678"))
+
+    retry_windows: list[timedelta] = Field(default=[timedelta(minutes=30), timedelta(days=1)])
+    checkpoints: set[datetime] = Field(
+        default={
+            datetime(2025, 1, 15, 10, 30, tzinfo=UTC),
+            datetime(2026, 1, 15, 10, 30, tzinfo=UTC),
+        }
+    )
+    tolls: tuple[Decimal, ...] = Field(default=(Decimal("0.50"), Decimal("2")))
+    quotas: dict[str, Decimal] = Field(default={"cpu": Decimal("4.5"), "mem": Decimal("2")})
+    signals: dict[Color, str] = Field(default={Color.RED: "stop"})
+    priorities: dict[str, Color] = Field(default={"high": Color.RED})
+    fallback: DurationChoice = Field(default=DurationChoice.HALF_HOUR)
+
+    rate_limit: Json[dict] = Field(default={"beta": True})
+    note: str | None = Field(default=None)
+    tags: list[str] = Field(default_factory=lambda: ["cache", "edge"])
+
+    api_token: str = Field(default="hunter2", sensitive=True)
+
+
+class TestMixedInEnumRendering:
+    """Enums wrapping scalars keep their ``str(member.value)`` wire contract everywhere.
+
+    ``(timedelta, Enum)`` and ``(datetime, Enum)`` members are also instances
+    of their scalar base, so a scalar-first renderer would emit the ISO-8601
+    wire form. ``_coerce_enum`` matches ``str(member.value)`` (e.g.
+    ``"0:00:05"``), never ``"PT5S"`` or ``isoformat()``, so ``Enum``
+    precedence must come first for top-level defaults, collection items, and
+    ``dict`` keys and values. Plain ``Enum`` classes wrapping ``Decimal``
+    values follow the same contract.
+    """
+
+    @pytest.mark.parametrize(
+        ("choice", "wire"),
+        [
+            (DurationChoice.SHORT, "0:00:05"),
+            (DurationChoice.HALF_HOUR, "0:30:00"),
+            (MomentChoice.EPOCH, "1970-01-01 00:00:00+00:00"),
+            (PriceChoice.LOW, "1.50"),
+        ],
+        ids=["timedelta-seconds", "timedelta-half-hour", "datetime", "decimal"],
+    )
+    def test_top_level_scalar_enum_renders_value_form_and_round_trips(
+        self, tmp_path: Path, choice: Enum, wire: str
+    ) -> None:
+        if isinstance(choice, DurationChoice):
+
+            class DurationConfig(DotEnvConfig):
+                selected: DurationChoice = Field(default=choice)
+
+            config_cls = DurationConfig
+        elif isinstance(choice, MomentChoice):
+
+            class MomentConfig(DotEnvConfig):
+                selected: MomentChoice = Field(default=choice)
+
+            config_cls = MomentConfig
+        elif isinstance(choice, PriceChoice):
+
+            class PriceConfig(DotEnvConfig):
+                selected: PriceChoice = Field(default=choice)
+
+            config_cls = PriceConfig
+        else:
+            raise AssertionError("unexpected enum fixture")
+
+        example = config_cls.generate_env_example()
+        assert _generated_value(example, "SELECTED") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["SELECTED"] == wire
+        loaded = config_cls.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.selected is choice
+
+    def test_scalar_types_rendered_via_enum_value_form_in_collections(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl_choices: list[DurationChoice] = Field(
+                default=[DurationChoice.SHORT, DurationChoice.HALF_HOUR]
+            )
+            moment_choices: list[MomentChoice] = Field(
+                default=[MomentChoice.EPOCH, MomentChoice.RELEASE]
+            )
+            price_choices: list[PriceChoice] = Field(default=[PriceChoice.LOW, PriceChoice.HIGH])
+            moment_choice_tuple: tuple[MomentChoice, ...] = Field(
+                default=(MomentChoice.EPOCH, MomentChoice.RELEASE)
+            )
+            price_choice_set: set[PriceChoice] = Field(default={PriceChoice.LOW, PriceChoice.HIGH})
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["TTL_CHOICES"] == "0:00:05,0:30:00"
+        assert raw["MOMENT_CHOICES"] == ("1970-01-01 00:00:00+00:00,2025-01-15 10:30:00+00:00")
+        assert raw["PRICE_CHOICES"] == "1.50,2.00"
+        assert raw["MOMENT_CHOICE_TUPLE"] == ("1970-01-01 00:00:00+00:00,2025-01-15 10:30:00+00:00")
+        assert raw["PRICE_CHOICE_SET"] == "1.50,2.00"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl_choices == [DurationChoice.SHORT, DurationChoice.HALF_HOUR]
+        assert loaded.moment_choices == [MomentChoice.EPOCH, MomentChoice.RELEASE]
+        assert loaded.price_choices == [PriceChoice.LOW, PriceChoice.HIGH]
+        assert loaded.moment_choice_tuple == (MomentChoice.EPOCH, MomentChoice.RELEASE)
+        assert loaded.price_choice_set == {PriceChoice.LOW, PriceChoice.HIGH}
+
+    def test_mixed_in_enums_round_trip_as_dict_keys_and_values(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl_keyed: dict[DurationChoice, str] = Field(default={DurationChoice.SHORT: "short"})
+            ttl_valued: dict[str, DurationChoice] = Field(default={"short": DurationChoice.SHORT})
+            moment_keyed: dict[MomentChoice, str] = Field(default={MomentChoice.EPOCH: "epoch"})
+            moment_valued: dict[str, MomentChoice] = Field(default={"epoch": MomentChoice.EPOCH})
+            price_keyed: dict[PriceChoice, str] = Field(default={PriceChoice.LOW: "cheap"})
+            price_valued: dict[str, PriceChoice] = Field(default={"cheap": PriceChoice.LOW})
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["TTL_KEYED"] == "0:00:05=short"
+        assert raw["TTL_VALUED"] == "short=0:00:05"
+        assert raw["MOMENT_KEYED"] == "1970-01-01 00:00:00+00:00=epoch"
+        assert raw["MOMENT_VALUED"] == "epoch=1970-01-01 00:00:00+00:00"
+        assert raw["PRICE_KEYED"] == "1.50=cheap"
+        assert raw["PRICE_VALUED"] == "cheap=1.50"
+        assert "1970-01-01T00:00:00+00:00" not in "".join(raw.values())
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl_keyed == {DurationChoice.SHORT: "short"}
+        assert loaded.ttl_valued == {"short": DurationChoice.SHORT}
+        assert loaded.moment_keyed == {MomentChoice.EPOCH: "epoch"}
+        assert loaded.moment_valued == {"epoch": MomentChoice.EPOCH}
+        assert loaded.price_keyed == {PriceChoice.LOW: "cheap"}
+        assert loaded.price_valued == {"cheap": PriceChoice.LOW}
+
+    def test_decimal_mixin_enum_preserves_value_form_in_every_position(self) -> None:
+        choice_type = Enum("DecimalMixinChoice", {"LOW": "1.50"}, type=Decimal)
+        choice = next(iter(choice_type))
+        assert isinstance(choice, Decimal)
+
+        cases = [
+            (choice_type, choice, "1.50"),
+            (list[choice_type], [choice], "1.50"),
+            (dict[choice_type, str], {choice: "low"}, "1.50=low"),
+            (dict[str, choice_type], {"low": choice}, "low=1.50"),
+        ]
+        for field_type, default, wire in cases:
+            rendered = format_default(
+                Field(default=default), field_type, truncate=False, dotenv=True
+            )
+            assert rendered == wire
+            assert coerce_value("price", rendered, field_type, "PRICE") == default
 
 
 class TestUnrenderableDefaults:
@@ -426,3 +776,608 @@ class TestValueFidelityExampleRendering:
         example = Config.generate_env_example()
         assert "# Type: str | Constraints: interpolate=False" in example
         assert '# SIGNING_KEY="${BASE}/x"' in example
+
+
+class TestTimedeltaDefaultEnvExampleRendering:
+    """timedelta defaults render as the ISO-8601 durations the parser reads back."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (timedelta(0), "PT0S"),
+            (timedelta.min, "-P999999999D"),
+            (timedelta.max, "P999999999DT23H59M59.999999S"),
+            (timedelta(microseconds=500_000), "PT0.5S"),
+            (timedelta(microseconds=123_450), "PT0.12345S"),
+            (timedelta(microseconds=1), "PT0.000001S"),
+            (timedelta(seconds=-1), "-PT1S"),
+            (timedelta(microseconds=-1), "-PT0.000001S"),
+            (timedelta(microseconds=-1_500_000), "-PT1.5S"),
+            (timedelta(days=-1, seconds=3600), "-PT23H"),
+            (
+                timedelta(days=-2, hours=-3, minutes=-4, seconds=-5, microseconds=-6),
+                "-P2DT3H4M5.000006S",
+            ),
+            (timedelta(days=2), "P2D"),
+            (timedelta(weeks=2), "P14D"),
+            (timedelta(hours=1), "PT1H"),
+            (timedelta(seconds=59, microseconds=999_999), "PT59.999999S"),
+            (timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=5), "P1DT2H3M4.000005S"),
+        ],
+        ids=[
+            "zero",
+            "minimum",
+            "maximum",
+            "half-second",
+            "trailing-zero-fraction-trimmed",
+            "one-microsecond",
+            "negative-second",
+            "negative-microsecond-carry",
+            "negative-fraction",
+            "negative-sub-day",
+            "negative-multiple-days-with-microseconds",
+            "days-only",
+            "weeks-rendered-as-days",
+            "hours-only",
+            "maximum-fraction",
+            "mixed-components",
+        ],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: timedelta, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["TTL"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == value
+
+
+class _FoldAwareTz(tzinfo):
+    """Deterministic DST-like tzinfo for hermetic fold/offset tests without system tzdata."""
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=-4) if dt is None or dt.fold == 0 else timedelta(hours=-5)
+
+    def dst(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=1) if dt is None or dt.fold == 0 else timedelta(0)
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "EDT" if dt is None or dt.fold == 0 else "EST"
+
+
+class TestDatetimeDefaultEnvExampleRendering:
+    """datetime defaults render as ISO-8601 timestamps ``fromisoformat`` reads back."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (datetime(2025, 1, 15, 10, 30, tzinfo=UTC), "2025-01-15T10:30:00+00:00"),
+            (
+                datetime(2025, 1, 15, 10, 30, tzinfo=timezone(timedelta(hours=-5))),
+                "2025-01-15T10:30:00-05:00",
+            ),
+            (datetime(2025, 1, 15, 10, 30), "2025-01-15T10:30:00"),  # noqa: DTZ001
+            (
+                datetime(2025, 1, 15, 10, 30, 0, 123456, tzinfo=UTC),
+                "2025-01-15T10:30:00.123456+00:00",
+            ),
+        ],
+        ids=["aware-utc", "fixed-offset", "naive", "microseconds"],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: datetime, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            moment: datetime = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "MOMENT") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["MOMENT"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.moment == value
+
+    def test_dynamic_tzinfo_default_preserves_the_instant_but_not_zone_or_fold(
+        self, tmp_path: Path
+    ) -> None:
+        value = datetime(2025, 11, 2, 1, 30, tzinfo=_FoldAwareTz(), fold=1)
+
+        class Config(DotEnvConfig):
+            moment: datetime = Field(default=value)
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["MOMENT"] == "2025-11-02T01:30:00-05:00"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert value.utcoffset() == timedelta(hours=-5)
+        assert loaded.moment.utcoffset() == timedelta(hours=-5)
+        assert loaded.moment.astimezone(UTC) == value.astimezone(UTC)
+        assert type(loaded.moment.tzinfo) is timezone
+        assert loaded.moment.fold == 0
+
+
+class TestDecimalDefaultEnvExampleRendering:
+    """Decimal defaults keep their exact coefficient and exponent in a `.env` file."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (Decimal("19.99"), "19.99"),
+            (Decimal("3.141592653589793238462643383279"), "3.141592653589793238462643383279"),
+            (Decimal("-0.00"), "-0.00"),
+            (Decimal("1E+3"), "1E+3"),
+            (Decimal("Infinity"), "Infinity"),
+            (Decimal("-Infinity"), "-Infinity"),
+            (Decimal("NaN"), "NaN"),
+        ],
+        ids=[
+            "standard",
+            "high-precision",
+            "negative-zero",
+            "scientific-exponent",
+            "infinity",
+            "negative-infinity",
+            "nan",
+        ],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: Decimal, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            price: Decimal = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "PRICE") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["PRICE"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        # as_tuple compares the exact coefficient and exponent (so -0.00 and
+        # trailing zeros survive) and is the only comparison that matches NaN.
+        assert loaded.price.as_tuple() == value.as_tuple()
+
+
+class TestUuidDefaultEnvExampleRendering:
+    """UUID defaults render as canonical UUID strings that load back identically."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (
+                UUID("12345678-1234-4678-9234-567812345678"),
+                "12345678-1234-4678-9234-567812345678",
+            ),
+            (UUID(int=0), "00000000-0000-0000-0000-000000000000"),
+            (UUID(int=2**128 - 1), "ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        ],
+        ids=["version-4", "nil", "max"],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: UUID, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            ident: UUID = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "IDENT") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["IDENT"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ident.int == value.int
+
+
+class TestScalarCollectionEnvExampleRendering:
+    """Scalar collection items take their `.env` wire form so examples parse back.
+
+    ``_render_collection_item`` applies the same scalar codec as top-level
+    defaults to ``list``, ``set``, homogeneous ``tuple``, and ``dict`` keys and
+    values. Each test writes the generated lines to a real `.env` file and
+    asserts both the raw text (``read_env_files``) and the loaded typed value.
+    """
+
+    def test_timedelta_collections_round_trip_through_env_file(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl_list: list[timedelta] = Field(
+                default=[timedelta(minutes=30), timedelta.max, timedelta.min]
+            )
+            ttl_set: set[timedelta] = Field(default={timedelta(days=1), timedelta(seconds=5)})
+            ttl_tuple: tuple[timedelta, ...] = Field(
+                default=(timedelta(0), timedelta(microseconds=500_000))
+            )
+            ttl_keyed: dict[timedelta, str] = Field(default={timedelta(hours=1): "hour"})
+            ttl_valued: dict[str, timedelta] = Field(default={"hour": timedelta(hours=1)})
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["TTL_LIST"] == "PT30M,P999999999DT23H59M59.999999S,-P999999999D"
+        assert raw["TTL_SET"] == "P1D,PT5S"
+        assert raw["TTL_TUPLE"] == "PT0S,PT0.5S"
+        assert raw["TTL_KEYED"] == "PT1H=hour"
+        assert raw["TTL_VALUED"] == "hour=PT1H"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl_list == [timedelta(minutes=30), timedelta.max, timedelta.min]
+        assert loaded.ttl_set == {timedelta(days=1), timedelta(seconds=5)}
+        assert loaded.ttl_tuple == (timedelta(0), timedelta(microseconds=500_000))
+        assert loaded.ttl_keyed == {timedelta(hours=1): "hour"}
+        assert loaded.ttl_valued == {"hour": timedelta(hours=1)}
+
+    def test_datetime_collections_round_trip_through_env_file(self, tmp_path: Path) -> None:
+        aware = datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+        offset = datetime(2025, 1, 15, 10, 30, tzinfo=timezone(timedelta(hours=-5)))
+        naive = datetime(2025, 1, 15, 10, 30)  # noqa: DTZ001
+
+        class Config(DotEnvConfig):
+            moments: list[datetime] = Field(default=[aware, offset, naive])
+            moment_set: set[datetime] = Field(default={aware, offset})
+            moment_tuple: tuple[datetime, ...] = Field(default=(aware, naive))
+            moment_keyed: dict[datetime, str] = Field(default={aware: "utc"})
+            moment_valued: dict[str, datetime] = Field(default={"utc": aware})
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["MOMENTS"] == (
+            "2025-01-15T10:30:00+00:00,2025-01-15T10:30:00-05:00,2025-01-15T10:30:00"
+        )
+        assert raw["MOMENT_SET"] == "2025-01-15T10:30:00+00:00,2025-01-15T10:30:00-05:00"
+        assert raw["MOMENT_TUPLE"] == "2025-01-15T10:30:00+00:00,2025-01-15T10:30:00"
+        assert raw["MOMENT_KEYED"] == "2025-01-15T10:30:00+00:00=utc"
+        assert raw["MOMENT_VALUED"] == "utc=2025-01-15T10:30:00+00:00"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.moments == [aware, offset, naive]
+        assert loaded.moment_set == {aware, offset}
+        assert loaded.moment_tuple == (aware, naive)
+        assert loaded.moment_keyed == {aware: "utc"}
+        assert loaded.moment_valued == {"utc": aware}
+
+    def test_decimal_collections_round_trip_through_env_file(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            prices: list[Decimal] = Field(
+                default=[Decimal("19.99"), Decimal("-0.00"), Decimal("1E+3")]
+            )
+            price_set: set[Decimal] = Field(default={Decimal("Infinity"), Decimal("-1.5")})
+            price_tuple: tuple[Decimal, ...] = Field(
+                default=(Decimal("3.141592653589793238462643383279"),)
+            )
+            price_keyed: dict[Decimal, str] = Field(default={Decimal("1E+3"): "kilo"})
+            price_valued: dict[str, Decimal] = Field(default={"kilo": Decimal("-0.00")})
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["PRICES"] == "19.99,-0.00,1E+3"
+        assert raw["PRICE_SET"] == "-1.5,Infinity"
+        assert raw["PRICE_TUPLE"] == "3.141592653589793238462643383279"
+        assert raw["PRICE_KEYED"] == "1E+3=kilo"
+        assert raw["PRICE_VALUED"] == "kilo=-0.00"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert [price.as_tuple() for price in loaded.prices] == [
+            Decimal("19.99").as_tuple(),
+            Decimal("-0.00").as_tuple(),
+            Decimal("1E+3").as_tuple(),
+        ]
+        assert loaded.price_set == {Decimal("Infinity"), Decimal("-1.5")}
+        assert (
+            loaded.price_tuple[0].as_tuple()
+            == Decimal("3.141592653589793238462643383279").as_tuple()
+        )
+        assert next(iter(loaded.price_keyed)).as_tuple() == Decimal("1E+3").as_tuple()
+        assert loaded.price_keyed == {Decimal("1E+3"): "kilo"}
+        assert loaded.price_valued["kilo"].as_tuple() == Decimal("-0.00").as_tuple()
+
+    def test_uuid_collections_round_trip_through_env_file(self, tmp_path: Path) -> None:
+        v4 = UUID("12345678-1234-4678-9234-567812345678")
+        nil = UUID(int=0)
+        max_uuid = UUID(int=2**128 - 1)
+
+        class Config(DotEnvConfig):
+            ids: list[UUID] = Field(default=[v4, nil, max_uuid])
+            id_set: set[UUID] = Field(default={nil, max_uuid})
+            id_tuple: tuple[UUID, ...] = Field(default=(v4, nil))
+            id_keyed: dict[UUID, str] = Field(default={nil: "nil"})
+            id_valued: dict[str, UUID] = Field(default={"nil": nil})
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["IDS"] == (
+            "12345678-1234-4678-9234-567812345678,00000000-0000-0000-0000-000000000000,"
+            "ffffffff-ffff-ffff-ffff-ffffffffffff"
+        )
+        assert raw["ID_SET"] == (
+            "00000000-0000-0000-0000-000000000000,ffffffff-ffff-ffff-ffff-ffffffffffff"
+        )
+        assert raw["ID_TUPLE"] == (
+            "12345678-1234-4678-9234-567812345678,00000000-0000-0000-0000-000000000000"
+        )
+        assert raw["ID_KEYED"] == "00000000-0000-0000-0000-000000000000=nil"
+        assert raw["ID_VALUED"] == "nil=00000000-0000-0000-0000-000000000000"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert [ident.int for ident in loaded.ids] == [v4.int, nil.int, max_uuid.int]
+        assert {ident.int for ident in loaded.id_set} == {nil.int, max_uuid.int}
+        assert tuple(ident.int for ident in loaded.id_tuple) == (v4.int, nil.int)
+        assert {ident.int: value for ident, value in loaded.id_keyed.items()} == {nil.int: "nil"}
+        assert loaded.id_valued == {"nil": nil}
+
+
+class TestScalarCollectionDisplayParity:
+    """Display rendering of scalar collections keeps ``str()``/``repr()`` forms."""
+
+    def test_table_does_not_emit_wire_forms_for_collection_items(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: list[timedelta] = Field(default=[timedelta(minutes=30)])
+            moments: tuple[datetime, ...] = Field(
+                default=(datetime(2025, 1, 15, 10, 30, tzinfo=UTC),)
+            )
+
+        table = Config.describe(output_format="table", truncate=False)
+
+        assert "0:30:00" in table
+        assert "2025-01-15 10:30:00+00:00" in table
+        assert "PT30M" not in table
+        assert "2025-01-15T10:30:00+00:00" not in table
+
+    def test_format_default_without_dotenv_keeps_collection_display_rendering(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: list[timedelta] = Field(default=[timedelta(minutes=30)])
+            moment: dict[str, datetime] = Field(
+                default={"start": datetime(2025, 1, 15, 10, 30, tzinfo=UTC)}
+            )
+
+        ttl_type, ttl_info = Config.get_fields()["ttl"]
+        moment_type, moment_info = Config.get_fields()["moment"]
+
+        assert format_default(ttl_info, ttl_type, truncate=False, dotenv=False) == "0:30:00"
+        assert (
+            format_default(moment_info, moment_type, truncate=False, dotenv=False)
+            == "start=2025-01-15 10:30:00+00:00"
+        )
+
+
+class TestScalarDisplayParity:
+    """.env.example uses the wire form; display formats keep their 1.x rendering."""
+
+    def test_env_example_uses_wire_form(self) -> None:
+        example = _ScalarDefaults.generate_env_example()
+
+        assert _generated_value(example, "TTL") == "PT1H"
+        assert _generated_value(example, "MOMENT") == "2025-01-15T10:30:00+00:00"
+        assert _generated_value(example, "PRICE") == "19.99"
+        assert _generated_value(example, "IDENT") == "12345678-1234-5678-1234-567812345678"
+        for display in _DISPLAY_DEFAULTS.values():
+            assert display not in example
+
+    def test_table_keeps_display_rendering(self) -> None:
+        table = _ScalarDefaults.describe(output_format="table", truncate=False)
+        for display in _DISPLAY_DEFAULTS.values():
+            assert display in table
+
+    def test_markdown_keeps_display_rendering(self) -> None:
+        markdown = _ScalarDefaults.describe(output_format="markdown", truncate=False)
+        for display in _DISPLAY_DEFAULTS.values():
+            assert escape_markdown(display) in markdown
+
+    def test_html_keeps_display_rendering(self) -> None:
+        html = _ScalarDefaults.describe(output_format="html", truncate=False)
+        for display in _DISPLAY_DEFAULTS.values():
+            assert display in html
+
+    def test_json_keeps_display_rendering(self) -> None:
+        data = json.loads(_ScalarDefaults.describe(output_format="json", truncate=False))
+        defaults = {field["field_name"]: field["default"] for field in data["fields"]}
+        assert defaults == _DISPLAY_DEFAULTS
+
+    def test_format_default_without_dotenv_keeps_display_rendering(self) -> None:
+        for name, display in _DISPLAY_DEFAULTS.items():
+            field_type, field_info = _ScalarDefaults.get_fields()[name]
+            assert format_default(field_info, field_type, truncate=False, dotenv=False) == display
+
+
+class TestJsonScalarExclusion:
+    """A Json[...] scalar default never renders as a bare number."""
+
+    def test_json_decimal_default_is_not_a_bare_number(self) -> None:
+        class Config(DotEnvConfig):
+            price: Json[Decimal] = Field(default=Decimal("19.99"))
+
+        value = _generated_value(Config.generate_env_example(), "PRICE")
+
+        # A bare "19.99" would be read back as a float, silently losing the
+        # Decimal the annotation promised.
+        assert value != "19.99"
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(value)
+
+
+class TestScalarDefaultGuards:
+    """Optional, str, factory, sensitive, truncation and never-crash guards."""
+
+    def test_optional_scalar_defaults_render_wire_form_and_empty(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta | None = Field(default=timedelta(minutes=30))
+            moment: datetime | None = Field(default=None)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == "PT30M"
+        assert "# MOMENT=\n" in example
+
+        raw_values = _write_generated_env_file(tmp_path, example)
+        assert raw_values["TTL"] == "PT30M"
+        assert raw_values["MOMENT"] == ""
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == timedelta(minutes=30)
+        assert loaded.moment is None
+
+    def test_str_default_on_scalar_field_renders_unquoted(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default="PT5M")
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == "PT5M"
+
+        assert _write_generated_env_file(tmp_path, example)["TTL"] == "PT5M"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == timedelta(minutes=5)
+
+    def test_deterministic_factory_renders_wire_form(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default_factory=lambda: timedelta(hours=2))
+            moment: datetime = Field(default_factory=lambda: datetime(2025, 6, 1, tzinfo=UTC))
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == "PT2H"
+        assert _generated_value(example, "MOMENT") == "2025-06-01T00:00:00+00:00"
+
+        assert _write_generated_env_file(tmp_path, example)["TTL"] == "PT2H"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == timedelta(hours=2)
+
+    def test_nondeterministic_factory_renders_parseable_value(self) -> None:
+        class Config(DotEnvConfig):
+            started: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+        value = _generated_value(Config.generate_env_example(), "STARTED")
+
+        parsed = datetime.fromisoformat(value)
+        assert parsed.utcoffset() == timedelta(0)
+        assert Config.load_from_dict({"STARTED": value}).started == parsed
+
+    def test_sensitive_zero_scalar_defaults_stay_masked(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta(0), sensitive=True)
+            price: Decimal = Field(default=Decimal("0"), sensitive=True)
+            ident: UUID = Field(default=UUID(int=0), sensitive=True)
+
+        example = Config.generate_env_example()
+
+        assert "# TTL=your_secret_here" in example
+        assert "# PRICE=your_secret_here" in example
+        assert "# IDENT=your_secret_here" in example
+        assert "PT0S" not in example
+        assert "00000000-0000-0000-0000-000000000000" not in example
+
+    def test_forced_truncation_bounds_the_wire_form(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta.max)
+
+        full = _generated_value(Config.describe(output_format="dotenv"), "TTL")
+        assert full == "P999999999DT23H59M59.999999S"
+
+        truncated = _generated_value(Config.describe(output_format="dotenv", truncate=True), "TTL")
+
+        # Forcing truncation on dotenv output knowingly yields an incomplete
+        # example; the wire form must still be bounded like every other default.
+        assert truncated.endswith("...")
+        assert full.startswith(truncated.removesuffix("..."))
+        assert len(truncated) < len(full)
+
+    def test_bare_date_default_keeps_repr_fallback(self) -> None:
+        class Config(DotEnvConfig):
+            released: date = Field(default=date(2025, 1, 15))
+
+        value = _generated_value(Config.generate_env_example(), "RELEASED")
+
+        assert value == "datetime.date(2025, 1, 15)"
+
+    def test_scalar_render_failure_uses_placeholder(self, caplog) -> None:
+        class BrokenDecimal(Decimal):
+            def __str__(self) -> str:
+                raise ValueError("SECRET_IN_MESSAGE")
+
+        class Config(DotEnvConfig):
+            price: BrokenDecimal = Field(default=BrokenDecimal("19.99"))
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            example = Config.generate_env_example()
+
+        assert "# PRICE=<<set per environment>>" in example
+        assert any("ValueError" in record.message for record in caplog.records)
+        assert all("SECRET_IN_MESSAGE" not in record.message for record in caplog.records)
+
+
+class TestAssembledRoundTrip:
+    """One realistic config combining every slice, end to end.
+
+    Top-level scalars, scalar/Enum collections (including ``dict`` keys and
+    values), ``Optional``, a mixed-in ``Enum``, ``Json``, a
+    ``default_factory``, and a sensitive field together go through
+    ``generate_env_example()`` -> a real `.env` file -> ``Config.load()`` and
+    reload to the exact typed configuration, while the display formats keep
+    the 1.x rendering.
+    """
+
+    SECRET_PLACEHOLDER = "your_secret_here"
+
+    # The raw `.env` wire value of every uncommentable generated line. The
+    # sensitive field's placeholder is the one line that stays commented.
+    _WIRE_VALUES: ClassVar[dict[str, str]] = {
+        "SERVICE_REQUEST_TIMEOUT": "PT1H30M",
+        "SERVICE_MAINTENANCE_WINDOW": "2025-06-01T12:00:00+00:00",
+        "SERVICE_UNIT_PRICE": "19.99",
+        "SERVICE_INSTANCE_ID": "12345678-1234-5678-1234-567812345678",
+        "SERVICE_RETRY_WINDOWS": "PT30M,P1D",
+        "SERVICE_CHECKPOINTS": "2025-01-15T10:30:00+00:00,2026-01-15T10:30:00+00:00",
+        "SERVICE_TOLLS": "0.50,2",
+        "SERVICE_QUOTAS": "cpu=4.5,mem=2",
+        "SERVICE_SIGNALS": "red=stop",
+        "SERVICE_PRIORITIES": "high=red",
+        "SERVICE_FALLBACK": "0:30:00",
+        "SERVICE_RATE_LIMIT": '{"beta": true}',
+        "SERVICE_NOTE": "",
+        "SERVICE_TAGS": "cache,edge",
+    }
+
+    def test_example_round_trips_through_a_real_env_file(self, tmp_path: Path) -> None:
+        example = ServiceConfig.generate_env_example()
+
+        # The masked default is the only line left commented.
+        assert f"# SERVICE_API_TOKEN={self.SECRET_PLACEHOLDER}" in example
+        raw_values = _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({self.SECRET_PLACEHOLDER})
+        )
+        assert raw_values == self._WIRE_VALUES
+
+        loaded = ServiceConfig.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.request_timeout == timedelta(hours=1, minutes=30)
+        assert loaded.maintenance_window == datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
+        assert loaded.unit_price == Decimal("19.99")
+        assert loaded.instance_id == UUID("12345678-1234-5678-1234-567812345678")
+        assert loaded.retry_windows == [timedelta(minutes=30), timedelta(days=1)]
+        assert loaded.checkpoints == {
+            datetime(2025, 1, 15, 10, 30, tzinfo=UTC),
+            datetime(2026, 1, 15, 10, 30, tzinfo=UTC),
+        }
+        assert loaded.tolls == (Decimal("0.50"), Decimal("2"))
+        assert loaded.quotas == {"cpu": Decimal("4.5"), "mem": Decimal("2")}
+        assert loaded.signals == {Color.RED: "stop"}
+        assert loaded.priorities == {"high": Color.RED}
+        assert loaded.fallback == DurationChoice.HALF_HOUR
+        assert loaded.rate_limit == {"beta": True}
+        assert loaded.note is None
+        assert loaded.tags == ["cache", "edge"]
+        # Never uncommented: the sensitive field kept its own default.
+        assert loaded.api_token == "hunter2"
+
+    @pytest.mark.parametrize("output_format", ["table", "markdown", "html", "json"])
+    def test_display_formats_keep_the_1x_rendering(
+        self, output_format: Literal["table", "markdown", "html", "json"]
+    ) -> None:
+        output = ServiceConfig.describe(output_format=output_format, truncate=False)
+
+        assert "1:30:00" in output
+        # The markdown renderer escapes cell text; the other formats do not.
+        price_repr = (
+            escape_markdown("Decimal('19.99')")
+            if output_format == "markdown"
+            else "Decimal('19.99')"
+        )
+        assert price_repr in output
+        assert "PT1H30M" not in output

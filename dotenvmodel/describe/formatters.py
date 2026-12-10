@@ -9,10 +9,12 @@ import logging
 import re
 import types
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from uuid import UUID
 
 from typing_extensions import TypeForm
 
@@ -54,8 +56,8 @@ TYPE_PARSING_HINTS = {
     "list": "comma-separated values",
     "set": "comma-separated unique values",
     "tuple": "comma-separated values",
-    "dict": "comma-separated key:value pairs",
-    "timedelta": "duration format (e.g., 5s, 1m, 1h, 1d, 1w) or seconds as int",
+    "dict": "comma-separated key=value pairs",
+    "timedelta": "duration format (e.g., 5s, 1m, 1h, 1d, 1w, PT30M, P1D) or seconds as int",
     "UUID": "UUID string",
     "Decimal": "decimal number string",
     "Path": "file or directory path",
@@ -173,9 +175,10 @@ def get_type_parsing_hint(field_type: type, field_info: FieldInfo | None = None)
     """Get parsing hint for a type to help developers format values."""
     origin = get_origin(field_type)
 
-    if field_info and field_info.separator != "," and origin in (list, set, tuple):
+    if field_info and field_info.separator != "," and origin in (list, set, tuple, dict):
         sep = field_info.separator
-        return f"{sep}-separated values (use {sep} as delimiter)"
+        joined_shape = "key=value pairs" if origin is dict else "values"
+        return f"{sep}-separated {joined_shape} (use {sep} as delimiter)"
 
     if origin is not None:
         origin_name = getattr(origin, "__name__", str(origin))
@@ -215,8 +218,6 @@ def generate_constraint_examples(field_type: type, field_info: FieldInfo) -> dic
         or field_info.gt is not None
         or field_info.lt is not None
     ) and type_name in ("int", "float"):
-        from decimal import Decimal
-
         lower_raw = field_info.ge if field_info.ge is not None else field_info.gt
         upper_raw = field_info.le if field_info.le is not None else field_info.lt
         lower = Decimal(str(lower_raw)) if lower_raw is not None else None
@@ -259,7 +260,7 @@ def generate_constraint_examples(field_type: type, field_info: FieldInfo) -> dic
             invalid.append(f"{'x' * (max_len + 1)} (too long)")
 
     if field_info.choices is not None:
-        valid.extend([str(c) for c in field_info.choices[:3]])
+        valid.extend(_format_choice_value(c, field_type) for c in field_info.choices[:3])
         if len(field_info.choices) > 0:
             invalid.append("invalid_choice (not in allowed choices)")
 
@@ -332,7 +333,7 @@ def format_constraints(
             constraints.append(f"ends_with={field_info.ends_with!r}")
 
     if field_info.choices is not None:
-        choices_str = ", ".join(str(c) for c in field_info.choices)
+        choices_str = ", ".join(_format_choice_value(c, field_type) for c in field_info.choices)
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
             choices_str = choices_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
         constraints.append(f"choices=[{choices_str}]")
@@ -454,11 +455,35 @@ def _format_enum_member_value(value: object) -> str:
     return str(value)
 
 
-def _render_collection_item(item: Any) -> str:
+def _format_choice_value(
+    choice: object, field_type: TypeForm[Any] | types.UnionType | None = None
+) -> str:
+    """Render a ``choices`` entry for display or examples, masking sensitive values.
+
+    Unwraps ``Enum`` members, masks ``SecretStr`` instances, redacts ``BaseDsn``
+    instances, and redacts plain-string choices when ``field_type`` includes a
+    ``BaseDsn`` member so credentials embedded in choice URLs never leak.
+    """
+    value = choice.value if isinstance(choice, Enum) else choice
+    if (
+        isinstance(value, str)
+        and not isinstance(value, BaseDsn)
+        and field_type is not None
+        and _is_type_in_union(field_type, BaseDsn)
+    ):
+        return redact_url_password(value)
+    return _format_enum_member_value(value)
+
+
+def _render_collection_item(item: object, *, dotenv: bool = False) -> str:
     """Render a collection item, unwrapping ``Enum`` members to their values.
 
     ``str(Color.RED)`` is ``"Color.RED"``, which fails coercion when the
-    rendered example is uncommented; the member's value round-trips.
+    rendered example is uncommented; the member's value round-trips. The
+    ``Enum`` check comes first because a mixed-in enum (``(timedelta, Enum)``,
+    ``(datetime, Enum)``) is also an instance of its scalar base, and
+    ``_coerce_enum`` matches ``str(member.value)`` rather than the scalar's
+    ``.env`` wire form.
 
     Sensitive instances mask by value, not just by annotation: loosely
     typed annotations (bare ``list``, ``list[object]``, ``dict[str, object]``)
@@ -467,13 +492,19 @@ def _render_collection_item(item: Any) -> str:
     prints the secret — a ``SecretStr`` shows ``********``-asterisks that
     would round-trip as literal asterisk strings, and a ``BaseDsn`` prints
     its password verbatim.
+
+    ``dotenv`` selects the wire form for scalar items (``timedelta``,
+    ``datetime``, ``Decimal``, ``UUID``) so the joined value parses back;
+    display rendering keeps ``str(item)``.
     """
     if isinstance(item, Enum):
-        item = item.value
+        return _format_enum_member_value(item.value)
     if isinstance(item, SecretStr):
         return "<secret>"
     if isinstance(item, BaseDsn):
         return redact_url_password(str.__str__(item))
+    if dotenv and (formatted := _format_dotenv_scalar(item)) is not None:
+        return formatted
     return str(item)
 
 
@@ -487,6 +518,64 @@ def _bounded(rendered: str, truncate: bool) -> str:
     if truncate and len(rendered) > TRUNCATE_THRESHOLD_MEDIUM:
         return rendered[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
     return rendered
+
+
+def _format_timedelta_iso8601(value: timedelta) -> str:
+    """Render a ``timedelta`` as the ISO-8601 duration ``parse_timedelta`` reads back.
+
+    Decomposes the value with integer divmod on total microseconds, never
+    ``total_seconds()``: that returns a float and rounds away the microsecond
+    at the ``timedelta.max`` boundary. ``timedelta`` normalises itself to whole
+    days, seconds, and microseconds, so a negative value is a leading ``-`` on
+    the absolute total, which the ISO parser negates after parsing. Days are
+    the largest unit emitted — the value is already normalised to days, so
+    weeks would add nothing — and the ``T`` section is omitted when it would be
+    empty (``P2D``).
+    """
+    total_us = ((value.days * 86_400) + value.seconds) * 1_000_000 + value.microseconds
+    if total_us == 0:
+        return "PT0S"
+
+    sign = "-" if total_us < 0 else ""
+    days, remainder = divmod(abs(total_us), 86_400_000_000)
+    hours, remainder = divmod(remainder, 3_600_000_000)
+    minutes, remainder = divmod(remainder, 60_000_000)
+    seconds, microseconds = divmod(remainder, 1_000_000)
+
+    time_parts: list[str] = []
+    if hours:
+        time_parts.append(f"{hours}H")
+    if minutes:
+        time_parts.append(f"{minutes}M")
+    if seconds or microseconds:
+        # Trailing zeros in the fractional part carry no information, and the
+        # parser accepts any number of fraction digits.
+        fraction = f".{microseconds:06d}".rstrip("0") if microseconds else ""
+        time_parts.append(f"{seconds}{fraction}S")
+
+    date_part = f"{days}D" if days else ""
+    time_part = f"T{''.join(time_parts)}" if time_parts else ""
+    return f"{sign}P{date_part}{time_part}"
+
+
+def _format_dotenv_scalar(value: object) -> str | None:
+    """Render a scalar in the wire form ``coerce_value`` reads back from a `.env` file.
+
+    Returns ``None`` for any other value so callers fall through to their
+    display rendering. A bare ``datetime.date`` is deliberately excluded: it is
+    not a ``datetime``, and loading has no ``date`` branch to coerce the result.
+    """
+    if isinstance(value, timedelta):
+        return _format_timedelta_iso8601(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        # str() keeps precision, exponent notation, and the special values
+        # (``Infinity``/``NaN``/``-0.00``) that coerce_decimal accepts.
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    return None
 
 
 def _is_empty_default(value: object) -> bool:
@@ -517,7 +606,10 @@ def _render_default_value(
 
     Split out from ``format_default`` so the whole rendering pipeline can
     be guarded by its never-crash handler. ``dotenv`` selects the ``.env``
-    file form rather than the display form (see the ``Path`` branch).
+    file form rather than the display form (see the ``Path`` branch and the
+    non-``Json[...]`` scalar branch for
+    ``timedelta``/``datetime``/``Decimal``/``UUID``, which applies top-level
+    and to collection items and ``dict`` keys and values).
     """
     if value is None:
         return "None"
@@ -545,8 +637,9 @@ def _render_default_value(
         return _bounded(str(member_value), truncate)
 
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
-    # (e.g. `PostgresDsn | RedisDsn | None`) so nested defaults are redacted.
-    if _is_type_in_union(field_type, SecretStr):
+    # (e.g. `PostgresDsn | RedisDsn | None`) or when held by a loosely typed
+    # annotation (e.g. `str`/`object`), matching `_render_collection_item`.
+    if _is_type_in_union(field_type, SecretStr) or isinstance(value, SecretStr):
         # An empty SecretStr default carries no secret material; anything
         # else (including whitespace-only) stays masked.
         if _is_empty_default(value):
@@ -555,7 +648,9 @@ def _render_default_value(
 
     # DSN defaults may embed credentials; redact the password before bounding
     # and add surrounding quotes afterwards so truncated dotenv lines stay valid.
-    if _is_type_in_union(field_type, BaseDsn) and isinstance(value, str):
+    if isinstance(value, BaseDsn) or (
+        _is_type_in_union(field_type, BaseDsn) and isinstance(value, str)
+    ):
         return f'"{_bounded(redact_url_password(str.__str__(value)), truncate)}"'
 
     if _is_json_typed(field_type) and isinstance(value, (list, dict)):
@@ -592,6 +687,16 @@ def _render_default_value(
     if isinstance(value, (int, float)):
         return str(value)
 
+    # Scalar types whose repr/str is not what the .env parser accepts get their
+    # wire form only for dotenv output. Json[...] is excluded so a Json[Decimal]
+    # default never emits a bare number that json.loads would reload as float.
+    if (
+        dotenv
+        and not _is_json_typed(field_type)
+        and (formatted := _format_dotenv_scalar(value)) is not None
+    ):
+        return _bounded(formatted, truncate)
+
     if isinstance(value, timedelta):
         return str(value)
 
@@ -618,20 +723,27 @@ def _render_default_value(
     # unwrap to their values so the joined output parses back.
     if isinstance(value, (list, tuple)):
         return _bounded(
-            field_info.separator.join(_render_collection_item(item) for item in value),
+            field_info.separator.join(
+                _render_collection_item(item, dotenv=dotenv) for item in value
+            ),
             truncate,
         )
 
     if isinstance(value, set):
         # Hash order varies with PYTHONHASHSEED; sort the rendered strings
         # so .env.example output is deterministic (no diff churn).
-        items = sorted(_render_collection_item(item) for item in value)
+        items = sorted(_render_collection_item(item, dotenv=dotenv) for item in value)
         return _bounded(field_info.separator.join(items), truncate)
 
+    # Keys route through the same item renderer as values: ``dict`` keys are
+    # rendered in either mode so an ``Enum`` key unwraps and a sensitive key
+    # (``BaseDsn``/``SecretStr``) masks instead of printing its secret.
     if isinstance(value, dict):
         return _bounded(
             field_info.separator.join(
-                f"{k}={_render_collection_item(v)}" for k, v in value.items()
+                f"{_render_collection_item(k, dotenv=dotenv)}"
+                f"={_render_collection_item(v, dotenv=dotenv)}"
+                for k, v in value.items()
             ),
             truncate,
         )
@@ -665,7 +777,11 @@ def format_default(
     When truncating, joined/JSON/DSN/Path renders are capped at
     ``TRUNCATE_THRESHOLD_MEDIUM``. With ``dotenv`` true, a ``Path`` default
     renders as its path string instead of ``Path(...)``, quoted when dotenv
-    syntax requires it.
+    syntax requires it, and outside ``Json[...]`` fields a
+    ``timedelta``/``datetime``/``Decimal``/``UUID`` default renders in the
+    wire form ``coerce_value`` reads back (ISO-8601
+    duration, ISO-8601 timestamp, plain decimal, canonical UUID) —
+    top-level and as collection items and ``dict`` keys and values.
     """
     if field_info.default is _MISSING and field_info.default_factory is None:
         return "-"
@@ -723,11 +839,14 @@ def describe_class(
         recursive: Whether to descend into nested `DotEnvConfig` fields. When
             true, leaves are flattened with dotted `field_name` paths and the
             nested field itself is not rendered as a row.
-        dotenv: Render values for a `.env` file rather than for display. Only
-            the `Path` branch changes shape (see `_render_default_value`);
-            other defaults containing `${` are emitted unescaped, so an
-            uncommented line interpolates them on reload unless the default
-            is a literal `str` — the one kind `load()` interpolates too.
+        dotenv: Render values for a `.env` file rather than for display. The
+            `Path` branch and the scalar branch for non-`Json[...]`
+            `timedelta`/`datetime`/`Decimal`/`UUID` defaults — top-level and for
+            collection items and `dict` keys and values — change shape (see
+            `_render_default_value`); other defaults
+            containing `${` are emitted unescaped, so an uncommented line
+            interpolates them on reload unless the default is a literal `str` —
+            the one kind `load()` interpolates too.
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)

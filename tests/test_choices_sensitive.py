@@ -1,5 +1,6 @@
 """Tests for choices validation on sensitive (secret-typed) fields."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from dotenvmodel import (
     MultipleValidationErrors,
     SecretStr,
 )
+from dotenvmodel.describe.formatters import generate_constraint_examples
 
 
 class TestSecretStrChoices:
@@ -292,3 +294,52 @@ class TestMixedWrappedChoices:
 
         assert isinstance(config.plan, str)
         assert config.plan == "gold"
+
+
+class TestSensitiveChoicesDescribeRedaction:
+    """Sensitive choices stay redacted across describe, dotenv, and constraint examples."""
+
+    @pytest.mark.parametrize(
+        "choice",
+        [
+            HttpUrl("https://user:pw@api.example.com"),
+            "https://user:pw@api.example.com",
+        ],
+        ids=["httpurl-instance", "plain-string"],
+    )
+    def test_dsn_choices_redact_password_across_outputs(self, choice: object) -> None:
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field(choices=[choice])
+
+        table = Config.describe(output_format="table", truncate=False)
+        described_json = Config.describe(output_format="json")
+        env_example = Config.generate_env_example()
+        _, field_info = Config.get_fields()["api_url"]
+        valid_examples = generate_constraint_examples(HttpUrl, field_info)["valid"]
+
+        for output in (table, described_json, env_example):
+            assert "pw" not in output
+            assert "***" in output
+
+        payload = json.loads(described_json)
+        assert "pw" not in payload["fields"][0]["constraints"]
+        assert "***" in payload["fields"][0]["constraints"]
+
+        assert valid_examples == ["https://user:***@api.example.com"]
+        assert all("pw" not in item and "***" in item for item in valid_examples)
+
+    def test_secretstr_instance_choice_masks_across_outputs(self) -> None:
+        class Config(DotEnvConfig):
+            tier: SecretStr = Field(choices=[SecretStr("gold")])
+
+        table = Config.describe(output_format="table")
+        env_example = Config.generate_env_example()
+        _, field_info = Config.get_fields()["tier"]
+        valid_examples = generate_constraint_examples(SecretStr, field_info)["valid"]
+
+        for output in (table, env_example):
+            assert "gold" not in output
+            assert "**********" not in output
+            assert "<secret>" in output
+
+        assert valid_examples == ["<secret>"]

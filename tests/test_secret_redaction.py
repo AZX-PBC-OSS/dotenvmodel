@@ -16,6 +16,7 @@ operations (``.encode()``, ``json.dumps``, concatenation) still expose the
 value. Use ``SecretStr`` for values that must never appear in serialized output.
 """
 
+import json
 import logging
 import traceback
 from enum import Enum
@@ -339,6 +340,67 @@ class TestDsnDefaultRedactionInDocs:
         assert SECRET not in described_table
         assert "postgresql:/dbuser:***@host/db" in described_table
         assert SECRET not in described_markdown
+
+    @pytest.mark.parametrize("annotation", [str, object], ids=["str", "object"])
+    def test_value_typed_dsn_default_redacted_across_outputs(self, annotation: type) -> None:
+        dsn_default = PostgresDsn(DSN)
+        redacted = "postgresql://dbuser:***@db.example.com:5432/appdb"
+
+        if annotation is str:
+
+            class StrConfig(DotEnvConfig):
+                endpoint: str = Field(default=dsn_default)
+
+            config_cls: type[DotEnvConfig] = StrConfig
+        else:
+
+            class ObjectConfig(DotEnvConfig):
+                endpoint: object = Field(default=dsn_default)
+
+            config_cls = ObjectConfig
+
+        table = config_cls.describe(output_format="table", truncate=False)
+        described_json = config_cls.describe(output_format="json")
+        env_example = config_cls.generate_env_example()
+
+        for output in (table, described_json, env_example):
+            assert SECRET not in output
+            assert redacted in output
+
+        payload = json.loads(described_json)
+        assert payload["fields"][0]["default"] == f'"{redacted}"'
+
+    def test_value_typed_secretstr_default_masked_across_outputs(self) -> None:
+        class Config(DotEnvConfig):
+            token: object = Field(default=SecretStr(SECRET))
+
+        table = Config.describe(output_format="table", truncate=False)
+        described_json = Config.describe(output_format="json")
+        env_example = Config.generate_env_example()
+
+        for output in (table, described_json, env_example):
+            assert SECRET not in output
+            assert "SecretStr(" not in output
+            assert "**********" not in output
+
+        assert "<secret>" in table
+        assert json.loads(described_json)["fields"][0]["default"] == "<secret>"
+        assert "# TOKEN=your_secret_here" in env_example
+
+    def test_value_typed_empty_secretstr_default_renders_empty_across_outputs(self) -> None:
+        class Config(DotEnvConfig):
+            token: object = Field(default=SecretStr(""))
+
+        table = Config.describe(output_format="table", truncate=False)
+        described_json = Config.describe(output_format="json")
+        env_example = Config.generate_env_example()
+
+        assert '""' in table
+        assert json.loads(described_json)["fields"][0]["default"] == '""'
+        assert '# TOKEN=""' in env_example
+        assert "SecretStr(" not in table
+        assert "SecretStr(" not in described_json
+        assert "SecretStr(" not in env_example
 
 
 class TestMultiHostDsnRedaction:

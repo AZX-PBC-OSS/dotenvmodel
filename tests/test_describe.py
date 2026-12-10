@@ -1698,6 +1698,28 @@ class TestTypeParsingHints:
         assert "5s" in hint
         assert "1m" in hint
         assert "1h" in hint
+        # `.env.example` emits ISO-8601 durations, so the hint names that form too.
+        assert "PT30M" in hint
+        assert "P1D" in hint
+
+    def test_get_type_parsing_hint_dict(self) -> None:
+        """Test parsing hint for dict: pairs split on '=', not ':'."""
+        from dotenvmodel.describe.formatters import get_type_parsing_hint
+
+        hint = get_type_parsing_hint(dict[str, str], None)
+        assert "key=value" in hint
+        assert "key:value" not in hint
+
+    def test_get_type_parsing_hint_dict_custom_separator(self) -> None:
+        """A dict hint names the field's own separator, not a hardcoded comma."""
+        from dotenvmodel.describe.formatters import get_type_parsing_hint
+        from dotenvmodel.fields import FieldInfo
+
+        hint = get_type_parsing_hint(dict[str, str], FieldInfo(separator=";"))
+
+        assert ";" in hint
+        assert "key=value" in hint
+        assert "comma-separated" not in hint
 
     def test_get_type_parsing_hint_secretstr(self) -> None:
         """Test parsing hint for SecretStr."""
