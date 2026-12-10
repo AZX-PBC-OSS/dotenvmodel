@@ -1404,8 +1404,8 @@ class TestLooselyTypedSensitiveCollectionMasking:
             assert "**********" not in rendered
         assert "# SERVICES=primary=postgresql://u:***@h:5432/d" in example
 
-    def test_list_of_enum_with_dsn_valued_members_redacts_password(self) -> None:
-        """Enum members wrapping DSNs render redacted inside collections."""
+    def test_list_of_enum_with_dsn_valued_members_masks_wholesale(self) -> None:
+        """Collections of secret-bearing Enums mask wholesale in describe and .env.example."""
         from enum import Enum
 
         class DsnChoice(Enum):
@@ -1421,13 +1421,11 @@ class TestLooselyTypedSensitiveCollectionMasking:
             assert "hunter2" not in rendered
             assert "standby-pw" not in rendered
             assert "**********" not in rendered
-        assert (
-            "# DSN_CHAIN=postgresql://deploy:***@localhost:5432/prod,"
-            "postgresql://deploy:***@localhost:5432/fb" in example
-        )
+        assert "<secret>" in output
+        assert "# DSN_CHAIN=your_secret_here" in example
 
     def test_list_of_enum_with_secretstr_valued_members_masks(self) -> None:
-        """Enum members wrapping SecretStr render ``<secret>``, never joinable asterisks."""
+        """Collections of SecretStr-bearing Enums mask wholesale as ``<secret>`` / placeholder."""
         from enum import Enum
 
         class KeyRing(Enum):
@@ -1443,8 +1441,8 @@ class TestLooselyTypedSensitiveCollectionMasking:
             assert "alpha-key" not in rendered
             assert "beta-key" not in rendered
             assert "**********" not in rendered
-            assert "<secret>,<secret>" in rendered
-        assert "# KEYS=<secret>,<secret>" in example
+        assert "<secret>" in output
+        assert "# KEYS=your_secret_here" in example
 
     def test_plain_value_collections_keep_exact_renders(self) -> None:
         """Regression guard: collections without secret instances render byte-identical."""

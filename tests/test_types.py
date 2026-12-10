@@ -733,6 +733,7 @@ type _PlainBox[T] = list[T]
 type _RecursivePlain = list[_RecursivePlain]
 type _RecursiveSecret = SecretStr | list[_RecursiveSecret]
 type _RecursiveGeneric[T] = T | list[_RecursiveGeneric[T]]
+type _JsonValue = str | int | list[_JsonValue] | dict[str, _JsonValue]
 
 
 class TestContainsSensitiveType:
@@ -762,6 +763,8 @@ class TestContainsSensitiveType:
             pytest.param(list[list[SecretStr]], id="nested-list"),
             pytest.param(list[SecretStr] | None, id="optional-list"),
             pytest.param(Annotated[list[SecretStr], "meta"], id="annotated"),
+            pytest.param(EnumWithSensitiveValues, id="enum"),
+            pytest.param(list[EnumWithSensitiveValues], id="list-enum"),
         ],
     )
     def test_detects_sensitive_types_at_any_depth(self, annotation: Any) -> None:
@@ -773,9 +776,8 @@ class TestContainsSensitiveType:
             pytest.param(str, id="str"),
             pytest.param(list[str], id="list-str"),
             pytest.param(dict[str, int], id="dict-str-int"),
-            pytest.param(EnumWithSensitiveValues, id="enum"),
-            pytest.param(list[EnumWithSensitiveValues], id="list-enum"),
             pytest.param(Json[list[SecretStr]], id="json"),
+            pytest.param(Json[dict[str, _JsonValue]], id="recursive-json"),
         ],
     )
     def test_ignores_annotations_without_sensitive_types(self, annotation: Any) -> None:
@@ -788,15 +790,16 @@ class TestContainsSensitiveType:
         assert is_sensitive_type(list[SecretStr]) is False
         assert is_sensitive_type(dict[str, PostgresDsn]) is False
 
-    def test_detects_pep695_type_aliases_and_guards_recursive_cycles(self) -> None:
+    def test_detects_pep695_type_aliases_and_fails_closed_on_cycles(self) -> None:
         assert contains_sensitive_type(_SecretToken) is True
         assert contains_sensitive_type(list[_SecretToken]) is True
         assert contains_sensitive_type(_SecretBox[int]) is True
         assert contains_sensitive_type(_PlainBox[SecretStr]) is True
         assert contains_sensitive_type(_RecursiveSecret) is True
         assert contains_sensitive_type(_RecursiveGeneric[SecretStr]) is True
+        # Unresolvable recursive aliases fail closed as sensitive.
+        assert contains_sensitive_type(_RecursivePlain) is True
+        assert contains_sensitive_type(_RecursiveGeneric[int]) is True
 
         assert contains_sensitive_type(_PlainToken) is False
         assert contains_sensitive_type(_PlainBox[int]) is False
-        assert contains_sensitive_type(_RecursivePlain) is False
-        assert contains_sensitive_type(_RecursiveGeneric[int]) is False

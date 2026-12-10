@@ -6,8 +6,9 @@ import json
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from enum import Enum
 from itertools import zip_longest
-from typing import TYPE_CHECKING, Any, Self, TypeAliasType, get_args, get_origin, override
+from typing import TYPE_CHECKING, Any, Literal, Self, get_args, get_origin, override
 from urllib.parse import ParseResult, unquote, urlparse
 from uuid import UUID
 
@@ -15,7 +16,13 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel._typing import TypeAliasResolutionError, unwrap_optional, unwrap_type_alias
+from dotenvmodel._typing import (
+    TypeAliasResolutionError,
+    _is_runtime_json,
+    resolve_type_aliases,
+    unwrap_optional,
+    unwrap_type_alias,
+)
 from dotenvmodel.exceptions import TypeCoercionError
 
 # Fixed URL-validation messages. They carry no part of the rejected value, so a
@@ -1009,42 +1016,52 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
     return inspect.isclass(unwrapped) and issubclass(unwrapped, (SecretStr, BaseDsn))
 
 
-def _contains_sensitive_type(tp: Any, seen: set[int]) -> bool:
-    if inspect.isclass(tp) and issubclass(tp, (SecretStr, BaseDsn)):
-        return True
-    if isinstance(tp, TypeAliasType):
-        alias_id = id(tp)
-        if alias_id in seen:
+def _contains_sensitive_resolved(node: Any) -> bool:
+    if inspect.isclass(node):
+        if issubclass(node, (SecretStr, BaseDsn)):
+            return True
+        if issubclass(node, Enum):
+            return any(isinstance(member.value, (SecretStr, BaseDsn)) for member in node)
+        if _is_runtime_json(node):
+            # Json stays opaque to full resolution so recursive payloads can work.
+            # A payload that cannot even be shallow-unwrapped is nevertheless an
+            # unknown security boundary, so its input must be masked on failure.
+            inner_type = getattr(node, "__inner_type__", None)
+            if inner_type is not None:
+                try:
+                    unwrap_type_alias(inner_type)
+                except TypeAliasResolutionError:
+                    return True
             return False
-        seen.add(alias_id)
-        return _contains_sensitive_type(tp.__value__, seen)
-    origin = get_origin(tp)
-    if isinstance(origin, TypeAliasType):
-        alias_id = id(origin)
-        if alias_id not in seen:
-            seen.add(alias_id)
-            if _contains_sensitive_type(origin.__value__, seen):
-                return True
-    return any(_contains_sensitive_type(arg, seen) for arg in get_args(tp))
+        return False
+    if get_origin(node) is Literal:
+        return any(
+            isinstance(arg, Enum) and isinstance(arg.value, (SecretStr, BaseDsn))
+            for arg in get_args(node)
+        )
+    return any(_contains_sensitive_resolved(arg) for arg in get_args(node))
 
 
 def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
     """True when a declared type holds a sensitive value at any nesting depth.
 
-    Recurses through the type's arguments and PEP 695 ``type`` aliases (with
-    cycle protection for recursive aliases), so collection wrappers, nested
-    generics, unions, ``Annotated[...]``, and aliases all count:
+    Aliases are expanded first, and an alias that cannot be resolved fails
+    closed as sensitive (its contents are unknown, so masking is the only safe
+    answer). Recurses through collection wrappers, nested generics, unions,
+    and ``Annotated[...]``, and inspects ``Enum`` classes and ``Literal[...]``
+    ``Enum`` members whose member values wrap ``SecretStr`` or ``BaseDsn``:
     ``list[SecretStr]``, ``dict[str, SecretStr]``, ``set[BaseDsn]``,
     ``list[list[SecretStr]]``, ``list[SecretStr] | None``,
-    ``Annotated[list[SecretStr], ...]``, and ``type Token = SecretStr`` are
-    all sensitive. Masking decisions use this on the declared type rather than
+    ``Annotated[list[SecretStr], ...]``, ``type Token = SecretStr``,
+    ``list[CredEnum]``, and ``Literal[CredEnum.PROD]`` are all sensitive.
+    Masking decisions use this on the declared type rather than
     ``isinstance(value, ...)`` so a value that has not been wrapped yet cannot
     bypass redaction.
 
-    ``Enum`` member values and runtime ``Json[...]`` inner types are
-    deliberately not inspected. Enum members keep their value-based rendering;
-    JSON fields carrying secrets need ``Field(sensitive=True)`` for wholesale
-    masking.
+    Runtime ``Json[...]`` inner types are deliberately not inspected for
+    sensitivity (only checked that their top-level payload alias can be
+    unwrapped, failing closed if it cannot); JSON fields carrying secrets
+    still need ``Field(sensitive=True)`` for wholesale masking.
 
     Args:
         tp: The field's type annotation
@@ -1052,7 +1069,11 @@ def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
     Returns:
         True if the type or any type argument is a sensitive type
     """
-    return _contains_sensitive_type(tp, set())
+    try:
+        resolved = resolve_type_aliases(tp)
+    except TypeAliasResolutionError:
+        return True
+    return _contains_sensitive_resolved(resolved)
 
 
 def is_sensitive_value(value: Any) -> bool:
@@ -1161,7 +1182,7 @@ def _json_inner_type(field_type: object) -> Any:
     resolved = unwrap_type_alias(field_type)
     if resolved is Json:
         return None
-    if isinstance(resolved, type) and resolved.__name__.startswith("Json["):
+    if _is_runtime_json(resolved):
         inner_type = getattr(resolved, "__inner_type__", None)
         if inner_type is None:
             return None

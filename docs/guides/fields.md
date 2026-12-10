@@ -88,9 +88,9 @@ DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` form
 
 `sensitive` follows inheritance like any other `Field` parameter: a subclass that inherits the field keeps the masking, while redeclaring it with a fresh `Field(...)` resets `sensitive` to `False` unless you pass `sensitive=True` again.
 
-A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
+A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, an `Enum` or `Literal` whose members wrap `SecretStr` or DSN values, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, `list[CredEnum]`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint, coercion, and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
 
-Two declared types are deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets; and `Enum` types whose members wrap `SecretStr` or DSN instances rely on value-based rendering rather than wholesale type-based masking unless `Field(sensitive=True)` is set.
+One declared type is deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets.
 
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).

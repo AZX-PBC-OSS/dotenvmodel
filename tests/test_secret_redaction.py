@@ -1197,6 +1197,7 @@ class TestSecretStrExceptionChain:
 
 
 type _TokenAlias = SecretStr
+type _DsnAlias = PostgresDsn
 
 
 class TestSensitiveCollectionRedaction:
@@ -1282,13 +1283,73 @@ class TestSensitiveCollectionRedaction:
 
     def test_type_alias_collection_coercion_error_redacts_secret(self) -> None:
         class Config(DotEnvConfig):
-            tokens: list[_TokenAlias] = Field()
+            tokens: list[_TokenAlias] = Field(default_factory=list)
+            dsns: list[_DsnAlias] = Field()
 
         with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"TOKENS": SECRET})
+            Config.load_from_dict({"TOKENS": SECRET, "DSNS": f"not-a-dsn://{SECRET}"})
 
         assert_secret_absent_from_chain(exc_info.value, SECRET)
         assert exc_info.value.value == SecretStr("**********")
+
+        # Valid aliased SecretStr collection loads and masks wholesale in repr.
+        loaded = Config.load_from_dict({"TOKENS": SECRET, "DSNS": DSN})
+        assert loaded.tokens == [SecretStr(SECRET)]
+        assert SECRET not in repr(loaded)
+        assert "tokens='**********'" in repr(loaded)
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw"),
+        [
+            pytest.param("list[Cred]", SECRET, id="list"),
+            pytest.param("dict[str, Cred]", f"primary={SECRET}", id="dict"),
+            pytest.param("set[Cred]", SECRET, id="set"),
+        ],
+    )
+    def test_collection_of_secret_enum_coercion_error_redacts_credential(
+        self, field_type: str, raw: str
+    ) -> None:
+        from enum import Enum
+
+        class Cred(Enum):
+            PROD = SecretStr("sk-live-real-prod-token")
+
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Cred": Cred,
+        }
+        exec(
+            f"class Config(DotEnvConfig):\n    creds: {field_type} = Field()\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            namespace["Config"].load_from_dict({"CREDS": raw})
+
+        assert_secret_absent_from_chain(exc_info.value, SECRET)
+        assert SECRET not in repr(exc_info.value.value)
+
+    def test_secret_enum_before_validator_error_redacts_credential(self) -> None:
+        from enum import Enum
+
+        from dotenvmodel import ValidatorContext, field_validator
+
+        class Cred(Enum):
+            PROD = SecretStr("sk-live-real-prod-token")
+
+        class Config(DotEnvConfig):
+            cred: Cred = Field()
+
+            @field_validator("cred", mode="before")
+            def reject_raw(self, value: str, ctx: ValidatorContext) -> str:
+                raise ValueError(f"rejected raw credential {value}")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"CRED": SECRET})
+
+        assert_secret_absent_from_chain(exc_info.value, SECRET)
+        assert SECRET not in repr(exc_info.value.value)
 
 
 class TestCredentialLeakRegressions:

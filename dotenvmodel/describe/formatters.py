@@ -25,6 +25,7 @@ from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import is_nested_config_type, leaf_fields
 from dotenvmodel._typing import (
     TypeAliasResolutionError,
+    _is_runtime_json,
     is_optional_type,
     resolve_type_aliases,
     unwrap_type_alias,
@@ -35,7 +36,7 @@ from dotenvmodel.coercion import (
     matches_declared_member,
 )
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
-from dotenvmodel.loading import _escape_interpolation
+from dotenvmodel.loading import _escape_interpolation, interpolate_value
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
@@ -136,23 +137,27 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
         str | None -> "str | None"
         LogLevel -> "LogLevel (debug, info, warning, error)"
     """
-    field_type = resolve_type_aliases(field_type)
+    return _format_type_name(field_type, expand_aliases=True)
+
+
+def _format_type_name(field_type: TypeForm[Any], *, expand_aliases: bool) -> str:
+    if expand_aliases:
+        field_type = resolve_type_aliases(field_type)
     if field_type is type(None):
         return "None"
 
     if field_type is Ellipsis:
         return "..."
 
-    enum_type = _extract_enum_from_type(field_type)
-    if enum_type is not None and field_type is enum_type:
-        values = [_format_enum_member_value(m.value) for m in enum_type]
-        return f"{enum_type.__name__} ({', '.join(values)})"
+    if inspect.isclass(field_type) and issubclass(field_type, Enum):
+        values = [_format_enum_member_value(m.value) for m in field_type]
+        return f"{field_type.__name__} ({', '.join(values)})"
 
     origin = get_origin(field_type)
 
     if origin is types.UnionType or origin is Union:
         args = get_args(field_type)
-        formatted_args = [format_type_name(arg) for arg in args]
+        formatted_args = [_format_type_name(arg, expand_aliases=expand_aliases) for arg in args]
         if type(None) in args:
             non_none = [a for a in formatted_args if a != "None"]
             if len(non_none) == 1:
@@ -164,10 +169,12 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
         if args and len(args) == 2:
             param_types, return_type = args
             if isinstance(param_types, (list, tuple)):
-                params = ", ".join(format_type_name(p) for p in param_types)
+                params = ", ".join(
+                    _format_type_name(p, expand_aliases=expand_aliases) for p in param_types
+                )
             else:
                 params = "..."
-            ret = format_type_name(return_type)
+            ret = _format_type_name(return_type, expand_aliases=expand_aliases)
             return f"Callable[[{params}], {ret}]"
         return "Callable"
 
@@ -175,30 +182,29 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
         args = get_args(field_type)
         origin_name = getattr(origin, "__name__", str(origin))
         if args:
-            arg_names = ", ".join(format_type_name(a) for a in args)
+            arg_names = ", ".join(_format_type_name(a, expand_aliases=expand_aliases) for a in args)
             return f"{origin_name}[{arg_names}]"
         return origin_name
 
-    type_name_str = getattr(field_type, "__name__", "")
-    if isinstance(type_name_str, str) and type_name_str.startswith("Json["):
-        inner_type = getattr(field_type, "__inner_type__", None)
-        if inner_type is not None:
+    if _is_runtime_json(field_type):
+        raw_inner = getattr(field_type, "__inner_type__", None)
+        if raw_inner is not None:
             # Shallow-unwrapping failures are declaration errors and propagate.
-            # Only recursive payloads that resist full expansion use the named
-            # reference fallback below.
-            inner_type = unwrap_type_alias(inner_type)
+            # Only recursive payloads that resist full expansion fall back to
+            # rendering the unexpanded annotation name so interpreter-specific
+            # module qualification on TypeAliasType.__str__ never leaks out.
+            unwrapped_inner = unwrap_type_alias(raw_inner)
             try:
-                resolved_inner = resolve_type_aliases(inner_type)
+                resolved_inner = resolve_type_aliases(unwrapped_inner)
             except TypeAliasResolutionError as exc:
                 if not exc.is_cycle:
                     raise
-            else:
-                return f"Json[{format_type_name(resolved_inner)}]"
-        return type_name_str.replace("<class 'dict'>", "dict").replace("<class 'list'>", "list")
+                return f"Json[{_format_type_name(raw_inner, expand_aliases=False)}]"
+            return f"Json[{_format_type_name(resolved_inner, expand_aliases=True)}]"
 
     name = getattr(field_type, "__name__", None)
     if name is not None:
-        return name
+        return str(name)
 
     return str(field_type)
 
@@ -517,6 +523,8 @@ def _render_collection_item(
     dotenv: bool = False,
     interpolate: bool,
     field_type: TypeForm[Any] | None = None,
+    separator: str | None = None,
+    is_dict_key: bool = False,
 ) -> str:
     """Render a collection item, unwrapping ``Enum`` members to their values.
 
@@ -529,11 +537,10 @@ def _render_collection_item(
 
     Sensitive instances mask by value, not just by annotation: loosely
     typed annotations (bare ``list``, ``list[object]``, ``dict[str, object]``)
-    and ``Enum`` classes whose members wrap secrets are invisible to the
-    type-based ``contains_sensitive_type`` check, and ``str()`` on them
-    prints the secret — a ``SecretStr`` shows ``********``-asterisks that
-    would round-trip as literal asterisk strings, and a ``BaseDsn`` prints
-    its password verbatim.
+    are invisible to the type-based ``contains_sensitive_type`` check, and
+    ``str()`` on them prints the secret — a ``SecretStr`` shows
+    ``********``-asterisks that would round-trip as literal asterisk strings,
+    and a ``BaseDsn`` prints its password verbatim.
 
     ``dotenv`` selects the wire form for scalar items (``timedelta``,
     ``datetime``, ``Decimal``, ``UUID``) and UTF-8-decodes Literal bytes so
@@ -556,8 +563,15 @@ def _render_collection_item(
     if (
         dotenv
         and field_type is not None
+        and _has_literal_type(field_type)
         and not isinstance(item, (SecretStr, BaseDsn))
-        and _literal_default_needs_placeholder(field_type, rendered, item, collection_item=True)
+        and (
+            _literal_default_needs_placeholder(field_type, rendered, item, collection_item=True)
+            or (separator is not None and separator in rendered)
+            or (is_dict_key and "=" in rendered)
+            or rendered != rendered.strip()
+            or (not isinstance(item, bytes) and interpolate and "${" in rendered)
+        )
     ):
         # Let format_default() replace the whole collection, not one joined
         # fragment, with its established non-loadable-default placeholder.
@@ -574,6 +588,32 @@ def _collection_argument(field_type: TypeForm[Any], index: int) -> Any:
     return args[index] if len(args) > index else None
 
 
+def _has_literal_type(field_type: TypeForm[Any] | None) -> bool:
+    """Whether *field_type* (or any non-None union member) is a ``Literal[...]``."""
+    if field_type is None:
+        return False
+    return any(get_origin(member) is Literal for member in _union_members(field_type))
+
+
+def _dotenv_roundtrip_value(rendered_line_value: str, *, interpolate: bool) -> str | None:
+    """Parse one ``.env`` value line the way ``read_env_files()`` does.
+
+    Returns ``None`` when ``python-dotenv`` raises or yields no string value
+    for the line.
+    """
+    try:
+        parsed = dotenv_values(
+            stream=io.StringIO(f"VALUE={rendered_line_value}\n"),
+            interpolate=False,
+        )
+    except ValueError:
+        return None
+    raw = parsed.get("VALUE")
+    if raw is None:
+        return None
+    return interpolate_value(raw, {}) if interpolate else raw
+
+
 def _unquoted_dotenv_value_is_lossy(rendered: str) -> bool:
     """Whether python-dotenv would rewrite an unquoted value.
 
@@ -581,11 +621,7 @@ def _unquoted_dotenv_value_is_lossy(rendered: str) -> bool:
     and comment rules. Literal defaults that cannot be quoted must use the
     placeholder rather than risk reloading as a different declared member.
     """
-    try:
-        parsed = dotenv_values(stream=io.StringIO(f"VALUE={rendered}\n"), interpolate=False)
-    except ValueError:
-        return True
-    return parsed.get("VALUE") != rendered
+    return _dotenv_roundtrip_value(rendered, interpolate=False) != rendered
 
 
 def _literal_default_needs_placeholder(
@@ -722,10 +758,11 @@ def _render_default_value(
     file form rather than the display form (see the ``Path`` branch and the
     non-``Json[...]`` scalar branch for
     ``timedelta``/``datetime``/``Decimal``/``UUID``, which applies top-level
-    and to collection items and ``dict`` keys and values). Literal bytes
-    defaults use their UTF-8 spelling in dotenv output; a Literal default
-    whose spelling would reload as another member (or ambiguously) uses the
-    placeholder instead.
+    and to collection items and ``dict`` keys and values). ``Path``,
+    ``Literal`` ``str``, and ``Literal`` ``bytes`` defaults escape ``${``
+    when interpolation is active, and JSON-quote dotenv-significant characters;
+    a ``Literal`` default whose finished rendering would not round-trip back
+    to the exact declared member uses the placeholder instead.
     """
     if value is None:
         # render_dotenv turns a None default into an empty value. A declared
@@ -791,24 +828,41 @@ def _render_default_value(
     if contains_sensitive_type(field_type):
         return "<secret>"
 
-    if (
-        dotenv
-        and isinstance(value, bytes)
-        and any(get_origin(member) is Literal for member in _union_members(field_type))
-    ):
+    if dotenv and isinstance(value, bytes) and _has_literal_type(field_type):
         # Literal bytes compare against the environment's UTF-8 encoding, so
         # repr(value) ("b'x'") is not a loadable example. JSON quoting keeps
         # dotenv-significant characters intact; undecodable bytes use the
         # standard rendering-failure placeholder via format_default().
         rendered = value.decode("utf-8")
-        if _literal_default_needs_placeholder(field_type, rendered, value, dotenv_quoted=True):
+        candidate = _escape_interpolation(rendered) if field_info.interpolate else rendered
+        quoted = json.dumps(_bounded(candidate, truncate), ensure_ascii=False)
+        reloaded = _dotenv_roundtrip_value(quoted, interpolate=field_info.interpolate)
+        if (
+            reloaded is None
+            or reloaded != rendered
+            or _literal_default_needs_placeholder(field_type, reloaded, value, dotenv_quoted=True)
+        ):
             return SET_PER_ENVIRONMENT
-        if field_info.interpolate:
-            rendered = _escape_interpolation(rendered)
-        return json.dumps(_bounded(rendered, truncate), ensure_ascii=False)
+        return quoted
 
     if isinstance(value, str):
         if is_string_like_type(field_type):
+            if dotenv and _has_literal_type(field_type):
+                # String-like Literal defaults use JSON quoting and `${`
+                # escaping so embedded quotes, escapes, newlines, and `${VAR}`
+                # round-trip back to the exact declared member.
+                candidate = _escape_interpolation(value) if field_info.interpolate else value
+                quoted = json.dumps(_bounded(candidate, truncate), ensure_ascii=False)
+                reloaded = _dotenv_roundtrip_value(quoted, interpolate=field_info.interpolate)
+                if (
+                    reloaded is None
+                    or reloaded != value
+                    or _literal_default_needs_placeholder(
+                        field_type, reloaded, value, dotenv_quoted=True
+                    )
+                ):
+                    return SET_PER_ENVIRONMENT
+                return quoted
             # Str-typed fields keep the quoted rendering (pinned behavior).
             if truncate and len(value) > TRUNCATE_THRESHOLD_SHORT:
                 return f'"{value[: TRUNCATE_THRESHOLD_SHORT - 3]}..."'
@@ -870,18 +924,19 @@ def _render_default_value(
     # unwrap to their values so the joined output parses back.
     if isinstance(value, (list, tuple)):
         item_type = _collection_argument(field_type, 0)
-        return _bounded(
-            field_info.separator.join(
-                _render_collection_item(
-                    item,
-                    dotenv=dotenv,
-                    interpolate=field_info.interpolate,
-                    field_type=item_type,
-                )
-                for item in value
-            ),
-            truncate,
+        joined = field_info.separator.join(
+            _render_collection_item(
+                item,
+                dotenv=dotenv,
+                interpolate=field_info.interpolate,
+                field_type=item_type,
+                separator=field_info.separator,
+            )
+            for item in value
         )
+        if dotenv and _has_literal_type(item_type) and _unquoted_dotenv_value_is_lossy(joined):
+            return SET_PER_ENVIRONMENT
+        return _bounded(joined, truncate)
 
     if isinstance(value, (set, frozenset)):
         # Hash order varies with PYTHONHASHSEED; sort the rendered strings
@@ -893,10 +948,14 @@ def _render_default_value(
                 dotenv=dotenv,
                 interpolate=field_info.interpolate,
                 field_type=item_type,
+                separator=field_info.separator,
             )
             for item in value
         )
-        return _bounded(field_info.separator.join(items), truncate)
+        joined = field_info.separator.join(items)
+        if dotenv and _has_literal_type(item_type) and _unquoted_dotenv_value_is_lossy(joined):
+            return SET_PER_ENVIRONMENT
+        return _bounded(joined, truncate)
 
     # Keys route through the same item renderer as values: ``dict`` keys are
     # rendered in either mode so an ``Enum`` key unwraps and a sensitive key
@@ -904,14 +963,18 @@ def _render_default_value(
     if isinstance(value, dict):
         key_type = _collection_argument(field_type, 0)
         value_type = _collection_argument(field_type, 1)
-        return _bounded(
-            field_info.separator.join(
-                f"{_render_collection_item(k, dotenv=dotenv, interpolate=field_info.interpolate, field_type=key_type)}"
-                f"={_render_collection_item(v, dotenv=dotenv, interpolate=field_info.interpolate, field_type=value_type)}"
-                for k, v in value.items()
-            ),
-            truncate,
+        joined = field_info.separator.join(
+            f"{_render_collection_item(k, dotenv=dotenv, interpolate=field_info.interpolate, field_type=key_type, separator=field_info.separator, is_dict_key=True)}"
+            f"={_render_collection_item(v, dotenv=dotenv, interpolate=field_info.interpolate, field_type=value_type, separator=field_info.separator)}"
+            for k, v in value.items()
         )
+        if (
+            dotenv
+            and (_has_literal_type(key_type) or _has_literal_type(value_type))
+            and _unquoted_dotenv_value_is_lossy(joined)
+        ):
+            return SET_PER_ENVIRONMENT
+        return _bounded(joined, truncate)
 
     repr_str = repr(value)
     if truncate and len(repr_str) > TRUNCATE_THRESHOLD_MEDIUM:

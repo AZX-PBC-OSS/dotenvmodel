@@ -15,7 +15,7 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
-from dotenvmodel.types import PostgresDsn
+from dotenvmodel.types import PostgresDsn, SecretStr
 from tests.conftest import assert_secret_absent_from_chain
 
 
@@ -376,6 +376,121 @@ class TestReload:
         monkeypatch.setenv("INNER_NAME", "  second  ")
         monkeypatch.setattr(Outer, "strip_strings", False)
         assert config.reload().inner.name == "  second  "
+
+    def test_nested_section_reload_preserves_inherited_policies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reloading a nested section directly keeps the policies inherited from its parent."""
+
+        class Section(DotEnvConfig):
+            env_prefix = "NEST_SEC_"
+            name: str = Field()
+            token: SecretStr = Field()
+            template: str = Field(default="${NEST_BASE}/v1")
+
+        class Root(DotEnvConfig):
+            env_prefix = "NEST_"
+            strip_strings: bool = True
+            url_unquote_secrets: bool = False
+            interpolate_values: bool = False
+            section: Section = Field(default_factory=Section)
+
+        monkeypatch.setenv("NEST_BASE", "resolved")
+        monkeypatch.setenv("NEST_SEC_NAME", "  padded  ")
+        monkeypatch.setenv("NEST_SEC_TOKEN", "a%2Fb")
+
+        config = Root.load(env_dir=tmp_path, read_dotfiles=False)
+        assert config.section.name == "padded"
+        assert config.section.token.get_secret_value() == "a%2Fb"
+        assert config.section.template == "${NEST_BASE}/v1"
+
+        # First and repeated nested reloads keep all three inherited policies.
+        monkeypatch.setenv("NEST_SEC_NAME", "  again  ")
+        monkeypatch.setenv("NEST_SEC_TOKEN", "c%2Fd")
+        config.section.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.section.name == "again"
+        assert config.section.token.get_secret_value() == "c%2Fd"
+        assert config.section.template == "${NEST_BASE}/v1"
+
+        monkeypatch.setenv("NEST_SEC_NAME", "  third  ")
+        config.section.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.section.name == "third"
+        assert config.section.token.get_secret_value() == "c%2Fd"
+        assert config.section.template == "${NEST_BASE}/v1"
+
+    def test_three_level_nested_section_reload_preserves_inherited_policies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both middle and leaf sections keep inherited policies across direct reload()."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field()
+            token: SecretStr = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            url_unquote_secrets: bool = False
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        class Root(DotEnvConfig):
+            env_prefix = "ROOT_"
+            strip_strings: bool = True
+            middle: Middle = Field(default_factory=Middle)
+
+        monkeypatch.setenv("LEAF_NAME", "  one  ")
+        monkeypatch.setenv("LEAF_TOKEN", "a%2Fb")
+
+        config = Root.load(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "one"
+        assert config.middle.leaf.token.get_secret_value() == "a%2Fb"
+
+        # Reloading the leaf directly preserves both root's strip and middle's url_unquote.
+        monkeypatch.setenv("LEAF_NAME", "  two  ")
+        monkeypatch.setenv("LEAF_TOKEN", "x%2Fy")
+        config.middle.leaf.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "two"
+        assert config.middle.leaf.token.get_secret_value() == "x%2Fy"
+
+        # Reloading the middle propagates its inherited root strip policy down to the new leaf.
+        monkeypatch.setenv("LEAF_NAME", "  three  ")
+        config.middle.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.middle.leaf.name == "three"
+        assert config.middle.leaf.token.get_secret_value() == "x%2Fy"
+
+    def test_failed_nested_section_reload_preserves_values_and_inherited_policies(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed nested reload rolls back values and keeps inherited policies for later reloads."""
+
+        class Section(DotEnvConfig):
+            env_prefix = "FAIL_SEC_"
+            name: str = Field()
+            port: int = Field()
+
+        class Root(DotEnvConfig):
+            strip_strings: bool = True
+            section: Section = Field(default_factory=Section)
+
+        monkeypatch.setenv("FAIL_SEC_NAME", "  initial  ")
+        monkeypatch.setenv("FAIL_SEC_PORT", "8080")
+        config = Root.load(env_dir=tmp_path, read_dotfiles=False)
+        assert config.section.name == "initial"
+        assert config.section.port == 8080
+
+        monkeypatch.setenv("FAIL_SEC_NAME", "  broken  ")
+        monkeypatch.setenv("FAIL_SEC_PORT", "not-an-int")
+        with pytest.raises(TypeCoercionError):
+            config.section.reload(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.section.name == "initial"
+        assert config.section.port == 8080
+
+        monkeypatch.setenv("FAIL_SEC_NAME", "  recovered  ")
+        monkeypatch.setenv("FAIL_SEC_PORT", "9090")
+        config.section.reload(env_dir=tmp_path, read_dotfiles=False)
+        assert config.section.name == "recovered"
+        assert config.section.port == 9090
 
 
 class TestReloadAtomicity:

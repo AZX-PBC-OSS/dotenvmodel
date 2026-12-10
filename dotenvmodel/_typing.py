@@ -140,21 +140,24 @@ def unwrap_type_alias(field_type: object) -> Any:
 
 
 def is_optional_type(field_type: TypeForm[Any]) -> bool:
-    """True when *field_type* is a single-member ``Optional[T]`` / ``T | None``.
+    """True when *field_type* is a Union containing ``None``.
 
-    Aliases are expanded first, so ``type MaybeInt = int | None`` is optional
-    while ``type Port = int`` (and a multi-member union that merely contains
-    ``None``) is not. A type whose aliases cannot be resolved is reported as
-    non-optional: field discovery, validator ``None``-return checks, the
-    empty-value default fallback, and collection empty-item handling all use
-    this predicate, and they must never crash at class-definition time.
-    Coercion reports the resolution failure itself when the field is loaded.
+    Aliases are expanded first, so ``type MaybeInt = int | None`` and
+    ``type MultiOpt = PostgresDsn | RedisDsn | None`` are optional while
+    ``type Port = int`` and non-union generics such as
+    ``Callable[[str], None]`` are not. A type whose aliases cannot be
+    resolved is reported as non-optional: field discovery, validator
+    ``None``-return checks, the empty-value default fallback, and collection
+    empty-item handling all use this predicate, and they must never crash at
+    class-definition time. Coercion reports the resolution failure itself when
+    the field is loaded.
     """
     try:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
-    return _is_single_optional(resolved)
+    origin = get_origin(resolved)
+    return (origin is types.UnionType or origin is Union) and type(None) in get_args(resolved)
 
 
 def unwrap_optional(field_type: TypeForm[Any]) -> Any:
@@ -337,7 +340,7 @@ def _is_runtime_json(node: _AnnotationNode) -> bool:
     return (
         isinstance(node, type)
         and node.__name__.startswith("Json[")
-        and getattr(node, "__inner_type__", None) is not None
+        and hasattr(node, "__inner_type__")
     )
 
 

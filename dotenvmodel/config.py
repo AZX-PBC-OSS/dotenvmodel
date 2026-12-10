@@ -933,6 +933,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # — a dict load has no environment parameters to record, so
     # loaded_with() raises for its instances.
     _load_params: LoadParams | None = None
+    # Enclosing section's resolved policies when this instance was loaded as
+    # a nested section; None for root/standalone instances. Preserved so
+    # calling reload() on a nested section keeps its inherited policies.
+    _parent_policies: SectionPolicies | None = None
     # Bare annotation only — no assignment. An actual `= None` here would
     # place a real entry in DotEnvConfig.__dict__, making has_cached() treat
     # the base class as already-cached and letting reset_cached() delete the
@@ -942,8 +946,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     _cached_instance: ClassVar["DotEnvConfig | None"]
     env_prefix: str = ""  # Class-level prefix for environment variables (default: no prefix)
     strip_strings: bool = False  # Class-level default for stripping string values
-    # Class-level defaults for the per-field value-fidelity options; each
-    # resolves at load time, so a nested config and a subclass use their own.
+    # Class-level defaults for the per-field value-fidelity options; resolved
+    # per section at load time, with nested sections inheriting from their
+    # enclosing section unless overridden on the nested class or an
+    # intermediate base/mixin.
     url_unquote_secrets: bool = True
     interpolate_values: bool = True
     # Absolute name of the variable that selects the environment (no prefix);
@@ -1341,6 +1347,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             section_ancestors = (cls,)
         prefix = cls.env_prefix
         policies = resolve_section_policies(cls, parent_policies)
+        self._parent_policies = parent_policies
         errors: list[ValidationError] = []
 
         if is_root and validate:
@@ -1758,6 +1765,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 read_environ=params.read_environ,
                 is_root=True,
                 root_schema=root_schema,
+                parent_policies=self._parent_policies,
             )
             # Loading, validation, and post_load() all ran against the staging
             # clone; any failure above left this instance untouched.

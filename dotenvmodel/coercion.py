@@ -20,10 +20,10 @@ from dotenvmodel._redaction import redact_url_password
 # this module before it moved to ``dotenvmodel._typing``.
 from dotenvmodel._typing import (
     TypeAliasResolutionError,
+    _is_runtime_json,
     is_optional_type,
     resolve_type_aliases,
     unwrap_optional,
-    unwrap_type_alias,
 )
 from dotenvmodel.exceptions import TypeCoercionError
 from dotenvmodel.types import (
@@ -211,11 +211,7 @@ def _is_unusable_json(field_type: TypeForm[Any]) -> bool:
     runtime class keeps the two apart. Coercion must not treat the latter as
     an ordinary empty scalar.
     """
-    return (
-        isinstance(field_type, type)
-        and field_type.__name__.startswith("Json[")
-        and _json_inner_type(field_type) is _NOT_JSON
-    )
+    return _is_runtime_json(field_type) and _json_inner_type(field_type) is _NOT_JSON
 
 
 def _empty_json_value(field_type: TypeForm[Any]) -> Any:
@@ -561,7 +557,7 @@ def _coerce_enum(
         )
 
     # No match found - provide helpful error (redacting sensitive member values)
-    has_sensitive_member = any(isinstance(m.value, (SecretStr, BaseDsn)) for m in field_type)
+    has_sensitive_member = contains_sensitive_type(field_type)
     valid_values = [
         redact_url_password(str.__str__(m.value)) if isinstance(m.value, BaseDsn) else str(m.value)
         for m in field_type

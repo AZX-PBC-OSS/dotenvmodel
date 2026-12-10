@@ -1,5 +1,6 @@
 """Tests for Json type, Optional types, and Literal types."""
 
+import typing
 from enum import IntEnum, StrEnum
 from typing import Literal
 
@@ -10,9 +11,13 @@ from dotenvmodel import (
     DotEnvConfig,
     Field,
     MissingFieldError,
+    PostgresDsn,
+    RedisDsn,
     TypeCoercionError,
 )
 from dotenvmodel.types import Json
+
+type MultiOpt = PostgresDsn | RedisDsn | None
 
 
 class TestJsonType:
@@ -176,6 +181,29 @@ class TestOptionalTypes:
         # Invalid value still raises
         with pytest.raises(ConstraintViolationError):
             Config.load_from_dict({"PORT": "99999"})
+
+    def test_multi_member_union_with_none_defaults_to_none(self) -> None:
+        """Multi-member unions including None remain optional with implicit None default."""
+
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn | RedisDsn | None = Field()
+            aliased_dsn: MultiOpt = Field()
+
+        fields = Config.get_fields()
+        assert fields["dsn"][1].required is False
+        assert fields["aliased_dsn"][1].required is False
+
+        config = Config.load_from_dict({})
+        assert config.dsn is None
+        assert config.aliased_dsn is None
+
+    def test_callable_returning_none_is_not_implicitly_optional(self) -> None:
+        """Non-union generics containing NoneType (like typing.Callable) stay required."""
+
+        class Config(DotEnvConfig):
+            handler: typing.Callable[[str], None] = Field()
+
+        assert Config.get_fields()["handler"][1].required is True
 
 
 class TestLiteralType:

@@ -394,6 +394,75 @@ class TestParseableRendering:
         _write_generated_env_file(tmp_path, example)
         assert Config.load(env_dir=tmp_path, read_environ=False, load_local=False).value is None
 
+    def test_literal_collection_separator_and_dict_key_delimiter_roundtrip(
+        self, tmp_path: Path
+    ) -> None:
+        """Collection Literal defaults containing separators or dict '=' keys use placeholders."""
+
+        class BadConfig(DotEnvConfig):
+            cities: list[Literal["Washington, DC", "Washington", "DC"]] = Field(
+                default=["Washington, DC"]
+            )
+            bad_keys: dict[Literal["a=b", "a"], Literal["b=c", "c"]] = Field(default={"a=b": "c"})
+            padded: list[Literal[" a ", "a"]] = Field(default=[" a "])
+            interpolated: list[Literal["${HOME}", "/tmp"]] = Field(default=["${HOME}"])
+
+        bad_example = BadConfig.generate_env_example()
+        assert _generated_value(bad_example, "CITIES") == "<<set per environment>>"
+        assert _generated_value(bad_example, "BAD_KEYS") == "<<set per environment>>"
+        assert _generated_value(bad_example, "PADDED") == "<<set per environment>>"
+        assert _generated_value(bad_example, "INTERPOLATED") == "<<set per environment>>"
+
+        class GoodConfig(DotEnvConfig):
+            cities: list[Literal["Washington, DC", "Washington", "DC"]] = Field(
+                default=["Washington, DC"], separator=";"
+            )
+            eq_values: dict[Literal["a=b", "a"], Literal["b=c", "c"]] = Field(default={"a": "b=c"})
+
+        good_example = GoodConfig.generate_env_example()
+        assert _generated_value(good_example, "CITIES") == "Washington, DC"
+        assert _generated_value(good_example, "EQ_VALUES") == "a=b=c"
+
+        _write_generated_env_file(tmp_path, good_example)
+        loaded = GoodConfig.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.cities == ["Washington, DC"]
+        assert loaded.eq_values == {"a": "b=c"}
+
+    def test_string_literal_defaults_quote_escape_and_verify_roundtrip(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """String-like Literal defaults escape quotes, newlines, and ${VAR}, and reject unrepresentable chars."""
+        monkeypatch.setenv("HOME", "/tmp")
+
+        class GoodConfig(DotEnvConfig):
+            quoted: Literal['say "hi"', "bye"] = Field(default='say "hi"')
+            template: Literal["${HOME}", "/tmp"] = Field(default="${HOME}")
+            literal_backslash: Literal["a\\nb", "a\nb"] = Field(default="a\\nb")
+            literal_newline: Literal["a\\nb", "a\nb"] = Field(default="a\nb")
+
+        good_example = GoodConfig.generate_env_example()
+        assert _generated_value(good_example, "QUOTED") == '"say \\"hi\\""'
+        assert _generated_value(good_example, "TEMPLATE") == '"${{HOME}"'
+        assert _generated_value(good_example, "LITERAL_BACKSLASH") == '"a\\\\nb"'
+        assert _generated_value(good_example, "LITERAL_NEWLINE") == '"a\\nb"'
+
+        _write_generated_env_file(tmp_path, good_example)
+        loaded = GoodConfig.load(
+            env_dir=tmp_path, override=True, read_environ=True, load_local=False
+        )
+        assert loaded.quoted == 'say "hi"'
+        assert loaded.template == "${HOME}"
+        assert loaded.literal_backslash == "a\\nb"
+        assert loaded.literal_newline == "a\nb"
+
+        class UnrepresentableConfig(DotEnvConfig):
+            control: Literal["\x01", "a"] = Field(default="\x01")
+            control_bytes: Literal[b"\x01", b"a"] = Field(default=b"\x01")
+
+        unrep_example = UnrepresentableConfig.generate_env_example()
+        assert _generated_value(unrep_example, "CONTROL") == "<<set per environment>>"
+        assert _generated_value(unrep_example, "CONTROL_BYTES") == "<<set per environment>>"
+
     def test_json_list_default_rendered_as_json(self) -> None:
         class Config(DotEnvConfig):
             roles: Json[list[str]] = Field(default=["admin", "user"])

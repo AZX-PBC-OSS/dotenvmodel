@@ -37,7 +37,7 @@ from dotenvmodel.coercion import (
 )
 from dotenvmodel.describe import describe_class
 from dotenvmodel.describe.formatters import format_type_name
-from dotenvmodel.types import coerce_json, is_sensitive_type
+from dotenvmodel.types import coerce_json, contains_sensitive_type, is_sensitive_type
 
 
 class Region(StrEnum):
@@ -590,6 +590,41 @@ class TestJsonAliases:
 
         assert "s3cr3t" not in str(exc_info.value)
 
+    @pytest.mark.parametrize(
+        ("annotation", "raw"),
+        [
+            ("list[Json[SelfCycle]]", "s3cr3t"),
+            ("dict[str, Json[SelfCycle]]", "k=s3cr3t"),
+        ],
+        ids=["list", "dict"],
+    )
+    def test_collection_of_cyclic_json_payload_fails_closed_on_redaction(
+        self, annotation: str, raw: str
+    ) -> None:
+        # Collections holding a Json[...] whose payload alias cannot be
+        # shallow-unwrapped must fail closed as sensitive so element coercion
+        # errors never echo the raw input.
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Json": Json,
+            "SelfCycle": SelfCycle,
+        }
+        exec(
+            "json_self_cycle = Json[SelfCycle]\n"
+            "list_json_self_cycle = list[Json[SelfCycle]]\n"
+            f"class Config(DotEnvConfig):\n    value: {annotation} = Field()\n",
+            namespace,
+        )
+        assert contains_sensitive_type(namespace["json_self_cycle"]) is True
+        assert contains_sensitive_type(namespace["list_json_self_cycle"]) is True
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            namespace["Config"].load_from_dict({"VALUE": raw})
+
+        assert "s3cr3t" not in str(exc_info.value)
+        assert "s3cr3t" not in repr(exc_info.value.value)
+
 
 class TestAliasedNestedConfig:
     """An aliased nested section is loaded, walked, and described like a direct one."""
@@ -780,11 +815,15 @@ class TestDescribeAliases:
 
     def test_recursive_json_payload_type_name_remains_renderable(self) -> None:
         class Config(DotEnvConfig):
-            raw: Json[dict[str, JsonValue]] = Field(default_factory=dict)
+            direct: Json[JsonValue] = Field(default_factory=dict)
+            mapping: Json[dict[str, JsonValue]] = Field(default_factory=dict)
+            shaped: JsonShape[JsonValue] = Field(default_factory=dict)
 
         fields = {field.field_name: field for field in describe_class(Config)[2]}
 
-        assert fields["raw"].type_name == "Json[dict[str, JsonValue]]"
+        assert fields["direct"].type_name == "Json[JsonValue]"
+        assert fields["mapping"].type_name == "Json[dict[str, JsonValue]]"
+        assert fields["shaped"].type_name == "Json[JsonValue]"
 
     @pytest.mark.parametrize("payload_type", ["Broken", "list[Broken]"], ids=["direct", "nested"])
     def test_unevaluable_json_payload_alias_is_not_rendered_as_valid(
