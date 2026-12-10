@@ -454,11 +454,15 @@ def _format_enum_member_value(value: object) -> str:
     return str(value)
 
 
-def _render_collection_item(item: Any) -> str:
+def _render_collection_item(item: object, *, dotenv: bool = False) -> str:
     """Render a collection item, unwrapping ``Enum`` members to their values.
 
     ``str(Color.RED)`` is ``"Color.RED"``, which fails coercion when the
-    rendered example is uncommented; the member's value round-trips.
+    rendered example is uncommented; the member's value round-trips. The
+    ``Enum`` check comes first because a mixed-in enum (``(timedelta, Enum)``,
+    ``(datetime, Enum)``) is also an instance of its scalar base, and
+    ``_coerce_enum`` matches ``str(member.value)`` rather than the scalar's
+    ``.env`` wire form.
 
     Sensitive instances mask by value, not just by annotation: loosely
     typed annotations (bare ``list``, ``list[object]``, ``dict[str, object]``)
@@ -467,13 +471,19 @@ def _render_collection_item(item: Any) -> str:
     prints the secret — a ``SecretStr`` shows ``********``-asterisks that
     would round-trip as literal asterisk strings, and a ``BaseDsn`` prints
     its password verbatim.
+
+    ``dotenv`` selects the wire form for scalar items (``timedelta``,
+    ``datetime``, ``Decimal``, ``UUID``) so the joined value parses back;
+    display rendering keeps ``str(item)``.
     """
     if isinstance(item, Enum):
-        item = item.value
+        return _format_enum_member_value(item.value)
     if isinstance(item, SecretStr):
         return "<secret>"
     if isinstance(item, BaseDsn):
         return redact_url_password(str.__str__(item))
+    if dotenv and (formatted := _format_dotenv_scalar(item)) is not None:
+        return formatted
     return str(item)
 
 
@@ -687,20 +697,27 @@ def _render_default_value(
     # unwrap to their values so the joined output parses back.
     if isinstance(value, (list, tuple)):
         return _bounded(
-            field_info.separator.join(_render_collection_item(item) for item in value),
+            field_info.separator.join(
+                _render_collection_item(item, dotenv=dotenv) for item in value
+            ),
             truncate,
         )
 
     if isinstance(value, set):
         # Hash order varies with PYTHONHASHSEED; sort the rendered strings
         # so .env.example output is deterministic (no diff churn).
-        items = sorted(_render_collection_item(item) for item in value)
+        items = sorted(_render_collection_item(item, dotenv=dotenv) for item in value)
         return _bounded(field_info.separator.join(items), truncate)
 
+    # Keys route through the same item renderer as values: ``dict`` keys are
+    # rendered in either mode so an ``Enum`` key unwraps and a sensitive key
+    # (``BaseDsn``/``SecretStr``) masks instead of printing its secret.
     if isinstance(value, dict):
         return _bounded(
             field_info.separator.join(
-                f"{k}={_render_collection_item(v)}" for k, v in value.items()
+                f"{_render_collection_item(k, dotenv=dotenv)}"
+                f"={_render_collection_item(v, dotenv=dotenv)}"
+                for k, v in value.items()
             ),
             truncate,
         )
