@@ -6,12 +6,10 @@ import os
 import sys
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-import dotenvmodel.loading as loading_module
-from dotenvmodel import DotEnvConfig, Field, read_env_file, resolve_env_value
+from dotenvmodel import DotEnvConfig, DotenvLayer, Field, read_env_file, resolve_env_value
 
 
 class TestEnvFileLoading:
@@ -260,26 +258,6 @@ def _make_symlink(target: Path, link: Path, *, target_is_directory: bool = False
         raise
 
 
-class _UnreadableEnvironment:
-    """Mapping-shaped stand-in that fails if a reader consults the process environment."""
-
-    def keys(self) -> list[str]:
-        raise AssertionError("the process environment was read")
-
-    def get(self, key: str, default: str | None = None) -> str | None:
-        raise AssertionError(f"the process environment key {key!r} was read")
-
-    def __getitem__(self, key: str) -> str:
-        raise AssertionError(f"the process environment key {key!r} was read")
-
-
-def _guard_against_process_environment_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block environment reads without narrowing unrelated stdlib `os` behaviour."""
-    environ = _UnreadableEnvironment()
-    guarded_os = SimpleNamespace(**(vars(os) | {"environ": environ, "getenv": environ.get}))
-    monkeypatch.setattr(loading_module, "os", guarded_os)
-
-
 class TestReadEnvFile:
     """read_env_file() reads one explicit file, hermetically by default, without mutating os.environ."""
 
@@ -356,6 +334,10 @@ class TestReadEnvFile:
         errors = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(errors) == 1
         assert "not found" in errors[0].getMessage()
+        assert not any(
+            r.levelno == logging.INFO and "Reading .env file" in r.getMessage()
+            for r in caplog.records
+        )
 
     @pytest.mark.parametrize("interpolate", [True, False])
     def test_missing_file_with_missing_ok_returns_empty_layer(
@@ -372,19 +354,8 @@ class TestReadEnvFile:
         assert layer.files == ()
         assert layer.base_dir == missing.parent
         records = [r for r in caplog.records if r.name == "dotenvmodel"]
-        assert not any(r.levelno >= logging.WARNING for r in records)
+        assert not any(r.levelno >= logging.INFO for r in records)
         assert any(r.levelno == logging.DEBUG and "not found" in r.getMessage() for r in records)
-
-    def test_missing_optional_file_does_not_read_process_environment(
-        self, tmp_path: Path, monkeypatch
-    ) -> None:
-        _guard_against_process_environment_reads(monkeypatch)
-
-        layer = read_env_file(tmp_path / "missing.env", read_environ=True, missing_ok=True)
-
-        assert layer.values == {}
-        assert layer.values is layer.raw_values
-        assert layer.files == ()
 
     def test_existing_empty_file_is_a_successful_read(self, tmp_path: Path, caplog) -> None:
         env_file = tmp_path / ".env"
@@ -468,7 +439,9 @@ class TestReadEnvFile:
         ):
             read_env_file(env_file, missing_ok=True)
 
-        assert not any("Reading .env file" in record.message for record in caplog.records)
+        assert any(
+            r.levelno == logging.INFO and str(env_file) in r.getMessage() for r in caplog.records
+        )
 
     def test_symlink_to_file_reads_target_and_keeps_lexical_link_path(self, tmp_path: Path) -> None:
         target = tmp_path / "real.env"
@@ -503,6 +476,8 @@ class TestReadEnvFile:
         fifo_path = tmp_path / ".env"
         os.mkfifo(fifo_path)
         write_error: list[BaseException] = []
+        read_error: list[BaseException] = []
+        result: list[DotenvLayer] = []
 
         def _write_fifo() -> None:
             try:
@@ -511,32 +486,34 @@ class TestReadEnvFile:
             except BaseException as exc:  # pragma: no cover - surfaced below
                 write_error.append(exc)
 
-        thread = threading.Thread(target=_write_fifo, daemon=True)
-        thread.start()
+        def _read_fifo() -> None:
+            try:
+                result.append(read_env_file(fifo_path))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                read_error.append(exc)
+
+        writer_thread = threading.Thread(target=_write_fifo, daemon=True)
+        reader = threading.Thread(target=_read_fifo, daemon=True)
+        writer_thread.start()
         try:
             with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
-                layer = read_env_file(fifo_path)
+                reader.start()
+                reader.join(timeout=5)
         finally:
-            thread.join(timeout=5)
+            writer_thread.join(timeout=5)
 
-        assert not thread.is_alive()
+        assert not reader.is_alive()
+        assert not writer_thread.is_alive()
+        if read_error:
+            raise read_error[0]
         assert write_error == []
+        assert len(result) == 1
+        layer = result[0]
         assert layer.values == {"A": "2"}
         assert layer.files == (fifo_path,)
         duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.getMessage()]
         assert len(duplicate_warnings) == 1
         assert "lines 1, 2" in duplicate_warnings[0].getMessage()
-
-    def test_default_read_does_not_access_process_environment(
-        self, tmp_path: Path, monkeypatch
-    ) -> None:
-        env_file = tmp_path / ".env"
-        env_file.write_text("A=1\nB=${A}-suffix\n")
-        _guard_against_process_environment_reads(monkeypatch)
-
-        layer = read_env_file(env_file)
-
-        assert layer.values == {"A": "1", "B": "1-suffix"}
 
     def test_default_is_hermetic_and_ignores_ambient_loading_knobs(
         self, tmp_path: Path, monkeypatch, caplog

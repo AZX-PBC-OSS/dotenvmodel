@@ -5,6 +5,7 @@ import io
 import logging
 import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -151,7 +152,7 @@ def _absolutize_path(path: Path | str) -> Path:
     No `resolve()`, no symlink following, no `..` normalization, and no
     `expanduser()` — the path is recorded exactly as spelled from the cwd.
     """
-    resolved = Path(path) if isinstance(path, str) else path
+    resolved = Path(path)
     return resolved if resolved.is_absolute() else Path.cwd() / resolved
 
 
@@ -635,8 +636,8 @@ def _parse_dotenv_file(file_path: Path) -> dict[str, str]:
     caller's single pass over the merged layer. Bare keys (`KEY` with no `=`)
     parse as `None` and are dropped, matching `load_dotenv()`.
     """
-    content = file_path.read_text(encoding="utf-8")
     logger.info(f"Reading .env file: {file_path}")
+    content = file_path.read_text(encoding="utf-8")
     file_values = dotenv_values(stream=io.StringIO(content), interpolate=False)
     _warn_on_duplicate_keys(file_path, content)
     return {key: value for key, value in file_values.items() if value is not None}
@@ -990,17 +991,17 @@ def read_env_file(
     """
     resolved_path = _absolutize_path(path)
 
-    # Upfront and regardless of `missing_ok`: a directory is the wrong kind of
-    # path, never a tolerable absence. Checking here also gives every platform
-    # the same exception — opening a directory raises PermissionError on
-    # Windows and IsADirectoryError on POSIX.
-    if resolved_path.is_dir():
-        logger.error(f"Environment file path is a directory: {resolved_path}")
-        raise IsADirectoryError(
-            errno.EISDIR, "Environment file path is a directory", str(resolved_path)
-        )
-
     try:
+        # Stat once before opening: fails missing files before INFO logging,
+        # rejects directories regardless of `missing_ok`, and gives every
+        # platform IsADirectoryError (opening a directory raises PermissionError
+        # on Windows and IsADirectoryError on POSIX).
+        st = resolved_path.stat()
+        if stat.S_ISDIR(st.st_mode):
+            logger.error(f"Environment file path is a directory: {resolved_path}")
+            raise IsADirectoryError(
+                errno.EISDIR, "Environment file path is a directory", str(resolved_path)
+            )
         raw_values = _parse_dotenv_file(resolved_path)
     except FileNotFoundError:
         if not missing_ok:
