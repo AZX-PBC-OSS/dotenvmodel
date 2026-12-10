@@ -3,7 +3,13 @@
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
-from dotenvmodel.types import HttpUrl, PostgresDsn, RedisDsn
+from dotenvmodel.types import BaseDsn, HttpUrl, PostgresDsn, RedisDsn
+
+
+class CustomDsn(BaseDsn):
+    """A custom DSN type exercising the base class's default parse and validation."""
+
+    allowed_schemes = ("custom",)
 
 
 class TestHttpUrl:
@@ -282,6 +288,7 @@ class TestPostgresDsn:
             ("postgresql://h1:5433,h2/db", (("h1", 5433), ("h2", 5432))),
             ("postgresql://h1:0,h2/db", (("h1", 0), ("h2", 5432))),
             ("postgresql://[::1],[2001:db8::1]/db", (("::1", 5432), ("2001:db8::1", 5432))),
+            ("postgresql://[::1],[2001:db8::1]", (("::1", 5432), ("2001:db8::1", 5432))),
             ("postgresql://h1:5432,[::1]:5433/db", (("h1", 5432), ("::1", 5433))),
             (
                 "postgresql://[fe80::1%25eth0]:5432,h2/db",
@@ -303,6 +310,7 @@ class TestPostgresDsn:
             "mixed-ports",
             "explicit-zero-port",
             "multi-ipv6",
+            "multi-ipv6-no-path",
             "hostname-and-ipv6",
             "ipv6-zone-id",
             "percent-encoded-socket",
@@ -1039,3 +1047,247 @@ class TestSingleHostEnforcement:
 
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
+
+
+class TestUnsafeUrlCharacters:
+    """Every DSN type fails closed on whitespace and ASCII control characters."""
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, " http://example.test"),
+            (HttpUrl, "http://example.test "),
+            (HttpUrl, "\u00a0http://example.test"),
+            (HttpUrl, "http://example.test\u2000"),
+            (RedisDsn, " redis://localhost/0"),
+            (RedisDsn, "redis://localhost/0 "),
+            (RedisDsn, "\x85redis://localhost/0"),
+            (PostgresDsn, " postgresql://localhost/db"),
+            (PostgresDsn, "postgresql://localhost/db "),
+            (PostgresDsn, "\u00a0postgresql://localhost/db"),
+            (CustomDsn, " custom://example.test"),
+            (CustomDsn, "custom://example.test "),
+        ],
+        ids=[
+            "http-leading-space",
+            "http-trailing-space",
+            "http-leading-nbsp",
+            "http-trailing-en-quad",
+            "redis-leading-space",
+            "redis-trailing-space",
+            "redis-leading-next-line",
+            "postgres-leading-space",
+            "postgres-trailing-space",
+            "postgres-leading-nbsp",
+            "custom-leading-space",
+            "custom-trailing-space",
+        ],
+    )
+    def test_surrounding_whitespace_rejected(self, dsn_type: type[BaseDsn], url: str) -> None:
+        """Leading and trailing ASCII or Unicode whitespace fails before parsing."""
+        with pytest.raises(ValueError, match="malformed") as exc_info:
+            dsn_type(url)
+
+        assert str(exc_info.value) == "URL is malformed"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, "\x00http://example.test"),
+            (HttpUrl, "ht\ttp://example.test"),
+            (HttpUrl, "http://user:pa\x01ss@example.test"),
+            (HttpUrl, "http://example.test/pa\x00th"),
+            (HttpUrl, "http://example.test/?q=a\x01b"),
+            (HttpUrl, "http://example.test/#frag\x7f"),
+            (HttpUrl, "http://example.test/path\r\nX-Injected: 1"),
+            (RedisDsn, "redis://localhost/0\r\nFLUSHALL"),
+            (RedisDsn, "redis://localhost:6379/\x000"),
+            (PostgresDsn, "postgresql://us\ter:pass@localhost/db"),
+            (PostgresDsn, "postgresql://localhost/db?sslmode=requi\x01re"),
+            (PostgresDsn, "postgresql://localhost/db#frag\x00"),
+            (PostgresDsn, "postgresql://localhost/db\x7f"),
+            (CustomDsn, "custom://user:p\x7fw@example.test"),
+            (CustomDsn, "custom://example.test/pa\rth"),
+        ],
+        ids=[
+            "http-leading-nul",
+            "http-tab-in-scheme",
+            "http-control-in-userinfo",
+            "http-control-in-path",
+            "http-control-in-query",
+            "http-del-in-fragment",
+            "http-crlf-header-injection",
+            "redis-crlf-command-injection",
+            "redis-nul-in-database",
+            "postgres-tab-in-userinfo",
+            "postgres-control-in-query",
+            "postgres-nul-in-fragment",
+            "postgres-del-in-path",
+            "custom-del-in-userinfo",
+            "custom-cr-in-path",
+        ],
+    )
+    def test_control_characters_rejected_in_every_component(
+        self, dsn_type: type[BaseDsn], url: str
+    ) -> None:
+        """C0/DEL control characters anywhere in the raw value fail before parsing."""
+        with pytest.raises(ValueError, match="malformed") as exc_info:
+            dsn_type(url)
+
+        assert str(exc_info.value) == "URL is malformed"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, "http://exa mple.test"),
+            (HttpUrl, "http://example.test: 80"),
+            (HttpUrl, "http://example.test :80"),
+            (HttpUrl, "http://exa\u00a0mple.test"),
+            (RedisDsn, "redis://local host:6379/0"),
+            (RedisDsn, "redis://localhost: 6379/0"),
+            (RedisDsn, "redis://local\u00a0host:6379/0"),
+            (PostgresDsn, "postgresql://local host/db"),
+            (PostgresDsn, "postgresql://localhost: 5432/db"),
+            (PostgresDsn, "postgresql://local\u00a0host/db"),
+            (CustomDsn, "custom://exa mple.test"),
+            (CustomDsn, "custom://example.test: 80"),
+        ],
+        ids=[
+            "http-space-in-host",
+            "http-space-in-port",
+            "http-space-before-port",
+            "http-nbsp-in-host",
+            "redis-space-in-host",
+            "redis-space-in-port",
+            "redis-nbsp-in-host",
+            "postgres-space-in-host",
+            "postgres-space-in-port",
+            "postgres-nbsp-in-host",
+            "custom-space-in-host",
+            "custom-space-in-port",
+        ],
+    )
+    def test_whitespace_in_host_or_port_rejected(self, dsn_type: type[BaseDsn], url: str) -> None:
+        """Whitespace inside the host/port segment is malformed on every DSN type."""
+        with pytest.raises(ValueError, match="malformed") as exc_info:
+            dsn_type(url)
+
+        assert str(exc_info.value) == "URL is malformed"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        "dsn_type",
+        [HttpUrl, PostgresDsn, RedisDsn, CustomDsn],
+        ids=["http", "postgres", "redis", "custom"],
+    )
+    def test_empty_value_keeps_missing_scheme_error(self, dsn_type: type[BaseDsn]) -> None:
+        """The empty string is not unsafe, so it keeps the missing-scheme error."""
+        with pytest.raises(ValueError, match=r"URL must have a scheme") as exc_info:
+            dsn_type("")
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, " https://user:super-secret@example.test"),
+            (HttpUrl, "https://user:super-secret@exa mple.test"),
+            (RedisDsn, "redis://:super-secret@localhost/0\r\nFLUSHALL"),
+            (PostgresDsn, "postgresql://dbuser:super-secret@local host/appdb"),
+            (PostgresDsn, " postgresql://dbuser:super-secret@localhost/appdb"),
+            (CustomDsn, "custom://user:super-secret@example.test\x7f"),
+        ],
+        ids=[
+            "http-surrounding-whitespace",
+            "http-host-whitespace",
+            "redis-crlf-injection",
+            "postgres-host-whitespace",
+            "postgres-surrounding-whitespace",
+            "custom-del",
+        ],
+    )
+    def test_rejection_never_exposes_embedded_password(
+        self, dsn_type: type[BaseDsn], url: str
+    ) -> None:
+        """A rejected URL never leaks its password or chains the original error."""
+        with pytest.raises(ValueError, match="malformed") as exc_info:
+            dsn_type(url)
+
+        error = exc_info.value
+        assert str(error) == "URL is malformed"
+        assert "super-secret" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, "http://user:my pass@example.test"),
+            (RedisDsn, "redis://:my pass@localhost/0"),
+            (PostgresDsn, "postgresql://dbuser:my pass@[::1],[2001:db8::1]/appdb"),
+            (CustomDsn, "custom://user:my pass@example.test"),
+        ],
+        ids=["http", "redis", "postgres-multi-host", "custom"],
+    )
+    def test_space_in_userinfo_password_remains_accepted(
+        self, dsn_type: type[BaseDsn], url: str
+    ) -> None:
+        """Host/port whitespace rejection must not touch a password with spaces."""
+        dsn = dsn_type(url)
+
+        assert dsn.password == "my pass"
+        assert str(dsn) == url
+
+    def test_unstripped_surrounding_whitespace_fails_coercion_without_exposing_password(
+        self,
+    ) -> None:
+        """A DSN field without stripping reports the malformed value, password masked."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field(strip=False)
+
+        with pytest.raises(TypeCoercionError, match="malformed") as exc_info:
+            Config.load_from_dict({"API_URL": " https://user:super-secret@example.test "})
+
+        error = exc_info.value
+        assert error.error_msg == "URL is malformed"
+        assert "super-secret" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_field_strip_removes_surrounding_whitespace_before_validation(self) -> None:
+        """Field(strip=True) trims a padded DSN before construction."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field(strip=True)
+
+        config = Config.load_from_dict({"API_URL": " https://example.test/v1 "})
+
+        assert config.api_url == "https://example.test/v1"
+
+    def test_class_strip_strings_removes_surrounding_whitespace_before_validation(self) -> None:
+        """strip_strings=True trims a padded DSN before construction."""
+
+        class Config(DotEnvConfig):
+            strip_strings = True
+
+            database_url: PostgresDsn = Field()
+
+        config = Config.load_from_dict({"DATABASE_URL": " postgresql://localhost/db "})
+
+        assert config.database_url == "postgresql://localhost/db"
+
+    def test_strip_does_not_rescue_whitespace_inside_the_host(self) -> None:
+        """Stripping only removes the padding, never unsafe host characters."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field(strip=True)
+
+        with pytest.raises(TypeCoercionError, match="malformed"):
+            Config.load_from_dict({"API_URL": " http://exa mple.test "})

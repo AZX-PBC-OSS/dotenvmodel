@@ -163,9 +163,7 @@ def _split_scheme_authority(value: str) -> tuple[str, str, str] | None:
     """Split a `scheme://authority` URL into scheme, authority, and tail.
 
     The authority boundary mirrors `urllib.parse` (it ends at the first `/`,
-    `?`, or `#`; `;` is data), but the text is unmodified, so the characters
-    `urlparse` silently strips (tab, CR, LF) are still visible. Returns `None`
-    when the value has no `://`.
+    `?`, or `#`; `;` is data). Returns `None` when the value has no `://`.
     """
     scheme, separator, rest = value.partition("://")
     if not separator:
@@ -176,34 +174,24 @@ def _split_scheme_authority(value: str) -> tuple[str, str, str] | None:
     return scheme, rest, ""
 
 
-def _authority_has_control_characters(value: str) -> bool:
-    """True when a `scheme://` URL's authority contains a C0 control character.
+def _has_unsafe_url_characters(value: str) -> bool:
+    """True when `value` has surrounding whitespace or an ASCII control character.
 
-    `urlparse` drops tab, CR, and LF from the whole URL before splitting, so
-    such a character disappears from `netloc` while still sitting in the raw
-    string handed to a database driver. Rejecting it keeps validation and
-    driver input in agreement.
+    `urlparse` drops tab, CR, and LF anywhere in a URL and strips leading C0
+    and space characters before splitting, while `BaseDsn` keeps the raw string
+    verbatim for the HTTP client or database driver. Rejecting surrounding
+    whitespace (ASCII or Unicode) and ASCII C0/DEL control characters
+    (`< 0x20` or `0x7F`) before parsing keeps validation and client input in
+    agreement. The empty string is not unsafe, so it keeps the existing
+    missing-scheme error.
     """
-    split = _split_scheme_authority(value)
-    return split is not None and any(ord(char) < 0x20 for char in split[1])
-
-
-def _query_has_control_characters(value: str) -> bool:
-    """True when a `scheme://` URL's raw query contains a C0 control character.
-
-    `urlparse` strips tab, CR, and LF from the whole URL, query included, so
-    such a character disappears from `parsed.query` while still sitting in the
-    raw string handed to a driver. Inspecting the raw query before parsing
-    keeps validation and driver input in agreement.
-    """
-    split = _split_scheme_authority(value)
-    if split is None:
+    if not value:
         return False
-    tail = split[2].partition("#")[0]
-    _, query_separator, query = tail.partition("?")
-    if not query_separator:
-        return False
-    return any(ord(char) < 0x20 for char in query)
+    return (
+        value[0].isspace()
+        or value[-1].isspace()
+        or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value)
+    )
 
 
 class BaseDsn(str):
@@ -222,6 +210,13 @@ class BaseDsn(str):
           `urllib.parse.urlparse`)
         - `_validate_authority`: validate the parsed authority (default: one
           host when `require_host` is true, no host lists, and a valid port)
+
+    Every DSN type rejects surrounding whitespace (ASCII or Unicode) and
+    ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw
+    value before parsing, because `urllib.parse` silently strips some of them
+    while the raw string stays visible to an HTTP client or database driver. A
+    `scheme://` authority also rejects whitespace in its host and port
+    segment; spaces inside a userinfo password remain accepted.
 
     Class Attributes:
         allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https"))
@@ -272,16 +267,18 @@ class BaseDsn(str):
     def _parse_url(cls, value: str) -> ParseResult:
         """Parse `value` into a `ParseResult`, rejecting malformed URLs.
 
-        The default uses `urllib.parse.urlparse` and additionally rejects C0
-        control characters in the raw authority, which `urlparse` may otherwise
-        strip. A subclass that supports extra authority syntax overrides this.
-        A parse failure is reported with a fixed message raised outside any `except`
-        block, so `__cause__`/`__context__` stay empty and the raw netloc text
-        CPython may quote (which can include a password) never reaches the
-        caller.
+        The default uses `urllib.parse.urlparse` and additionally rejects
+        surrounding whitespace and ASCII control characters anywhere in the raw
+        value, as `_has_unsafe_url_characters` describes. A subclass that
+        supports extra authority syntax overrides this. A parse failure is
+        reported with a fixed message raised outside any `except` block, so
+        `__cause__`/`__context__` stay empty and the raw netloc text CPython may
+        quote (which can include a password) never reaches the caller.
         """
+        if _has_unsafe_url_characters(value):
+            raise ValueError(_MALFORMED_URL)
         parsed = _parse_url_or_none(value)
-        if parsed is None or _authority_has_control_characters(value):
+        if parsed is None:
             raise ValueError(_MALFORMED_URL)
         return parsed
 
@@ -290,15 +287,16 @@ class BaseDsn(str):
         """Validate the authority of a single-host URL.
 
         Rejects an empty hostname (`http://user:pass@/`, `redis://:6379/0`), a
-        comma-separated host list, and a port that is not an integer in
-        0-65535. Commas remain legal in the userinfo, so
-        `http://u,1:p,w@example.com/path` is still accepted.
+        host and port segment containing a comma or whitespace, and a port that
+        is not an integer in 0-65535. Commas and spaces remain legal in the
+        userinfo, so `http://u,1:p,w@example.com/path` and
+        `http://user:my pass@example.com` are still accepted.
         """
         if cls.require_host and not parsed.hostname:
             raise ValueError(_MISSING_HOST)
 
         hostlist = parsed.netloc.rpartition("@")[2]
-        if "," in hostlist:
+        if "," in hostlist or any(char.isspace() for char in hostlist):
             raise ValueError(_MALFORMED_URL)
 
         # urlparse validates the port lazily through `.port`, whose ValueError
@@ -823,11 +821,12 @@ class PostgresDsn(BaseDsn):
 
         `urlparse` handles most DSNs; a multi-host list containing IPv6
         literals fails its bracketed-host check and is recovered by
-        `_recover_libpq_multi_host`. Raw C0 control characters in the
-        authority or query are rejected before parsing, because `urlparse`
-        strips tabs and newlines a driver would still receive.
+        `_recover_libpq_multi_host`. Surrounding whitespace and ASCII control
+        characters anywhere in the raw value are rejected before parsing,
+        because `urlparse` strips some of them while a driver would still
+        receive them.
         """
-        if _authority_has_control_characters(value) or _query_has_control_characters(value):
+        if _has_unsafe_url_characters(value):
             raise ValueError(_MALFORMED_URL)
         parsed = _parse_url_or_none(value)
         if parsed is not None:
