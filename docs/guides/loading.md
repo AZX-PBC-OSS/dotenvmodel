@@ -24,7 +24,17 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
 
 !!! info "`load()` never mutates `os.environ`"
 
-    Loading is a pure read: dotfile values resolve inside the config instance only and are never injected into the process environment. If another part of your process needs the values in `os.environ` (a library that reads the environment directly, for example), inject them yourself.
+    Loading is a pure read: dotfile values resolve inside the config instance only and are never injected into the process environment. If another part of your process needs the values in `os.environ` (a library that reads the environment directly, for example), inject them yourself with the reader's explicit opt-in export:
+
+    ```python
+    from dotenvmodel import read_env_files
+
+    layer = read_env_files(env="dev")
+    layer.export_to_environ()  # existing keys win
+    layer.export_to_environ(override=True)  # dotfile values win
+    ```
+
+    Caution: `override=True` **overwrites** existing keys — the file values clobber the real environment. Without it, a key already present (even as `""`) is preserved. The method returns the names actually written, never the values; see [Exporting to the Process Environment](#exporting-to-the-process-environment).
 
     With python-dotenv, under your own precedence policy:
 
@@ -33,16 +43,6 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
 
     load_dotenv("/app/config/.env", override=True)
     ```
-
-    Or with `read_env_files()`, the pure reader that returns the merged cascade as a `DotenvLayer`:
-
-    ```python
-    from dotenvmodel import read_env_files
-
-    os.environ.update(read_env_files(env="dev").values)
-    ```
-
-    Caution: `os.environ.update()` **overwrites** existing keys — the file values clobber the real environment. To inject while letting the real environment keep precedence, call python-dotenv's `load_dotenv()` without `override=True` instead.
 
 ## .env File Cascading
 
@@ -205,6 +205,44 @@ The contract relative to `read_env_files()`:
 
 The same interpolation syntax, duplicate-key warnings, bare-key handling, and `raw_values` semantics apply as for the cascade — see [Variable Interpolation](#variable-interpolation).
 
+## Reading the Cascade Directly
+
+`read_env_files()` is the pure reader behind `load()`: it merges the cascade for one environment and returns a [`DotenvLayer`][dotenvmodel.loading.DotenvLayer] without creating a config or touching `os.environ`. Three additions are useful outside `load()`:
+
+- **`params=`** accepts a resolved [`LoadParams`][dotenvmodel.loading.LoadParams] record — typically `config.loaded_with()` — so the reader uses exactly the environment, directory, `.local`, `read_environ`, and `read_dotfiles` settings a previous load resolved. An explicit keyword still wins over the record, which wins over the ambient `ENV` / `DOTENV_*` variables. `LoadParams.override` is not consulted: precedence between the process environment and the file layer is applied by the consumer, not by the reader.
+- **`read_dotfiles=False`** skips all filesystem probing and returns an empty layer, so a dotfile-free deployment never needs a readable `env_dir`. `DOTENV_READ_DOTFILES=false` and `params` can supply the same setting.
+- **`export_to_environ(...)`** on the returned layer is the explicit opt-in write into `os.environ` (or any mapping), described below.
+
+```python
+from dotenvmodel import read_env_files
+
+# The same settings a previous load resolved
+layer = read_env_files(params=config.loaded_with())
+
+# No filesystem probing at all (12-factor: config comes from the process env)
+layer = read_env_files(read_dotfiles=False)
+```
+
+### Exporting to the Process Environment
+
+Every reader is hermetic: `load()`, `read_env_files()`, and `read_env_file()` never write `os.environ`. Call `export_to_environ()` when another part of the process — an SDK or a child process that reads the environment directly — must see the merged values:
+
+```python
+layer = read_env_files(env="dev")
+
+written = layer.export_to_environ()  # existing keys win (default)
+written = layer.export_to_environ(override=True)  # dotfile values win
+written = layer.export_to_environ(keys=["DATABASE_URL"])  # allowlist
+written = layer.export_to_environ(interpolate=False)  # raw .env text
+```
+
+- **Existing keys win by default.** `override=False` skips any name already present in the target mapping, including one set to `""`, matching the load cascade's presence-based precedence.
+- **`keys` is an allowlist.** Names absent from the layer are skipped silently, so a fixed request stays safe against an empty layer. Pass a list, not a bare string.
+- **`interpolate` picks the view.** `True` (the default) writes `values`; `False` writes `raw_values`, the text before `${VAR}` resolution.
+- **Nothing sensitive is reported.** The return value is the tuple of names actually written, in write order — never the values — and only those names are logged, at `DEBUG`.
+
+Argument validation finishes before the first write, so a `TypeError` for invalid `override`, `interpolate`, or `keys` leaves the target mapping untouched.
+
 ## The `env` Parameter
 
 The `env` parameter selects which environment-specific files to load. If not provided, the class's `env_selector_var` (when set) takes precedence, followed by the `ENV` environment variable and then the `"dev"` default.
@@ -342,7 +380,7 @@ config = AppConfig.load()
 
 ## The `read_dotfiles` Parameter
 
-Set `read_dotfiles=False` to skip the `.env` cascade entirely: no files are probed, no "No .env files found" warning is logged, and an unusable `env_dir` does not raise — neither `FileNotFoundError` for a missing directory nor `NotADirectoryError` for a path that isn't one. Fields resolve from the process environment and field defaults only — and `override` has nothing to promote in this mode.
+Set `read_dotfiles=False` to skip the `.env` cascade entirely: no files are probed, no `No .env files found` message is logged, and an unusable `env_dir` does not raise — neither `FileNotFoundError` for a missing directory nor `NotADirectoryError` for a path that isn't one. Fields resolve from the process environment and field defaults only — and `override` has nothing to promote in this mode.
 
 ```python
 # Resolve from real env vars and defaults only — no .env files touched

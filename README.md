@@ -644,7 +644,7 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 Five behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
-- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`) — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
+- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md#exporting-to-the-process-environment) shows the opt-in `DotenvLayer.export_to_environ()` (existing keys win unless `override=True`) and python-dotenv's `load_dotenv()` — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
 - **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).
@@ -744,7 +744,7 @@ config = AppConfig.load_from_dict(data, validate=False)
 
 ## Logging
 
-dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors still surface on stderr via Python's last-resort handler — for example, the `No .env files found` warning. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.
+dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors still surface on stderr via Python's last-resort handler — for example, a within-file `Duplicate key` warning. A load that finds no `.env` files is normal when configuration comes from the process environment, so it logs at `INFO`. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.
 
 ### Enable Logging
 

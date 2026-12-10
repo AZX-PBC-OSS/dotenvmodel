@@ -56,7 +56,9 @@ Public API:
       cascade, no `DOTENV_*` knobs, and no process-environment values by
       default
     - `DotenvLayer`: The layer record (values, base_dir, files, raw_values)
-      returned by `read_env_files()` and `read_env_file()`
+      returned by `read_env_files()` and `read_env_file()`. Call its
+      `export_to_environ()` to opt into writing merged values into
+      `os.environ` (or another mapping)
     - `describe_configs`: Generate docs for multiple config classes
     - `generate_env_example`: Generate .env.example files
     - `configure_logging`, `disable_logging`: Logging utilities

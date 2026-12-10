@@ -455,21 +455,16 @@ def _raise_collected(errors: list[ValidationError] | None) -> None:
     raise MultipleValidationErrors(errors)
 
 
-def _layer_for(params: LoadParams) -> DotenvLayer | None:
-    """Read the merged dotfile layer for *params*, or ``None`` when dotfiles are skipped.
+def _layer_for(params: LoadParams) -> DotenvLayer:
+    """Read the merged dotfile layer for *params*.
 
     Shared by ``load()`` and ``reload()``: both resolve the same layer from
     the same resolved parameters, differing only in their surrounding
-    logging and bookkeeping.
+    logging and bookkeeping. ``read_env_files()`` owns the
+    ``read_dotfiles=False`` case, returning an empty layer without probing
+    the filesystem.
     """
-    if not params.read_dotfiles:
-        return None
-    return read_env_files(
-        env=params.env,
-        env_dir=params.env_dir,
-        load_local=params.load_local,
-        read_environ=params.read_environ,
-    )
+    return read_env_files(params=params)
 
 
 def _resolve_default_value(
@@ -651,7 +646,8 @@ def _check_unknown_env_vars(
     Args:
         cls: The root config class whose policy governs this load.
         env_source: The dict of a `load_from_dict()` call, else None.
-        dotenv_layer: The merged dotfile layer, or None when none was read.
+        dotenv_layer: The merged dotfile layer, or None when the load has no
+            file layer (a dict load).
         read_environ: Whether `os.environ` joins the candidate set — an
             environment load only; a dict load's candidates are its own keys.
         errors: The root load's collected errors; `forbid` appends to it.
@@ -1330,13 +1326,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
             validate: Whether to perform validation (default True). Also
                 gates `extra_policy` enforcement: a `validate=False` load
                 neither warns about nor rejects unknown keys.
-            dotenv_layer: The merged .env cascade for this load, or None
-                when no dotfiles were read (dict loads, or
-                read_dotfiles=False). Only consulted when env_source is
-                None: each field resolves process env first unless
-                `override`, falling back to the other layer. A field whose
-                effective `interpolate` is False reads the layer's verbatim
-                merged text instead of its interpolated values.
+            dotenv_layer: The merged .env cascade for this load. A
+                `read_dotfiles=False` load passes an empty layer rather than
+                None, so a dotfile-free load takes the same resolution path
+                with nothing to fall back to. None means no layer at all —
+                only a dict load. Only consulted when env_source is None:
+                each field resolves process env first unless `override`,
+                falling back to the other layer. A field whose effective
+                `interpolate` is False reads the layer's verbatim merged text
+                instead of its interpolated values.
             override: Whether the dotfile layer beats the process
                 environment (only meaningful alongside a dotenv_layer, with
                 env_source None).
@@ -1525,7 +1523,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 accepted and converted to a `Path`. If None, uses
                 the `DOTENV_DIR` environment variable or current working directory
             read_dotfiles: If False, skip the .env cascade entirely — no files
-                are probed, no "No .env files found" warning is logged, and a
+                are probed, no `No .env files found` message is logged, and a
                 missing `env_dir` does not raise; fields resolve from the
                 process environment and defaults only (`override` becomes moot)
             read_environ: If False, `os.environ` is excluded as a value source:
@@ -1568,9 +1566,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 an unprefixed, unaliased variable).
 
         Note:
-            `load()` never mutates `os.environ`; code that wants dotfile
-            values injected into the process environment should call
-            python-dotenv's `load_dotenv()` directly.
+            `load()` never mutates `os.environ`. Code that wants dotfile
+            values injected into the process environment can opt in with
+            [`DotenvLayer.export_to_environ()`][dotenvmodel.loading.DotenvLayer.export_to_environ]
+            on a layer from `read_env_files()`, or call python-dotenv's
+            `load_dotenv()` directly.
 
         Example:
             ```python
