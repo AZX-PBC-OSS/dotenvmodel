@@ -404,6 +404,8 @@ class TestPostgresDsn:
             "postgresql://dbuser:my,s3cr3t-pw/appdb",
             "postgresql://user:s3cr3t-pw@h1.app:bad,h2.app:5432/appdb",
             "postgresql://user:s3cr3t-pw@h1.app:5432,[not-ipv6]/appdb",
+            "postgresql://user:s3cr3t-pw/db?host=/var/run/postgresql",
+            "postgresql://db/db?host=s3cr3t-pw:5432",
         ],
         ids=[
             "port-position",
@@ -412,6 +414,8 @@ class TestPostgresDsn:
             "port-position-literal-comma",
             "userinfo-and-invalid-port",
             "userinfo-and-malformed-bracket",
+            "forgotten-at-with-query-host",
+            "password-in-query-host",
         ],
     )
     def test_invalid_port_error_sanitizes_password_and_exception_chain(self, url: str) -> None:
@@ -425,6 +429,352 @@ class TestPostgresDsn:
         assert secret not in str(error)
         assert error.__cause__ is None
         assert error.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("url", "expected_path", "expected_database"),
+        [
+            ("postgresql://taskq:taskq@/taskq?host=/var/run/postgresql", "/taskq", "taskq"),
+            ("postgresql:///taskq?host=/var/run/postgresql", "/taskq", "taskq"),
+            ("postgresql://?host=/var/run/postgresql", "", ""),
+        ],
+        ids=["userinfo", "empty-authority", "no-path"],
+    )
+    def test_unix_socket_query_host_accepted(
+        self, url: str, expected_path: str, expected_database: str
+    ) -> None:
+        """An empty authority is valid when the query supplies the socket host."""
+        dsn = PostgresDsn(url)
+
+        assert dsn.hosts == (("/var/run/postgresql", 5432),)
+        assert dsn.host == "/var/run/postgresql"
+        assert dsn.port == 5432
+        assert dsn.path == expected_path
+        assert dsn.database == expected_database
+        assert dsn.query == "host=/var/run/postgresql"
+        assert str(dsn) == url
+        assert "postgresql://" in repr(dsn)
+
+    def test_unix_socket_query_host_keeps_credentials(self) -> None:
+        """Userinfo and query endpoints coexist, and repr masks the password."""
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        url = "postgresql://taskq:taskq@/taskq?host=/var/run/postgresql"
+
+        dsn = Config.load_from_dict({"DATABASE_URL": url}).database_url
+
+        assert isinstance(dsn, PostgresDsn)
+        assert str(dsn) == url
+        assert dsn.username == "taskq"
+        assert dsn.password == "taskq"
+        assert dsn.database == "taskq"
+        assert dsn.hosts == (("/var/run/postgresql", 5432),)
+        shown = repr(dsn)
+        assert "postgresql://taskq:***@/taskq?host=/var/run/postgresql" in shown
+        assert "taskq:taskq@" not in shown
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "postgresql:///db?host=/cloudsql/proj:region:inst",
+                (("/cloudsql/proj:region:inst", 5432),),
+            ),
+            ("postgresql:///db?host=@/var/run/postgresql", (("@/var/run/postgresql", 5432),)),
+            (
+                "postgresql:///db?host=%2Fvar%2Frun%2Fpostgresql",
+                (("/var/run/postgresql", 5432),),
+            ),
+            ("postgresql:///db?host=/tmp/a+b", (("/tmp/a+b", 5432),)),
+            ("postgresql:///db?host=/tmp/my%20pg", (("/tmp/my pg", 5432),)),
+            ("postgresql:///db?host=/tmp/a%3Db", (("/tmp/a=b", 5432),)),
+            ("postgresql:///db?%68ost=/var/run/postgresql", (("/var/run/postgresql", 5432),)),
+            ("postgresql:///db?host=127.0.0.1", (("127.0.0.1", 5432),)),
+            ("postgresql:///db?host=::1", (("::1", 5432),)),
+            ("postgresql:///db?host=fe80::1%25eth0", (("fe80::1%eth0", 5432),)),
+            ("postgresql:///db?hostaddr=10.0.0.5", (("10.0.0.5", 5432),)),
+            (
+                "postgresql://db.example.com/db?hostaddr=10.0.0.5",
+                (("db.example.com", 5432),),
+            ),
+            ("postgresql://db.example.com/db?hostaddr=", (("db.example.com", 5432),)),
+            (
+                "postgresql:///db?host=/var/run/postgresql,db.int&hostaddr=,10.0.0.2",
+                (("/var/run/postgresql", 5432), ("db.int", 5432)),
+            ),
+            (
+                "postgresql:///db?host=h1,&hostaddr=10.0.0.1,10.0.0.2",
+                (("h1", 5432), ("10.0.0.2", 5432)),
+            ),
+            (
+                "postgresql:///db?host=h1%2Ch2&port=5432%2C5433",
+                (("h1", 5432), ("h2", 5433)),
+            ),
+        ],
+        ids=[
+            "cloud-sql-socket",
+            "abstract-socket",
+            "percent-encoded-socket",
+            "literal-plus-in-socket",
+            "encoded-space-in-socket",
+            "encoded-equals-in-socket",
+            "percent-encoded-key",
+            "ipv4",
+            "unbracketed-ipv6",
+            "ipv6-zone-id",
+            "hostaddr-only",
+            "host-over-hostaddr",
+            "empty-hostaddr",
+            "mixed-socket-and-tcp",
+            "empty-host-slot-backed-by-hostaddr",
+            "encoded-comma-lists",
+        ],
+    )
+    def test_query_endpoint_hosts_resolved(
+        self, url: str, expected: tuple[tuple[str, int], ...]
+    ) -> None:
+        """Query host/hostaddr entries decode like libpq and resolve per slot."""
+        assert PostgresDsn(url).hosts == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "postgresql:///db?hostaddr=10.0.0.1,10.0.0.2&port=5432,5433",
+                (("10.0.0.1", 5432), ("10.0.0.2", 5433)),
+            ),
+            ("postgresql:///db?host=h1,h2&port=5433,5434", (("h1", 5433), ("h2", 5434))),
+            ("postgresql:///db?host=h1,h2&port=5433", (("h1", 5433), ("h2", 5433))),
+            ("postgresql:///db?host=h1,h2&port=,5433", (("h1", 5432), ("h2", 5433))),
+            ("postgresql:///db?host=h1,h2&port=5433,", (("h1", 5433), ("h2", 5432))),
+            ("postgresql:///db?host=h1,h2&port=", (("h1", 5432), ("h2", 5432))),
+            ("postgresql:///db?host=h&port=0000005432", (("h", 5432),)),
+            ("postgresql:///db?host=h&port=65535", (("h", 65535),)),
+            ("postgresql:///db?host=h&port=0", (("h", 0),)),
+        ],
+        ids=[
+            "hostaddr-paired",
+            "pairwise",
+            "broadcast",
+            "leading-empty-slot",
+            "trailing-empty-slot",
+            "reset-to-default",
+            "leading-zeros",
+            "maximum-port",
+            "explicit-zero",
+        ],
+    )
+    def test_query_port_list_resolved(
+        self, url: str, expected: tuple[tuple[str, int], ...]
+    ) -> None:
+        """Query ports broadcast, pair 1:1, keep empty slots on the default, or reset."""
+        assert PostgresDsn(url).hosts == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("postgresql://auth.example.com:1111/db?host=q1&port=2222", (("q1", 2222),)),
+            ("postgresql:///db?host=a&host=b", (("b", 5432),)),
+            (
+                "postgresql:///db?hostaddr=10.0.0.1&hostaddr=10.0.0.2",
+                (("10.0.0.2", 5432),),
+            ),
+            ("postgresql:///db?host=h1&port=1111&port=2222", (("h1", 2222),)),
+            ("postgresql://h1:1111/db?port=", (("h1", 5432),)),
+            ("postgresql://h1,h2/db?host=h3", (("h3", 5432),)),
+            (
+                "postgresql://h1:5433,h2/db?host=h3,h4",
+                (("h3", 5433), ("h4", 5432)),
+            ),
+            ("postgresql://h1:5433/db?host=h2,h3", (("h2", 5433), ("h3", 5433))),
+        ],
+        ids=[
+            "host-and-port",
+            "repeated-host",
+            "repeated-hostaddr",
+            "repeated-port",
+            "empty-port-resets-authority",
+            "omitted-authority-ports",
+            "mixed-authority-ports-paired",
+            "authority-port-broadcast",
+        ],
+    )
+    def test_query_endpoints_replace_authority(
+        self, url: str, expected: tuple[tuple[str, int], ...]
+    ) -> None:
+        """Query parameters replace authority endpoints, last repeated key winning."""
+        assert PostgresDsn(url).hosts == expected
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "host=/var/run/postgresql&options=-c%20search_path=public",
+            "host=/var/run/postgresql&flag",
+            "host=/var/run/postgresql&app=100%",
+        ],
+        ids=["options", "valueless-flag", "unescaped-percent-in-unrelated-value"],
+    )
+    def test_unrelated_query_parameters_preserved(self, query: str) -> None:
+        """Only endpoint parameters are read; every other parameter survives."""
+        url = f"postgresql:///db?{query}"
+
+        dsn = PostgresDsn(url)
+
+        assert dsn.hosts == (("/var/run/postgresql", 5432),)
+        assert dsn.query == query
+        assert str(dsn) == url
+
+    def test_require_host_false_subclass_resolves_query_endpoints(self) -> None:
+        """SocketDsn subclasses accept query hosts and a hostless query port."""
+
+        class SocketDsn(PostgresDsn):
+            require_host = False
+
+        with_query_host = SocketDsn("postgresql:///mydb?host=/var/run/postgresql")
+        assert with_query_host.hosts == (("/var/run/postgresql", 5432),)
+        assert with_query_host.host == "/var/run/postgresql"
+        assert with_query_host.port == 5432
+
+        with_query_port = SocketDsn("postgresql:///mydb?port=5433")
+        assert with_query_port.hosts == ()
+        assert with_query_port.host == ""
+        assert with_query_port.port == 5433
+
+        assert SocketDsn("postgresql:///mydb").port == 5432
+
+    def test_require_host_false_subclass_rejects_port_list_without_hosts(self) -> None:
+        """A hostless DSN cannot carry a port list describing more than one endpoint."""
+
+        class SocketDsn(PostgresDsn):
+            require_host = False
+
+        with pytest.raises(ValueError, match="malformed") as exc_info:
+            SocketDsn("postgresql:///mydb?port=5432,5433")
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("url", "message"),
+        [
+            ("postgresql://h1:notaport/db?host=/var/run/postgresql", "invalid port"),
+            ("postgresql://h1,,h2/db?host=/var/run/postgresql", "must have a host"),
+        ],
+        ids=["invalid-authority-port", "empty-authority-slot"],
+    )
+    def test_authority_validated_even_when_query_replaces_hosts(
+        self, url: str, message: str
+    ) -> None:
+        """A query host= does not exempt the authority from validation."""
+        with pytest.raises(ValueError, match=message) as exc_info:
+            PostgresDsn(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("url", "message"),
+        [
+            ("postgresql:///db?host=", "must have a host"),
+            ("postgresql://localhost/db?host=", "must have a host"),
+            ("postgresql:///db?host=h1,,h2", "must have a host"),
+            ("postgresql:///db?host=h1,", "must have a host"),
+            ("postgresql:///db?host=h1,&hostaddr=10.0.0.1,", "must have a host"),
+            (
+                "postgresql:///db?host=h1,,h2&hostaddr=10.0.0.1,,10.0.0.3",
+                "must have a host",
+            ),
+            ("postgresql:///db?hostaddr=127.0.0.1,", "must have a host"),
+            ("postgresql:///db?host=h1,h2&hostaddr=10.0.0.1", "malformed"),
+            ("postgresql:///db?host=h1,h2&port=5432,5433,5434", "malformed"),
+            ("postgresql:///db?host=h1&port=5432,5433", "malformed"),
+            ("postgresql://h1:5433,h2:5434/db?host=h3", "malformed"),
+            ("postgresql://h1:5433,h2/db?host=h3", "malformed"),
+            ("postgresql:///db?host", "malformed"),
+            ("postgresql:///db?%68ost", "malformed"),
+            ("postgresql:///db?port", "malformed"),
+            ("postgresql:///db?host=/tmp/a=b", "malformed"),
+            ("postgresql:///db?host=localhost:5432", "malformed"),
+            ("postgresql:///db?host=[::1]", "malformed"),
+            ("postgresql:///db?hostaddr=not-an-ip", "malformed"),
+            ("postgresql:///db?hostaddr=[::1]", "malformed"),
+            ("postgresql:///db?host=h&port=abc", "invalid port"),
+            ("postgresql:///db?host=h&port=-1", "invalid port"),
+            ("postgresql:///db?host=h&port=65536", "invalid port"),
+            ("postgresql:///db?host=h&port=\u0661\u0662\u0663", "invalid port"),
+            ("postgresql:///db?host=h&port=999999999999999999999", "invalid port"),
+            ("postgresql:///db?host=/var/run/pg\t", "malformed"),
+            ("postgresql:///db?host=/var/run/pg\n", "malformed"),
+            ("postgresql:///db?host=/var/run/pg\r", "malformed"),
+            ("postgresql:///db?host=%00", "malformed"),
+            ("postgresql:///db?host=%0a", "malformed"),
+            ("postgresql:///db?host=%ZZ", "malformed"),
+            ("postgresql:///db?host=%2", "malformed"),
+            ("postgresql:///db?host=%", "malformed"),
+            ("postgresql:///db?host=%FF", "malformed"),
+            ("postgresql:///db?host=%20", "malformed"),
+            ("postgresql:///db?host=h1,%20h2", "malformed"),
+            ("postgresql:///db?host=/tmp/my pg", "malformed"),
+            ("postgresql:///db?host=h 1", "malformed"),
+            ("postgresql:/db?host=/var/run/postgresql", "malformed"),
+            ("postgresql:db?host=/var/run/postgresql", "malformed"),
+            (
+                "postgresql:/db?host=/var/run/postgresql&application_name=https://example.com",
+                "malformed",
+            ),
+        ],
+        ids=[
+            "empty-query-host",
+            "empty-query-host-over-authority",
+            "empty-host-slot",
+            "trailing-empty-host-slot",
+            "empty-host-slot-with-empty-hostaddr",
+            "both-empty-in-later-slot",
+            "trailing-empty-hostaddr-slot",
+            "host-hostaddr-count-mismatch",
+            "host-port-count-mismatch",
+            "single-host-multi-port",
+            "authority-ports-vs-query-host",
+            "mixed-authority-ports-vs-query-host",
+            "bare-host",
+            "bare-percent-encoded-host",
+            "bare-port",
+            "extra-raw-equals",
+            "port-in-query-host",
+            "bracketed-query-host",
+            "non-ip-hostaddr",
+            "bracketed-hostaddr",
+            "non-numeric-port",
+            "negative-port",
+            "port-above-range",
+            "non-ascii-port",
+            "giant-port",
+            "raw-tab",
+            "raw-newline",
+            "raw-carriage-return",
+            "encoded-nul",
+            "encoded-newline",
+            "malformed-hex-escape",
+            "truncated-hex-escape",
+            "trailing-percent",
+            "invalid-utf8",
+            "encoded-whitespace",
+            "decoded-whitespace-in-later-host",
+            "raw-whitespace-in-socket",
+            "raw-whitespace-in-host",
+            "missing-authority-slash",
+            "missing-authority-slashes",
+            "missing-authority-slash-with-url-option",
+        ],
+    )
+    def test_invalid_query_endpoint_rejected_at_construction(self, url: str, message: str) -> None:
+        """Malformed or unsafe query endpoints fail closed with a sanitized error."""
+        with pytest.raises(ValueError, match=message) as exc_info:
+            PostgresDsn(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
 
 class TestRedisDsn:
@@ -579,17 +929,21 @@ class TestSingleHostEnforcement:
             (HttpUrl, "http://h1,h2/path", "malformed"),
             (HttpUrl, "http://h1:8080,h2:8081/path", "malformed"),
             (HttpUrl, "http://user:pass@/path", "must have a host"),
+            (HttpUrl, "http:///path?host=example.com", "must have a host"),
             (RedisDsn, "redis://h1,h2/0", "malformed"),
             (RedisDsn, "redis://h1:6379,h2:6380/0", "malformed"),
             (RedisDsn, "redis://:6379/0", "must have a host"),
+            (RedisDsn, "redis:///0?host=localhost", "must have a host"),
         ],
         ids=[
             "http-host-list",
             "http-host-list-with-ports",
             "http-empty-hostname",
+            "http-query-host",
             "redis-host-list",
             "redis-host-list-with-ports",
             "redis-empty-hostname",
+            "redis-query-host",
         ],
     )
     def test_multi_host_or_empty_hostname_rejected(

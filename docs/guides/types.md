@@ -442,6 +442,34 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     multi-host DSN can raise, return `None`, or report another endpoint's port;
     `.hostname` can likewise be the combined host list. Use `hosts` for endpoints.
 
+    libpq's URI query parameters are accepted too: `host=` supplies Unix socket
+    directories or TCP hosts, `hostaddr=` IP addresses, and `port=` ports, each
+    replacing its authority counterpart. An empty authority is valid when the
+    query supplies the endpoint, which is how Unix sockets, Cloud SQL socket
+    paths, and PgBouncer deployments are addressed:
+
+    ```bash
+    # .env
+    DATABASE_URL=postgresql://taskq:taskq@/taskq?host=/var/run/postgresql
+    ```
+
+    ```python
+    config = Config.load()
+    print(config.database_url.hosts)  # (('/var/run/postgresql', 5432),)
+    print(config.database_url.host)  # /var/run/postgresql
+    print(config.database_url.port)  # 5432
+    print(config.database_url.database)  # taskq
+    ```
+
+    Within a slot `host` wins over `hostaddr` (libpq's `PQhost()`), so
+    `postgresql://db.example.com/db?hostaddr=10.0.0.5` reports host
+    `db.example.com`. A single `port=` value broadcasts to every host, a list of
+    the same length pairs positionally, an empty slot (`?host=h1,h2&port=,5433`)
+    keeps the default port, and an empty `port=` resets authority ports to the
+    default. `+` stays literal and `%XX` escapes decode as UTF-8, so
+    `?host=/tmp/a+b` and `?host=%2Fvar%2Frun%2Fpostgresql` resolve as libpq reads
+    them.
+
 === "RedisDsn"
 
     Validates Redis connection strings. Accepts `redis://` and `rediss://` (SSL) schemes. Default port: `6379`.
@@ -467,16 +495,16 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     ```
 
 !!! info "Available properties"
-    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint.
+    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters.
 
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
-    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`).
+    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`). They do not read query endpoint parameters, so `http:///path?host=example.com` and `redis:///0?host=localhost` are rejected as hostless.
 
     All DSN types reject C0 control characters in a `scheme://` authority. In particular, stdlib parsing removes tabs and newlines that would otherwise remain in the raw string passed to a driver.
 
-    `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`).
+    `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`). Its query endpoint parameters are validated under the same rules at construction: an empty host (`?host=`, `postgresql://localhost/db?host=`), an empty slot with no `hostaddr=` fallback (`?host=h1,,h2`), a count mismatch (`?host=h1,h2&hostaddr=10.0.0.1`, `?host=h1,h2&port=5432,5433,5434`), a malformed escape or control character, a port outside `0`–`65535`, and a non-IP `hostaddr=` all fail immediately rather than at connect time. Postgres-only, raw C0 control characters in the query are rejected too.
 
 ---
 

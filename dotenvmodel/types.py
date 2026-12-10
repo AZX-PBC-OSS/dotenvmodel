@@ -1,10 +1,12 @@
 """Special types for dotenvmodel."""
 
 import inspect
+import ipaddress
 import json
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from itertools import zip_longest
 from typing import TYPE_CHECKING, Any, Self, get_origin, override
 from urllib.parse import ParseResult, unquote, urlparse
 from uuid import UUID
@@ -181,6 +183,24 @@ def _authority_has_control_characters(value: str) -> bool:
     """
     split = _split_scheme_authority(value)
     return split is not None and any(ord(char) < 0x20 for char in split[1])
+
+
+def _query_has_control_characters(value: str) -> bool:
+    """True when a `scheme://` URL's raw query contains a C0 control character.
+
+    `urlparse` strips tab, CR, and LF from the whole URL, query included, so
+    such a character disappears from `parsed.query` while still sitting in the
+    raw string handed to a driver. Inspecting the raw query before parsing
+    keeps validation and driver input in agreement.
+    """
+    split = _split_scheme_authority(value)
+    if split is None:
+        return False
+    tail = split[2].partition("#")[0]
+    _, query_separator, query = tail.partition("?")
+    if not query_separator:
+        return False
+    return any(ord(char) < 0x20 for char in query)
 
 
 class BaseDsn(str):
@@ -428,30 +448,40 @@ def _recover_libpq_multi_host(value: str) -> ParseResult | None:
     return placeholder._replace(netloc=raw_netloc)
 
 
-def _parse_postgres_hosts(
-    netloc: str, default_port: int, *, require_host: bool = True
-) -> tuple[tuple[str, int], ...]:
+# The highest valid TCP port; a query `port=` value is range-checked against it.
+_MAX_PORT = 65535
+
+# The only query parameters that describe endpoints. Every other parameter is
+# left untouched so unrelated libpq options survive a DSN verbatim.
+_LIBPQ_ENDPOINT_KEYS = frozenset({"host", "hostaddr", "port"})
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _parse_authority_endpoints(netloc: str) -> tuple[tuple[str, int | None], ...]:
     """Resolve every endpoint in a libpq (possibly multi-host) authority.
 
-    The single source of truth for `PostgresDsn.hosts` and for construction-time
-    validation, so the two can never disagree. libpq separates endpoints with
-    literal commas and each entry is a `host[:port]` with bracketed IPv6
-    literals; the split happens after the last ``@`` and without unquoting, so
-    ``@`` and ``,`` inside the password and percent-encoded socket hosts
-    (`%2Fvar%2Frun%2Fpostgresql`) survive.
+    libpq separates endpoints with literal commas and each entry is a
+    `host[:port]` with bracketed IPv6 literals; the split happens after the
+    last ``@`` and without unquoting, so ``@`` and ``,`` inside the password
+    and percent-encoded socket hosts (`%2Fvar%2Frun%2Fpostgresql`) survive.
+    A non-empty authority is always validated, even when a query `host=` later
+    replaces its hosts, so a forgotten ``@`` cannot slip through.
+
+    Returns `()` when the authority carries no host, leaving it to the caller
+    to decide whether query parameters supply one or the DSN is hostless. An
+    omitted port stays `None` so an authority's implicit ports are not read as
+    an explicit list once query parameters replace its hosts.
 
     Raises:
-        ValueError: when the authority has no host (and `require_host` is true),
-            an empty or whitespace entry, a malformed bracket literal, or an
-            invalid port.
+        ValueError: when an entry is empty, whitespace, a malformed bracket
+            literal, or carries an invalid port.
     """
     _, _, hostlist = netloc.rpartition("@")
     if not hostlist:
-        if require_host:
-            raise ValueError(_MISSING_HOST)
         return ()
 
-    hosts: list[tuple[str, int]] = []
+    endpoints: list[tuple[str, int | None]] = []
     for entry in hostlist.split(","):
         if not entry:
             raise ValueError(_MISSING_HOST)
@@ -480,25 +510,270 @@ def _parse_postgres_hosts(
         if invalid_port:
             raise ValueError(_INVALID_PORT)
 
-        hosts.append((hostname, default_port if port is None else port))
-    return tuple(hosts)
+        endpoints.append((hostname, port))
+    return tuple(endpoints)
+
+
+def _has_complete_percent_escapes(value: str) -> bool:
+    """True when every `%` in `value` starts a two-hex-digit escape.
+
+    `urllib.parse.unquote` silently keeps `%ZZ`, `%2`, and a trailing `%` as
+    literal text while libpq rejects them, so they are checked here first.
+    """
+    index = value.find("%")
+    while index >= 0:
+        escape = value[index + 1 : index + 3]
+        if len(escape) != 2 or any(char not in _HEX_DIGITS for char in escape):
+            return False
+        index = value.find("%", index + 3)
+    return True
+
+
+def _decode_libpq_uri_component_or_none(raw: str) -> str | None:
+    """Decode one libpq URI query component, or `None` when it is unsafe.
+
+    Mirrors libpq's `conninfo_uri_decode`: `+` stays literal (never a space),
+    `%XX` escapes must be complete hex pairs, the decoded bytes must be valid
+    UTF-8, and neither raw nor decoded C0 control characters are accepted.
+    Returning `None` instead of raising keeps the caller's fixed-message
+    `raise` outside any `except` block, so no part of the rejected text can
+    chain into the reported error.
+    """
+    if any(char.isspace() or ord(char) < 0x20 for char in raw):
+        return None
+    if not _has_complete_percent_escapes(raw):
+        return None
+    try:
+        decoded = unquote(raw, encoding="utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(char) < 0x20 for char in decoded):
+        return None
+    return decoded
+
+
+def _extract_libpq_endpoint_params(query: str) -> tuple[str | None, str | None, str | None]:
+    """Extract libpq `host`, `hostaddr`, and `port` from a URI query string.
+
+    libpq splits the query on `&` only (`;` is data) and replaces a repeated
+    key, so the last occurrence wins. Recognized keys are validated strictly:
+    `host` without `=` and a value containing a raw `=` are malformed rather
+    than silently ignored. Every other parameter is skipped untouched, so
+    unrelated options survive even when their value is not a valid escape.
+
+    `parse_qsl`/`unquote_plus` cannot express these rules — they decode `+` as
+    a space and keep malformed escapes as literal text — so the segments are
+    scanned directly.
+
+    Returns `(host, hostaddr, port)`, where `None` means absent and `""` means
+    explicitly empty.
+
+    Raises:
+        ValueError: when a recognized endpoint parameter is malformed.
+    """
+    host: str | None = None
+    hostaddr: str | None = None
+    port: str | None = None
+
+    for segment in query.split("&"):
+        if not segment:
+            continue
+        raw_key, separator, raw_value = segment.partition("=")
+        key = _decode_libpq_uri_component_or_none(raw_key)
+        if key not in _LIBPQ_ENDPOINT_KEYS:
+            continue
+        if separator != "=" or "=" in raw_value:
+            raise ValueError(_MALFORMED_URL)
+        value = _decode_libpq_uri_component_or_none(raw_value)
+        if value is None:
+            raise ValueError(_MALFORMED_URL)
+        if key == "host":
+            host = value
+        elif key == "hostaddr":
+            hostaddr = value
+        else:
+            port = value
+
+    return host, hostaddr, port
+
+
+def _is_ip_address(value: str) -> bool:
+    """True when `value` is an IPv4 or unbracketed IPv6 literal."""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _validate_query_host(entry: str) -> None:
+    """Validate one decoded libpq `host=` entry.
+
+    A leading `/` or `@` marks a Unix socket directory (Cloud SQL's
+    `/cloudsql/proj:region:inst` and abstract sockets included), where colons
+    and spaces are part of the path. Any other entry is a host name or IP
+    literal: whitespace and brackets are rejected, and a colon is only legal
+    inside an IPv6 literal.
+    """
+    if entry.startswith(("/", "@")):
+        return
+    if any(char.isspace() or char in "[]" for char in entry):
+        raise ValueError(_MALFORMED_URL)
+    if ":" in entry and not _is_ip_address(entry):
+        raise ValueError(_MALFORMED_URL)
+
+
+def _validate_hostaddr(entry: str) -> None:
+    """Validate one decoded libpq `hostaddr=` entry: an unbracketed IP literal."""
+    if not _is_ip_address(entry):
+        raise ValueError(_MALFORMED_URL)
+
+
+def _parse_query_port_list(raw_ports: str) -> tuple[int | None, ...]:
+    """Resolve a libpq `port=` value into per-host ports.
+
+    `""` is an explicit reset to the default port for every endpoint, while an
+    empty slot in a list (`port=,5433`, `port=5433,`) leaves that slot on the
+    default. Tokens are ASCII digits within 0..65535; leading zeros are legal
+    and stripped before the range check so a huge digit string cannot reach
+    `int()`.
+
+    Returns the per-slot ports, where `None` means the slot keeps the default
+    port.
+
+    Raises:
+        ValueError: when a token is not an ASCII integer in 0..65535.
+    """
+    if not raw_ports:
+        return ()
+
+    ports: list[int | None] = []
+    for token in raw_ports.split(","):
+        if not token:
+            ports.append(None)
+            continue
+        if not (token.isascii() and token.isdigit()):
+            raise ValueError(_INVALID_PORT)
+        significant = token.lstrip("0")
+        if len(significant) > len(str(_MAX_PORT)) or (significant and int(significant) > _MAX_PORT):
+            raise ValueError(_INVALID_PORT)
+        ports.append(int(significant) if significant else 0)
+    return tuple(ports)
+
+
+def _resolve_postgres_endpoints(
+    parsed: ParseResult, default_port: int, *, require_host: bool = True
+) -> tuple[tuple[tuple[str, int], ...], int]:
+    """Resolve every endpoint of a PostgreSQL DSN.
+
+    The single source of truth for construction-time validation and for
+    `.hosts`/`.host`/`.port`, so the two can never disagree. Query parameters
+    replace their authority counterparts (`host=` the host list, `port=` the
+    port list, including an explicit `port=` reset), and each resolved slot
+    uses libpq's `PQhost()` precedence: `host` when present, otherwise
+    `hostaddr`. A single port broadcasts to every host, and a matching-length
+    list pairs 1:1.
+
+    Returns `(endpoints, hostless_port)`: the `(host, port)` pairs in URL
+    order, and the port `.port` reports when there are no endpoints at all (a
+    `require_host = False` subclass may still carry a query `port=`).
+
+    Raises:
+        ValueError: when no host resolves, or when host, hostaddr, and port
+            counts cannot be paired.
+    """
+    auth_endpoints = _parse_authority_endpoints(parsed.netloc)
+    auth_hosts = [host for host, _ in auth_endpoints]
+    auth_ports = [port for _, port in auth_endpoints]
+    if all(port is None for port in auth_ports):
+        auth_ports = []
+
+    query_host, query_hostaddr, query_port = _extract_libpq_endpoint_params(parsed.query)
+
+    if query_host is None:
+        hosts = auth_hosts
+    elif not query_host:
+        hosts = []
+    else:
+        hosts = query_host.split(",")
+        for host in hosts:
+            if host:
+                _validate_query_host(host)
+
+    hostaddrs: list[str] = []
+    if query_hostaddr:
+        hostaddrs = query_hostaddr.split(",")
+        for hostaddr in hostaddrs:
+            if hostaddr:
+                _validate_hostaddr(hostaddr)
+
+    if hosts and hostaddrs and len(hosts) != len(hostaddrs):
+        raise ValueError(_MALFORMED_URL)
+
+    ports = list(_parse_query_port_list(query_port)) if query_port is not None else auth_ports
+
+    if not hosts and not hostaddrs:
+        # A port list cannot outlive the hosts it would describe.
+        if len(ports) > 1:
+            raise ValueError(_MALFORMED_URL)
+        if require_host:
+            raise ValueError(_MISSING_HOST)
+        hostless_port = ports[0] if len(ports) == 1 and ports[0] is not None else default_port
+        return (), hostless_port
+
+    resolved_hosts = [
+        host or hostaddr for host, hostaddr in zip_longest(hosts, hostaddrs, fillvalue="")
+    ]
+    if not all(resolved_hosts):
+        raise ValueError(_MISSING_HOST)
+
+    if not ports:
+        return tuple((host, default_port) for host in resolved_hosts), default_port
+    if len(ports) == 1:
+        broadcast_port = default_port if ports[0] is None else ports[0]
+        return tuple((host, broadcast_port) for host in resolved_hosts), default_port
+    if len(ports) != len(resolved_hosts):
+        raise ValueError(_MALFORMED_URL)
+    return (
+        tuple(
+            (host, default_port if port is None else port)
+            for host, port in zip(resolved_hosts, ports, strict=True)
+        ),
+        default_port,
+    )
 
 
 class PostgresDsn(BaseDsn):
     """A DSN type for PostgreSQL database URLs.
 
     Validates PostgreSQL connection strings, including libpq's
-    comma-separated multi-host form. Accepts both `postgresql://` and
-    `postgres://` schemes. Default port is 5432 for any endpoint that omits
-    one.
+    comma-separated multi-host form and endpoint query parameters. Accepts
+    both `postgresql://` and `postgres://` schemes. Default port is 5432 for
+    any endpoint that omits one.
 
     When to use:
         - For PostgreSQL connection strings
         - When you need to extract database name, username, or password
         - When the connection targets several hosts (failover, read replicas)
+        - When the endpoint lives in the query string: a Unix socket
+          (`postgresql:///taskq?host=/var/run/postgresql`), Cloud SQL
+          (`?host=/cloudsql/proj:region:inst`), or an address override
+          (`?hostaddr=`)
 
     Allowed schemes: `postgresql`, `postgres`
     Default port: 5432
+
+    Query endpoint parameters (libpq §34.1.1.2):
+        `host=` supplies the host list, `hostaddr=` an IP-address list, and
+        `port=` a port list. Each one replaces its authority counterpart
+        rather than merging with it. Within a slot `host` wins over
+        `hostaddr` (libpq's `PQhost()`), so
+        `postgresql://db.example.com/db?hostaddr=10.0.0.5` reports host
+        `db.example.com`. A single `port=` value applies to every host, a
+        list of the same length pairs positionally, an empty slot in the
+        `port=` list keeps the default port, and an empty `port=` resets authority
+        ports to the default. `+` stays literal; `%XX` escapes are decoded
+        as UTF-8.
 
     Additional Properties:
         database: Database name extracted from the URL path
@@ -527,7 +802,8 @@ class PostgresDsn(BaseDsn):
         `.parsed` returns the raw `urllib.parse.ParseResult`, whose `.port` is
         single-host-oriented and on a multi-host DSN can raise, return `None`,
         or report another endpoint's port. Its `.hostname` can likewise be the
-        combined host list. Use `.hosts` for endpoints.
+        combined host list, and an empty authority leaves both empty even when
+        a query `host=` supplies the endpoint. Use `.hosts` for endpoints.
 
     See Also:
         - [`BaseDsn`][dotenvmodel.types.BaseDsn]: Base class with all properties.
@@ -544,12 +820,24 @@ class PostgresDsn(BaseDsn):
 
         `urlparse` handles most DSNs; a multi-host list containing IPv6
         literals fails its bracketed-host check and is recovered by
-        `_recover_libpq_multi_host`.
+        `_recover_libpq_multi_host`. Raw C0 control characters in the
+        authority or query are rejected before parsing, because `urlparse`
+        strips tabs and newlines a driver would still receive.
         """
-        if _authority_has_control_characters(value):
+        if _authority_has_control_characters(value) or _query_has_control_characters(value):
             raise ValueError(_MALFORMED_URL)
         parsed = _parse_url_or_none(value)
         if parsed is not None:
+            scheme_prefix = f"{parsed.scheme}://"
+            if (
+                parsed.scheme in cls.allowed_schemes
+                and value[: len(scheme_prefix)].lower() != scheme_prefix
+                and any(
+                    parameter is not None
+                    for parameter in _extract_libpq_endpoint_params(parsed.query)
+                )
+            ):
+                raise ValueError(_MALFORMED_URL)
             return parsed
         recovered = _recover_libpq_multi_host(value)
         if recovered is None:
@@ -561,14 +849,19 @@ class PostgresDsn(BaseDsn):
         """Return `default_port`, falling back to PostgreSQL's 5432 when unset."""
         return _POSTGRES_DEFAULT_PORT if cls.default_port is None else cls.default_port
 
+    def _resolve_endpoints(self) -> tuple[tuple[tuple[str, int], ...], int]:
+        """Resolve this DSN's endpoints and its hostless port fallback."""
+        cls = type(self)
+        return _resolve_postgres_endpoints(
+            self.parsed, cls._effective_default_port(), require_host=cls.require_host
+        )
+
     @classmethod
     @override
     def _validate_authority(cls, parsed: ParseResult) -> None:
-        """Validate every endpoint in the (possibly multi-host) authority."""
-        _parse_postgres_hosts(
-            parsed.netloc,
-            cls._effective_default_port(),
-            require_host=cls.require_host,
+        """Validate every authority and query-parameter endpoint."""
+        _resolve_postgres_endpoints(
+            parsed, cls._effective_default_port(), require_host=cls.require_host
         )
 
     @property
@@ -577,15 +870,12 @@ class PostgresDsn(BaseDsn):
 
         A single-host DSN yields a 1-tuple; a multi-host DSN yields one pair per
         comma-separated entry, in URL order; a hostless subclass with
-        `require_host = False` yields `()`. An entry without a port resolves to
-        this DSN's `default_port`.
+        `require_host = False` yields `()`. Endpoints come from the authority
+        plus any query `host=`/`hostaddr=`/`port=` parameters, resolved with
+        libpq's `PQhost()` precedence (`host` over `hostaddr` per slot). An
+        entry without a port resolves to this DSN's `default_port`.
         """
-        cls = type(self)
-        return _parse_postgres_hosts(
-            self.parsed.netloc,
-            cls._effective_default_port(),
-            require_host=cls.require_host,
-        )
+        return self._resolve_endpoints()[0]
 
     @property
     @override
@@ -597,9 +887,14 @@ class PostgresDsn(BaseDsn):
     @property
     @override
     def port(self) -> int:
-        """Get the primary (first) endpoint's port, or `default_port` when hostless."""
-        hosts = self.hosts
-        return hosts[0][1] if hosts else type(self)._effective_default_port()
+        """Get the primary endpoint's port, or the hostless/default port.
+
+        For a hostless subclass with `require_host = False`, a query `port=`
+        still applies, so `SocketDsn("postgresql:///mydb?port=5433").port` is
+        5433 while the same DSN without one reports `default_port`.
+        """
+        hosts, hostless_port = self._resolve_endpoints()
+        return hosts[0][1] if hosts else hostless_port
 
     @property
     def database(self) -> str:
