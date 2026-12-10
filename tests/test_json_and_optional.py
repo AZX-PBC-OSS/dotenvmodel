@@ -1,5 +1,6 @@
 """Tests for Json type, Optional types, and Literal types."""
 
+from enum import IntEnum, StrEnum
 from typing import Literal
 
 import pytest
@@ -256,6 +257,52 @@ class TestLiteralType:
             mode: Literal["   ", "fast"] = Field(default="fast")
 
         assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
+    def test_literal_non_string_members_coerce(self) -> None:
+        """int, bool, Enum, bytes, and None members all coerce from their external spelling."""
+
+        class Region(StrEnum):
+            US = "us"
+            EU = "eu"
+
+        class Priority(IntEnum):
+            LOW = 1
+            HIGH = 2
+
+        class Config(DotEnvConfig):
+            replicas: Literal[2, 3] = Field()
+            debug: Literal[True, False] = Field()
+            region: Literal[Region.US, Region.EU] = Field()
+            priority: Literal[Priority.LOW, Priority.HIGH] = Field()
+            marker: Literal[b"x"] = Field()
+            fallback: Literal[None, "a"] = Field()
+
+        config = Config.load_from_dict(
+            {
+                "REPLICAS": "3",
+                "DEBUG": "true",
+                "REGION": "us",
+                "PRIORITY": "2",
+                "MARKER": "x",
+                "FALLBACK": "a",
+            }
+        )
+
+        assert config.replicas == 3
+        assert type(config.replicas) is int
+        assert config.debug is True
+        assert config.region is Region.US
+        assert config.priority is Priority.HIGH
+        assert config.marker == b"x"
+        assert config.fallback == "a"
+
+    def test_literal_inside_a_collection_coerces_each_item(self) -> None:
+        """A collection of a non-string Literal coerces every separated item."""
+
+        class Config(DotEnvConfig):
+            ports: list[Literal[80, 443]] = Field(default_factory=list)
+
+        assert Config.load_from_dict({"PORTS": "80,443,80"}).ports == [80, 443, 80]
 
 
 class TestEmptyStringHandling:

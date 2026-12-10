@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 from decimal import Decimal
+from enum import Enum, IntEnum, IntFlag, StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -21,6 +22,21 @@ from dotenvmodel.coercion import (
     coerce_value,
 )
 from dotenvmodel.types import HttpUrl, Json, PostgresDsn, RedisDsn, SecretStr
+
+
+def _type_form(tp: object) -> TypeForm[Any]:
+    """Assert a runtime annotation pyright's provisional ``TypeForm`` support rejects.
+
+    pyright reports a non-string ``Literal[...]`` expression as its members'
+    ``UnionType``; at runtime it is a valid annotation whose origin is
+    ``Literal``, which is exactly what these tests exercise.
+    """
+    return cast("TypeForm[Any]", tp)
+
+
+class _Priority(IntEnum):
+    LOW = 1
+    HIGH = 2
 
 
 class TestCoerceValue:
@@ -328,6 +344,156 @@ class TestCoerceLiteral:
         with pytest.raises(TypeCoercionError) as exc_info:
             _coerce_literal("field", "", Literal["dev", "prod"], "ENV_VAR")  # type: ignore[arg-type]
         assert "must be one of" in str(exc_info.value)
+
+    def test_coerce_literal_integer_member(self) -> None:
+        """An int member matches its decimal spelling and coerces to int."""
+        result = coerce_value("field", "2", _type_form(Literal[2, 3]), "ENV_VAR")
+
+        assert result == 2
+        assert type(result) is int
+        assert coerce_value("field", " 3 ", _type_form(Literal[2, 3]), "ENV_VAR") == 3
+
+    def test_coerce_literal_bool_members_share_the_boolean_vocabulary(self) -> None:
+        """A bool member accepts the same spellings a plain bool field does."""
+        field_type = _type_form(Literal[True, False])
+
+        assert coerce_value("field", "true", field_type, "ENV_VAR") is True
+        assert coerce_value("field", "0", field_type, "ENV_VAR") is False
+        assert coerce_value("field", " YES ", field_type, "ENV_VAR") is True
+
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
+    def test_coerce_literal_never_maps_a_blank_value_to_false(self, blank: str) -> None:
+        """A blank value never selects the False member of a Literal."""
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", blank, _type_form(Literal[True, False]), "ENV_VAR")
+
+    def test_coerce_literal_enum_members_match_value_and_name(self) -> None:
+        """StrEnum and IntEnum members coerce by their own enum matching rules."""
+
+        class Region(StrEnum):
+            US = "us"
+            EU = "eu"
+
+        assert coerce_value("field", "us", _type_form(Literal[Region.US]), "ENV_VAR") is Region.US
+        assert (
+            coerce_value("field", "high", _type_form(Literal[_Priority.HIGH]), "ENV_VAR")
+            is _Priority.HIGH
+        )
+        assert (
+            coerce_value("field", "1", _type_form(Literal[_Priority.LOW]), "ENV_VAR")
+            is _Priority.LOW
+        )
+
+    def test_coerce_literal_combined_intflag_member_matches_its_numeric_value(self) -> None:
+        """A named combined IntFlag member uses the shared numeric Enum spelling."""
+
+        class Permission(IntFlag):
+            READ = 1
+            WRITE = 2
+            READ_WRITE = 3
+
+        result = coerce_value("field", "3", _type_form(Literal[Permission.READ_WRITE]), "ENV_VAR")
+
+        assert result is Permission.READ_WRITE
+
+    def test_coerce_literal_rejects_a_non_member_of_the_same_enum(self) -> None:
+        """Only the Literal's own members match, never their siblings."""
+
+        class Region(StrEnum):
+            US = "us"
+            EU = "eu"
+
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", "eu", _type_form(Literal[Region.US]), "ENV_VAR")
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", "2", _type_form(Literal[_Priority.LOW]), "ENV_VAR")
+
+    def test_coerce_literal_bytes_member_matches_utf8_encoding(self) -> None:
+        """A bytes member matches the UTF-8 encoding of the external value."""
+        assert coerce_value("field", "x", _type_form(Literal[b"x"]), "ENV_VAR") == b"x"
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", "y", _type_form(Literal[b"x"]), "ENV_VAR")
+
+    def test_coerce_literal_bytes_member_treats_an_unencodable_input_as_no_match(self) -> None:
+        """A lone surrogate from the environment is a non-match, not an encoding crash."""
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", "\udcff", _type_form(Literal[b"x"]), "ENV_VAR")
+
+    def test_coerce_literal_none_member_has_no_external_spelling(self) -> None:
+        """A None member never matches, and a blank value never becomes None."""
+        assert coerce_value("field", "a", _type_form(Literal[None, "a"]), "ENV_VAR") == "a"
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", "", _type_form(Literal[None, "a"]), "ENV_VAR")
+
+    def test_coerce_literal_plain_str_member_wins_over_an_equal_member(self) -> None:
+        """An exact str member keeps its plain-string match ahead of other types."""
+        assert coerce_value("field", "1", _type_form(Literal[1, "1"]), "ENV_VAR") == "1"
+        assert coerce_value("field", "x", _type_form(Literal[b"x", "x"]), "ENV_VAR") == "x"
+
+    @pytest.mark.parametrize(
+        ("field_type", "value", "matched_types"),
+        [
+            pytest.param(Literal[1, True], "1", "bool, int", id="int-bool"),
+            pytest.param(Literal[True, 1], "1", "bool, int", id="bool-int"),
+            pytest.param(Literal[0, False], "0", "bool, int", id="zero-false"),
+            pytest.param(Literal[False, 0], "0", "bool, int", id="false-zero"),
+            pytest.param(Literal[1, _Priority.LOW], "1", "_Priority, int", id="int-intenum"),
+            pytest.param(Literal[_Priority.LOW, 1], "1", "_Priority, int", id="intenum-int"),
+        ],
+    )
+    def test_coerce_literal_rejects_ambiguous_multi_type_matches(
+        self, field_type: object, value: str, matched_types: str
+    ) -> None:
+        """Every matching type is a distinct match, so a collision fails closed."""
+        with pytest.raises(TypeCoercionError, match="Ambiguous value") as exc_info:
+            coerce_value("field", value, _type_form(field_type), "ENV_VAR")
+
+        assert f"matches members of type {matched_types}" in str(exc_info.value)
+
+    def test_coerce_literal_ambiguity_message_is_declaration_order_independent(self) -> None:
+        """Reversing colliding members changes neither the error nor its diagnostic text."""
+        errors = []
+        for field_type in (Literal[1, True], Literal[True, 1]):
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("field", "1", _type_form(field_type), "ENV_VAR")
+            errors.append(str(exc_info.value))
+
+        assert errors[0] == errors[1]
+
+    def test_coerce_literal_ambiguity_redacts_sensitive_enum_members(self) -> None:
+        """An ambiguous match under a sensitive member leaks neither input nor secrets."""
+
+        class First(Enum):
+            TOKEN = SecretStr("hunter2-first")
+
+        class Second(Enum):
+            TOKEN = SecretStr("hunter2-second")
+
+        field_type = _type_form(Literal[First.TOKEN, Second.TOKEN])
+
+        with pytest.raises(TypeCoercionError, match="Ambiguous value") as exc_info:
+            coerce_value("field", "token", field_type, "ENV_VAR")
+
+        err = exc_info.value
+        assert isinstance(err.value, SecretStr)
+        assert err.value.get_secret_value() == "**********"
+        assert "hunter2" not in str(err)
+        assert "token" not in str(err).lower()
+
+    def test_coerce_literal_no_match_redacts_a_sensitive_dsn_member(self) -> None:
+        """A no-match error masks both the input and a DSN-wrapping member."""
+
+        class Endpoint(Enum):
+            PRIMARY = HttpUrl("https://user:hunter2@example.com")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("field", "nope", _type_form(Literal[Endpoint.PRIMARY]), "ENV_VAR")
+
+        err = exc_info.value
+        assert isinstance(err.value, SecretStr)
+        assert "must be one of the allowed sensitive values" in err.error_msg
+        assert "hunter2" not in str(err)
+        assert "nope" not in str(err)
 
 
 class TestCoerceGeneric:

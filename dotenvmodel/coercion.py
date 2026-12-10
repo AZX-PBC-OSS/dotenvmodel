@@ -40,6 +40,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(LOGGER_NAME)
 _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
 
+# Boolean spellings shared by plain ``bool`` coercion and ``Literal[True, False]``
+# matching. Only the empty value differs between the two: it means ``False`` for
+# a plain ``bool`` field but never selects a member inside a ``Literal``.
+_BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset(("true", "1", "yes", "on", "t", "y"))
+_BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset(("false", "0", "no", "off", "f", "n"))
+
 # Scalar types whose empty external value ("") means "unset" rather than a
 # value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
 # IntEnum is an int) and a custom str subclass keep their own coercion of a
@@ -198,7 +204,9 @@ def coerce_value(
         - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
         - Special: `SecretStr`, `HttpUrl`, `PostgresDsn`, `RedisDsn`, `Json[T]`
         - Optional: `T | None`, `Optional[T]`
-        - Literal: `Literal["a", "b"]`
+        - Literal: `Literal["a", "b"]` plus non-string members matched by
+          exact type (`Literal[1, 2]`, `Literal[True, False]`,
+          `Literal[MyEnum.A]`, `Literal[b"x"]`)
         - Aliases: `type Port = int` (and `typing_extensions.TypeAliasType`)
           behave exactly like the annotation they stand for, including inside
           collections, unions, and `Json[...]` payloads
@@ -429,6 +437,33 @@ def coerce_value(
             )
 
 
+def _match_enum_member(enum_cls: type[Enum], value: str) -> Enum | None:
+    """Return the ``enum_cls`` member matching ``value``, or ``None``.
+
+    Matching order is the numeric value (exact, including combined flags), the
+    string form of each member value, then the member name case-insensitively
+    with aliases included. Shared with ``Literal`` matching so an ``Enum``
+    member accepts exactly the spellings its own enum field accepts.
+    """
+    # Try matching by value first (exact match, including combined flags)
+    try:
+        return enum_cls(int(value))
+    except (ValueError, KeyError, TypeError):
+        pass
+
+    # Try matching by string representation of value
+    for member in enum_cls:
+        if str(member.value) == value:
+            return member
+
+    # Try matching by name (case-insensitive, including aliases)
+    value_upper = value.upper()
+    for name, member in enum_cls.__members__.items():
+        if name.upper() == value_upper:
+            return member
+    return None
+
+
 def _coerce_enum(
     field_name: str,
     value: str | None,
@@ -438,9 +473,8 @@ def _coerce_enum(
     """
     Coerce a string value to an Enum member.
 
-    Tries to match by:
-    1. Enum value (case-sensitive)
-    2. Enum name (case-insensitive)
+    Uses :func:`_match_enum_member`, which matches by enum value first and
+    then by member name.
 
     Args:
         field_name: Name of the field
@@ -463,22 +497,9 @@ def _coerce_enum(
             env_var_name=env_var_name,
         )
 
-    # Try matching by value first (exact match, including combined flags)
-    try:
-        return field_type(int(value))
-    except (ValueError, KeyError, TypeError):
-        pass
-
-    # Try matching by string representation of value
-    for member in field_type:
-        if str(member.value) == value:
-            return member
-
-    # Try matching by name (case-insensitive, including aliases)
-    value_upper = value.upper()
-    for name, member in field_type.__members__.items():
-        if name.upper() == value_upper:
-            return member
+    matched = _match_enum_member(field_type, value)
+    if matched is not None:
+        return matched
 
     # No match found - provide helpful error (redacting sensitive member values)
     has_sensitive_member = any(isinstance(m.value, (SecretStr, BaseDsn)) for m in field_type)
@@ -501,19 +522,29 @@ def _coerce_enum(
     )
 
 
+def _parse_bool_value(value: str, *, allow_empty: bool) -> bool | None:
+    """Map a string to a boolean, or ``None`` when it is not a boolean spelling.
+
+    ``allow_empty`` keeps the plain ``bool`` contract (``""`` and whitespace-only
+    input are ``False``); ``Literal`` matching disables it so a blank value never
+    selects a ``False`` member.
+    """
+    normalized = value.lower().strip()
+    if normalized in _BOOL_TRUE_VALUES:
+        return True
+    if normalized in _BOOL_FALSE_VALUES:
+        return False
+    if allow_empty and not normalized:
+        return False
+    return None
+
+
 def _coerce_bool(field_name: str, value: str, env_var_name: str) -> bool:
     """Coerce a string to a boolean."""
-    lower_value = value.lower().strip()
+    parsed = _parse_bool_value(value, allow_empty=True)
+    if parsed is not None:
+        return parsed
 
-    # True values
-    if lower_value in ("true", "1", "yes", "on", "t", "y"):
-        return True
-
-    # False values
-    if lower_value in ("false", "0", "no", "off", "f", "n", ""):
-        return False
-
-    # Invalid value
     raise TypeCoercionError(
         field_name=field_name,
         value=value,
@@ -523,10 +554,67 @@ def _coerce_bool(field_name: str, value: str, env_var_name: str) -> bool:
     )
 
 
+def _match_non_string_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[Any]:
+    """Return every distinct non-string ``Literal`` member ``value`` matches.
+
+    Each category is compared on its own exact type, so ``1`` (``int``) and
+    ``True`` (``bool``) stay distinct matches for the same input while a
+    ``bool`` member is never selected by ``type(m) is int`` and an ``IntEnum``
+    member is never selected by the ``int`` pass. Matches are deduplicated by
+    ``(type, member)`` so repeated declarations cannot manufacture a false
+    ambiguity. Every category is collected before the caller resolves, which
+    makes the outcome independent of member declaration order.
+
+    Args:
+        allowed_values: The ``Literal`` arguments, in declaration order
+        value: The raw external string
+
+    Returns:
+        The distinct members that match, in declaration order
+    """
+    try:
+        integer_value: int | None = int(value.strip())
+    except ValueError:
+        integer_value = None
+    boolean_value = _parse_bool_value(value, allow_empty=False)
+    try:
+        encoded_value: bytes | None = value.encode("utf-8")
+    except UnicodeEncodeError:
+        # ``os.environ`` decodes undecodable bytes with ``surrogateescape``, so
+        # a lone surrogate is a real external value. It has no UTF-8 spelling
+        # to compare, and treating it as a non-match keeps the failure a
+        # TypeCoercionError instead of an encoding crash.
+        encoded_value = None
+
+    matches: dict[tuple[type[Any], Any], Any] = {}
+    for member in allowed_values:
+        if type(member) is int:
+            matched = integer_value is not None and member == integer_value
+        elif type(member) is bool:
+            matched = boolean_value is not None and member is boolean_value
+        elif isinstance(member, Enum):
+            matched = _match_enum_member(type(member), value) is member
+        elif type(member) is bytes:
+            matched = encoded_value is not None and member == encoded_value
+        else:
+            matched = False
+        if matched:
+            matches.setdefault((type(member), member), member)
+    return list(matches.values())
+
+
 def _coerce_literal(
     field_name: str, value: str | None, field_type: TypeForm[Any], env_var_name: str
 ) -> Any:
-    """Coerce a value to a Literal type."""
+    """Coerce a value to a ``Literal`` type.
+
+    An exact plain ``str`` member wins first, so ``Literal[1, "1"]`` with
+    ``"1"`` returns ``"1"``. Non-string members are then matched by their own
+    exact type (see :func:`_match_non_string_literal_members`); more than one
+    distinct match is ambiguous and fails closed rather than picking by
+    declaration order. ``Literal[None]`` has no external spelling, so a blank
+    value never becomes ``None`` here.
+    """
     if value is None:
         raise TypeCoercionError(
             field_name=field_name,
@@ -537,18 +625,32 @@ def _coerce_literal(
         )
 
     allowed_values = get_args(field_type)
-    if value in allowed_values:
-        return value
+    for member in allowed_values:
+        if type(member) is str and member == value:
+            return member
+
+    matches = _match_non_string_literal_members(allowed_values, value)
+    if len(matches) == 1:
+        return matches[0]
 
     sensitive = contains_sensitive_type(field_type)
-    raise TypeCoercionError(
-        field_name=field_name,
-        value=_REDACTED_VALUE if sensitive else value,
-        error_msg=(
+    if matches:
+        # Type names are not secret; member values are never rendered here.
+        matched_types = ", ".join(sorted({type(member).__name__ for member in matches}))
+        error_msg = (
+            f"Ambiguous value: it matches members of type {matched_types}. "
+            "The external value must match exactly one Literal member type"
+        )
+    else:
+        error_msg = (
             "Value must be one of the allowed sensitive values"
             if sensitive
             else f"Value must be one of: {allowed_values}"
-        ),
+        )
+    raise TypeCoercionError(
+        field_name=field_name,
+        value=_REDACTED_VALUE if sensitive else value,
+        error_msg=error_msg,
         field_type=field_type,
         env_var_name=env_var_name,
     )

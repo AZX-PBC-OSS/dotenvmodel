@@ -59,6 +59,7 @@ type RegionAlias = Region
 type StatusAlias = Status
 type SecretChoiceAlias = Literal[SecretChoice.TOKEN]
 type Mode = Literal["fast", "slow"]
+type NumericChoice = Literal[2, 3]
 type Swap[A, B] = dict[B, A]
 type Id[T] = T
 type Const[T] = int
@@ -208,6 +209,23 @@ class TestAliasCoercion:
         assert Config.load_from_dict({"MODE": "fast"}).mode == "fast"
         with pytest.raises(TypeCoercionError, match="must be one of"):
             Config.load_from_dict({"MODE": "turbo"})
+
+    def test_aliased_non_string_literal_coerces_its_members(self) -> None:
+        class Config(DotEnvConfig):
+            replicas: NumericChoice = Field()
+
+        assert Config.load_from_dict({"REPLICAS": "2"}).replicas == 2
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            Config.load_from_dict({"REPLICAS": "4"})
+
+    def test_aliased_non_string_literal_inside_collection_coerces(self) -> None:
+        class Config(DotEnvConfig):
+            replicas: list[NumericChoice] = Field(default_factory=list)
+
+        config = Config.load_from_dict({"REPLICAS": "2,3,2"})
+
+        assert config.replicas == [2, 3, 2]
+        assert all(type(replica) is int for replica in config.replicas)
 
     def test_unwrap_optional_remains_importable_from_coercion(self) -> None:
         assert unwrap_optional(MaybePort) is int
