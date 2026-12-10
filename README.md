@@ -8,7 +8,7 @@
 
 - **Minimal Dependencies**: Two dependency-free runtime libraries (`python-dotenv`, `typing-extensions`)
 - **Type Safety**: Full type hint support with automatic type coercion
-- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, Json[T], and more
+- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
 - **Developer Experience**: Intuitive Pydantic-style API
 - **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
@@ -140,6 +140,20 @@ class Config(DotEnvConfig):
 # An empty or whitespace-only value (DEBUG=, DEBUG="   ") is unset: a required
 # bool raises MissingFieldError, a bool with a default keeps that default.
 ```
+
+**Literal**
+```python
+from typing import Literal
+
+
+class Config(DotEnvConfig):
+    mode: Literal["fast", "slow"] = Field(default="slow")
+    replicas: Literal[2, 3] = Field(default=2)
+    # Environment: MODE=fast, REPLICAS=3
+    # Result: config.mode == "fast", config.replicas == 3 (int)
+```
+
+Non-string members match by exact type: `int` members parse the value, `bool` members accept the boolean spellings, `Enum` members match by value or name, `bytes` members compare the UTF-8 encoding. A value matching members of more than one type (`Literal[1, True]` with `"1"`) raises `TypeCoercionError` instead of guessing. A blank value on a defaulted, non-`Optional` `Literal` resolves the default; a required one raises. See [Literal Types](docs/guides/types.md#literal-types).
 
 **Path**
 ```python
@@ -332,6 +346,21 @@ class Config(DotEnvConfig):
     optional_with_default: str | None = Field(default="custom")
 ```
 
+### Type Aliases
+
+Field annotations may be PEP 695 type aliases (`type Port = int`) or `typing_extensions.TypeAliasType` objects. The alias is transparent everywhere the underlying type would be — loading, coercion, constraints, sensitive-value redaction, `describe()`, and `.env.example` generation — including generic aliases (`type Id[T] = T`), chained aliases, aliases inside collections, `Optional`, and `Json[...]` payloads, and nested config sections reached through an alias. A self-referential alias fails with a clear resolution error instead of hanging. See [Type Aliases](docs/guides/types.md#type-aliases).
+
+```python
+type Port = int
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    port: Port = Field(default=8000)
+    # Environment: APP_PORT=9000
+    # Result: config.port == 9000 (int)
+```
+
 ## Field Definitions
 
 ### Defining Required Fields
@@ -420,7 +449,7 @@ class Config(DotEnvConfig):
     literal: str = Field(strip=False)  # per-field override wins
 ```
 
-Stripping is value processing, not validation: it runs even with `validate=False`, and constraints see the stripped value (e.g. `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`).
+Stripping is value processing, not validation: it runs even with `validate=False`, and constraints see the stripped value (e.g. `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`). A value that already is a declared `Literal` or `Enum`/`StrEnum` member is taken verbatim instead, so a whitespace-bearing member stays reachable under `strip_strings = True`.
 
 For `SecretStr` fields, `strip` runs **before** `url_unquote`, so percent-encoded whitespace (e.g. `%20`) survives stripping — it is removed while still percent-encoded, then unquoted. Use a `re.Pattern` strip if you need to strip decoded whitespace.
 
@@ -440,13 +469,13 @@ class Config(DotEnvConfig):
     signing_key: SecretStr = Field(interpolate=False)  # "${...}" stays literal
 ```
 
-`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded, so nested configs and subclasses use their own.
+`interpolate=False` suppresses `${VAR}` resolution in the field's `.env` value **and** in its literal string default; process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated. Both settings resolve per load against the class being loaded: a subclass inherits them, and a nested config section inherits the enclosing section's values unless it declares its own.
 
 Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape sequences, `export` prefixes, and inline comments are processed by `python-dotenv` before dotenvmodel sees the string, so quote `.env` values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). Stripping also remains independent: set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class. See [Secret Value Fidelity](docs/guides/fields.md#secret-value-fidelity) and [Opting Out of Interpolation](docs/guides/loading.md#opting-out-of-interpolation) in the guides.
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their existing coercion without this whitespace-only unset normalization. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ### Numeric Validation
 
@@ -1333,6 +1362,8 @@ settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 
 Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)). See [Known Limitations](#known-limitations) for `Optional[NestedConfig]`.
 
+The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) if you have nested sections under a root config that sets non-default policies.
+
 ## Error Handling
 
 ### Missing Required Field
@@ -1569,6 +1600,42 @@ See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for
 - Python 3.12+
 - python-dotenv
 - typing-extensions
+
+## Upgrading to 1.7
+
+### Nested Section Policy Inheritance
+
+Starting in 1.7, nested `DotEnvConfig` sections inherit their enclosing class's processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — unless overridden on the nested class (or an intermediate base/mixin) or per field. Previously, nested sections always evaluated those three settings against `DotEnvConfig`'s own defaults (`strip_strings = False`, `url_unquote_secrets = True`, `interpolate_values = True`), ignoring the parent class.
+
+Review nested configs whose enclosing class sets any non-default policy, because loaded values can change without raising an error:
+
+- **`strip_strings = True` on an enclosing class** now strips string-like fields in nested sections too.
+- **`url_unquote_secrets = False` on an enclosing class** now keeps percent-encoded `SecretStr` values raw in nested sections too.
+- **`interpolate_values = False` on an enclosing class** now disables `${VAR}` interpolation in dotfile values and literal string defaults in nested sections too.
+
+To preserve the previous standalone behavior for a nested section or specific field, opt out explicitly:
+
+```python
+class LegacyNestedSection(DotEnvConfig):
+    env_prefix = "LEGACY_"
+
+    # Restore standalone defaults for the whole nested section:
+    strip_strings: bool = False
+    url_unquote_secrets: bool = True
+    interpolate_values: bool = True
+
+    token: SecretStr = Field()
+    raw_value: str = Field()
+
+
+class SelectiveNestedSection(DotEnvConfig):
+    env_prefix = "NESTED_"
+
+    # Or opt out per field while inheriting the rest:
+    raw_value: str = Field(strip=False)
+    encoded_secret: SecretStr = Field(url_unquote=True)
+    templated: str = Field(default="${BASE}/v1", interpolate=True)
+```
 
 ## Known Limitations
 

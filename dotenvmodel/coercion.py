@@ -15,7 +15,16 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel.exceptions import TypeCoercionError
+
+# ``unwrap_optional`` is re-exported here for callers that imported it from
+# this module before it moved to ``dotenvmodel._typing``.
+from dotenvmodel._typing import (
+    _is_runtime_json,
+    is_optional_type,
+    resolve_type_aliases,
+    unwrap_optional,
+)
+from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
@@ -30,6 +39,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(LOGGER_NAME)
 _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
 
+# Boolean spellings shared by plain ``bool`` coercion and ``Literal[True, False]``
+# matching. Only the empty value differs between the two: it means ``False`` for
+# a plain ``bool`` field but never selects a member inside a ``Literal``.
+_BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset(("true", "1", "yes", "on", "t", "y"))
+_BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset(("false", "0", "no", "off", "f", "n"))
+
 # Scalar types whose empty external value ("") means "unset" rather than a
 # value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
 # IntEnum is an int) and a custom str subclass keep their own coercion of a
@@ -37,28 +52,6 @@ _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
 _NON_STRING_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
     (bool, int, float, Decimal, UUID, datetime, timedelta, Path)
 )
-
-
-def unwrap_optional(field_type: TypeForm[Any]) -> TypeForm[Any]:
-    """Return the non-None member of an ``Optional[T]`` / ``T | None`` type.
-
-    ``Optional[T]`` and ``T | None`` resolve to ``T``. Any other type —
-    including non-Optional Unions with multiple non-None members, which this
-    library rejects elsewhere — is returned unchanged.
-
-    Args:
-        field_type: The field's type annotation
-
-    Returns:
-        The Optional-unwrapped type, or ``field_type`` itself when it is not
-        a single-member Optional.
-    """
-    origin = get_origin(field_type)
-    if origin is types.UnionType or origin is Union:
-        non_none = [arg for arg in get_args(field_type) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return field_type
 
 
 def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
@@ -75,6 +68,9 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     ``str`` subclass (e.g. ``HttpUrl``, ``PostgresDsn``, ``RedisDsn``), or a
     ``Literal[...]`` whose every argument is ``str`` (e.g.
     ``Literal["dev", "prod"]``), so that strip is applied before coercion.
+    Aliases are expanded first; a type whose aliases cannot be resolved is
+    reported as non-string-like so class construction and stripping never
+    crash on it.
 
     Args:
         field_type: The field's type annotation
@@ -82,12 +78,17 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     Returns:
         True if the field holds a string-like value
     """
-    unwrapped = unwrap_optional(field_type)
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    unwrapped = unwrap_optional(resolved)
     if inspect.isclass(unwrapped):
         return issubclass(unwrapped, (str, SecretStr))
     origin = get_origin(unwrapped)
     if origin is Literal:
-        return all(isinstance(arg, str) for arg in get_args(unwrapped))
+        args = get_args(unwrapped)
+        return bool(args) and all(isinstance(arg, str) for arg in args)
     return False
 
 
@@ -112,13 +113,71 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     Returns:
         True if a blank external value is unset for this field type
     """
-    unwrapped = unwrap_optional(field_type)
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    unwrapped = unwrap_optional(resolved)
     if isinstance(unwrapped, type) and unwrapped in _NON_STRING_SCALAR_TYPES:
         return True
     inner_type = _json_inner_type(unwrapped)
     if inner_type is _NOT_JSON:
         return False
     return (get_origin(inner_type) or inner_type) not in (list, dict)
+
+
+def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type is a ``Literal[...]`` or an ``Enum`` subclass.
+
+    Both match the external string against their declared members, so a value
+    they cannot match is reported as a coercion error instead of normalizing
+    onto the blank-value path. Aliases are expanded first; a type whose aliases
+    cannot be resolved is reported as neither.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``Literal[...]`` or an ``Enum`` field type
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    if get_origin(resolved) is Literal:
+        return True
+    return inspect.isclass(resolved) and issubclass(resolved, Enum)
+
+
+def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
+    """Check whether ``value`` is already one of the type's declared members.
+
+    Member matching outranks value normalization: a value the author declared
+    verbatim — including a whitespace-bearing ``Literal``/``Enum`` member — is
+    that member, so ``strip`` must not rewrite it into a different value (or
+    into no match at all). Uses coercion's own matching, so this answer and the
+    value actually loaded cannot disagree about which spellings are members.
+
+    Only ``Literal`` and ``Enum`` fields declare members; every other type —
+    ``str``, ``SecretStr``, DSNs — has none and always normalizes.
+
+    Args:
+        field_type: The field's type annotation
+        value: The raw external value, before any stripping
+
+    Returns:
+        True when ``value`` matches a declared member of the field type
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    resolved = unwrap_optional(resolved)
+    if get_origin(resolved) is Literal:
+        return bool(_match_literal_members(get_args(resolved), value))
+    if inspect.isclass(resolved) and issubclass(resolved, Enum):
+        return _match_enum_member(resolved, value) is not None
+    return False
 
 
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
@@ -141,6 +200,17 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     if isinstance(mode, str):
         return value.strip(mode)
     return mode.sub("", value)
+
+
+def _is_unusable_json(field_type: TypeForm[Any]) -> bool:
+    """True for a ``Json[...]`` annotation whose payload cannot be resolved.
+
+    ``types._json_inner_type`` answers ``_NOT_JSON`` both for a non-Json type
+    and for a ``Json[...]`` whose payload alias failed to resolve; only the
+    runtime class keeps the two apart. Coercion must not treat the latter as
+    an ordinary empty scalar.
+    """
+    return _is_runtime_json(field_type) and _json_inner_type(field_type) is _NOT_JSON
 
 
 def _empty_json_value(field_type: TypeForm[Any]) -> Any:
@@ -183,7 +253,12 @@ def coerce_value(
         - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
         - Special: `SecretStr`, `HttpUrl`, `PostgresDsn`, `RedisDsn`, `Json[T]`
         - Optional: `T | None`, `Optional[T]`
-        - Literal: `Literal["a", "b"]`
+        - Literal: `Literal["a", "b"]` plus non-string members matched by
+          exact type (`Literal[1, 2]`, `Literal[True, False]`,
+          `Literal[MyEnum.A]`, `Literal[b"x"]`)
+        - Aliases: `type Port = int` (and `typing_extensions.TypeAliasType`)
+          behave exactly like the annotation they stand for, including inside
+          collections, unions, and `Json[...]` payloads
 
     Args:
         field_name: Name of the field being coerced (for error messages)
@@ -196,7 +271,8 @@ def coerce_value(
         Coerced value of the target type. An empty value yields `""` for `str`,
         `False` for `bool`, `None` for Optional and other scalar types, and an
         empty collection for collection types (including `Json[list]` / `Json[dict]`).
-        Enum rejects an empty value; Literal accepts one only when `""` is an
+        Enum rejects an empty value that matches no member (a declared `""`
+        member still matches); Literal accepts one only when `""` is an
         allowed member.
 
     Raises:
@@ -208,6 +284,16 @@ def coerce_value(
         - [`TypeCoercionError`][dotenvmodel.exceptions.TypeCoercionError]: Exception on failure.
     """
     # Handle None/Optional types
+    try:
+        field_type = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError as exc:
+        raise TypeCoercionError(
+            field_name=field_name,
+            value=_coercion_error_value(value, field_type),
+            error_msg=str(exc),
+            field_type=field_type,
+            env_var_name=env_var_name,
+        ) from exc
     origin = get_origin(field_type)
 
     # Handle Literal types first
@@ -254,10 +340,11 @@ def coerce_value(
                 env_var_name=env_var_name,
             )
 
-        # This is Optional[T] or T | None
-        if value is None or value == "":
-            return None
+        # This is Optional[T] or T | None. A blank value still reaches an
+        # unusable Json payload so its declaration error cannot be bypassed.
         actual_type = non_none_types[0]
+        if value is None or (value == "" and not _is_unusable_json(actual_type)):
+            return None
         return coerce_value(field_name, value, actual_type, env_var_name, field_info)
 
     # Handle other generic types (list, dict, set, tuple)
@@ -283,8 +370,11 @@ def coerce_value(
     # For other non-collection types (not str, not bool), an empty string is
     # treated as None, which makes a required field fail and lets a defaulted
     # non-Optional field resolve its default. The Json container shapes are
-    # the exception: they fill their empty collection instead.
-    if value == "":
+    # the exception: they fill their empty collection instead. A ``Json[...]``
+    # whose payload cannot be resolved is no exception: it falls through to the
+    # masked unsupported-type error instead of silently loading a default for a
+    # declaration that can never coerce.
+    if value == "" and not _is_unusable_json(field_type):
         return _empty_json_value(field_type)
 
     # Import types module here to avoid circular imports
@@ -397,6 +487,33 @@ def coerce_value(
             )
 
 
+def _match_enum_member(enum_cls: type[Enum], value: str) -> Enum | None:
+    """Return the ``enum_cls`` member matching ``value``, or ``None``.
+
+    Matching order is the numeric value (exact, including combined flags), the
+    string form of each member value, then the member name case-insensitively
+    with aliases included. Shared with ``Literal`` matching so an ``Enum``
+    member accepts exactly the spellings its own enum field accepts.
+    """
+    # Try matching by value first (exact match, including combined flags)
+    try:
+        return enum_cls(int(value))
+    except (ValueError, KeyError, TypeError):
+        pass
+
+    # Try matching by string representation of value
+    for member in enum_cls:
+        if str(member.value) == value:
+            return member
+
+    # Try matching by name (case-insensitive, including aliases)
+    value_upper = value.upper()
+    for name, member in enum_cls.__members__.items():
+        if name.upper() == value_upper:
+            return member
+    return None
+
+
 def _coerce_enum(
     field_name: str,
     value: str | None,
@@ -406,9 +523,8 @@ def _coerce_enum(
     """
     Coerce a string value to an Enum member.
 
-    Tries to match by:
-    1. Enum value (case-sensitive)
-    2. Enum name (case-insensitive)
+    Uses :func:`_match_enum_member`, which matches by enum value first and
+    then by member name.
 
     Args:
         field_name: Name of the field
@@ -422,6 +538,14 @@ def _coerce_enum(
     Raises:
         TypeCoercionError: If value doesn't match any enum member
     """
+    if value is not None:
+        # Match members before rejecting a blank value, so an enum that
+        # declares ``""`` (or a whitespace-only value) stays reachable from the
+        # environment.
+        matched = _match_enum_member(field_type, value)
+        if matched is not None:
+            return matched
+
     if value is None or value == "":
         raise TypeCoercionError(
             field_name=field_name,
@@ -431,25 +555,8 @@ def _coerce_enum(
             env_var_name=env_var_name,
         )
 
-    # Try matching by value first (exact match, including combined flags)
-    try:
-        return field_type(int(value))
-    except (ValueError, KeyError, TypeError):
-        pass
-
-    # Try matching by string representation of value
-    for member in field_type:
-        if str(member.value) == value:
-            return member
-
-    # Try matching by name (case-insensitive, including aliases)
-    value_upper = value.upper()
-    for name, member in field_type.__members__.items():
-        if name.upper() == value_upper:
-            return member
-
     # No match found - provide helpful error (redacting sensitive member values)
-    has_sensitive_member = any(isinstance(m.value, (SecretStr, BaseDsn)) for m in field_type)
+    has_sensitive_member = contains_sensitive_type(field_type)
     valid_values = [
         redact_url_password(str.__str__(m.value)) if isinstance(m.value, BaseDsn) else str(m.value)
         for m in field_type
@@ -469,19 +576,29 @@ def _coerce_enum(
     )
 
 
+def _parse_bool_value(value: str, *, allow_empty: bool) -> bool | None:
+    """Map a string to a boolean, or ``None`` when it is not a boolean spelling.
+
+    ``allow_empty`` keeps the plain ``bool`` contract (``""`` and whitespace-only
+    input are ``False``); ``Literal`` matching disables it so a blank value never
+    selects a ``False`` member.
+    """
+    normalized = value.lower().strip()
+    if normalized in _BOOL_TRUE_VALUES:
+        return True
+    if normalized in _BOOL_FALSE_VALUES:
+        return False
+    if allow_empty and not normalized:
+        return False
+    return None
+
+
 def _coerce_bool(field_name: str, value: str, env_var_name: str) -> bool:
     """Coerce a string to a boolean."""
-    lower_value = value.lower().strip()
+    parsed = _parse_bool_value(value, allow_empty=True)
+    if parsed is not None:
+        return parsed
 
-    # True values
-    if lower_value in ("true", "1", "yes", "on", "t", "y"):
-        return True
-
-    # False values
-    if lower_value in ("false", "0", "no", "off", "f", "n", ""):
-        return False
-
-    # Invalid value
     raise TypeCoercionError(
         field_name=field_name,
         value=value,
@@ -491,10 +608,87 @@ def _coerce_bool(field_name: str, value: str, env_var_name: str) -> bool:
     )
 
 
+def _match_non_string_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[Any]:
+    """Return every distinct non-string ``Literal`` member ``value`` matches.
+
+    Each category is compared on its own exact type, so ``1`` (``int``) and
+    ``True`` (``bool``) stay distinct matches for the same input while a
+    ``bool`` member is never selected by ``type(m) is int`` and an ``IntEnum``
+    member is never selected by the ``int`` pass. Matches are deduplicated by
+    ``(type, member)`` so repeated declarations cannot manufacture a false
+    ambiguity. Every category is collected before the caller resolves, which
+    makes the outcome independent of member declaration order.
+
+    Args:
+        allowed_values: The ``Literal`` arguments, in declaration order
+        value: The raw external string
+
+    Returns:
+        The distinct members that match, in declaration order
+    """
+    try:
+        integer_value: int | None = int(value.strip())
+    except ValueError:
+        integer_value = None
+    boolean_value = _parse_bool_value(value, allow_empty=False)
+    try:
+        encoded_value: bytes | None = value.encode("utf-8")
+    except UnicodeEncodeError:
+        # ``os.environ`` decodes undecodable bytes with ``surrogateescape``, so
+        # a lone surrogate is a real external value. It has no UTF-8 spelling
+        # to compare, and treating it as a non-match keeps the failure a
+        # TypeCoercionError instead of an encoding crash.
+        encoded_value = None
+
+    matches: dict[tuple[type[Any], Any], Any] = {}
+    for member in allowed_values:
+        if type(member) is int:
+            matched = integer_value is not None and member == integer_value
+        elif type(member) is bool:
+            matched = boolean_value is not None and member is boolean_value
+        elif isinstance(member, Enum):
+            matched = _match_enum_member(type(member), value) is member
+        elif type(member) is bytes:
+            matched = encoded_value is not None and member == encoded_value
+        else:
+            matched = False
+        if matched:
+            matches.setdefault((type(member), member), member)
+    return list(matches.values())
+
+
+def _match_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[Any]:
+    """Return every distinct declared ``Literal`` member ``value`` matches.
+
+    An exact plain ``str`` member wins outright, so ``Literal[1, "1"]`` with
+    ``"1"`` matches only ``"1"``. Otherwise the non-string members are matched
+    by their own exact type (see :func:`_match_non_string_literal_members`).
+
+    Args:
+        allowed_values: The ``Literal`` arguments, in declaration order
+        value: The raw external string
+
+    Returns:
+        The matching members, in declaration order
+    """
+    for member in allowed_values:
+        if type(member) is str and member == value:
+            return [member]
+    return _match_non_string_literal_members(allowed_values, value)
+
+
 def _coerce_literal(
     field_name: str, value: str | None, field_type: TypeForm[Any], env_var_name: str
 ) -> Any:
-    """Coerce a value to a Literal type."""
+    """Coerce a value to a ``Literal`` type.
+
+    An exact plain ``str`` member wins first, so ``Literal[1, "1"]`` with
+    ``"1"`` returns ``"1"``. Non-string members are then matched by their own
+    exact type (see :func:`_match_literal_members`); more than one distinct
+    match is ambiguous and fails closed rather than picking by declaration
+    order. ``Literal[None]`` has no external spelling, so a blank value never
+    becomes ``None`` here.
+    """
     if value is None:
         raise TypeCoercionError(
             field_name=field_name,
@@ -505,13 +699,28 @@ def _coerce_literal(
         )
 
     allowed_values = get_args(field_type)
-    if value in allowed_values:
-        return value
+    matches = _match_literal_members(allowed_values, value)
+    if len(matches) == 1:
+        return matches[0]
 
+    sensitive = contains_sensitive_type(field_type)
+    if matches:
+        # Type names are not secret; member values are never rendered here.
+        matched_types = ", ".join(sorted({type(member).__name__ for member in matches}))
+        error_msg = (
+            f"Ambiguous value: it matches members of type {matched_types}. "
+            "The external value must match exactly one Literal member type"
+        )
+    else:
+        error_msg = (
+            "Value must be one of the allowed sensitive values"
+            if sensitive
+            else f"Value must be one of: {allowed_values}"
+        )
     raise TypeCoercionError(
         field_name=field_name,
-        value=value,
-        error_msg=f"Value must be one of: {allowed_values}",
+        value=_REDACTED_VALUE if sensitive else value,
+        error_msg=error_msg,
         field_type=field_type,
         env_var_name=env_var_name,
     )
@@ -591,14 +800,8 @@ def _coerce_list(
             # Skip None values for non-optional types (empty items in non-str lists)
             # For list[str], empty items are preserved as ""
             # For list[int], empty items are skipped entirely
-            if coerced is None and element_type is not str:
-                # Check if element type is Optional
-                from typing import get_args, get_origin
-
-                origin = get_origin(element_type)
-                if origin is None or type(None) not in get_args(element_type):
-                    # Not Optional, skip None values
-                    continue
+            if coerced is None and element_type is not str and not is_optional_type(element_type):
+                continue
             result.append(coerced)
         except TypeCoercionError as e:
             reported_item = SENSITIVE_MASK if sensitive else item
@@ -678,12 +881,8 @@ def _coerce_dict(
             coerced_val = coerce_value(field_name, val_str, value_type, env_var_name, field_info)
 
             # Skip None keys (empty keys for non-str types) - this would be invalid
-            if coerced_key is None and key_type is not str:
-                from typing import get_args, get_origin
-
-                origin = get_origin(key_type)
-                if origin is None or type(None) not in get_args(key_type):
-                    continue  # Skip this pair
+            if coerced_key is None and key_type is not str and not is_optional_type(key_type):
+                continue  # Skip this pair
 
             # For values, we allow None if value_type is Optional
             result[coerced_key] = coerced_val

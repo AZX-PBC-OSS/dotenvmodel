@@ -362,3 +362,51 @@ class MultipleValidationErrors(DotEnvModelError):
                 msg += f"   Constraint: {constraint}\n"
             msg += "\n"
         return msg.rstrip()
+
+
+class TypeAliasResolutionError(DotEnvModelError, TypeError):
+    """Raised when a type alias in a field annotation cannot be expanded.
+
+    Inherits from both :class:`DotEnvModelError` and :class:`TypeError`, so
+    callers catching either the package's base exception or Python's typing
+    ``TypeError`` handle it uniformly.
+
+    During ``load()`` / ``load_from_dict()`` / ``reload()``, field processing
+    wraps this failure into a field-scoped :class:`TypeCoercionError`. During
+    documentation and schema inspection (``describe()``, ``describe_configs()``,
+    ``generate_env_example()``), it propagates directly.
+
+    When to catch:
+        - When generating docs or `.env.example` files from config classes that
+          may declare cyclic, unparameterized, variadic, or unevaluable type
+          aliases
+        - Through :class:`DotEnvModelError` when handling all dotenvmodel errors
+          uniformly
+
+    Attributes:
+        alias_chain: Alias names from the outermost applied alias to the
+            application that failed, so a cycle or bad specialization names
+            every alias involved.
+        is_cycle: Whether the failure is a recursive alias rather than an
+            evaluation, arity, depth, or rebuild error.
+
+    Example:
+        ```python
+        try:
+            AppConfig.describe()
+        except TypeAliasResolutionError as e:
+            print(f"Invalid type alias chain: {' -> '.join(e.alias_chain)}")
+        ```
+
+    See Also:
+        - [`DotEnvModelError`][dotenvmodel.exceptions.DotEnvModelError]: Base exception.
+        - [`TypeCoercionError`][dotenvmodel.exceptions.TypeCoercionError]: Wraps alias failures during loading.
+    """
+
+    def __init__(
+        self, message: str, *, alias_chain: tuple[str, ...], is_cycle: bool = False
+    ) -> None:
+        self.alias_chain = alias_chain
+        self.is_cycle = is_cycle
+        chain = " -> ".join(alias_chain)
+        super().__init__(f"{message}: {chain}" if chain else message)

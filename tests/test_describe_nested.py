@@ -8,6 +8,7 @@ path. `truncate` controls value-level truncation on every public entry point.
 import json
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -173,18 +174,86 @@ class TestRecursiveDescribe:
 
         assert "strip" in fields[0].constraints
 
-    def test_parent_strip_default_does_not_leak_into_a_nested_section(self) -> None:
-        class PlainSection(DotEnvConfig):
+    def test_parent_strip_default_reaches_a_nested_section(self) -> None:
+        """A nested section inherits the parent's strip default unless it declares its own."""
+
+        class InheritingSection(DotEnvConfig):
             env_prefix = "APP_PLAIN_"
+            value: str = Field(default="x")
+
+        class OwnSection(DotEnvConfig):
+            env_prefix = "APP_OWN_"
+            strip_strings = False
             value: str = Field(default="x")
 
         class StrippingOuter(DotEnvConfig):
             strip_strings = True
-            section: PlainSection = Field(default_factory=PlainSection)
+            inheriting: InheritingSection = Field(default_factory=InheritingSection)
+            own: OwnSection = Field(default_factory=OwnSection)
 
         _, _, fields = describe_class(StrippingOuter)
 
-        assert "strip" not in fields[0].constraints
+        assert [field.field_name for field in fields] == ["inheriting.value", "own.value"]
+        assert "strip" in fields[0].constraints
+        assert "strip" not in fields[1].constraints
+
+    def test_policies_reach_three_levels_while_shallow_rows_stay_opaque(self) -> None:
+        """Recursive rows mirror runtime policies; shallow rows remain section-only."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field(default="x")
+            api_key: SecretStr = Field(default=SecretStr("x"))
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            strip_strings = True
+            url_unquote_secrets = False
+            middle: Middle = Field(default_factory=Middle)
+
+        _, _, recursive_rows = describe_class(Root)
+        constraints = {row.field_name: row.constraints for row in recursive_rows}
+        assert "strip" in constraints["middle.leaf.name"]
+        assert "url_unquote=False" in constraints["middle.leaf.api_key"]
+
+        _, _, shallow_rows = describe_class(Root, recursive=False)
+        assert [row.field_name for row in shallow_rows] == ["middle"]
+        assert "strip" not in shallow_rows[0].constraints
+        assert "url_unquote" not in shallow_rows[0].constraints
+
+    def test_one_nested_override_leaves_the_other_policies_inherited(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each setting resolves independently across runtime loading and describe."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            strip_strings = False
+            name: str = Field()
+            api_key: SecretStr = Field()
+            from_default: str = Field(default="${BASE}/v1")
+
+        class Root(DotEnvConfig):
+            strip_strings = True
+            url_unquote_secrets = False
+            interpolate_values = False
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        monkeypatch.setenv("BASE", "resolved")
+        config = Root.load_from_dict({"LEAF_NAME": "  x  ", "LEAF_API_KEY": "a%2Fb"})
+
+        assert config.leaf.name == "  x  "
+        assert config.leaf.api_key.get_secret_value() == "a%2Fb"
+        assert config.leaf.from_default == "${BASE}/v1"
+
+        constraints = {row.field_name: row.constraints for row in describe_class(Root)[2]}
+        assert "strip" not in constraints["leaf.name"]
+        assert "url_unquote=False" in constraints["leaf.api_key"]
+        assert "interpolate=False" in constraints["leaf.from_default"]
 
     def test_json_output_flattens_nested_fields_with_the_existing_schema(self) -> None:
         data = json.loads(Outer.describe(output_format="json"))
@@ -223,7 +292,7 @@ class TestRecursiveDescribe:
         assert [f["field_name"] for f in shallow[0]["fields"]] == ["name", "section"]
 
     def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A cycle is unreachable through class definitions, so the schema is supplied directly.
+        """A direct two-class cycle is rejected during schema walking.
 
         A class-level cycle cannot be resolved when the class is created, so no
         pair of classes can express `A -> B -> A` through `_fields`. The guard
@@ -507,3 +576,145 @@ class TestTruncate:
         assert "d" * 60 not in output
         assert "v" * 40 not in output
         assert "..." in output
+
+
+class HealthState(Enum):
+    """Enum reached through an alias in the assembled config below."""
+
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+
+
+type EndpointMode = Literal["push", "poll"]
+type RetryCount = Literal[3, 5]
+type HealthStateAlias = HealthState
+type ReportingKey = SecretStr
+
+
+class TelemetrySection(DotEnvConfig):
+    """Declares no policies, so it inherits all three from the root."""
+
+    env_prefix = "ASSEMBLY_TELEMETRY_"
+    retries: RetryCount = Field(default=3)
+    mode: EndpointMode = Field(default="poll")
+    state: HealthStateAlias = Field(default=HealthState.HEALTHY)
+    api_key: ReportingKey = Field(min_length=8)
+
+
+type TelemetrySectionAlias = TelemetrySection
+
+
+class BillingSection(DotEnvConfig):
+    """Overrides strip_strings and inherits the other two policies."""
+
+    env_prefix = "ASSEMBLY_BILLING_"
+    strip_strings = False
+
+    plan: str = Field(default="free")
+    api_key: ReportingKey = Field(min_length=8)
+    template: str = Field(default="${BASE}/v1")
+
+
+type BillingSectionAlias = BillingSection
+
+
+class AssemblyDescribeApp(DotEnvConfig):
+    """Root with every section policy non-default, hosting aliased sections."""
+
+    env_prefix = "ASSEMBLY_"
+    strip_strings = True
+    url_unquote_secrets = False
+    interpolate_values = False
+
+    mode: EndpointMode = Field(default="poll")
+    telemetry: TelemetrySectionAlias = Field(default_factory=TelemetrySection)
+    billing: BillingSectionAlias = Field(default_factory=BillingSection)
+
+
+class TestAssembledAliasedSectionsDescribe:
+    """describe() and generate_env_example() render the fully assembled
+    composition: PEP 695 aliases on nested sections and Literal/Enum/SecretStr
+    field types, with inherited and overridden section policies.
+    """
+
+    def test_recursive_describe_expands_aliased_sections_with_policies(self) -> None:
+        _, _, fields = describe_class(AssemblyDescribeApp)
+
+        assert [f.field_name for f in fields] == [
+            "mode",
+            "telemetry.retries",
+            "telemetry.mode",
+            "telemetry.state",
+            "telemetry.api_key",
+            "billing.plan",
+            "billing.api_key",
+            "billing.template",
+        ]
+
+        rows = {f.field_name: f for f in fields}
+        # Aliased field types render expanded, like their underlying types.
+        assert rows["telemetry.retries"].type_name == "Literal[3, 5]"
+        assert rows["telemetry.state"].type_name == "HealthState (healthy, degraded)"
+        assert rows["telemetry.api_key"].type_name == "SecretStr"
+
+        # The inheriting section shows every root policy...
+        assert "strip" in rows["telemetry.mode"].constraints
+        assert "url_unquote=False" in rows["telemetry.api_key"].constraints
+        assert "interpolate=False" in rows["telemetry.mode"].constraints
+        # ...the overriding section shows only the two it inherits.
+        assert "strip" not in rows["billing.plan"].constraints
+        assert "url_unquote=False" in rows["billing.api_key"].constraints
+        assert "interpolate=False" in rows["billing.template"].constraints
+
+    def test_shallow_describe_keeps_aliased_sections_opaque(self) -> None:
+        _, _, fields = describe_class(AssemblyDescribeApp, recursive=False)
+
+        assert [f.field_name for f in fields] == ["mode", "telemetry", "billing"]
+        assert [f.type_name for f in fields] == [
+            "Literal[push, poll]",
+            "TelemetrySection",
+            "BillingSection",
+        ]
+        # The root's own Literal[str] leaf keeps its real markers; the two
+        # section rows stay section-only, with no leaf policy leakage.
+        assert "strip" in fields[0].constraints
+        for row in fields[1:]:
+            assert row.constraints == "-"
+
+    def test_public_describe_json_renders_the_assembled_tree(self) -> None:
+        output = AssemblyDescribeApp.describe(output_format="json")
+
+        data = json.loads(output)
+        assert [f["field_name"] for f in data["fields"]] == [
+            "mode",
+            "telemetry.retries",
+            "telemetry.mode",
+            "telemetry.state",
+            "telemetry.api_key",
+            "billing.plan",
+            "billing.api_key",
+            "billing.template",
+        ]
+        assert data["fields"][1]["type_name"] == "Literal[3, 5]"
+
+    def test_env_example_renders_aliased_sections_and_masks_secrets(self) -> None:
+        example = AssemblyDescribeApp.generate_env_example()
+
+        assert "# All variables prefixed with: ASSEMBLY_" in example
+        # Non-string Literal and Enum defaults render as their values.
+        assert "# ASSEMBLY_TELEMETRY_RETRIES=3" in example
+        assert "# ASSEMBLY_TELEMETRY_STATE=healthy" in example
+        # Required aliased secrets render as an uncommented placeholder...
+        assert "\nASSEMBLY_TELEMETRY_API_KEY=\n" in example
+        # ...and the policy markers reach the example's constraint comments.
+        assert "# Type: Literal[3, 5] | Constraints: interpolate=False" in example
+        assert (
+            "# Type: SecretStr | Constraints: min_length=8, strip, interpolate=False, url_unquote=False"
+            in example
+        )
+        assert (
+            "# Type: SecretStr | Constraints: min_length=8, interpolate=False, url_unquote=False"
+            in example
+        )
+        # The overriding section keeps its inherited interpolation opt-out.
+        assert '# ASSEMBLY_BILLING_TEMPLATE="${BASE}/v1"' in example

@@ -61,7 +61,7 @@ Public API:
     - `configure_logging`, `disable_logging`: Logging utilities
     - `DotEnvModelError`, `ValidationError`, `MissingFieldError`,
       `TypeCoercionError`, `ConstraintViolationError`, `UnknownFieldError`,
-      `MultipleValidationErrors`: Exception hierarchy
+      `MultipleValidationErrors`, `TypeAliasResolutionError`: Exception hierarchy
 """
 
 __version__ = "1.6.0"  # x-release-please-version
@@ -78,6 +78,7 @@ from dotenvmodel.exceptions import (
     DotEnvModelError,
     MissingFieldError,
     MultipleValidationErrors,
+    TypeAliasResolutionError,
     TypeCoercionError,
     UnknownFieldError,
     ValidationError,
@@ -118,6 +119,7 @@ __all__ = [
     "RedisDsn",
     "Required",
     "SecretStr",
+    "TypeAliasResolutionError",
     "TypeCoercionError",
     "UnknownFieldError",
     "ValidationError",

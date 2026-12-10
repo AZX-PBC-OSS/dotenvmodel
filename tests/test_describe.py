@@ -31,6 +31,9 @@ from dotenvmodel.describe.renderers import (
 )
 from dotenvmodel.fields import FieldInfo
 
+type _AliasedPortList = list[int]
+type _AliasedPort = int
+
 
 class TestFormatTypeName:
     """Test type name formatting."""
@@ -1404,8 +1407,8 @@ class TestLooselyTypedSensitiveCollectionMasking:
             assert "**********" not in rendered
         assert "# SERVICES=primary=postgresql://u:***@h:5432/d" in example
 
-    def test_list_of_enum_with_dsn_valued_members_redacts_password(self) -> None:
-        """Enum members wrapping DSNs render redacted inside collections."""
+    def test_list_of_enum_with_dsn_valued_members_masks_wholesale(self) -> None:
+        """Collections of secret-bearing Enums mask wholesale in describe and .env.example."""
         from enum import Enum
 
         class DsnChoice(Enum):
@@ -1421,13 +1424,11 @@ class TestLooselyTypedSensitiveCollectionMasking:
             assert "hunter2" not in rendered
             assert "standby-pw" not in rendered
             assert "**********" not in rendered
-        assert (
-            "# DSN_CHAIN=postgresql://deploy:***@localhost:5432/prod,"
-            "postgresql://deploy:***@localhost:5432/fb" in example
-        )
+        assert "<secret>" in output
+        assert "# DSN_CHAIN=your_secret_here" in example
 
     def test_list_of_enum_with_secretstr_valued_members_masks(self) -> None:
-        """Enum members wrapping SecretStr render ``<secret>``, never joinable asterisks."""
+        """Collections of SecretStr-bearing Enums mask wholesale as ``<secret>`` / placeholder."""
         from enum import Enum
 
         class KeyRing(Enum):
@@ -1443,8 +1444,8 @@ class TestLooselyTypedSensitiveCollectionMasking:
             assert "alpha-key" not in rendered
             assert "beta-key" not in rendered
             assert "**********" not in rendered
-            assert "<secret>,<secret>" in rendered
-        assert "# KEYS=<secret>,<secret>" in example
+        assert "<secret>" in output
+        assert "# KEYS=your_secret_here" in example
 
     def test_plain_value_collections_keep_exact_renders(self) -> None:
         """Regression guard: collections without secret instances render byte-identical."""
@@ -1726,6 +1727,14 @@ class TestTypeParsingHints:
         assert "comma-separated" in hint
         assert "1,2,3,4" in hint
 
+    def test_get_type_parsing_hint_aliased_list_int(self) -> None:
+        """Parsing hints expand type aliases to their underlying collection type."""
+        from dotenvmodel.describe.formatters import get_type_parsing_hint
+
+        hint = get_type_parsing_hint(_AliasedPortList, None)
+        assert "comma-separated" in hint
+        assert "1,2,3,4" in hint
+
     def test_get_type_parsing_hint_custom_separator(self) -> None:
         """Test parsing hint shows custom separator."""
         from dotenvmodel.describe.formatters import get_type_parsing_hint
@@ -1799,6 +1808,18 @@ class TestConstraintExamples:
 
         # Should have invalid examples
         assert len(examples["invalid"]) > 0
+        assert any("too small" in ex for ex in examples["invalid"])
+        assert any("too large" in ex for ex in examples["invalid"])
+
+    def test_generate_numeric_constraint_examples_for_aliased_int(self) -> None:
+        """Constraint examples expand type aliases to their underlying numeric type."""
+        from dotenvmodel.fields import FieldInfo
+
+        field_info = FieldInfo(ge=1, le=100)
+        examples = generate_constraint_examples(_AliasedPort, field_info)
+
+        assert "1" in examples["valid"]
+        assert "100" in examples["valid"]
         assert any("too small" in ex for ex in examples["invalid"])
         assert any("too large" in ex for ex in examples["invalid"])
 
@@ -2964,28 +2985,40 @@ class TestDescribeValueFidelityOptions:
         _, _, fields = describe_class(Config, truncate=False)
         assert "url_unquote" not in fields[0].constraints
 
-    def test_parent_opt_outs_not_shown_for_nested_config(self) -> None:
-        """A nested config's own fields resolve its settings, not its parent's."""
+    def test_parent_opt_outs_reach_nested_fields_unless_overridden(self) -> None:
+        """Recursive describe reflects inherited fidelity opt-outs, shallow rows stay opaque."""
 
         class Inner(DotEnvConfig):
             env_prefix: str = "INNER_"
             secret: SecretStr = Field()
             token: str = Field(default="${BASE}/x")
 
+        class Overriding(DotEnvConfig):
+            env_prefix: str = "OVERRIDING_"
+            interpolate_values: bool = True
+            url_unquote_secrets: bool = True
+            secret: SecretStr = Field()
+
         class Outer(DotEnvConfig):
             interpolate_values: bool = False
             url_unquote_secrets: bool = False
             inner: Inner = Field(default_factory=Inner)
+            overriding: Overriding = Field(default_factory=Overriding)
 
         _, _, shallow_fields = describe_class(Outer, truncate=False, recursive=False)
-        assert "interpolate" not in shallow_fields[0].constraints
-        assert "url_unquote" not in shallow_fields[0].constraints
-
-        _, _, recursive_fields = describe_class(Outer, truncate=False, recursive=True)
-        assert len(recursive_fields) == 2
-        for field in recursive_fields:
+        assert [field.field_name for field in shallow_fields] == ["inner", "overriding"]
+        for field in shallow_fields:
             assert "interpolate" not in field.constraints
             assert "url_unquote" not in field.constraints
+
+        _, _, recursive_fields = describe_class(Outer, truncate=False, recursive=True)
+        constraints = {field.field_name: field.constraints for field in recursive_fields}
+        assert "interpolate=False" in constraints["inner.secret"]
+        assert "url_unquote=False" in constraints["inner.secret"]
+        assert "interpolate=False" in constraints["inner.token"]
+        assert "url_unquote" not in constraints["inner.token"]
+        assert "interpolate" not in constraints["overriding.secret"]
+        assert "url_unquote" not in constraints["overriding.secret"]
 
     def test_nested_section_own_opt_outs_shown_in_recursive_describe(self) -> None:
         """Recursive describe surfaces a nested section's own fidelity opt-outs."""

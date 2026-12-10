@@ -1,5 +1,7 @@
 """Tests for Json type, Optional types, and Literal types."""
 
+import typing
+from enum import IntEnum, StrEnum
 from typing import Literal
 
 import pytest
@@ -9,9 +11,13 @@ from dotenvmodel import (
     DotEnvConfig,
     Field,
     MissingFieldError,
+    PostgresDsn,
+    RedisDsn,
     TypeCoercionError,
 )
 from dotenvmodel.types import Json
+
+type MultiOpt = PostgresDsn | RedisDsn | None
 
 
 class TestJsonType:
@@ -176,6 +182,29 @@ class TestOptionalTypes:
         with pytest.raises(ConstraintViolationError):
             Config.load_from_dict({"PORT": "99999"})
 
+    def test_multi_member_union_with_none_defaults_to_none(self) -> None:
+        """Multi-member unions including None remain optional with implicit None default."""
+
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn | RedisDsn | None = Field()
+            aliased_dsn: MultiOpt = Field()
+
+        fields = Config.get_fields()
+        assert fields["dsn"][1].required is False
+        assert fields["aliased_dsn"][1].required is False
+
+        config = Config.load_from_dict({})
+        assert config.dsn is None
+        assert config.aliased_dsn is None
+
+    def test_callable_returning_none_is_not_implicitly_optional(self) -> None:
+        """Non-union generics containing NoneType (like typing.Callable) stay required."""
+
+        class Config(DotEnvConfig):
+            handler: typing.Callable[[str], None] = Field()
+
+        assert Config.get_fields()["handler"][1].required is True
+
 
 class TestLiteralType:
     """Test Literal type handling."""
@@ -227,27 +256,52 @@ class TestLiteralType:
         config = Config.load_from_dict({"PREFIX": ""})
         assert config.prefix == ""
 
-    def test_literal_empty_string_rejected_when_not_member(self) -> None:
-        """Literal rejects an empty value when '' is not an allowed member, even with a default."""
+    def test_literal_empty_string_uses_default_when_not_a_member(self) -> None:
+        """A blank value matching no member is unset, so the Literal default applies."""
 
         class Config(DotEnvConfig):
             mode: Literal["fast", "slow"] = Field(default="fast")
+
+        assert Config.load_from_dict({"MODE": ""}).mode == "fast"
+
+    def test_literal_empty_string_rejected_when_required(self) -> None:
+        """A required Literal keeps rejecting an empty value that matches no member."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field()
 
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"MODE": ""})
 
         assert "must be one of" in str(exc_info.value).lower()
 
-    def test_literal_whitespace_only_rejected_when_not_member(self) -> None:
-        """Literal rejects whitespace that is not a member instead of treating it as empty."""
+    def test_literal_whitespace_only_uses_default_when_not_a_member(self) -> None:
+        """Whitespace-only input matching no member is unset, so the default applies."""
 
         class Config(DotEnvConfig):
             mode: Literal["fast", "slow"] = Field(default="fast")
+
+        assert Config.load_from_dict({"MODE": "   "}).mode == "fast"
+
+    def test_literal_whitespace_only_rejected_when_required(self) -> None:
+        """A required Literal keeps rejecting whitespace-only input."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field()
 
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"MODE": "   "})
 
         assert "must be one of" in str(exc_info.value).lower()
+
+    @pytest.mark.parametrize("raw", ["", "   "], ids=["empty", "whitespace_only"])
+    def test_literal_non_string_default_applies_to_blank_value(self, raw: str) -> None:
+        """A blank value resolves the bool default instead of selecting False."""
+
+        class Config(DotEnvConfig):
+            debug: Literal[True, False] = Field(default=True)
+
+        assert Config.load_from_dict({"DEBUG": raw}).debug is True
 
     def test_literal_whitespace_only_accepted_when_member(self) -> None:
         """Literal keeps its member semantics for a whitespace-only allowed value."""
@@ -256,6 +310,69 @@ class TestLiteralType:
             mode: Literal["   ", "fast"] = Field(default="fast")
 
         assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
+    def test_optional_literal_empty_string_is_none_even_with_a_default(self) -> None:
+        """An Optional Literal keeps empty -> None; its default stays inert."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] | None = Field(default="fast")
+
+        assert Config.load_from_dict({"MODE": ""}).mode is None
+
+    def test_optional_literal_whitespace_only_value_raises(self) -> None:
+        """An Optional Literal keeps rejecting whitespace-only input."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] | None = Field(default="fast")
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"MODE": "   "})
+
+    def test_literal_non_string_members_coerce(self) -> None:
+        """int, bool, Enum, bytes, and None members all coerce from their external spelling."""
+
+        class Region(StrEnum):
+            US = "us"
+            EU = "eu"
+
+        class Priority(IntEnum):
+            LOW = 1
+            HIGH = 2
+
+        class Config(DotEnvConfig):
+            replicas: Literal[2, 3] = Field()
+            debug: Literal[True, False] = Field()
+            region: Literal[Region.US, Region.EU] = Field()
+            priority: Literal[Priority.LOW, Priority.HIGH] = Field()
+            marker: Literal[b"x"] = Field()
+            fallback: Literal[None, "a"] = Field()
+
+        config = Config.load_from_dict(
+            {
+                "REPLICAS": "3",
+                "DEBUG": "true",
+                "REGION": "us",
+                "PRIORITY": "2",
+                "MARKER": "x",
+                "FALLBACK": "a",
+            }
+        )
+
+        assert config.replicas == 3
+        assert type(config.replicas) is int
+        assert config.debug is True
+        assert config.region is Region.US
+        assert config.priority is Priority.HIGH
+        assert config.marker == b"x"
+        assert config.fallback == "a"
+
+    def test_literal_inside_a_collection_coerces_each_item(self) -> None:
+        """A collection of a non-string Literal coerces every separated item."""
+
+        class Config(DotEnvConfig):
+            ports: list[Literal[80, 443]] = Field(default_factory=list)
+
+        assert Config.load_from_dict({"PORTS": "80,443,80"}).ports == [80, 443, 80]
 
 
 class TestEmptyStringHandling:

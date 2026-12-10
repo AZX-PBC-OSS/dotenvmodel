@@ -88,9 +88,9 @@ DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` form
 
 `sensitive` follows inheritance like any other `Field` parameter: a subclass that inherits the field keeps the masking, while redeclaring it with a fresh `Field(...)` resets `sensitive` to `False` unless you pass `sensitive=True` again.
 
-A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
+A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, an `Enum` or `Literal` whose members wrap `SecretStr` or DSN values, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, `list[CredEnum]`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint, coercion, and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
 
-Two declared types are deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets; and `Enum` types whose members wrap `SecretStr` or DSN instances rely on value-based rendering rather than wholesale type-based masking unless `Field(sensitive=True)` is set.
+One declared type is deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets.
 
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
@@ -265,6 +265,11 @@ class Config(DotEnvConfig):
     literal: str = Field(strip=False)  # per-field override wins
 ```
 
+A nested config section inherits the enclosing section's `strip_strings` unless the nested class — or a base or mixin between it and `DotEnvConfig` — declares its own, so the setting reaches the whole subtree except where a descendant overrides it. A per-field `strip` still wins over both. Calling `Section.describe()` directly uses standalone section policies, whereas `Root.describe()` applies the policies inherited from enclosing sections.
+
+!!! note "A declared `Literal`/`Enum` member is taken verbatim"
+    Member matching outranks stripping for string-like types (`str`, `StrEnum`, and all-`str` `Literal[...]`): when the raw value already matches one of the field's declared `Literal` members, or a `StrEnum` member's value or name, it loads as that member and is not stripped. A whitespace-bearing member such as `Literal["   ", "fast"]` (or a padded `StrEnum` value) therefore stays reachable under `strip_strings = True`. Every other value for those string-like types is still stripped first, so `Literal["dev", "prod"]` and `StrEnum` keep accepting `"  dev  "`. Plain `Enum` and mixed `Literal` annotations (such as `Literal["a", 1]`) are not string-like and are never stripped first — a plain string-valued `Enum` rejects `" fast "` and `Literal["a", 1]` rejects `" a "`. Non-string integer `Literal` members parse with Python's `int(value.strip())` (accepting spellings such as `"1_0"` and `"+1"`), so on `Literal[1, "1"]` unpadded `"1"` loads `"1"` while padded `" 1 "` loads `1`.
+
 !!! note "Stripping is processing, not validation"
     `strip` runs even with `validate=False`, and constraints see the stripped value — `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`.
 
@@ -300,7 +305,7 @@ class Config(DotEnvConfig):
     signing_key: SecretStr = Field(interpolate=False)
 ```
 
-Both settings resolve at load time against the class actually being loaded, so a nested config and a subclass each use their own — the same rule [String Stripping](#string-stripping) follows.
+Both settings resolve at load time against the class actually being loaded: a subclass inherits them normally, and a nested config section inherits the enclosing section's values unless it declares its own — the same rule [String Stripping](#string-stripping) follows. A per-field pin still wins over both.
 
 !!! note "Scope: parsed values and independent stripping"
     These opt-outs suppress only URL-unquoting and `${VAR}` interpolation; fidelity starts from `python-dotenv`'s parsed value. Quotes, escape sequences, `export` prefixes, and inline comments are still processed by `python-dotenv` when reading `.env` files, so quote values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). [String Stripping](#string-stripping) also remains independent — set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class.

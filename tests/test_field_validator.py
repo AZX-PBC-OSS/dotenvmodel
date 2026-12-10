@@ -2,7 +2,7 @@
 
 import functools
 import logging
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
 import pytest
@@ -266,6 +266,34 @@ class TestFieldValidatorTypedBeforeResults:
 
         assert Config.load_from_dict({"FLAG": "on"}).flag is True
         assert Config.load_from_dict({"FLAG": "off"}).flag is False
+
+    def test_non_string_literal_member_result_loads(self) -> None:
+        """A before-hook can return a member of a non-string Literal directly."""
+
+        class Config(DotEnvConfig):
+            retries: Literal[2, 3] = Field()
+
+            @field_validator("retries", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> int:
+                return int(value)
+
+        config = Config.load_from_dict({"RETRIES": "2"})
+
+        assert config.retries == 2
+        assert type(config.retries) is int
+
+    def test_literal_member_result_requires_exact_type(self) -> None:
+        """bool is not an int Literal member despite their equal Python values."""
+
+        class Config(DotEnvConfig):
+            retries: Literal[1] = Field()
+
+            @field_validator("retries", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> bool:
+                return True
+
+        with pytest.raises(TypeCoercionError, match="non-str value of type bool"):
+            Config.load_from_dict({"RETRIES": "1"})
 
     def test_list_result_loads_with_elements_untouched(self) -> None:
         class Config(DotEnvConfig):

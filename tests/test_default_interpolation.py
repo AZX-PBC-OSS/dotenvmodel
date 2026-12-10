@@ -931,23 +931,125 @@ class TestInterpolationOptOut:
         assert parent.opaque == "${BASE}"
         assert config.opaque == "value"
 
-    def test_nested_class_controls_its_own_fields(self, tmp_path: Path) -> None:
-        """A nested config's setting governs its fields, not its parent's."""
-        (tmp_path / ".env").write_text("TOKEN=t0k\nOPAQUE=${TOKEN}\nPLAIN=${TOKEN}\n")
+    def test_parent_opt_out_reaches_a_silent_nested_section(self, tmp_path: Path) -> None:
+        """A nested section with no setting of its own reads the file text verbatim."""
+        (tmp_path / ".env").write_text(
+            "BASE=http://base.internal\nOWN=${BASE}/v1\nINNER_OPAQUE=${BASE}/v1\n"
+        )
 
         class Inner(DotEnvConfig):
-            interpolate_values: bool = False
-
+            env_prefix = "INNER_"
             opaque: str = Field()
 
         class Outer(DotEnvConfig):
-            plain: str = Field()
+            interpolate_values: bool = False
+            own: str = Field()
             inner: Inner = Field()
 
         config = Outer.load(env_dir=tmp_path)
 
-        assert config.plain == "t0k"
-        assert config.inner.opaque == "${TOKEN}"
+        assert config.own == "${BASE}/v1"
+        assert config.inner.opaque == "${BASE}/v1"
+
+    def test_parent_opt_out_covers_a_nested_default_template(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The inherited opt-out also keeps a nested field's string default literal."""
+        monkeypatch.setenv("BASE", "http://from-env")
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            from_default: str = Field(default="${BASE}/v1")
+
+        class Outer(DotEnvConfig):
+            interpolate_values: bool = False
+            inner: Inner = Field()
+
+        assert Outer.load(env_dir=tmp_path).inner.from_default == "${BASE}/v1"
+
+    def test_nested_override_interpolates_under_an_opted_out_root(self, tmp_path: Path) -> None:
+        """A nested section declaring True resolves its references despite the root."""
+        (tmp_path / ".env").write_text(
+            "BASE=http://base.internal\n"
+            "INHERITING_OPAQUE=${BASE}/v1\n"
+            "OVERRIDING_OPAQUE=${BASE}/v1\n"
+        )
+
+        class Inheriting(DotEnvConfig):
+            env_prefix = "INHERITING_"
+            opaque: str = Field()
+
+        class Overriding(DotEnvConfig):
+            env_prefix = "OVERRIDING_"
+            interpolate_values: bool = True
+            opaque: str = Field()
+
+        class Root(DotEnvConfig):
+            interpolate_values: bool = False
+            inheriting: Inheriting = Field()
+            overriding: Overriding = Field()
+
+        config = Root.load(env_dir=tmp_path)
+
+        assert config.inheriting.opaque == "${BASE}/v1"
+        assert config.overriding.opaque == "http://base.internal/v1"
+
+    def test_nested_override_keeps_text_literal_under_a_default_root(self, tmp_path: Path) -> None:
+        """A nested section declaring False keeps its references despite the root."""
+        (tmp_path / ".env").write_text(
+            "BASE=http://base.internal\nOWN=${BASE}/v1\nOPAQUE=${BASE}/v1\n"
+        )
+
+        class Inner(DotEnvConfig):
+            interpolate_values: bool = False
+            opaque: str = Field()
+
+        class Outer(DotEnvConfig):
+            interpolate_values: bool = True
+            own: str = Field()
+            inner: Inner = Field()
+
+        config = Outer.load(env_dir=tmp_path)
+
+        assert config.own == "http://base.internal/v1"
+        assert config.inner.opaque == "${BASE}/v1"
+
+    def test_parent_opt_out_reaches_three_levels(self, tmp_path: Path) -> None:
+        """The setting propagates through sections that declare nothing."""
+        (tmp_path / ".env").write_text("BASE=http://base.internal\nLEAF_OPAQUE=${BASE}/v1\n")
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            opaque: str = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            leaf: Leaf = Field()
+
+        class Root(DotEnvConfig):
+            interpolate_values: bool = False
+            middle: Middle = Field()
+
+        assert Root.load(env_dir=tmp_path).middle.leaf.opaque == "${BASE}/v1"
+
+    def test_inherited_setting_still_yields_to_a_field_pin(self, tmp_path: Path) -> None:
+        """Field(interpolate=True) resolves under an inherited opt-out."""
+        (tmp_path / ".env").write_text(
+            "BASE=http://base.internal\nINHERITED=${BASE}/v1\nPINNED=${BASE}/v1\n"
+        )
+
+        class Inner(DotEnvConfig):
+            inherited: str = Field()
+            pinned: str = Field(interpolate=True)
+
+        class Outer(DotEnvConfig):
+            interpolate_values: bool = False
+            inner: Inner = Field()
+
+        config = Outer.load(env_dir=tmp_path)
+
+        assert config.inner.inherited == "${BASE}/v1"
+        assert config.inner.pinned == "http://base.internal/v1"
 
     def test_not_discovered_as_a_field(self) -> None:
         """The metaclass must not turn the class setting into an env-var field."""

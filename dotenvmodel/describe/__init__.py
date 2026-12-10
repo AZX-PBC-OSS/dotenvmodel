@@ -73,6 +73,8 @@ def describe_single(
 
     Raises:
         ValueError: If output_format is not recognized
+        TypeAliasResolutionError: If a field annotation contains a type alias
+            that cannot be expanded
 
     Example:
         ```python
@@ -132,6 +134,11 @@ def describe_configs(
 
     Returns:
         Formatted string describing all configurations
+
+    Raises:
+        ValueError: If output_format is not recognized
+        TypeAliasResolutionError: If a field annotation contains a type alias
+            that cannot be expanded
 
     Example:
         ```python
@@ -201,6 +208,10 @@ def generate_env_example(
 
     Returns:
         .env.example file content as a string
+
+    Raises:
+        TypeAliasResolutionError: If a field annotation contains a type alias
+            that cannot be expanded
 
     Example:
         ```python

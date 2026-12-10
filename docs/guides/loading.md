@@ -163,6 +163,12 @@ class AppConfig(DotEnvConfig):
     signing_key: SecretStr = Field(interpolate=False)
 ```
 
+The class setting reaches the section that declares it and every nested config section below it that does not declare its own, so opting a subtree out needs one declaration at its root.
+
+!!! warning "Upgrading to 1.7: nested section policy inheritance"
+
+    Starting in 1.7, nested `DotEnvConfig` sections inherit the enclosing class's `strip_strings`, `url_unquote_secrets`, and `interpolate_values` settings unless overridden on the nested class (or an intermediate base/mixin) or per field. Previously, nested sections always used `DotEnvConfig`'s own defaults regardless of the parent class. If an enclosing config sets `strip_strings = True`, `url_unquote_secrets = False`, or `interpolate_values = False` and a nested section depended on the previous standalone defaults, pin the nested class explicitly (`strip_strings = False`, `url_unquote_secrets = True`, `interpolate_values = True`) or opt out per field (`Field(strip=False)`, `Field(url_unquote=True)`, `Field(interpolate=True)`).
+
 Fidelity starts from `python-dotenv`'s parsed value: `.env` quotes, escape sequences, `export` prefixes, and inline comments are still processed by `python-dotenv` before dotenvmodel sees the value, so quote values where dotenv syntax would otherwise consume comments or escapes (for example, `'pass #word'` or `'a\nb'`). Stripping is also independent of `interpolate=False` — set `Field(strip=False)` when leading or trailing whitespace is significant, including when `strip_strings = True` is enabled on the class.
 
 The cascade still merges and interpolates once for every other field: `DotenvLayer.raw_values` keeps the merged text from before the pass, and each opted-out field reads that view through [`resolve_env_value()`][dotenvmodel.loading.resolve_env_value]. Precedence is unaffected — an opted-out field resolves from the process environment first (unless `override=True`), and process-environment values, `load_from_dict()` values, and `default_factory` results are never interpolated in any mode.

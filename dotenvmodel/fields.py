@@ -702,18 +702,19 @@ class FieldInfo:
         self._interpolate_inherited = False
 
     def with_class_defaults(self, *, url_unquote: bool, interpolate: bool) -> "FieldInfo":
-        """Resolve inherited field options against their class-level settings.
+        """Resolve inherited field options against the section's effective settings.
 
         `url_unquote` and `interpolate` are tri-state at the `Field()` level:
-        unset inherits the class setting, an explicit value wins. Resolving
-        here — once per field per load, against the class actually being
-        loaded — is what gives each nested config and each subclass its own
-        class-level settings, and it hands the coercion pipeline a snapshot
-        whose `url_unquote` is already the effective value.
+        unset inherits the section's resolved policy, while an explicit value
+        wins. Resolving here — once per field per load, against the section
+        policies in force (which a nested section inherits from its enclosing
+        section unless overridden by the nested class or an intermediate
+        base/mixin) — hands the coercion pipeline a snapshot whose
+        `url_unquote` and `interpolate` already hold their effective values.
 
         Args:
-            url_unquote: The loading class's `url_unquote_secrets` setting.
-            interpolate: The loading class's `interpolate_values` setting.
+            url_unquote: The section's effective `url_unquote_secrets` policy.
+            interpolate: The section's effective `interpolate_values` policy.
 
         Returns:
             This same object when every option already holds its effective

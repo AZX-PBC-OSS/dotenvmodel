@@ -1,6 +1,7 @@
 """Tests for the Field(strip=...) string-processing option and strip_strings."""
 
 import re
+from enum import StrEnum
 from typing import Literal, Optional
 
 import pytest
@@ -135,6 +136,170 @@ class TestStripClassLevelDefault:
     def test_strip_strings_default_is_false(self) -> None:
         """DotEnvConfig itself defaults strip_strings to False."""
         assert DotEnvConfig.strip_strings is False
+
+
+class TestStripNestedSections:
+    """A nested section inherits the enclosing section's strip_strings."""
+
+    def test_parent_setting_reaches_nested_fields(self) -> None:
+        """strip_strings=True on the root strips a nested section's raw values."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "x"
+
+    def test_nested_declaration_overrides_parent_true(self) -> None:
+        """A nested class declaring strip_strings=False keeps the padding."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            strip_strings: bool = False
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "  x  "
+
+    def test_nested_declaration_overrides_parent_false(self) -> None:
+        """A nested class declaring strip_strings=True strips under a default parent."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            strip_strings: bool = True
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "x"
+
+    def test_parent_setting_reaches_three_levels(self) -> None:
+        """The policy propagates through every nesting level that stays silent."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            leaf: Leaf = Field()
+
+        class Root(DotEnvConfig):
+            strip_strings: bool = True
+            middle: Middle = Field()
+
+        config = Root.load_from_dict({"LEAF_NAME": "  x  "})
+
+        assert config.middle.leaf.name == "x"
+
+    def test_mid_level_declaration_wins_for_the_levels_below_it(self) -> None:
+        """An intermediate override becomes the inherited value for its own children."""
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            name: str = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "MID_"
+            strip_strings: bool = False
+            leaf: Leaf = Field()
+
+        class Root(DotEnvConfig):
+            strip_strings: bool = True
+            middle: Middle = Field()
+
+        config = Root.load_from_dict({"LEAF_NAME": "  x  "})
+
+        assert config.middle.leaf.name == "  x  "
+
+    def test_inherited_policy_still_yields_to_a_field_pin(self) -> None:
+        """Field(strip=False) opts one field out of the inherited policy."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            stripped: str = Field()
+            pinned: str = Field(strip=False)
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        config = Outer.load_from_dict({"INNER_STRIPPED": "  x  ", "INNER_PINNED": "  x  "})
+
+        assert config.inner.stripped == "x"
+        assert config.inner.pinned == "  x  "
+
+    def test_sibling_sections_resolve_independently(self) -> None:
+        """One section's override leaves its sibling on the inherited policy."""
+
+        class Inheriting(DotEnvConfig):
+            env_prefix = "INH_"
+            name: str = Field()
+
+        class Overriding(DotEnvConfig):
+            env_prefix = "OVR_"
+            strip_strings: bool = False
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inheriting: Inheriting = Field()
+            overriding: Overriding = Field()
+
+        config = Outer.load_from_dict({"INH_NAME": "  x  ", "OVR_NAME": "  x  "})
+
+        assert config.inheriting.name == "x"
+        assert config.overriding.name == "  x  "
+
+    def test_inherited_policy_yields_to_a_declared_member(self) -> None:
+        """An inherited strip_strings does not rewrite a member the section declares verbatim."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            mode: Literal["   ", "fast"] = Field(default="fast")
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_MODE": "   "}).inner.mode == "   "
+
+    def test_intermediate_mixin_declaration_overrides_the_parent(self) -> None:
+        """A mixin shared by a section counts as that section's own declaration."""
+
+        class NoStrippingMixin:
+            strip_strings: bool = False
+
+        class Inner(NoStrippingMixin, DotEnvConfig):
+            env_prefix = "INNER_"
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "  x  "
+
+    def test_standalone_load_ignores_the_parent_it_is_nested_in(self) -> None:
+        """Loading the child directly uses its own declaration, not the parent's."""
+
+        class Inner(DotEnvConfig):
+            name: str = Field()
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field(default_factory=Inner)
+
+        assert Inner.load_from_dict({"NAME": "  x  "}).name == "  x  "
+        assert Outer.load_from_dict({"NAME": "  x  "}).inner.name == "x"
 
 
 class TestStripCharSetForm:
@@ -382,18 +547,6 @@ class TestStripCheapPins:
 
         assert Config.load_from_dict({}).name == "  padded  "
 
-    def test_parent_strip_strings_not_applied_to_nested_fields(self) -> None:
-        """A parent strip_strings=True does not reach a nested config's str fields."""
-
-        class Inner(DotEnvConfig):
-            name: str = Field(default="  keep  ")
-
-        class Outer(DotEnvConfig):
-            strip_strings: bool = True
-            inner: Inner = Field(default_factory=Inner)
-
-        assert Outer.load_from_dict({}).inner.name == "  keep  "
-
 
 class TestStripFieldInfoValidation:
     """Test FieldInfo constructor validation of the strip mode."""
@@ -556,3 +709,59 @@ class TestStripOnLiteralAllStr:
 
         with pytest.raises(TypeCoercionError):
             Config.load_from_dict({"ENV": "  dev  "})
+
+
+class TestStripYieldsToDeclaredMembers:
+    """A value the declaration names verbatim is that member; strip never rewrites it."""
+
+    def test_whitespace_only_literal_member_wins_over_class_strip(self) -> None:
+        """Literal['   ', 'fast'] resolves its whitespace member under strip_strings=True."""
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            mode: Literal["   ", "fast"] = Field(default="fast")
+
+        assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
+    def test_padded_literal_member_wins_over_field_strip(self) -> None:
+        """A padded member is not normalized away by Field(strip=True)."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["  dev  ", "prod"] = Field(default="prod", strip=True)
+
+        assert Config.load_from_dict({"MODE": "  dev  "}).mode == "  dev  "
+
+    def test_required_literal_member_wins_over_class_strip(self) -> None:
+        """A required Literal resolves its whitespace member instead of rejecting it."""
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            mode: Literal["   ", "fast"] = Field()
+
+        assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
+    def test_whitespace_only_str_enum_member_wins_over_class_strip(self) -> None:
+        """A StrEnum member is matched verbatim although StrEnum is string-like."""
+
+        class Spacing(StrEnum):
+            PADDED = "   "
+            WORD = "word"
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            spacing: Spacing = Field(default=Spacing.WORD)
+
+        assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED
+
+    def test_whitespace_only_literal_str_enum_member_wins_over_class_strip(self) -> None:
+        """A StrEnum member nested in a Literal keeps its declared spelling."""
+
+        class Spacing(StrEnum):
+            PADDED = "   "
+            WORD = "word"
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            spacing: Literal[Spacing.PADDED, Spacing.WORD] = Field(default=Spacing.WORD)
+
+        assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED

@@ -9,12 +9,23 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import MemberDescriptorType
-from typing import Any, ClassVar, Literal, Self, cast, get_origin
+from typing import Any, ClassVar, Literal, Self, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
-from dotenvmodel._schema import ConfigEnvSchema, env_schema, is_nested_config_type
+from dotenvmodel._schema import (
+    ConfigEnvSchema,
+    SectionPolicies,
+    env_schema,
+    is_nested_config_type,
+    resolve_section_policies,
+)
+from dotenvmodel._typing import (
+    is_optional_type,
+    resolve_type_aliases,
+    unwrap_optional,
+)
 from dotenvmodel.caching import (
     acquire_cached,
     begin_override,
@@ -24,16 +35,19 @@ from dotenvmodel.caching import (
     has_cached,
 )
 from dotenvmodel.coercion import (
+    _is_unusable_json,
     apply_strip,
     coerce_value,
+    is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
-    unwrap_optional,
+    matches_declared_member,
 )
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     MissingFieldError,
     MultipleValidationErrors,
+    TypeAliasResolutionError,
     TypeCoercionError,
     UnknownFieldError,
     ValidationError,
@@ -133,6 +147,28 @@ def _coerce_field_value(
             env_var_name=env_var_name,
         ) from None
     return result
+
+
+def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info: FieldInfo) -> bool:
+    """True when a blank external value means "unset" for this field type.
+
+    Only ``Literal`` and ``Enum`` reach this question: every other non-string
+    scalar normalizes a blank value to ``""`` before coercion, while these two
+    coerce first so a declared ``""``/whitespace member still wins. When no
+    member matched, a defaulted non-``Optional`` field resolves its default
+    exactly like the scalars; a required field has no default to resolve and an
+    ``Optional`` one keeps its own blank-value contract, so both surface the
+    coercion error.
+    """
+    if field_info.required or is_optional_type(field_type):
+        return False
+    return (
+        not raw_value.strip()
+        and is_literal_or_enum_type(field_type)
+        # A match that still failed coercion is an ambiguity, not an unset
+        # value; never hide it behind a default.
+        and not matches_declared_member(field_type, raw_value)
+    )
 
 
 def _run_sensitive_validator(
@@ -294,7 +330,7 @@ def _run_field_validator(
     """
     unwrapped_type = unwrap_optional(field_type)
     sensitive = _is_sensitive_field(field_info, field_type)
-    is_optional = unwrapped_type is not field_type
+    is_optional = is_optional_type(field_type)
     name = _validator_name(validator)
     context = ValidatorContext(field_name=field_name, env_var_name=env_var_name)
 
@@ -335,18 +371,18 @@ def _typed_before_hook_result(
     """Adopt a non-``str`` raw value coming out of the before-hook pipeline.
 
     ``None`` keeps its Optional meaning. A value already of the field's
-    Optional-unwrapped declared type — with parameterized generics such as
-    ``list[str]`` matched by their origin — is used as-is: re-coercing a
-    typed value would at best rebuild it and at worst die on a string-only
-    method (``bool`` has no ``lower``, ``list`` no ``split``, ``UUID`` no
-    ``replace``). ``Any`` names no concrete type to instance-check against,
-    so it adopts nothing either. Every other non-``str`` value is a
-    hook-contract violation and fails with the library's coercion error,
-    never a bare ``AttributeError`` from inside a coercer.
+    Optional-unwrapped declared type is used as-is: parameterized generics
+    such as ``list[str]`` match by their origin, and ``Literal`` members match
+    by exact type. Re-coercing a typed value would at best rebuild it and at
+    worst die on a string-only method (``bool`` has no ``lower``, ``list`` no
+    ``split``, ``UUID`` no ``replace``). ``Any`` names no concrete type to
+    instance-check against, so it adopts nothing either. Every other non-``str``
+    value is a hook-contract violation and fails with the library's coercion
+    error, never a bare ``AttributeError`` from inside a coercer.
 
     Raises:
         TypeCoercionError: If the value is neither ``None`` nor an instance
-            of the declared type.
+            of the declared type (a declared member for ``Literal``).
     """
     if value is None:
         # None returns were already gated to Optional fields by the hook
@@ -359,6 +395,12 @@ def _typed_before_hook_result(
     declared_name = (
         str(declared) if origin is not None else getattr(declared, "__name__", str(declared))
     )
+    if origin is Literal and any(
+        type(value) is type(member) and value == member for member in get_args(declared)
+    ):
+        # Literal has no runtime class for isinstance(); membership with
+        # exact types keeps True distinct from 1 and IntEnum distinct from int.
+        return value
     if inspect.isclass(origin):
         # list[str] and friends are not classes; an already-shaped
         # collection is accepted by its origin, elements untouched.
@@ -621,8 +663,16 @@ def _check_unknown_env_vars(
     policy = cls.extra_policy
     if policy == "ignore":
         return
+    if schema is None:
+        try:
+            schema = env_schema(cls)
+        except TypeAliasResolutionError:
+            # Field processing resolves the same annotation and reports a
+            # field-scoped TypeCoercionError with its input masked. A partial
+            # schema cannot support unknown-key classification, so defer to it.
+            return
     unknown = _unknown_env_var_names(
-        schema if schema is not None else env_schema(cls),
+        schema,
         env_source=env_source,
         dotenv_layer=dotenv_layer,
         read_environ=read_environ,
@@ -676,7 +726,12 @@ def _check_strict_policy_scope(
         return None
     # Cyclic configs raise their existing ValueError from this walk, before
     # any dotfile I/O — the same fail-fast point as the scope check itself.
-    schema = env_schema(cls)
+    try:
+        schema = env_schema(cls)
+    except TypeAliasResolutionError:
+        # _load_fields() reports the bad annotation through _process_field(),
+        # preserving the public TypeCoercionError and redacted field value.
+        return None
     if not schema.prefixes:
         raise ValueError(
             f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
@@ -760,6 +815,22 @@ def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> Non
             object.__setattr__(target, name, staged_value)
 
 
+def _resolve_parent_policies(
+    chain: "tuple[type[DotEnvConfig], ...]",
+) -> SectionPolicies | None:
+    """Fold section policies across an ancestor class chain, outermost first.
+
+    Returns ``None`` when *chain* is empty (a root or standalone instance).
+    Re-folding on ``reload()`` rather than replaying a cached snapshot ensures
+    direct nested reloads observe class-level policy changes on any ancestor,
+    matching a root reload.
+    """
+    policies: SectionPolicies | None = None
+    for ancestor in chain:
+        policies = resolve_section_policies(ancestor, policies)
+    return policies
+
+
 def _clear_staging_instance(staging: "DotEnvConfig") -> None:
     """Detach all borrowed attributes from *staging* before finalization.
 
@@ -799,16 +870,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
         strip_strings: Default strip mode for string-like fields (default
             `False`). When `True`, raw values of `str`/`SecretStr` (and their
             Optional forms and `str` subclasses) are whitespace-stripped before
-            coercion. Per-field `Field(strip=...)` overrides this setting.
+            coercion. Per-field `Field(strip=...)` overrides this setting. A
+            nested config section inherits it unless the nested class declares
+            its own.
         url_unquote_secrets: Whether `SecretStr` values are URL-unquoted
             (default `True`). When `False`, percent-encoded secrets reach the
             field byte-for-byte. Per-field `Field(url_unquote=...)` overrides
-            this setting.
+            this setting, and a nested config section inherits it unless the
+            nested class declares its own.
         interpolate_values: Whether `${VAR}` / `${VAR:-default}` references
             are resolved in dotfile values and in literal string defaults
             (default `True`). When `False`, those fields receive the text as
             written. Per-field `Field(interpolate=...)` overrides this
-            setting. Values from the process environment and
+            setting, and a nested config section inherits it unless the nested
+            class declares its own. Values from the process environment and
             `load_from_dict()` are never interpolated either way.
         env_selector_var: Absolute name of the process environment variable
             that selects the environment when `load()` gets no explicit `env`
@@ -874,6 +949,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # — a dict load has no environment parameters to record, so
     # loaded_with() raises for its instances.
     _load_params: LoadParams | None = None
+    # Enclosing section class chain (outermost first) when this instance was
+    # loaded as a nested section; empty for root/standalone instances. Re-folded
+    # on reload() so direct nested reloads observe ancestor policy changes,
+    # matching a root reload().
+    _parent_section_chain: "tuple[type[DotEnvConfig], ...]" = ()
     # Bare annotation only — no assignment. An actual `= None` here would
     # place a real entry in DotEnvConfig.__dict__, making has_cached() treat
     # the base class as already-cached and letting reset_cached() delete the
@@ -883,8 +963,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     _cached_instance: ClassVar["DotEnvConfig | None"]
     env_prefix: str = ""  # Class-level prefix for environment variables (default: no prefix)
     strip_strings: bool = False  # Class-level default for stripping string values
-    # Class-level defaults for the per-field value-fidelity options; each
-    # resolves at load time, so a nested config and a subclass use their own.
+    # Class-level defaults for the per-field value-fidelity options; resolved
+    # per section at load time, with nested sections inheriting from their
+    # enclosing section unless overridden on the nested class or an
+    # intermediate base/mixin.
     url_unquote_secrets: bool = True
     interpolate_values: bool = True
     # Absolute name of the variable that selects the environment (no prefix);
@@ -911,16 +993,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer: DotenvLayer | None = None,
         override: bool = False,
         read_environ: bool,
+        section_policies: SectionPolicies,
+        parent_section_chain: "tuple[type[DotEnvConfig], ...]",
+        section_ancestors: "tuple[type[DotEnvConfig], ...]",
     ) -> Any:
         """
         Process a single field: handle missing values, coerce, and validate.
 
         Args:
             field_name: Name of the field
-            field_type: Type annotation for the field
-            field_info: Field metadata, with the class-level `url_unquote` /
-                `interpolate` defaults already resolved into it by
-                `_load_fields`
+            field_type: Type annotation for the field; type aliases are
+                expanded before any other processing
+            field_info: Field metadata, with the section's effective
+                `url_unquote` / `interpolate` values already resolved into it
+                by `_load_fields`
             raw_value: Raw string value from environment (or None)
             env_var_name: Environment variable name for error messages
             env_source: The source passed to the enclosing `_load_fields` call
@@ -937,6 +1023,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ: Whether the process environment is consulted as a
                 value source, forwarded to nested `DotEnvConfig` fields and
                 gating the string-default interpolation base.
+            section_policies: The policies resolved for the class being
+                loaded. Supplies this field's own `strip` default — when
+                `field_info.strip` is unset — and is forwarded as the parent
+                policies of a nested `DotEnvConfig` section.
+            parent_section_chain: Enclosing section classes (outermost first)
+                above the current class, extended with `type(self)` when
+                loading a nested `DotEnvConfig` section so direct nested
+                `reload()` can re-resolve ancestor policies.
+            section_ancestors: Classes on the active nested-section path,
+                including the current class. Used to reject a cyclic section
+                declaration before recursively loading it.
 
         Returns:
             Processed and validated value
@@ -944,12 +1041,45 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Raises:
             MissingFieldError: If required field is missing
             TypeCoercionError: If the value cannot be coerced to the field type,
-                or if a custom validator returns None for a non-optional field
+                if a custom validator returns None for a non-optional field,
+                or if the field's declared type contains an alias that cannot
+                be expanded
             ConstraintViolationError: If the value fails a built-in constraint
                 or the custom validator hook rejects it
             ValidationError: If validation fails (umbrella; the specific
                 subclasses above are the common cases)
         """
+        try:
+            field_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError as exc:
+            # A cyclic or otherwise unexpandable alias is a defect in the
+            # class declaration, reported through the same error path as any
+            # other unusable field type. An unresolvable alias is treated as
+            # sensitive, so the reported value never carries a secret.
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=_masked_report_value(raw_value, field_type)
+                if _is_sensitive_field(field_info, field_type)
+                else raw_value,
+                error_msg=str(exc),
+                field_type=field_type,
+                env_var_name=env_var_name,
+            ) from exc
+
+        unwrapped_type = unwrap_optional(field_type)
+        if _is_unusable_json(unwrapped_type):
+            # Unlike a present value, a missing external value never reaches
+            # coerce_value(). Reject the unusable declaration here as well so
+            # a default cannot make it look valid. The unknown payload fails
+            # closed as sensitive, matching coercion's error path.
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=SecretStr(SENSITIVE_MASK),
+                error_msg=f"Unsupported type: {unwrapped_type}",
+                field_type=unwrapped_type,
+                env_var_name=env_var_name,
+            )
+
         # Nested DotEnvConfig fields (e.g. `oidc: OIDCSettings`) are not a
         # scalar to coerce — a nested config resolves its own fields from
         # the same env_source using its own env_prefix, so it must always
@@ -974,6 +1104,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # on the nested class's own fields instead. See
         # TestRequiredNestedConfigField below for the pinned behavior.
         if is_nested_config_type(field_type):
+            if field_type in section_ancestors:
+                chain = " -> ".join(cls.__name__ for cls in (*section_ancestors, field_type))
+                raise ValueError(
+                    f"cyclic nested configuration: {chain}; a DotEnvConfig class "
+                    "cannot contain itself directly or indirectly"
+                )
             nested = field_type()
             nested._load_fields(
                 env_source,
@@ -984,6 +1120,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # The root load already applied extra_policy across the whole
                 # tree; a nested load must not scan, warn, or raise again.
                 is_root=False,
+                parent_policies=section_policies,
+                parent_section_chain=(*parent_section_chain, type(self)),
+                section_ancestors=(*section_ancestors, field_type),
             )
             return nested
 
@@ -1037,8 +1176,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 if is_string_like_type(field_type):
                     strip_mode = field_info.strip
                     if strip_mode is None:
-                        strip_mode = type(self).strip_strings
-                    raw_value = apply_strip(raw_value, strip_mode)
+                        strip_mode = section_policies.strip_strings
+                    # A value the declaration names verbatim is that member:
+                    # member matching outranks normalization, so stripping
+                    # never rewrites it.
+                    if not matches_declared_member(field_type, raw_value):
+                        raw_value = apply_strip(raw_value, strip_mode)
 
                 # A whitespace-only external value is "unset" for a
                 # non-string scalar, exactly like "". Normalizing here
@@ -1058,9 +1201,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 if raw_value == "" and unwrap_optional(field_type) is bool:
                     value = None
                 else:
-                    value = _coerce_field_value(
-                        field_name, raw_value, field_type, env_var_name, field_info
-                    )
+                    try:
+                        value = _coerce_field_value(
+                            field_name, raw_value, field_type, env_var_name, field_info
+                        )
+                    except TypeCoercionError:
+                        # A blank value that matched no Literal/Enum member is
+                        # "unset" like the scalars above, so it joins the same
+                        # default-resolution block below instead of surfacing a
+                        # coercion error. An explicit "" or whitespace-only
+                        # member never reaches here: matching runs first.
+                        if not _blank_value_is_unset(raw_value, field_type, field_info):
+                            raise
+                        raw_value = ""
+                        value = None
             else:
                 value = _typed_before_hook_result(
                     field_name, raw_value, field_type, field_info, env_var_name
@@ -1085,7 +1239,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 value is None
                 and isinstance(raw_value, str)
                 and raw_value == ""
-                and unwrap_optional(field_type) is field_type
+                and not is_optional_type(field_type)
             ):
                 logger.debug(
                     f"{env_var_name}: empty value in winning layer, using the field default"
@@ -1164,6 +1318,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         read_environ: bool,
         is_root: bool,
         root_schema: ConfigEnvSchema | None = None,
+        parent_policies: SectionPolicies | None = None,
+        parent_section_chain: "tuple[type[DotEnvConfig], ...]" = (),
+        section_ancestors: "tuple[type[DotEnvConfig], ...] | None" = None,
     ) -> None:
         """Process all fields from the given source, setting attributes on self.
 
@@ -1197,15 +1354,28 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 validation. Reused for the unknown-key scan instead of walking
                 the tree again; `None` (dict loads, ignored policy, nested
                 calls) computes it only if the policy actually scans.
+            parent_policies: The enclosing section's resolved policies, or
+                None for the root of the load. A nested section inherits each
+                setting it does not declare itself; see
+                `resolve_section_policies`.
+            parent_section_chain: Enclosing section classes (outermost first)
+                when loading a nested section, or empty for a root load.
+                Recorded on the instance so direct nested `reload()` re-folds
+                live ancestor policies.
+            section_ancestors: Classes on the active nested-section path,
+                including the current class. None initializes the path for a
+                root load; nested calls receive their parent's path.
 
         Raises:
             ValidationError: If any field fails validation. Collects all errors
                 and raises them together.
         """
         cls = self.__class__
+        if section_ancestors is None:
+            section_ancestors = (cls,)
         prefix = cls.env_prefix
-        url_unquote_default = cls.url_unquote_secrets
-        interpolate_default = cls.interpolate_values
+        policies = resolve_section_policies(cls, parent_policies)
+        self._parent_section_chain = parent_section_chain
         errors: list[ValidationError] = []
 
         if is_root and validate:
@@ -1219,14 +1389,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
 
         for field_name, (field_type, field_info) in cls._fields.items():
-            # Resolve the tri-state fidelity options against this class's
-            # settings once per field. Resolving against the class actually
-            # being loaded (not the class that defined the field) is what gives
-            # every nested config and every subclass its own settings — the
-            # same rule `_process_field` applies to the strip mode.
+            # Resolve the tri-state fidelity options against this section's
+            # policies once per field, so every nested config and every
+            # subclass uses the settings in force for the section it belongs
+            # to — the same resolution `_process_field` uses for strip.
             resolved_info = field_info.with_class_defaults(
-                url_unquote=url_unquote_default,
-                interpolate=interpolate_default,
+                url_unquote=policies.url_unquote_secrets,
+                interpolate=policies.interpolate_values,
             )
             env_var_name = get_env_var_name(field_name, resolved_info.alias, prefix)
 
@@ -1255,6 +1424,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     dotenv_layer=dotenv_layer,
                     override=override,
                     read_environ=read_environ,
+                    section_policies=policies,
+                    parent_section_chain=parent_section_chain,
+                    section_ancestors=section_ancestors,
                 )
                 setattr(self, field_name, value)
             except ValidationError as e:
@@ -1301,11 +1473,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         external layers rather than falling through to them, after which an
         empty or whitespace-only value on a non-`Optional` non-string scalar
         falls back to the field default (or raises `MissingFieldError` if
-        required), and an `Optional` one resolves to `None`. Whitespace-only
-        is unset only for non-string scalars. String-like fields retain their
-        configured stripping, collections retain their item/pair parsing, and
-        `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their
-        existing coercion without this whitespace-only unset normalization.
+        required), and an `Optional` one resolves to `None`. `Enum`,
+        `IntEnum`, and `Literal` fields match their members before any
+        blank-value handling, so an explicitly declared `""` or
+        whitespace-only member still wins; a value that matches no member is
+        unset like the scalars above, so a defaulted non-`Optional` field
+        resolves its default, a required one raises `TypeCoercionError`, and an
+        `Optional` one keeps its own blank-value behaviour (empty becomes
+        `None`, whitespace-only is rejected unless stripping empties it).
+        String-like fields retain their configured stripping, collections
+        retain their item/pair parsing, and `Json[list]`/`Json[dict]` keep
+        their declared shape.
 
         Every parameter follows explicit argument > environment variable > default:
 
@@ -1608,6 +1786,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
         staging = _clone_staging_instance(self)
+        parent_policies = _resolve_parent_policies(self._parent_section_chain)
         try:
             staging._load_fields(
                 None,
@@ -1616,6 +1795,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 read_environ=params.read_environ,
                 is_root=True,
                 root_schema=root_schema,
+                parent_policies=parent_policies,
+                parent_section_chain=self._parent_section_chain,
             )
             # Loading, validation, and post_load() all ran against the staging
             # clone; any failure above left this instance untouched.
@@ -2215,6 +2396,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Returns:
             Formatted string describing the configuration
 
+        Raises:
+            ValueError: If output_format is not recognized
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded
+
         Example:
             ```python
             class AppConfig(DotEnvConfig):
@@ -2274,6 +2460,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Returns:
             .env.example file content
+
+        Raises:
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded
 
         Example:
             ```python

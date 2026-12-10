@@ -36,6 +36,7 @@ The package exports the following public API:
 - [`ConstraintViolationError`][dotenvmodel.exceptions.ConstraintViolationError]: Constraint violation
 - [`UnknownFieldError`][dotenvmodel.exceptions.UnknownFieldError]: Unknown env var under `extra_policy="forbid"`
 - [`MultipleValidationErrors`][dotenvmodel.exceptions.MultipleValidationErrors]: Multiple errors
+- [`TypeAliasResolutionError`][dotenvmodel.exceptions.TypeAliasResolutionError]: Type alias expansion failure
 
 ## Module Reference
 
