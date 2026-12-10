@@ -24,7 +24,13 @@ from dotenvmodel._schema import is_nested_config_type, leaf_fields
 from dotenvmodel.coercion import is_string_like_type
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
 from dotenvmodel.loading import _escape_interpolation
-from dotenvmodel.types import _NOT_JSON, BaseDsn, SecretStr, _json_inner_type, is_sensitive_type
+from dotenvmodel.types import (
+    _NOT_JSON,
+    BaseDsn,
+    SecretStr,
+    _json_inner_type,
+    contains_sensitive_type,
+)
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -423,23 +429,6 @@ def _is_json_typed(field_type: TypeForm[Any] | types.UnionType) -> bool:
     return any(_json_inner_type(m) is not _NOT_JSON for m in _union_members(field_type))
 
 
-def _is_sensitive_collection(field_type: TypeForm[Any] | types.UnionType) -> bool:
-    """True when a list/set/tuple/dict annotation holds sensitive members.
-
-    ``Optional``/``Union`` is unwrapped first so ``list[SecretStr] | None``
-    is caught. Any sensitive member argument (``SecretStr`` or a ``BaseDsn``
-    subclass — for dicts, keys and values both) masks the whole collection:
-    element-wise rendering would leak each secret.
-    """
-    for member in _union_members(field_type):
-        origin = get_origin(member)
-        if origin in (list, set, tuple, dict) and any(
-            is_sensitive_type(arg) for arg in get_args(member)
-        ):
-            return True
-    return False
-
-
 def _format_enum_member_value(value: object) -> str:
     """Render an Enum member's value for display, masking sensitive values.
 
@@ -488,7 +477,7 @@ def _render_collection_item(item: object, *, dotenv: bool = False) -> str:
     Sensitive instances mask by value, not just by annotation: loosely
     typed annotations (bare ``list``, ``list[object]``, ``dict[str, object]``)
     and ``Enum`` classes whose members wrap secrets are invisible to the
-    type-based ``_is_sensitive_collection`` check, and ``str()`` on them
+    type-based ``contains_sensitive_type`` check, and ``str()`` on them
     prints the secret — a ``SecretStr`` shows ``********``-asterisks that
     would round-trip as literal asterisk strings, and a ``BaseDsn`` prints
     its password verbatim.
@@ -591,7 +580,7 @@ def _is_empty_default(value: object) -> bool:
         return value.get_secret_value() == ""
     if type(value) is str:
         return value == ""
-    return isinstance(value, (list, set, tuple, dict)) and not value
+    return isinstance(value, (list, set, frozenset, tuple, dict)) and not value
 
 
 def _render_default_value(
@@ -659,13 +648,13 @@ def _render_default_value(
     # Empty collections reveal nothing; "" (which parses back as an empty
     # collection) must win over the sensitive-collection mask below. This
     # sits after the Json branch so an empty Json default keeps its "[]".
-    if isinstance(value, (list, set, tuple, dict)) and not value:
+    if isinstance(value, (list, set, frozenset, tuple, dict)) and not value:
         return ""
 
     # Sensitive collections (list[SecretStr], set[BaseDsn],
-    # dict[str, SecretStr], Optional[...]) mask wholesale: element-wise
-    # rendering would leak each secret.
-    if _is_sensitive_collection(field_type):
+    # dict[str, SecretStr], Optional[...], nested generics) mask wholesale:
+    # element-wise rendering would leak each secret.
+    if contains_sensitive_type(field_type):
         return "<secret>"
 
     if isinstance(value, str):
@@ -729,7 +718,7 @@ def _render_default_value(
             truncate,
         )
 
-    if isinstance(value, set):
+    if isinstance(value, (set, frozenset)):
         # Hash order varies with PYTHONHASHSEED; sort the rendered strings
         # so .env.example output is deterministic (no diff churn).
         items = sorted(_render_collection_item(item, dotenv=dotenv) for item in value)

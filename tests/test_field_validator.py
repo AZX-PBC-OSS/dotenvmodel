@@ -2,7 +2,7 @@
 
 import functools
 import logging
-from typing import Any
+from typing import Annotated, Any, ClassVar
 from uuid import UUID
 
 import pytest
@@ -18,12 +18,46 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 @field_validator("tag", mode="before")
 def _module_normalize_tag(value: str, ctx: ValidatorContext) -> str:
     """Module-level before-hook, assigned inside a class body in the tests."""
     return value.strip().lower()
+
+
+@field_validator("payload")
+def _leaky_after_hook(value: Any, ctx: ValidatorContext) -> Any:
+    """After-hook that leaks its input in the exception text."""
+    raise ValueError(f"leaked {value} and hook prose")
+
+
+@field_validator("payload", mode="before")
+def _leaky_before_hook(value: str, ctx: ValidatorContext) -> str:
+    """Before-hook that leaks the raw input in the exception text."""
+    raise ValueError(f"leaked {value} and hook prose")
+
+
+def _config_with_hook(field_type: Any, hook: Any, **field_kwargs: Any) -> type[DotEnvConfig]:
+    """Build a config class with one ``payload`` field wired to a decorator hook."""
+    namespace: dict[str, Any] = {
+        "__annotations__": {"payload": field_type},
+        "payload": Field(**field_kwargs),
+        # The attribute name becomes the ``validator=<name>`` in errors.
+        hook.__name__: hook,
+    }
+    return type("Config", (DotEnvConfig,), namespace)
+
+
+def _assert_hook_failure_masked(err: ConstraintViolationError, constraint: str) -> None:
+    """Assert a sensitive hook failure carries neither the value nor the hook text."""
+    assert err.constraint == constraint
+    assert err.error_msg == f"{constraint} rejected the value"
+    assert err.value == "**********"
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert_secret_absent_from_chain(err, "hunter2", "hook prose")
 
 
 class TestFieldValidatorMotivatingCases:
@@ -814,6 +848,88 @@ class TestFieldValidatorSensitive:
         assert str(dsn) == "postgresql://localhost/db"
 
 
+class TestFieldValidatorSensitiveCollections:
+    """Decorator hooks on collection fields holding secrets never leak the value.
+
+    ``list[SecretStr]`` and friends are sensitive by declaration, so a hook
+    failure is masked generically in both modes even though the field has no
+    ``sensitive=True`` flag and the value may still hold bare ``str`` items.
+    """
+
+    @pytest.mark.parametrize(
+        ("field_type", "default"),
+        [
+            pytest.param(list[SecretStr], ["hunter2-secret"], id="list"),
+            pytest.param(dict[str, SecretStr], {"api": "hunter2-secret"}, id="dict-value"),
+            pytest.param(dict[SecretStr, str], {"hunter2-secret": "v"}, id="dict-key"),
+            pytest.param(set[SecretStr], {"hunter2-secret"}, id="set"),
+            pytest.param(tuple[SecretStr, ...], ("hunter2-secret",), id="tuple"),
+            pytest.param(frozenset[SecretStr], frozenset({"hunter2"}), id="frozenset"),
+            pytest.param(
+                list[PostgresDsn],
+                ["postgresql://user:hunter2-secret@host/db"],
+                id="list-dsn",
+            ),
+            pytest.param(list[SecretStr] | None, ["hunter2-secret"], id="optional-list"),
+            pytest.param(list[list[SecretStr]], [["hunter2-secret"]], id="nested-list"),
+            pytest.param(Annotated[list[SecretStr], "meta"], ["hunter2-secret"], id="annotated"),
+        ],
+    )
+    def test_after_hook_failure_is_masked_generically(self, field_type: Any, default: Any) -> None:
+        config_cls = _config_with_hook(field_type, _leaky_after_hook, default=default)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        _assert_hook_failure_masked(exc_info.value, "validator=_leaky_after_hook")
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(list[SecretStr], id="list"),
+            pytest.param(dict[str, SecretStr], id="dict-value"),
+            pytest.param(dict[SecretStr, str], id="dict-key"),
+            pytest.param(set[SecretStr], id="set"),
+            pytest.param(tuple[SecretStr, ...], id="tuple"),
+            pytest.param(frozenset[SecretStr], id="frozenset"),
+            pytest.param(list[PostgresDsn], id="list-dsn"),
+            pytest.param(list[SecretStr] | None, id="optional-list"),
+            pytest.param(list[list[SecretStr]], id="nested-list"),
+            pytest.param(Annotated[list[SecretStr], "meta"], id="annotated"),
+        ],
+    )
+    def test_before_hook_failure_is_masked_generically(self, field_type: Any) -> None:
+        """Before hooks see the raw plaintext string — their errors are masked too."""
+        config_cls = _config_with_hook(field_type, _leaky_before_hook)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "hunter2-raw"})
+
+        _assert_hook_failure_masked(exc_info.value, "validator=_leaky_before_hook")
+
+    def test_before_hook_result_failing_a_constraint_is_masked(self) -> None:
+        """A hook's unwrapped ``list[str]`` result never surfaces on a size failure."""
+
+        class Config(DotEnvConfig):
+            tokens: list[SecretStr] = Field(min_items=3)
+
+            @field_validator("tokens", mode="before")
+            def split(self, value: str, ctx: ValidatorContext) -> list[str]:
+                return ["hunter2-first", "hunter2-second"]
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKENS": "hunter2-first,hunter2-second"})
+
+        err = exc_info.value
+        assert err.constraint == "min_items=3"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        for secret in ("hunter2-first", "hunter2-second"):
+            assert secret not in str(err)
+            assert secret not in repr(err)
+
+
 class TestFieldValidatorContext:
     """Decorator hooks receive the same ValidatorContext as the inline form."""
 
@@ -1051,3 +1167,14 @@ class TestFieldValidatorDecoratorContract:
         """Builtins cannot carry the marker; the decorator says so clearly."""
         with pytest.raises(TypeError, match="attribute"):
             field_validator("name")(print)
+
+    def test_classvar_target_rejected_as_unknown_field(self) -> None:
+        """`ClassVar` is not a field, so a hook targeting it fails class creation."""
+        with pytest.raises(ValueError, match=r"does not match any field"):
+
+            class Config(DotEnvConfig):
+                version: ClassVar[str] = "1.0"
+
+                @field_validator("version")
+                def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                    return value.upper()

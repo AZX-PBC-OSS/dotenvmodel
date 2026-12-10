@@ -6,8 +6,9 @@ import logging
 import os
 from collections import ChainMap
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from types import MemberDescriptorType
 from typing import Any, ClassVar, Literal, Self, cast, get_origin
 
 from typing_extensions import TypeForm
@@ -48,25 +49,31 @@ from dotenvmodel.loading import (
     resolve_load_params,
 )
 from dotenvmodel.metaclass import ConfigMeta
-from dotenvmodel.types import BaseDsn, SecretStr, is_sensitive_type, is_sensitive_value
+from dotenvmodel.types import (
+    BaseDsn,
+    SecretStr,
+    contains_sensitive_type,
+    is_sensitive_type,
+    is_sensitive_value,
+)
 from dotenvmodel.validation import validate_field
 
 logger = logging.getLogger(LOGGER_NAME)
 
 
-def _masked_report_value(value: Any, field_info: FieldInfo, field_type: TypeForm[Any]) -> Any:
+def _masked_report_value(value: Any, field_type: TypeForm[Any]) -> Any:
     """Return a value whose ``repr`` masks the secret, for use in errors.
 
     A self-masking ``SecretStr``/``BaseDsn`` is returned as-is. A declared
-    sensitive type that has not been wrapped yet gets a ``SecretStr`` mask so
-    redaction matches the field's declared type. A ``sensitive=True`` field
-    declared as a plain type reports the shared plain mask instead, matching
-    the constraint paths and ``repr(config)`` — never claiming a ``SecretStr``
-    type the field does not have.
+    sensitive scalar type that has not been wrapped yet gets a ``SecretStr``
+    mask so redaction matches the field's declared type. Any other sensitive
+    field — an opt-in plain type, or a collection whose elements are
+    ``SecretStr``/DSN values — reports the shared plain mask instead, never
+    claiming a ``SecretStr`` type the field does not have.
     """
     if is_sensitive_value(value):
         return value
-    if field_info.sensitive and not is_sensitive_type(field_type):
+    if not is_sensitive_type(field_type):
         return SENSITIVE_MASK
     return SecretStr(SENSITIVE_MASK)
 
@@ -74,11 +81,12 @@ def _masked_report_value(value: Any, field_info: FieldInfo, field_type: TypeForm
 def _is_sensitive_field(field_info: FieldInfo, field_type: TypeForm[Any]) -> bool:
     """True when a field's value must be masked on error/display paths.
 
-    Combines the declared-type rule (``SecretStr``/``BaseDsn``) with the
-    per-field ``sensitive=True`` opt-in, so every masking site makes the same
-    decision from one predicate.
+    Combines the declared-type rule — ``SecretStr``, ``BaseDsn``, or a
+    collection/nested generic holding one of them — with the per-field
+    ``sensitive=True`` opt-in, so every masking site makes the same decision
+    from one predicate.
     """
-    return field_info.sensitive or is_sensitive_type(field_type)
+    return field_info.sensitive or contains_sensitive_type(field_type)
 
 
 def _is_dsn_field(field_type: TypeForm[Any]) -> bool:
@@ -273,9 +281,10 @@ def _run_field_validator(
 
     Masking is decided by the field's declared type and its ``sensitive`` flag,
     not by ``isinstance(value)``, so a default-path value that has not been
-    wrapped cannot bypass redaction. For sensitive fields (``SecretStr``/
-    ``BaseDsn``/``sensitive=True``) any hook failure is masked generically with
-    the secret appearing nowhere in the error or its chain; for non-sensitive
+    wrapped cannot bypass redaction. For sensitive fields (``SecretStr``,
+    ``BaseDsn``, a collection holding either, or ``sensitive=True``) any hook
+    failure is masked generically with the secret appearing nowhere in the
+    error or its chain; for non-sensitive
     fields ``ValueError``/``TypeError`` text is embedded and chained.
 
     Raises:
@@ -295,7 +304,7 @@ def _run_field_validator(
         return _run_sensitive_validator(
             field_name,
             value,
-            _masked_report_value(value, field_info, field_type),
+            _masked_report_value(value, field_type),
             unwrapped_type,
             validator,
             env_var_name,
@@ -368,7 +377,7 @@ def _typed_before_hook_result(
         # Masking is decided by the field's declared type and sensitive flag,
         # like every other hook error path: a value returned for a sensitive
         # field may itself carry a secret even though it is the wrong type.
-        value=_masked_report_value(value, field_info, field_type)
+        value=_masked_report_value(value, field_type)
         if _is_sensitive_field(field_info, field_type)
         else value,
         error_msg=(
@@ -689,6 +698,83 @@ def _check_strict_policy_scope(
     return schema
 
 
+def _iter_slot_names(cls: type) -> list[str]:
+    """Instance attribute names declared in ``__slots__`` across *cls*'s MRO.
+
+    The member descriptors created by ``type`` are the authoritative record:
+    their keys already include private name mangling, and they remain available
+    when ``__slots__`` was a one-shot iterable consumed during class creation.
+    ``__dict__`` / ``__weakref__`` are storage plumbing rather than copyable
+    values, and a name declared by more than one class in the hierarchy names
+    one attribute — the most-derived declaration wins.
+    """
+    names: dict[str, None] = {}
+    for klass in cls.__mro__:
+        for name, descriptor in klass.__dict__.items():
+            if name not in ("__dict__", "__weakref__") and isinstance(
+                descriptor, MemberDescriptorType
+            ):
+                names.setdefault(name, None)
+    return list(names)
+
+
+def _clone_staging_instance(instance: "DotEnvConfig") -> "DotEnvConfig":
+    """Allocate an isolated shallow clone of *instance* to stage a reload on.
+
+    ``object.__new__`` allocates without running ``__init__``, so a subclass
+    with required constructor arguments reloads like any other. The clone is
+    never built through ``copy``, so a subclass's custom ``__copy__`` cannot
+    change or reject reload semantics. Instance state is copied shallowly:
+    ``__dict__`` (field values plus custom attributes a ``post_load()`` hook
+    may read) and every populated MRO slot. The values themselves stay
+    shared, exactly as a direct reload would observe them.
+    """
+    staging = object.__new__(type(instance))
+    object.__setattr__(staging, "__dict__", instance.__dict__.copy())
+    for name in _iter_slot_names(type(instance)):
+        try:
+            value = object.__getattribute__(instance, name)
+        except AttributeError:
+            continue  # Slot declared but never populated on the source instance.
+        object.__setattr__(staging, name, value)
+    return staging
+
+
+def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> None:
+    """Commit a fully staged reload state onto *target*, with bindings replaced together.
+
+    ``__dict__`` is replaced wholesale, so field assignments, hook mutations,
+    and attributes a ``post_load()`` hook deleted all land together. Each MRO
+    slot is then set or deleted to match the staged bindings. Only call this
+    after every load, validation, and ``post_load()`` step has succeeded.
+    """
+    object.__setattr__(target, "__dict__", staging.__dict__.copy())
+    for name in _iter_slot_names(type(target)):
+        try:
+            staged_value = object.__getattribute__(staging, name)
+        except AttributeError:
+            # A slot unset on staging may already be unset on the target too.
+            with suppress(AttributeError):
+                object.__delattr__(target, name)
+        else:
+            object.__setattr__(target, name, staged_value)
+
+
+def _clear_staging_instance(staging: "DotEnvConfig") -> None:
+    """Detach all borrowed attributes from *staging* before finalization.
+
+    A subclass implementing ``__del__`` could otherwise release or close
+    resources borrowed during the shallow clone when *staging* is garbage
+    collected. Clearing ``__dict__`` and every MRO slot leaves the caller's
+    live instance as the sole owner of those attributes on both successful
+    and failed reloads.
+    """
+    object.__getattribute__(staging, "__dict__").clear()
+    for name in _iter_slot_names(type(staging)):
+        with suppress(AttributeError):
+            object.__delattr__(staging, name)
+
+
 class DotEnvConfig(metaclass=ConfigMeta):
     """Base class for type-safe environment configuration.
 
@@ -781,7 +867,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         - [`load_from_dict`][dotenvmodel.config.DotEnvConfig.load_from_dict]: For testing.
     """
 
-    _fields: builtins.dict[str, tuple[type, FieldInfo]]
+    _fields: builtins.dict[str, tuple[Any, FieldInfo]]
     _loaded: bool = False
     # Resolved load settings from the most recent load()/reload(); None
     # until an environment load succeeds. load_from_dict() records nothing
@@ -1015,11 +1101,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         # Validate the value (whether from default or coerced)
         if validate:
+            # One declared-type decision shared by both constraint paths below,
+            # so an unwrapped collection default or before-hook result cannot
+            # leak through a size/choice failure on a sensitive field.
+            is_sensitive = _is_sensitive_field(field_info, field_type)
             # A sensitive field already masks its own value to
             # "**********" and that is the stronger guarantee, so the
             # template substitution defers to it rather than replacing it.
-            if template is None or _is_sensitive_field(field_info, field_type):
-                validate_field(field_name, value, field_info, env_var_name)
+            if template is None or is_sensitive:
+                validate_field(field_name, value, field_info, env_var_name, sensitive=is_sensitive)
             else:
                 # A str field skips the coercion route above, so the
                 # constraint path needs the same template substitution
@@ -1030,7 +1120,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # ``__context__`` None.
                 constraint_failure: tuple[str, str] | None = None
                 try:
-                    validate_field(field_name, value, field_info, env_var_name)
+                    validate_field(
+                        field_name, value, field_info, env_var_name, sensitive=is_sensitive
+                    )
                 except ConstraintViolationError as err:
                     constraint_failure = (err.constraint, err.error_msg)
                 if constraint_failure is not None:
@@ -1417,6 +1509,31 @@ class DotEnvConfig(metaclass=ConfigMeta):
         loaded via `load_from_dict()` has nothing recorded; its `reload()`
         resolves all six from the tiers.
 
+        Reloading instance state is exception-atomic: every field, nested
+        section, `extra_policy` check, `@field_validator`, and `post_load()`
+        runs against an isolated staging clone. Only after all of them
+        succeed is this instance's attribute state (`__dict__` plus any
+        `__slots__` bindings) replaced together with its `loaded_with()`
+        parameters. A failed `reload()` therefore leaves the values, custom
+        attributes, slots, and load parameters this instance already held
+        exactly as they were — the raised error is the only effect on this
+        instance's own bindings.
+
+        Boundaries worth knowing. Both instance-bound `@field_validator`
+        methods and `post_load()` execute against the temporary staging clone
+        during `reload()`, not this instance, and the staging clone's
+        attributes are cleared once `reload()` completes. Hooks must therefore
+        not retain or publish `self` or bound methods of `self` in external
+        registries, caches, or callbacks — register the instance after
+        `load()`/`reload()` returns instead. The clone is shallow, so in-place
+        mutation of a *shared* object made while a hook runs is not rolled
+        back — that covers a shared custom attribute, a shared slot value, and
+        a `default_factory` that deliberately returns a shared object (its
+        identity is preserved). External side effects (I/O, registries, caches
+        outside the config) are never rolled back either. And `reload()` is
+        not thread-safe: other threads reading the instance concurrently are
+        not synchronized with the state replacement.
+
         Args:
             env: Environment name (e.g., "dev", "prod", "test"). If None, uses
                 the env from the original load() call
@@ -1490,19 +1607,27 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer = _layer_for(params)
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
-        self._load_fields(
-            None,
-            dotenv_layer=dotenv_layer,
-            override=params.override,
-            read_environ=params.read_environ,
-            is_root=True,
-            root_schema=root_schema,
-        )
+        staging = _clone_staging_instance(self)
+        try:
+            staging._load_fields(
+                None,
+                dotenv_layer=dotenv_layer,
+                override=params.override,
+                read_environ=params.read_environ,
+                is_root=True,
+                root_schema=root_schema,
+            )
+            # Loading, validation, and post_load() all ran against the staging
+            # clone; any failure above left this instance untouched.
+            staging._loaded = True
+            staging._load_params = params
+            _commit_staged_state(self, staging)
+        finally:
+            _clear_staging_instance(staging)
 
         logger.info(f"{self.__class__.__name__} configuration reloaded successfully")
         logger.debug(f"Reloaded fields: {', '.join(self._fields.keys())}")
 
-        self._load_params = params
         return self
 
     @classmethod
@@ -1916,6 +2041,19 @@ class DotEnvConfig(metaclass=ConfigMeta):
         into a raised exception's message. The hook runs only when every
         field loaded cleanly, and does not run on bare `Cls()` construction.
 
+        On a successful `reload()`, its mutations are committed to the
+        caller's instance together with the reloaded fields; when it returns
+        errors or raises, the reload is discarded and the caller's instance
+        keeps the state it held before the call. During `reload()`, both
+        `post_load()` and instance-bound `@field_validator` methods execute
+        against a temporary shallow staging clone whose attributes are cleared
+        once `reload()` completes: hooks must not retain or publish `self` or
+        bound methods of `self` in external registries, caches, or callbacks
+        (register the instance after `load()`/`reload()` returns instead), and
+        mutating a *shared* object in place — a custom attribute, a slot
+        value, or a `default_factory` returning a shared object — is not
+        rolled back on failure.
+
         Returns:
             `None` or an empty list on success; a list of `ValidationError`
             describing cross-field violations otherwise.
@@ -2017,7 +2155,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         return f"{self.__class__.__name__}({', '.join(field_strs)})"
 
     @classmethod
-    def get_fields(cls) -> builtins.dict[str, tuple[type, FieldInfo]]:
+    def get_fields(cls) -> builtins.dict[str, tuple[Any, FieldInfo]]:
         """Get all fields defined on this configuration class.
 
         Returns a copy of the fields dictionary to prevent external modification.
@@ -2028,7 +2166,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         callers only and does not alter schema rendering or loading.
 
         Returns:
-            Dictionary mapping field names to tuples of (type, FieldInfo)
+            Dictionary mapping field names to tuples of (field type, FieldInfo).
 
         Example:
             ```python

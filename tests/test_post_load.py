@@ -211,12 +211,12 @@ class TestPostLoadReload:
         with pytest.raises(ValidationError, match="bad combination"):
             config.reload()
 
-    def test_failed_reload_leaves_partial_state(
+    def test_failed_reload_discards_staged_fields_and_hook_mutations(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # A failed reload is not atomic: fields already reloaded keep their
-        # new values, and hook mutations made before the error persist on the
-        # caller-held instance. (WORKER_NAME rather than NAME — some
+        # A reload that fails in the hook is atomic: the staged field values and
+        # the hook's own mutations are discarded, so the caller keeps exactly
+        # the state it held before. (WORKER_NAME rather than NAME — some
         # environments export NAME, which would collide with the field.)
         class Config(DotEnvConfig):
             worker_name: str = Field(default="x")
@@ -244,9 +244,160 @@ class TestPostLoadReload:
         monkeypatch.setenv("FAIL", "true")
         with pytest.raises(ValidationError, match="bad combination"):
             config.reload()
-        # Both the reloaded field value and the hook mutation persist.
-        assert config.worker_name == "y"
-        assert config.derived == "derived:y"
+
+        # Neither the reloaded field value nor the hook mutation reached self.
+        assert config.worker_name == "x"
+        assert config.derived == "derived:x"
+
+    def test_raising_hook_leaves_instance_untouched(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            worker_name: str = Field(default="x")
+            derived: str | None = Field(default=None)
+            explode: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.derived = f"derived:{self.worker_name}"
+                if self.explode:
+                    raise RuntimeError("hook blew up")
+                return None
+
+        monkeypatch.delenv("WORKER_NAME", raising=False)
+        monkeypatch.delenv("EXPLODE", raising=False)
+        config = Config.load(env_dir=tmp_path)
+
+        monkeypatch.setenv("WORKER_NAME", "y")
+        monkeypatch.setenv("EXPLODE", "true")
+        with pytest.raises(RuntimeError, match="hook blew up"):
+            config.reload()
+
+        assert config.worker_name == "x"
+        assert config.derived == "derived:x"
+
+    def test_failed_reload_discards_custom_attribute_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_instances: list[DotEnvConfig] = []
+
+        class Config(DotEnvConfig):
+            fail: bool = Field(default=False)
+
+            def __init__(self) -> None:
+                self.tenant = "original"
+                self.transient = "keep"
+
+            def post_load(self) -> list[ValidationError] | None:
+                hook_instances.append(self)
+                if self.fail:
+                    self.tenant = "staged"
+                    del self.transient
+                    return [ValidationError(field_name="fail", value=True, error_msg="bad")]
+                return None
+
+        monkeypatch.delenv("FAIL", raising=False)
+        config = Config.load(env_dir=tmp_path)
+
+        monkeypatch.setenv("FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload()
+
+        assert len(hook_instances) == 2
+        assert hook_instances[0] is config
+        assert hook_instances[1] is not config
+        assert config.tenant == "original"
+        assert config.transient == "keep"
+
+    def test_failed_reload_discards_staged_collection_mutations(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Values built on staging — a literal default and a fresh
+        # default_factory result — are isolated from the caller's instance, so
+        # an in-place hook mutation before the failure cannot leak through.
+        class Config(DotEnvConfig):
+            literal: list[str] = Field(default=["literal"])
+            fresh: list[str] = Field(default_factory=list)
+            fail: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.literal.append("staged")
+                self.fresh.append("staged")
+                if self.fail:
+                    return [ValidationError(field_name="fail", value=self.fail, error_msg="bad")]
+                return None
+
+        monkeypatch.delenv("FAIL", raising=False)
+        config = Config.load(env_dir=tmp_path)
+        literal_before, fresh_before = config.literal, config.fresh
+
+        monkeypatch.setenv("FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload()
+
+        assert config.literal is literal_before
+        assert config.fresh is fresh_before
+        assert config.literal == ["literal", "staged"]
+        assert config.fresh == ["staged"]
+
+    def test_failed_reload_discards_staged_env_collection_mutation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # An env-parsed collection is rebuilt from the raw value on staging; the
+        # old list must survive a failing hook that mutated the staged one.
+        class Config(DotEnvConfig):
+            hosts: list[str] = Field(default_factory=list)
+            fail: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.hosts.append("staged")
+                if self.fail:
+                    return [ValidationError(field_name="fail", value=self.fail, error_msg="bad")]
+                return None
+
+        monkeypatch.setenv("HOSTS", "a,b")
+        monkeypatch.delenv("FAIL", raising=False)
+        config = Config.load(env_dir=tmp_path)
+        hosts_before = config.hosts
+        assert hosts_before == ["a", "b", "staged"]
+
+        monkeypatch.setenv("HOSTS", "c,d")
+        monkeypatch.setenv("FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload()
+
+        assert config.hosts is hosts_before
+        assert config.hosts == ["a", "b", "staged"]
+
+    def test_failed_reload_does_not_roll_back_shared_object_mutation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The documented shallow-staging boundary: a default_factory returning
+        # a shared object keeps that identity, so an in-place hook mutation is
+        # visible through it. The instance binding is what stays atomic.
+        shared: list[str] = ["shared"]
+
+        class Config(DotEnvConfig):
+            hosts: list[str] = Field(default_factory=lambda: shared)
+            fail: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.hosts.append("staged")
+                if self.fail:
+                    return [ValidationError(field_name="fail", value=self.fail, error_msg="bad")]
+                return None
+
+        monkeypatch.delenv("FAIL", raising=False)
+        monkeypatch.delenv("HOSTS", raising=False)
+        config = Config.load(env_dir=tmp_path)
+        assert config.hosts is shared
+        assert shared == ["shared", "staged"]
+
+        monkeypatch.setenv("FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload()
+
+        assert config.hosts is shared
+        assert shared == ["shared", "staged", "staged"]
 
 
 class TestPostLoadNested:

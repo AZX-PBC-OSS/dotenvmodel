@@ -435,6 +435,14 @@ class TestDeterministicSetRendering:
         example = Config.generate_env_example()
         assert "# TAGS=alpha,mike,zulu" in example
 
+    def test_multi_element_frozenset_default_renders_sorted(self) -> None:
+        class Config(DotEnvConfig):
+            tags: frozenset[str] = Field(default=frozenset({"b", "a"}))
+
+        example = Config.generate_env_example()
+        assert "# TAGS=a,b" in example
+        assert "a,b" in Config.describe()
+
     def test_set_rendering_identical_across_hash_seeds(self) -> None:
         program = (
             "from dotenvmodel import DotEnvConfig, Field\n"
@@ -1301,6 +1309,21 @@ class TestScalarDefaultGuards:
         assert "# PRICE=<<set per environment>>" in example
         assert any("ValueError" in record.message for record in caplog.records)
         assert all("SECRET_IN_MESSAGE" not in record.message for record in caplog.records)
+
+
+class TestClassVarExclusion:
+    """`ClassVar` class state is not an environment variable to document."""
+
+    def test_classvar_is_not_rendered(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            VERSION: ClassVar[str] = "1.0"
+            port: int = Field(default=8000)
+
+        example = Config.generate_env_example()
+
+        assert "VERSION" not in example
+        assert "APP_PORT" in example
 
 
 class TestAssembledRoundTrip:

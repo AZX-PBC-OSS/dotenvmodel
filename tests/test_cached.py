@@ -12,6 +12,7 @@ from typing import assert_type
 import pytest
 
 from dotenvmodel import (
+    ConstraintViolationError,
     DotEnvConfig,
     Field,
     LoadParams,
@@ -739,6 +740,25 @@ class TestCachedLifecycle:
         again = Config.cached()
         assert again is config
         assert again.value == "second"
+
+    def test_failed_reload_on_cached_instance_keeps_previous_values(self, monkeypatch) -> None:
+        """A failed reload leaves the cached singleton's readers on the old, coherent state."""
+        monkeypatch.setenv("VALUE", "first")
+
+        class Config(DotEnvConfig):
+            value: str = Field()
+            port: int = Field(default=1, ge=1)
+
+        config = Config.cached()
+
+        monkeypatch.setenv("VALUE", "second")
+        monkeypatch.setenv("PORT", "0")
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert Config.cached() is config
+        assert config.value == "first"
+        assert config.port == 1
 
     def test_base_class_has_no_cached_instance_entry(self) -> None:
         """The bare base class is never cached, and reset_cached() is a harmless no-op.

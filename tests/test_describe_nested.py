@@ -225,11 +225,11 @@ class TestRecursiveDescribe:
     def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A cycle is unreachable through class definitions, so the schema is supplied directly.
 
-        A forward reference stays a string annotation, so no pair of classes can
-        express `A -> B -> A` through `_fields`. The guard exists for
-        defensive safety; this injects the cyclic schema onto the local test
-        classes (auto-reverting) to pin that it fails loudly rather than
-        recursing.
+        A class-level cycle cannot be resolved when the class is created, so no
+        pair of classes can express `A -> B -> A` through `_fields`. The guard
+        exists for defensive safety; this injects the cyclic schema onto the
+        local test classes (auto-reverting) to pin that it fails loudly rather
+        than recursing.
         """
 
         class NodeA(DotEnvConfig):

@@ -1,6 +1,6 @@
 """Tests for the Field(validator=...) custom validation/transformation hook."""
 
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
 
@@ -14,6 +14,7 @@ from dotenvmodel import (
     TypeCoercionError,
 )
 from dotenvmodel.fields import FieldInfo, ValidatorContext
+from tests.conftest import assert_secret_absent_from_chain
 
 
 def check_starts_sk(value: Any, ctx: ValidatorContext) -> Any:
@@ -21,6 +22,17 @@ def check_starts_sk(value: Any, ctx: ValidatorContext) -> Any:
     if not str(value).startswith("sk-"):
         raise ValueError("API key must start with 'sk-'")
     return value
+
+
+def _config_with_validator(
+    field_type: Any, validator: Any, **field_kwargs: Any
+) -> type[DotEnvConfig]:
+    """Build a config class with one ``payload`` field run through ``validator``."""
+    namespace: dict[str, Any] = {
+        "__annotations__": {"payload": field_type},
+        "payload": Field(validator=validator, **field_kwargs),
+    }
+    return type("Config", (DotEnvConfig,), namespace)
 
 
 class TestValidatorTransform:
@@ -485,12 +497,7 @@ class TestValidatorSensitiveHardening:
         assert err.__cause__ is None
         assert err.__context__ is None
         # Exhaustive walk: nothing in the chain carries the secret/text
-        exc: BaseException | None = err
-        while exc is not None:
-            assert "super-secret" not in str(exc)
-            assert "bad secret" not in str(exc)
-            assert "super-secret" not in str(getattr(exc, "value", ""))
-            exc = exc.__cause__ or exc.__context__
+        assert_secret_absent_from_chain(err, "super-secret", "bad secret")
 
     def test_dsn_hook_error_password_absent_everywhere(self) -> None:
         """A RuntimeError on a DSN field never leaks the URL password."""
@@ -611,6 +618,51 @@ class TestValidatorSensitiveHardening:
         assert "got" not in str(err)
         assert err.__cause__ is None
         assert err.__context__ is None
+
+
+class TestValidatorSensitiveCollections:
+    """Inline hooks on collection fields holding secrets never leak the value.
+
+    ``list[SecretStr]`` and friends are sensitive by declaration, so the hook's
+    failure is masked generically even though the field has no
+    ``sensitive=True`` flag and the value may still hold bare ``str`` items.
+    """
+
+    @pytest.mark.parametrize(
+        ("field_type", "default"),
+        [
+            pytest.param(list[SecretStr], ["hunter2-secret"], id="list"),
+            pytest.param(dict[str, SecretStr], {"api": "hunter2-secret"}, id="dict-value"),
+            pytest.param(dict[SecretStr, str], {"hunter2-secret": "v"}, id="dict-key"),
+            pytest.param(set[SecretStr], {"hunter2-secret"}, id="set"),
+            pytest.param(tuple[SecretStr, ...], ("hunter2-secret",), id="tuple"),
+            pytest.param(frozenset[SecretStr], frozenset({"hunter2"}), id="frozenset"),
+            pytest.param(
+                list[PostgresDsn],
+                ["postgresql://user:hunter2-secret@host/db"],
+                id="list-dsn",
+            ),
+            pytest.param(list[SecretStr] | None, ["hunter2-secret"], id="optional-list"),
+            pytest.param(list[list[SecretStr]], [["hunter2-secret"]], id="nested-list"),
+            pytest.param(Annotated[list[SecretStr], "meta"], ["hunter2-secret"], id="annotated"),
+        ],
+    )
+    def test_hook_failure_is_masked_generically(self, field_type: Any, default: Any) -> None:
+        def leaky(value: Any, ctx: ValidatorContext) -> Any:
+            raise ValueError(f"leaked {value} and hook prose")
+
+        config_cls = _config_with_validator(field_type, leaky, default=default)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        err = exc_info.value
+        assert err.constraint == "validator=leaky"
+        assert err.error_msg == "validator=leaky rejected the value"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2", "hook prose")
 
 
 class TestValidatorNoneReturn:

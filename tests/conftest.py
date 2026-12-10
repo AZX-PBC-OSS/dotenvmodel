@@ -1,4 +1,4 @@
-"""Shared pytest fixtures and configuration for dotenvmodel tests."""
+"""Shared pytest fixtures, configuration, and assertions for dotenvmodel tests."""
 
 import os
 from collections.abc import Iterator
@@ -166,3 +166,22 @@ def _snapshot_and_restore_cached_state() -> Iterator[None]:
             setattr(cls, _CACHED_ATTR, before[cls])
         elif _CACHED_ATTR in cls.__dict__:
             delattr(cls, _CACHED_ATTR)
+
+
+def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None:
+    """Assert no needle appears in ``error`` or anywhere along its exception chain.
+
+    Shared by every redaction test rather than redefined per module: the
+    attributes that can carry plaintext and the chain-walk rule are one
+    contract, and a module whose private copy drifts silently stops detecting
+    the leak it exists to catch.
+    """
+    current: BaseException | None = error
+    while current is not None:
+        for needle in needles:
+            assert needle not in str(current)
+            assert needle not in repr(current)
+            assert needle not in repr(getattr(current, "value", ""))
+            assert needle not in str(getattr(current, "error_msg", ""))
+            assert needle not in str(getattr(current, "constraint", ""))
+        current = current.__cause__ or current.__context__

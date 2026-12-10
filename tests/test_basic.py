@@ -1,6 +1,10 @@
 """Basic tests for dotenvmodel."""
 
 import math
+import sys
+import typing
+from collections.abc import Callable
+from typing import Annotated, Any, ClassVar, Final, ForwardRef, Literal
 
 import pytest
 
@@ -461,3 +465,295 @@ def test_whitespace_only_strings_preserved():
     config = Config.load_from_dict({"VALUE": "   "})
     assert config.value == "   "
     assert len(config.value) == 3
+
+
+def _assert_class_state(config_cls: Any, value: object) -> None:
+    """Assert `CONSTANT` is class state, not an environment-backed field."""
+    assert "CONSTANT" not in config_cls.get_fields()
+    assert value == config_cls.CONSTANT
+
+
+class TestClassVarAnnotations:
+    """`ClassVar` declares class state, never an environment-backed field."""
+
+    def test_bare_classvar(self) -> None:
+        class Config(DotEnvConfig):
+            CONSTANT: ClassVar = "class-state"
+
+        _assert_class_state(Config, "class-state")
+
+    def test_subscripted_classvar(self) -> None:
+        class Config(DotEnvConfig):
+            CONSTANT: ClassVar[int] = 5
+
+        _assert_class_state(Config, 5)
+
+    def test_qualified_classvar(self) -> None:
+        class Config(DotEnvConfig):
+            CONSTANT: typing.ClassVar[int] = 5
+
+        _assert_class_state(Config, 5)
+
+    def test_annotated_classvar(self) -> None:
+        class Config(DotEnvConfig):
+            CONSTANT: Annotated[ClassVar[int], "metadata"] = 5
+
+        _assert_class_state(Config, 5)
+
+    def test_annotated_forward_ref_classvar(self) -> None:
+        annotation: object = Annotated[ForwardRef("ClassVar[int]"), "metadata"]  # ty: ignore[invalid-type-form]  # Deliberate runtime forward-ref shape.
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {"__annotations__": {"CONSTANT": annotation}, "CONSTANT": 5},
+        )
+
+        _assert_class_state(config_cls, 5)
+
+    def test_bare_forward_ref_classvar(self) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"CONSTANT": ForwardRef("typing_only.ClassVar[int]")},
+                "CONSTANT": 5,
+            },
+        )
+
+        _assert_class_state(config_cls, 5)
+
+    def test_classvar_value_is_available_to_later_annotations(self) -> None:
+        class Config(DotEnvConfig):
+            DEFAULT_MODE: ClassVar = "fast"
+            mode: Literal[DEFAULT_MODE] = Field(default=DEFAULT_MODE)  # type: ignore[reportInvalidTypeForm]  # ty: ignore[invalid-type-form]  # Exercise a runtime class constant in an annotation.
+
+        assert Config.DEFAULT_MODE == "fast"
+        assert set(Config.get_fields()) == {"mode"}
+        assert typing.get_args(Config.get_fields()["mode"][0]) == ("fast",)
+        assert Config.load_from_dict({}).mode == "fast"
+
+    def test_classvar_descriptor_is_preserved(self) -> None:
+        class Descriptor:
+            def __set_name__(self, owner: type, name: str) -> None:
+                self.name = name
+
+            def __get__(self, instance: object, owner: type) -> str:
+                return f"descriptor:{self.name}"
+
+        class Config(DotEnvConfig):
+            CONSTANT: ClassVar[Descriptor] = Descriptor()
+
+        assert "CONSTANT" not in Config.get_fields()
+        assert Config.CONSTANT == "descriptor:CONSTANT"
+        assert Config().CONSTANT == "descriptor:CONSTANT"
+
+    def test_classvar_only_class_has_no_fields(self) -> None:
+        class Config(DotEnvConfig):
+            name: ClassVar[str] = "fixed"
+            shared: ClassVar[list[str]] = []
+
+        assert Config.get_fields() == {}
+        assert Config.name == "fixed"
+        assert Config.shared == []
+
+    def test_user_defined_classvar_class_is_a_field_type(self) -> None:
+        class Config(DotEnvConfig):
+            class ClassVar:  # deliberately shadows typing.ClassVar
+                marker = "user"
+
+            value: ClassVar = Field(default="loaded")
+
+        assert "value" in Config.get_fields()
+        assert Config.ClassVar.marker == "user"
+
+    def test_get_fields_exposes_runtime_type_objects(self) -> None:
+        class Section(DotEnvConfig):
+            port: int = Field(default=1)
+
+        class Config(DotEnvConfig):
+            section: Section = Field(default_factory=Section)
+            hosts: list[str] = Field(default_factory=list)
+
+        fields = Config.get_fields()
+
+        section_type, _ = fields["section"]
+        assert isinstance(section_type, type)
+        assert issubclass(section_type, DotEnvConfig)
+        hosts_type, _ = fields["hosts"]
+        assert not isinstance(hosts_type, type)
+        assert hosts_type == list[str]
+
+
+class TestFieldTypeAnnotationFidelity:
+    """Resolution only follows real annotations, not typing metadata or values."""
+
+    def test_builtin_named_field_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            int: int = Field(default=1)  # type: ignore[reportGeneralTypeIssues, reportInvalidTypeForm]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] is int
+        assert Config.load_from_dict({"INT": "5"}).int == 5
+
+    def test_builtin_named_field_inside_generic_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            int: list[int] = Field(default_factory=list)  # type: ignore[reportGeneralTypeIssues, reportInvalidTypeForm]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] == list[int]
+        assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+    @pytest.mark.parametrize("default", [None, ...], ids=["none", "ellipsis"])
+    def test_builtin_named_field_with_sentinel_default_inside_generic(self, default: Any) -> None:
+        """A sentinel default must not replace a builtin used as a type argument."""
+
+        class Config(DotEnvConfig):
+            int: list[int] = default  # type: ignore[assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] == list[int]
+        assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+    def test_builtin_named_string_field_with_string_default_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            str: str = "default"  # type: ignore[assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["str"][0] is str
+        assert Config.load_from_dict({}).str == "default"
+        assert Config.load_from_dict({"STR": "loaded"}).str == "loaded"
+
+    def test_builtin_named_field_with_none_default_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            int: int = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] is int
+        assert Config.load_from_dict({"INT": "5"}).int == 5
+
+    def test_builtin_named_field_with_none_default_inside_optional_generic(self) -> None:
+        class Config(DotEnvConfig):
+            int: list[int] | None = None  # type: ignore[assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] == (list[int] | None)
+        assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+    def test_builtin_named_field_with_string_default_inside_generic(self) -> None:
+        class Config(DotEnvConfig):
+            str: list[str] = "a,b"  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["str"][0] == list[str]
+        assert Config.load_from_dict({}).str == ["a", "b"]
+        assert Config.load_from_dict({"STR": "c,d"}).str == ["c", "d"]
+
+    def test_builtin_named_required_field_preserves_ellipsis_type_syntax(self) -> None:
+        class Variadic(DotEnvConfig):
+            str: tuple[str, ...] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        class Callback(DotEnvConfig):
+            str: Callable[..., str] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        assert Variadic.get_fields()["str"][0] == tuple[str, ...]
+        assert Variadic.load_from_dict({"STR": "a,b"}).str == ("a", "b")
+        assert Callback.get_fields()["str"][0] == Callable[..., str]
+        with pytest.raises(MissingFieldError):
+            Callback.load_from_dict({})
+
+    def test_ellipsis_default_keeps_ellipsis_inside_the_annotation(self) -> None:
+        """`...` marks a field required; it is never a shadowed type name."""
+
+        class Variadic(DotEnvConfig):
+            pair: tuple[str, ...] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Ellipsis is the required-field spelling, not a value.
+
+        class Callback(DotEnvConfig):
+            handler: Callable[..., str] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Ellipsis is the required-field spelling, not a value.
+
+        assert Variadic.get_fields()["pair"][0] == tuple[str, ...]
+        assert Variadic.load_from_dict({"PAIR": "a,b"}).pair == ("a", "b")
+        assert Callback.get_fields()["handler"][0] == Callable[..., str]
+        with pytest.raises(MissingFieldError):
+            Variadic.load_from_dict({})
+
+    @pytest.mark.parametrize(
+        ("annotation", "default", "expected_type"),
+        [
+            pytest.param(type, type, type, id="type-object-default"),
+            pytest.param("str", "str", str, id="string-annotation-matching-default"),
+            pytest.param(None, None, None, id="none-annotation-and-default"),
+        ],
+    )
+    def test_annotation_matching_the_default_is_not_rewritten(
+        self, annotation: Any, default: Any, expected_type: Any
+    ) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {"__annotations__": {"value": annotation}, "value": default},
+        )
+
+        assert config_cls.get_fields()["value"][0] is expected_type
+        loaded: Any = config_cls.load_from_dict({})
+        assert loaded.value == default
+
+    def test_generic_type_parameter_resolves_on_the_config_class(self) -> None:
+        class Config[T](DotEnvConfig):
+            value: T
+
+        assert Config.get_fields()["value"][0] is Config.__type_params__[0]
+
+    def test_annotated_string_metadata_is_not_treated_as_forward_reference(self) -> None:
+        class Config(DotEnvConfig):
+            value: Annotated[int, "not a python type!"] = Field(default=1)
+
+        field_type, _ = Config.get_fields()["value"]
+
+        assert typing.get_origin(field_type) is Annotated
+        assert typing.get_args(field_type) == (int, "not a python type!")
+
+    def test_shadowed_annotated_generic_restores_builtin_type(self) -> None:
+        sentinel: Any = Field(default_factory=list)
+        config_cls: Any = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"int": Annotated[list[sentinel], "meta"]},
+                "int": sentinel,
+            },
+        )
+
+        assert config_cls.get_fields()["int"][0] == list[int]
+        assert config_cls.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+        class ClassSyntax(DotEnvConfig):
+            int: Annotated[list[int], "meta"] = Field(default_factory=list)  # type: ignore[reportGeneralTypeIssues, reportInvalidTypeForm]  # Builtin shadowing is intentional.
+
+        field_type = ClassSyntax.get_fields()["int"][0]
+        inner = (
+            typing.get_args(field_type)[0]
+            if typing.get_origin(field_type) is Annotated
+            else field_type
+        )
+        assert inner == list[int]
+        assert "FieldInfo" not in repr(field_type)
+
+    def test_literal_values_are_not_resolved_as_types(self) -> None:
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field(default="fast")
+
+        field_type, _ = Config.get_fields()["mode"]
+
+        assert typing.get_args(field_type) == ("fast", "slow")
+        assert Config.load_from_dict({"MODE": "slow"}).mode == "slow"
+
+
+if sys.version_info >= (3, 13):
+
+    class TestNestedClassVarWrappers:
+        """`typing` rejects these nestings before 3.13, so they run where valid."""
+
+        def test_final_wrapped_classvar(self) -> None:
+            class Config(DotEnvConfig):
+                CONSTANT: Final[ClassVar[int]] = 5  # type: ignore[reportInvalidTypeForm]  # Deliberate redundant runtime nesting.
+
+            _assert_class_state(Config, 5)
+
+        def test_classvar_of_final(self) -> None:
+            class Config(DotEnvConfig):
+                CONSTANT: ClassVar[Final[int]] = 5  # type: ignore[reportInvalidTypeForm, reportAssignmentType]  # Deliberate redundant runtime nesting.
+
+            _assert_class_state(Config, 5)

@@ -210,6 +210,24 @@ class TestNestedConfigReload:
         config.reload()
         assert config.nested.port == 30
 
+    def test_failed_nested_reload_leaves_parent_and_nested_untouched(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APP_NESTED_PORT", "20")
+        config = Outer.load()
+        nested_before = config.nested
+        before = dict(vars(config))
+
+        monkeypatch.setenv("APP_TOP", "changed")
+        monkeypatch.setenv("APP_NESTED_PORT", "9999")  # exceeds le=100
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert vars(config) == before
+        assert config.top == "top-default"
+        assert config.nested is nested_before
+        assert config.nested.port == 20
+
 
 class TestNestedConfigIntrospection:
     def test_dict_includes_nested_instance(self) -> None:

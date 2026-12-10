@@ -486,9 +486,13 @@ config.reload(override=False)
 config.reload(read_dotfiles=False)
 ```
 
-!!! warning "A failed reload can leave the instance partially reloaded"
+!!! info "A failed reload is atomic for instance state"
 
-    Fields are reloaded onto the same instance one at a time, so if validation (or the `post_load` hook) fails mid-reload, fields already reloaded keep their new values while the rest keep the old. If you catch reload errors, treat the instance as suspect — or build a fresh one with `load()` instead.
+    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, and recorded load parameters are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
+
+    Both instance-bound `@field_validator` methods and `post_load()` execute against that temporary staging clone during `reload()`, not your live instance, and the clone's attributes are cleared once `reload()` completes. Hooks must not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks — register the instance after `load()` or `reload()` returns instead.
+
+    The staging clone is shallow, so it cannot roll back in-place mutation of an object that is already shared: a mutable custom attribute, a mutable slot value, a `default_factory` that returns a shared object (its identity is preserved by design), or anything mutated outside the config (I/O, registries, caches). Keep such objects immutable, or treat their contents as outside the reload's atomicity guarantee.
 
 !!! info "reload() returns the same instance"
 
