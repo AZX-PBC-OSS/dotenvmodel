@@ -171,6 +171,27 @@ def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info:
     )
 
 
+def _curated_sensitive_message(exc: Exception) -> str | None:
+    """Return a sensitive-validator failure's opted-in message, or ``None``.
+
+    A hook author may opt in with ``safe_message=True`` to surface a curated,
+    actionable diagnostic for a sensitive field. The claim is honoured only
+    for an *exact* built-in ``ValidationError``/``ConstraintViolationError``
+    (never a subclass, whose extra semantics this policy cannot vouch for),
+    with ``value=None`` and a non-blank message. Anything else may embed the
+    plaintext secret or a URL password, so it stays masked.
+    """
+    if not isinstance(exc, (ValidationError, ConstraintViolationError)):
+        return None
+    if type(exc) not in (ValidationError, ConstraintViolationError):
+        return None
+    if exc.safe_message is not True or exc.value is not None:
+        return None
+    if not isinstance(exc.error_msg, str) or exc.error_msg.strip() == "":
+        return None
+    return exc.error_msg
+
+
 def _run_sensitive_validator(
     field_name: str,
     value: Any,
@@ -186,18 +207,24 @@ def _run_sensitive_validator(
 ) -> Any:
     """Run a validator hook under the sensitive-field error policy.
 
-    Any hook failure (``ConstraintViolationError`` or any other ``Exception``)
-    is masked: nothing from the hook exception — message, ``constraint``, or
-    any other text, any of which may embed the plaintext secret or a URL
-    password — is carried into the raised error, which uses a generic
-    ``validator=<name>`` constraint and message. The masked error is raised
-    outside the ``except`` block with ``__cause__``/``__context__`` cleared
-    (an empty chain). ``report_value`` is what appears as the error's value —
-    a self-masking wrapper, or the shared mask for a plain-typed sensitive
-    field. For declared ``SecretStr``/DSN fields, a plain-``str`` return value
-    is re-wrapped so the secret stays masked in ``repr``; opt-in plain fields
-    pass it through unchanged. ``rewrap_result`` is False for ``mode="before"``
-    decorator hooks whose raw-string result must flow on to strip/coercion.
+    Any hook failure is masked by default: the raised error uses a generic
+    ``validator=<name>`` constraint and message, reports the shared mask as
+    its ``value``, and is raised outside the ``except`` block with
+    ``__cause__``/``__context__`` cleared (an empty chain), so nothing from
+    the hook exception — message, ``constraint``, or any other text, any of
+    which may embed the plaintext secret or a URL password — reaches the
+    caller. An exact built-in ``ValidationError``/``ConstraintViolationError``
+    may opt in with ``safe_message=True`` to contribute its ``error_msg``, but
+    only when it also carries ``value=None``; the message is re-attached to a
+    freshly constructed error, so its ``constraint``, ``value``, and other
+    attributes are still replaced with ``validator=<name>`` and the shared
+    mask. ``report_value`` is what a ``None`` return on a non-Optional field
+    reports — a self-masking wrapper, or the shared mask for a plain-typed
+    sensitive field. For declared ``SecretStr``/DSN fields, a plain-``str``
+    return value is re-wrapped so the secret stays masked in ``repr``; opt-in
+    plain fields pass it through unchanged. ``rewrap_result`` is False for
+    ``mode="before"`` decorator hooks whose raw-string result must flow on to
+    strip/coercion.
 
     Note:
         Traceback frame locals across the load path still reference the live
@@ -207,6 +234,7 @@ def _run_sensitive_validator(
     """
     failed = False
     result: Any = None
+    curated_error_msg: str | None = None
     try:
         result = validator(value, context)
         # Only declared SecretStr/DSN types re-wrap a bare str. Opt-in plain
@@ -218,18 +246,23 @@ def _run_sensitive_validator(
             sensitive_type = cast(type[Any], unwrapped_type)
             if not isinstance(result, sensitive_type):
                 result = sensitive_type(result)
-    except Exception:
-        # Carry nothing over from the hook exception — message, constraint, or
-        # any other text may embed the plaintext secret. Raising the masked
-        # error outside the except keeps __context__ None.
+    except Exception as exc:
+        # Carry nothing over from the hook exception by default — message,
+        # constraint, or any other text may embed the plaintext secret. Raising
+        # the masked error outside the except keeps __context__ None.
+        curated_error_msg = _curated_sensitive_message(exc)
         failed = True
 
     if failed:
         raise ConstraintViolationError(
             field_name=field_name,
-            value=report_value,
+            value=SENSITIVE_MASK,
             constraint=f"validator={name}",
-            error_msg=f"validator={name} rejected the value",
+            error_msg=(
+                curated_error_msg
+                if curated_error_msg is not None
+                else f"validator={name} rejected the value"
+            ),
             env_var_name=env_var_name,
         ) from None
 
@@ -321,7 +354,9 @@ def _run_field_validator(
     ``BaseDsn``, a collection holding either, or ``sensitive=True``) any hook
     failure is masked generically with the secret appearing nowhere in the
     error or its chain; for non-sensitive
-    fields ``ValueError``/``TypeError`` text is embedded and chained.
+    fields ``ValueError``/``TypeError`` text is embedded and chained. An exact
+    built-in validation error can opt into a curated sensitive-field message
+    under the four-guard policy implemented by ``_curated_sensitive_message``.
 
     Raises:
         ConstraintViolationError: If the hook raises, or returns ``None`` for a

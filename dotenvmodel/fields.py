@@ -167,7 +167,11 @@ def field_validator(
         fields (`SecretStr`, DSN types, collection types holding either, or
         `Field(sensitive=True)`) any failure is masked generically — including
         `mode="before"` hooks, which see the raw plaintext — so the secret
-        cannot leak through the hook's error text.
+        cannot leak through the hook's error text. A hook that can produce a
+        secret-free, actionable diagnostic opts in by raising an exact
+        `ValidationError`/`ConstraintViolationError` with `safe_message=True`
+        and `value=None`; only its `error_msg` is surfaced, on a freshly
+        constructed error whose constraint and value are still replaced.
 
     Inheritance:
         Hooks are inherited. Redefining a same-named method in a subclass
@@ -913,9 +917,12 @@ def Field(
             or `TypeError` from the hook is wrapped in `ConstraintViolationError`.
             For sensitive fields (`SecretStr`, DSN types, collection types
             holding either, or `sensitive=True`), any hook exception is masked
-            with a generic message and no exception chain;
-            raising `ConstraintViolationError` directly passes through with your
-            custom message only for non-sensitive fields.
+            with a generic message and no exception chain. Raising
+            `ConstraintViolationError` directly passes through with your custom
+            message for non-sensitive fields; on a sensitive field, an exact
+            `ValidationError`/`ConstraintViolationError` with
+            `safe_message=True` and `value=None` surfaces its `error_msg` on a
+            freshly constructed, value-masked error instead.
             Example: `validator=lambda v, ctx: v.lower()`
         min_items: Minimum number of items in a collection (list, set, tuple, dict).
             Example: `min_items=1` ensures at least one item

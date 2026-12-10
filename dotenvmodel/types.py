@@ -1685,7 +1685,13 @@ def coerce_json[T](
         Parsed JSON object
 
     Raises:
-        TypeCoercionError: If parsing fails or type doesn't match
+        TypeCoercionError: If parsing fails or the parsed root container does
+            not match ``expected_type``. The error never carries the raw JSON
+            text — ``value`` is ``None``, and the raise happens outside the
+            ``except`` block with ``from None`` so neither ``__cause__`` nor
+            ``__context__`` retains ``JSONDecodeError.doc``, which holds the
+            whole payload. Parser line/column detail and the expected
+            container type are kept in ``error_msg``.
     """
     # Resolve the declared shape before parsing so malformed external input
     # cannot bypass an alias failure or its fail-closed value redaction.
@@ -1703,36 +1709,40 @@ def coerce_json[T](
             ) from exc
         shape = get_origin(resolved_expected) or resolved_expected
 
+    parsed: Any = None
+    json_error: str | None = None
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as e:
+        # Capture only position metadata; e.doc keeps the entire payload, so it
+        # must not survive on the exception chain.
+        json_error = f"{e.msg}: line {e.lineno} column {e.colno} (char {e.pos})"
+
+    if json_error is not None:
         raise TypeCoercionError(
             field_name=field_name,
-            value=value,
-            error_msg=f"Invalid JSON format. Error: {e}",
-            field_type=expected_type or dict,
+            value=None,
+            error_msg=f"Invalid JSON format. Error: {json_error}",
+            field_type=expected_type,
             env_var_name=env_var_name,
-        ) from e
+        ) from None
 
     # Basic shape validation if expected_type provided. A parameterized inner
     # type (Json[dict[str, bool]], Json[list[str]]) is a generic alias, so
     # normalize to its origin before comparing; element types stay unchecked.
     # An aliased inner type resolves to the same shape.
     if expected_type is not None:
+        expected_container: str | None = None
         if shape is dict and not isinstance(parsed, dict):
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=value,
-                error_msg=f"Expected JSON object (dict), got {type(parsed).__name__}",
-                field_type=dict,
-                env_var_name=env_var_name,
-            )
+            expected_container = "object (dict)"
         elif shape is list and not isinstance(parsed, list):
+            expected_container = "array (list)"
+        if expected_container is not None:
             raise TypeCoercionError(
                 field_name=field_name,
-                value=value,
-                error_msg=f"Expected JSON array (list), got {type(parsed).__name__}",
-                field_type=list,
+                value=None,
+                error_msg=f"Expected JSON {expected_container}, got {type(parsed).__name__}",
+                field_type=expected_type,
                 env_var_name=env_var_name,
             )
 

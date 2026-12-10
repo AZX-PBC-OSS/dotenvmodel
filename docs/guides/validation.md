@@ -272,7 +272,27 @@ Semantics:
 - Raise `ConstraintViolationError` directly for a fully custom message on non-sensitive fields (passed through untouched).
 
 !!! warning "Sensitive-field leak prevention"
-    For sensitive fields (`SecretStr`, DSN types, collection types holding either, or `Field(sensitive=True)`), **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's exception text is never embedded in the error or its `__cause__`/`__context__` chain, so a carelessly written hook cannot leak the secret or URL password into logs. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
+    For sensitive fields (`SecretStr`, DSN types, collection types holding either, or `Field(sensitive=True)`), **any** exception from the hook is masked by default to a generic `ConstraintViolationError` with no exception chaining — the hook's exception text is never embedded in the error or its `__cause__`/`__context__` chain, so a carelessly written hook cannot leak the secret or URL password into logs. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
+
+    A hook that can produce a secret-free, actionable diagnostic can opt in by raising an exact `ValidationError` or `ConstraintViolationError` with `safe_message=True` and `value=None`:
+
+    ```python
+    from dotenvmodel import ConstraintViolationError, ValidatorContext
+
+
+    def check_api_key(value, ctx: ValidatorContext):
+        if not value.get_secret_value().startswith("sk-"):
+            raise ConstraintViolationError(
+                field_name=ctx.field_name,
+                value=None,
+                constraint="api-key-prefix",
+                error_msg="API key must start with 'sk-'",
+                safe_message=True,
+            )
+        return value
+    ```
+
+    Only `error_msg` carries over: the raised error is freshly constructed, so its `field_name`/`env_var_name` come from the loading field, its `constraint` is `validator=<name>`, its `value` is the shared mask, and its exception chain is empty. Every other failure — an unmarked error, `safe_message=True` with a non-`None` `value`, a blank message, a `ValidationError`/`ConstraintViolationError` **subclass**, or a `ValueError`/`TypeError`/`RuntimeError` — stays generically masked. `safe_message` must be a real `bool`; a truthy non-bool raises `TypeError` when the error is constructed.
 
 ---
 
@@ -340,7 +360,7 @@ A hook returning `None` (valid only for `Optional` fields) ends the chain — la
 ### Errors, secrets, and inheritance
 
 - A `ValueError`/`TypeError` from a hook is wrapped in `ConstraintViolationError` with `constraint="validator=<method name>"` and aggregates into `MultipleValidationErrors` like any other failure; other exceptions propagate unchanged.
-- For sensitive fields (`SecretStr`, DSN types, collection types holding either, or `Field(sensitive=True)`) any hook failure is masked generically — including `before` hooks, which see the raw plaintext — exactly like the inline `validator=` path.
+- For sensitive fields (`SecretStr`, DSN types, collection types holding either, or `Field(sensitive=True)`) any hook failure is masked generically — including `before` hooks, which see the raw plaintext — exactly like the inline `validator=` path. The `safe_message=True` opt-in described above applies in both modes.
 - Hooks are inherited. Redefining a same-named method in a subclass **replaces** that hook; redefining it without the decorator removes it. The parent class's hooks are never affected, and hooks survive a field being redeclared with a fresh `Field(...)` (whose other parameters reset per redeclaration).
 - A decorator naming a field that doesn't exist (on the class or any base) fails at class definition time with a `ValueError`.
 - A hook wrapped in `@property` (or any descriptor hiding the decorated function) fails at class definition time with a `TypeError` — it would otherwise silently wire nothing. Supported forms are a plain method, `@staticmethod`/`@classmethod`, or a module-level function assigned in the class body.

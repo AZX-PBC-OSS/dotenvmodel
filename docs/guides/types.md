@@ -570,6 +570,8 @@ Use `Json[T]` (or bare `Json`) to parse JSON strings into Python objects. The in
 
 An empty value (`ALLOWED_ROLES=`) parses as an empty collection for the container shapes — `Json[list]`/`Json[list[T]]` become `[]` and `Json[dict]`/`Json[dict[K, V]]` become `{}` — without invoking a `default_factory`. Bare `Json` and scalar `Json[T]` fields have no container shape, so they follow the defaulted-scalar rule instead — and a whitespace-only value takes the same unset path for them, while the container shapes reject it as invalid JSON.
 
+A parse failure or root-container mismatch raises `TypeCoercionError` with the parser's line/column detail or the expected container in `error_msg`. The error's `value` is `None` and the raw payload is never attached to the exception or its chain, so a malformed JSON secret does not reach logs or error reports. Declare `Field(sensitive=True)` to replace even that diagnostic with the generic sensitive-field message.
+
 ```python
 from typing import Any
 

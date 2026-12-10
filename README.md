@@ -563,7 +563,7 @@ Semantics to know:
 - Built-in constraints are **not** re-run on a transformed value.
 - A plain `str` result from a hook is re-wrapped in a declared `SecretStr`/DSN type so the secret stays masked in `repr`; a `Field(sensitive=True)` plain-type field — and a collection field — keeps its declared type (the mask is display-only).
 - Returning `None` on a non-`Optional` field raises `TypeCoercionError`.
-- For sensitive fields, **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's message is never embedded, so a carelessly written hook can't leak the secret. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
+- For sensitive fields, **any** exception from the hook is masked by default to a generic `ConstraintViolationError` with no exception chaining — the hook's message is never embedded, so a carelessly written hook can't leak the secret. A hook that can produce a secret-free message opts in by raising an exact `ValidationError`/`ConstraintViolationError` with `safe_message=True` and `value=None`; only its `error_msg` is surfaced. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
 - Raise `ConstraintViolationError` directly for a fully custom message on non-sensitive fields (it passes through untouched).
 
 Longer logic, several hooks per field, or normalization of the raw string before coercion? The `@field_validator("field_name")` decorator attaches hooks by name with `mode="before"`/`"after"` — see the [validation guide](docs/guides/validation.md#decorator-validators-field_validator) for modes, ordering, callable forms, and inheritance.

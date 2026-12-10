@@ -15,10 +15,13 @@ from dotenvmodel import (
     PostgresDsn,
     SecretStr,
     TypeCoercionError,
+    ValidationError,
     ValidatorContext,
     field_validator,
 )
 from tests.conftest import assert_secret_absent_from_chain
+
+CURATED_MESSAGE = "API key must start with 'sk-'"
 
 
 @field_validator("tag", mode="before")
@@ -37,6 +40,43 @@ def _leaky_after_hook(value: Any, ctx: ValidatorContext) -> Any:
 def _leaky_before_hook(value: str, ctx: ValidatorContext) -> str:
     """Before-hook that leaks the raw input in the exception text."""
     raise ValueError(f"leaked {value} and hook prose")
+
+
+@field_validator("payload")
+def _curated_after_hook(value: Any, ctx: ValidatorContext) -> Any:
+    """After-hook that opts in to a secret-free curated diagnostic."""
+    raise ConstraintViolationError(
+        field_name="hook-field",
+        value=None,
+        constraint="custom-rule",
+        error_msg=CURATED_MESSAGE,
+        env_var_name="HOOK_ENV",
+        safe_message=True,
+    )
+
+
+@field_validator("payload", mode="before")
+def _curated_before_hook(value: str, ctx: ValidatorContext) -> str:
+    """Before-hook that opts in to a secret-free curated diagnostic."""
+    raise ConstraintViolationError(
+        field_name="hook-field",
+        value=None,
+        constraint="custom-rule",
+        error_msg=CURATED_MESSAGE,
+        env_var_name="HOOK_ENV",
+        safe_message=True,
+    )
+
+
+@field_validator("payload")
+def _unmarked_after_hook(value: Any, ctx: ValidatorContext) -> Any:
+    """After-hook that raises a value-free error without opting in."""
+    raise ValidationError(
+        field_name="hook-field",
+        value=None,
+        error_msg="leaked hunter2-secret",
+        env_var_name="HOOK_ENV",
+    )
 
 
 def _config_with_hook(field_type: Any, hook: Any, **field_kwargs: Any) -> type[DotEnvConfig]:
@@ -874,6 +914,71 @@ class TestFieldValidatorSensitive:
         dsn = Config.load_from_dict({"DATABASE_URL": " postgresql://localhost/db "}).database_url
         assert isinstance(dsn, PostgresDsn)
         assert str(dsn) == "postgresql://localhost/db"
+
+
+class TestFieldValidatorCuratedSensitiveMessages:
+    """An opted-in decorator hook surfaces its curated message in either mode."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "external_data", "field_kwargs"),
+        [
+            pytest.param(SecretStr, {"PAYLOAD": "hunter2-secret"}, {}, id="secretstr"),
+            pytest.param(
+                PostgresDsn,
+                {"PAYLOAD": "postgresql://user:hunter2-secret@host/db"},
+                {},
+                id="dsn",
+            ),
+            pytest.param(
+                str, {"PAYLOAD": "hunter2-secret"}, {"sensitive": True}, id="sensitive-plain"
+            ),
+            pytest.param(
+                list[SecretStr],
+                {"PAYLOAD": "hunter2-a,hunter2-b"},
+                {},
+                id="secret-collection",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "hook", [_curated_after_hook, _curated_before_hook], ids=["after", "before"]
+    )
+    def test_curated_message_is_surfaced(
+        self,
+        hook: Any,
+        field_type: Any,
+        external_data: dict[str, str],
+        field_kwargs: dict[str, Any],
+    ) -> None:
+        config_cls = _config_with_hook(field_type, hook, **field_kwargs)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict(external_data)
+
+        err = exc_info.value
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.constraint == f"validator={hook.__name__}"
+        assert err.field_name == "payload"
+        assert err.env_var_name == "PAYLOAD"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2", "custom-rule", "hook-field", "HOOK_ENV")
+
+    def test_unmarked_decorator_failure_stays_masked(self) -> None:
+        """The opt-in contract applies to decorator hooks exactly as inline ones."""
+        config_cls = _config_with_hook(SecretStr, _unmarked_after_hook)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.error_msg == "validator=_unmarked_after_hook rejected the value"
+        assert err.constraint == "validator=_unmarked_after_hook"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-secret", "leaked", "hook-field", "HOOK_ENV")
 
 
 class TestFieldValidatorSensitiveCollections:

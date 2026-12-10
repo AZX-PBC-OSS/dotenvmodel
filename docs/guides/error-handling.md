@@ -100,6 +100,8 @@ except TypeCoercionError as e:
 | `field_type` | The target type |
 | `env_var_name` | The environment variable name |
 
+For a `Json[...]` field, a parse failure or a root-container mismatch reports the parser's line/column detail or the expected container in `error_msg`, while `value` stays `None` and the raw JSON payload — which often holds service-account credentials or webhook secrets — is never attached to the error or its `__cause__`/`__context__` chain.
+
 ## ConstraintViolationError
 
 Raised when a value passes type coercion but fails a validation constraint (e.g., port out of range, string too short).
@@ -138,10 +140,37 @@ except ConstraintViolationError as e:
 | `constraint` | The constraint that was violated (e.g., `"le=65535"`) |
 | `error_msg` | Human-readable constraint error |
 | `env_var_name` | The environment variable name |
+| `safe_message` | Whether `error_msg` may be surfaced on a sensitive-field failure (default `False`) |
 
 ### Masked values
 
 For `SecretStr` and plain `Field(sensitive=True)` fields, the `value` attribute and message show the mask (`**********`) instead of the plaintext. A sensitive plain-field coercion failure carries no chained cause or context. DSN-formatted errors instead keep their existing URL-password redaction (`user:***@host`) on constraint errors and mask `value` as `SecretStr('**********')` while retaining the scheme/host diagnostic on coercion errors. Because DSN redaction only covers userinfo, invalid-port-position, query-string, and fragment credentials (not URL path tokens), treat `value` on a DSN constraint error as secret if credentials appear in the path.
+
+### Curated diagnostics for sensitive validators
+
+A validator on a sensitive field is masked by default: any exception becomes a generic `validator=<name> rejected the value` with the mask as `value` and an empty exception chain. When the hook can produce a secret-free, actionable message, it can opt in by raising an exact `ValidationError` or `ConstraintViolationError` with `safe_message=True` and `value=None`:
+
+```python
+from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, SecretStr, ValidatorContext
+
+
+def check_api_key(value: SecretStr, ctx: ValidatorContext) -> SecretStr:
+    if not value.get_secret_value().startswith("sk-"):
+        raise ConstraintViolationError(
+            field_name=ctx.field_name,
+            value=None,
+            constraint="api-key-prefix",
+            error_msg="API key must start with 'sk-'",
+            safe_message=True,
+        )
+    return value
+
+
+class AppConfig(DotEnvConfig):
+    api_key: SecretStr = Field(validator=check_api_key)
+```
+
+The curated `error_msg` is surfaced on a freshly constructed `ConstraintViolationError`: `field_name` and `env_var_name` come from the loading field, `constraint` is `validator=<name>`, `value` is the mask, and both `__cause__` and `__context__` are empty. Nothing else from the hook exception is copied. Every other failure stays generically masked — an unmarked error, `safe_message=True` with a non-`None` `value`, a blank message, a `ValidationError`/`ConstraintViolationError` subclass, or a `ValueError`/`TypeError`/`RuntimeError`. The flag must be a real `bool`; passing a truthy non-bool raises `TypeError` when the error is constructed.
 
 ## UnknownFieldError
 

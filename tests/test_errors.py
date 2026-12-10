@@ -105,6 +105,58 @@ class TestErrorMessages:
         assert "TEST_FIELD" in error_msg
 
 
+class TestSafeMessageFlag:
+    """The sensitive-field message opt-in is stored but off by default."""
+
+    def test_defaults_to_false_on_both_error_types(self) -> None:
+        error = ValidationError(field_name="token", value=None, error_msg="rejected")
+        violation = ConstraintViolationError(
+            field_name="token", value=None, constraint="rule", error_msg="rejected"
+        )
+
+        assert error.safe_message is False
+        assert violation.safe_message is False
+
+    def test_true_is_stored_on_both_error_types(self) -> None:
+        error = ValidationError(
+            field_name="token", value=None, error_msg="rejected", safe_message=True
+        )
+        violation = ConstraintViolationError(
+            field_name="token",
+            value=None,
+            constraint="rule",
+            error_msg="rejected",
+            safe_message=True,
+        )
+
+        assert error.safe_message is True
+        assert violation.safe_message is True
+
+    @pytest.mark.parametrize(
+        "safe_message",
+        [1, 0, "true", "", None, 1.0],
+        ids=["int-one", "int-zero", "string", "empty-string", "none", "float"],
+    )
+    def test_rejects_non_bool_at_construction(self, safe_message: Any) -> None:
+        """A truthy non-bool would fail open, so the flag is rejected outright."""
+        with pytest.raises(TypeError, match="safe_message must be a bool"):
+            ValidationError(
+                field_name="token",
+                value=None,
+                error_msg="rejected",
+                safe_message=safe_message,
+            )
+
+        with pytest.raises(TypeError, match="safe_message must be a bool"):
+            ConstraintViolationError(
+                field_name="token",
+                value=None,
+                constraint="rule",
+                error_msg="rejected",
+                safe_message=safe_message,
+            )
+
+
 class TestFieldEdgeCases:
     """Test edge cases in field definitions."""
 

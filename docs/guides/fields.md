@@ -79,7 +79,7 @@ repr(config)  # Config(api_key='**********', signing_secret='**********')
 The flag covers:
 
 - Constraint and coercion errors, including `MultipleValidationErrors`: the error's `value` and message show `**********`, and no plaintext survives in the exception chain.
-- `validator` hook failures: they use the generic `validator=<name> rejected the value` diagnostic with no exception chaining, exactly like `SecretStr`/DSN fields.
+- `validator` hook failures: they use the generic `validator=<name> rejected the value` diagnostic with no exception chaining, exactly like `SecretStr`/DSN fields — unless the hook raises an exact `ValidationError`/`ConstraintViolationError` with `safe_message=True` and `value=None` to surface a secret-free curated `error_msg`.
 - `repr(config)` — a present, non-`None` value renders as `field_name='**********'` (a plain mask string, never a `SecretStr`).
 - `repr(FieldInfo)` — a literal default renders as `default=<secret>` plus `sensitive=True`.
 - `describe()` and `generate_env_example()` — a non-`None` default carrying secret material renders as `<secret>`, an optional field emits `# KEY=your_secret_here`, a required field keeps the normal `KEY=` line, and the constraints column lists `sensitive`. An exactly empty default carries no secret material and renders unmasked: an empty string or `SecretStr` renders as `""` / `# KEY=""`, while an empty `list`/`set`/`tuple`/`dict` renders as an empty value / `# KEY=`. Whitespace-only defaults (`"   "`) still count as secret material and stay masked.

@@ -6,6 +6,7 @@ import pytest
 
 from dotenvmodel import DotEnvConfig, Field, MissingFieldError, TypeCoercionError
 from dotenvmodel.types import Json
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestJsonType:
@@ -236,7 +237,12 @@ class TestJsonType:
 
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"RAW_CONFIG": "{invalid}"})
-        assert "Invalid JSON format" in str(exc_info.value)
+        err = exc_info.value
+        assert "Invalid JSON format" in str(err)
+        assert err.value is None
+        assert err.field_type is None
+        assert err.__cause__ is None
+        assert err.__context__ is None
 
     def test_bare_json_optional_behavior(self) -> None:
         """Optional bare Json yields None on missing/empty and parses non-empty values."""
@@ -260,6 +266,64 @@ class TestJsonType:
 
         with pytest.raises(MissingFieldError):
             Config.load_from_dict(external_data)
+
+
+class TestJsonErrorRedaction:
+    """JSON failures report position and shape without echoing the payload."""
+
+    SECRET_PAYLOAD = '{"private_key": "hunter2-json-secret", "note": "leaked"}'
+
+    def test_invalid_json_reports_position_without_the_payload(self) -> None:
+        """A decode failure carries only parser metadata and has an empty chain."""
+
+        class Config(DotEnvConfig):
+            data: Json[dict[str, bool]] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATA": '{ "private_key": "hunter2-json-secret", }'})
+
+        err = exc_info.value
+        assert err.value is None
+        assert err.field_type == dict[str, bool]
+        assert "Invalid JSON format" in err.error_msg
+        assert "line 1" in err.error_msg
+        assert "column" in err.error_msg
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
+
+    def test_root_shape_mismatch_reports_expected_type_without_the_payload(self) -> None:
+        """A valid-but-wrong root container is value-free and names the declared shape."""
+
+        class Config(DotEnvConfig):
+            items: Json[list[str]] = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ITEMS": self.SECRET_PAYLOAD})
+
+        err = exc_info.value
+        assert err.value is None
+        assert err.field_type == list[str]
+        assert "Expected JSON array (list)" in err.error_msg
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
+
+    def test_sensitive_json_field_keeps_generic_coercion_mask(self) -> None:
+        """``Field(sensitive=True)`` still replaces the JSON diagnostic wholesale."""
+
+        class Config(DotEnvConfig):
+            data: Json[dict] = Field(sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATA": "{invalid}"})
+
+        err = exc_info.value
+        assert err.error_msg == "value was redacted because the field is sensitive"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "{invalid}")
 
 
 class TestJsonEmptyValue:
