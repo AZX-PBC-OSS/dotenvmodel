@@ -189,6 +189,68 @@ class TestParseableRendering:
         config = Config.load_from_dict({"LIMITS": "cpu=4,mem=2"})
         assert config.limits == {"cpu": "4", "mem": "2"}
 
+    def test_bytes_literal_default_round_trips_through_env_file(self, tmp_path: Path) -> None:
+        """A bytes Literal default uses the UTF-8 spelling its coercer accepts."""
+
+        class Config(DotEnvConfig):
+            marker: Literal[b"x"] = Field(default=b"x")
+            markers: list[Literal[b"x"]] = Field(default=[b"x"])
+            template: Literal[b"${BASE}"] = Field(default=b"${BASE}")
+            templates: list[Literal[b"${BASE}"]] = Field(default=[b"${BASE}"])
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "MARKER") == '"x"'
+        assert _generated_value(example, "MARKERS") == "x"
+        assert _generated_value(example, "TEMPLATE") == '"${{BASE}"'
+        assert _generated_value(example, "TEMPLATES") == "${{BASE}"
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw["MARKER"] == "x"
+        assert raw["TEMPLATE"] == "${BASE}"
+        assert raw["TEMPLATES"] == "${BASE}"
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.marker == b"x"
+        assert type(loaded.marker) is bytes
+        assert loaded.markers == [b"x"]
+        assert loaded.template == b"${BASE}"
+        assert loaded.templates == [b"${BASE}"]
+
+    def test_literal_default_shadowed_by_string_member_renders_placeholder(self, caplog) -> None:
+        """An example must not silently change a non-string default to its string peer."""
+
+        class Config(DotEnvConfig):
+            number: Literal[1, "1"] = Field(default=1)
+            flag: Literal[True, "True"] = Field(default=True)
+            marker: Literal[b"x", "x"] = Field(default=b"x")
+            choice: Literal[Color.RED, "red"] = Field(default=Color.RED)
+            markers: list[Literal[b"x", "x"]] = Field(default=[b"x"])
+            nothing: Literal[None, ""] = Field(default=None)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            example = Config.generate_env_example()
+
+        assert _generated_value(example, "NUMBER") == "<<set per environment>>"
+        assert _generated_value(example, "FLAG") == "<<set per environment>>"
+        assert _generated_value(example, "MARKER") == "<<set per environment>>"
+        assert _generated_value(example, "CHOICE") == "<<set per environment>>"
+        assert _generated_value(example, "MARKERS") == "<<set per environment>>"
+        assert _generated_value(example, "NOTHING") == "<<set per environment>>"
+        # The placeholder is this declaration's documented rendering, not a
+        # rendering failure, so it must not trip the never-crash warning.
+        assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+
+    def test_optional_none_literal_default_keeps_empty_example(self, tmp_path: Path) -> None:
+        """Optional empty handling resolves None before an empty Literal member is considered."""
+
+        class Config(DotEnvConfig):
+            value: Literal[None, ""] | None = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "VALUE") == ""
+        _write_generated_env_file(tmp_path, example)
+        assert Config.load(env_dir=tmp_path, read_environ=False, load_local=False).value is None
+
     def test_json_list_default_rendered_as_json(self) -> None:
         class Config(DotEnvConfig):
             roles: Json[list[str]] = Field(default=["admin", "user"])

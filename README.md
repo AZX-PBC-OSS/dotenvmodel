@@ -8,7 +8,7 @@
 
 - **Minimal Dependencies**: Two dependency-free runtime libraries (`python-dotenv`, `typing-extensions`)
 - **Type Safety**: Full type hint support with automatic type coercion
-- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, Json[T], and more
+- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
 - **Developer Experience**: Intuitive Pydantic-style API
 - **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
@@ -140,6 +140,20 @@ class Config(DotEnvConfig):
 # An empty or whitespace-only value (DEBUG=, DEBUG="   ") is unset: a required
 # bool raises MissingFieldError, a bool with a default keeps that default.
 ```
+
+**Literal**
+```python
+from typing import Literal
+
+
+class Config(DotEnvConfig):
+    mode: Literal["fast", "slow"] = Field(default="slow")
+    replicas: Literal[2, 3] = Field(default=2)
+    # Environment: MODE=fast, REPLICAS=3
+    # Result: config.mode == "fast", config.replicas == 3 (int)
+```
+
+Non-string members match by exact type: `int` members parse the value, `bool` members accept the boolean spellings, `Enum` members match by value or name, `bytes` members compare the UTF-8 encoding. A value matching members of more than one type (`Literal[1, True]` with `"1"`) raises `TypeCoercionError` instead of guessing. A blank value on a defaulted, non-`Optional` `Literal` resolves the default; a required one raises. See [Literal Types](docs/guides/types.md#literal-types).
 
 **Path**
 ```python
@@ -332,6 +346,21 @@ class Config(DotEnvConfig):
     optional_with_default: str | None = Field(default="custom")
 ```
 
+### Type Aliases
+
+Field annotations may be PEP 695 type aliases (`type Port = int`) or `typing_extensions.TypeAliasType` objects. The alias is transparent everywhere the underlying type would be — loading, coercion, constraints, sensitive-value redaction, `describe()`, and `.env.example` generation — including generic aliases (`type Id[T] = T`), chained aliases, aliases inside collections, `Optional`, and `Json[...]` payloads, and nested config sections reached through an alias. A self-referential alias fails with a clear resolution error instead of hanging. See [Type Aliases](docs/guides/types.md#type-aliases).
+
+```python
+type Port = int
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    port: Port = Field(default=8000)
+    # Environment: APP_PORT=9000
+    # Result: config.port == 9000 (int)
+```
+
 ## Field Definitions
 
 ### Defining Required Fields
@@ -446,7 +475,7 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their existing coercion without this whitespace-only unset normalization. (`Enum` fields reject an empty value; `Literal` fields accept one only when `""` is an allowed member.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ### Numeric Validation
 

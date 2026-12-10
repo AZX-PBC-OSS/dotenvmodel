@@ -632,6 +632,104 @@ class Config(DotEnvConfig):
     log_level: LogLevel | None = Field(default=None)
 ```
 
+!!! note "Blank values and defaults"
+    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Enum` field raises `TypeCoercionError` instead, and an `Optional` one keeps the `Optional` blank contract (`LOG_LEVEL=` → `None`). A member whose value is `""` still matches before blank handling, so enums that deliberately declare an empty value remain loadable.
+
+---
+
+## Literal Types
+
+A `Literal` field accepts only its declared members. String members match the environment value exactly, and a `Literal` whose members are all strings is a string-like field: it honours [string stripping](fields.md#string-stripping).
+
+```python
+from typing import Literal
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    mode: Literal["fast", "slow"] = Field(default="slow")
+```
+
+```bash
+# .env
+APP_MODE=fast
+```
+
+```python
+config = Config.load()
+assert config.mode == "fast"
+```
+
+### Non-string members
+
+Members do not have to be strings. A value from the environment matches a non-string member by **exact type**:
+
+- `int` members parse the value as an integer (`Literal[2, 3]` with `REPLICAS=3` → `3`);
+- `bool` members accept the same true/false spellings as `bool` fields (`Literal[True, False]` with `ENABLED=yes` → `True`);
+- `Enum` members match by value, or by name case-insensitively, just like `Enum` fields;
+- `bytes` members compare the value's UTF-8 encoding (`Literal[b"x"]` with `X=x` → `b"x"`).
+
+An exact plain-string member always wins when a value could match both spellings: `Literal[1, "1"]` with the value `"1"` produces the string `"1"`, not `1`. In `.env.example` output, a non-string default whose rendered spelling is captured this way uses `<<set per environment>>` rather than a plausible line that would reload with the wrong type.
+
+When a value matches members of more than one type — `Literal[1, True]` or `Literal[0, False]` with `"1"`/`"0"` — the load fails with a `TypeCoercionError` naming the matched types instead of silently picking one:
+
+```python
+# TypeCoercionError:
+# Error: Ambiguous value: it matches members of type bool, int.
+#        The external value must match exactly one Literal member type
+```
+
+A value matching no member raises `TypeCoercionError` as well — including `""`, which is never reinterpreted as `False` for `Literal[True, False]` or as `None` for `Literal[None, ...]`.
+
+!!! tip "Blank values and defaults"
+    A **defaulted, non-`Optional`** `Literal` field treats a blank value (`MODE=` or `MODE="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Literal` field raises `TypeCoercionError`, and an `Optional` one keeps the `Optional` blank contract (`MODE=` → `None`).
+
+`Literal` works inside collections too — `list[Literal[2, 3]]` with `REPLICAS=2,3` → `[2, 3]`.
+
+---
+
+## Type Aliases
+
+Field annotations may be [PEP 695 type aliases](https://docs.python.org/3/reference/compound_stmts.html#type) (`type Port = int`) or `typing_extensions.TypeAliasType` objects. An alias is transparent everywhere the underlying type would be: loading, coercion, constraints, sensitive-value redaction, `describe()`, and `.env.example` generation all see through it.
+
+```python
+type Port = int
+type Mode = Literal["fast", "slow"]
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    port: Port = Field(default=8000)
+    mode: Mode = Field(default="slow")
+```
+
+Aliases compose with the rest of the type system:
+
+- **Generic aliases** substitute their parameters (`type Id[T] = T`, `type Swap[A, B] = dict[B, A]`);
+- **Chained aliases** resolve through each other (`type PortChain = Port`);
+- **Containers, `Optional`, and `Json[...]` payloads** accept aliased arguments (`list[Port]`, `MaybePort` for `int | None`, `Json[JsonDict]`), including recursive JSON payloads;
+- **Sensitive types** (`SecretStr`, DSNs) stay redacted behind an alias — errors and describe output mask the value, and an alias that cannot be resolved fails closed as sensitive.
+
+A nested config section reached through an alias is still a nested section:
+
+```python
+class Database(DotEnvConfig):
+    env_prefix = "DB_"
+    port: Port = Field(default=5432)
+
+
+type DatabaseSection = Database
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    db: DatabaseSection = Field(default_factory=Database)
+```
+
+The section loads from its own `DB_` prefix, `describe()` expands it like any other nested section, and it takes part in nested policy inheritance — the section inherits the enclosing section's `strip_strings`, `url_unquote_secrets`, and `interpolate_values` unless it declares its own, as described in [String Stripping](fields.md#string-stripping).
+
+A self-referential alias (`type X = X`, or a cycle through several aliases) fails with a clear resolution error naming the alias chain instead of hanging or raising `RecursionError`. A generic alias used without its parameters (`BadArity` for `type Id[T] = T`) is rejected the same way.
+
 ---
 
 ## See Also

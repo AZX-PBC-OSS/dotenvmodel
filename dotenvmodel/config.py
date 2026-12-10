@@ -9,7 +9,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import MemberDescriptorType
-from typing import Any, ClassVar, Literal, Self, cast, get_origin
+from typing import Any, ClassVar, Literal, Self, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
@@ -364,18 +364,18 @@ def _typed_before_hook_result(
     """Adopt a non-``str`` raw value coming out of the before-hook pipeline.
 
     ``None`` keeps its Optional meaning. A value already of the field's
-    Optional-unwrapped declared type — with parameterized generics such as
-    ``list[str]`` matched by their origin — is used as-is: re-coercing a
-    typed value would at best rebuild it and at worst die on a string-only
-    method (``bool`` has no ``lower``, ``list`` no ``split``, ``UUID`` no
-    ``replace``). ``Any`` names no concrete type to instance-check against,
-    so it adopts nothing either. Every other non-``str`` value is a
-    hook-contract violation and fails with the library's coercion error,
-    never a bare ``AttributeError`` from inside a coercer.
+    Optional-unwrapped declared type is used as-is: parameterized generics
+    such as ``list[str]`` match by their origin, and ``Literal`` members match
+    by exact type. Re-coercing a typed value would at best rebuild it and at
+    worst die on a string-only method (``bool`` has no ``lower``, ``list`` no
+    ``split``, ``UUID`` no ``replace``). ``Any`` names no concrete type to
+    instance-check against, so it adopts nothing either. Every other non-``str``
+    value is a hook-contract violation and fails with the library's coercion
+    error, never a bare ``AttributeError`` from inside a coercer.
 
     Raises:
         TypeCoercionError: If the value is neither ``None`` nor an instance
-            of the declared type.
+            of the declared type (a declared member for ``Literal``).
     """
     if value is None:
         # None returns were already gated to Optional fields by the hook
@@ -388,6 +388,12 @@ def _typed_before_hook_result(
     declared_name = (
         str(declared) if origin is not None else getattr(declared, "__name__", str(declared))
     )
+    if origin is Literal and any(
+        type(value) is type(member) and value == member for member in get_args(declared)
+    ):
+        # Literal has no runtime class for isinstance(); membership with
+        # exact types keeps True distinct from 1 and IntEnum distinct from int.
+        return value
     if inspect.isclass(origin):
         # list[str] and friends are not classes; an already-shaped
         # collection is accepted by its origin, elements untouched.

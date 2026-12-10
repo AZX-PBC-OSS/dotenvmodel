@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
 from uuid import UUID
 
 from typing_extensions import TypeForm
@@ -23,6 +23,7 @@ from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import is_nested_config_type, leaf_fields
 from dotenvmodel._typing import (
     TypeAliasResolutionError,
+    is_optional_type,
     resolve_type_aliases,
     unwrap_type_alias,
 )
@@ -490,7 +491,25 @@ def _format_choice_value(
     return _format_enum_member_value(value)
 
 
-def _render_collection_item(item: object, *, dotenv: bool = False) -> str:
+class _ShadowedLiteralDefault(Exception):
+    """A non-string default's rendered spelling is captured by an exact ``str`` member.
+
+    The generated line would reload with the wrong type, so the whole field
+    renders as ``SET_PER_ENVIRONMENT``. Collection items are rendered inside a
+    joined generator, where one fragment cannot substitute the field's
+    placeholder, so the item renderer signals it out to ``format_default``.
+    This is a documented rendering result rather than a failure, and is caught
+    before the never-crash handler so it does not log a warning.
+    """
+
+
+def _render_collection_item(
+    item: object,
+    *,
+    dotenv: bool = False,
+    interpolate: bool,
+    field_type: TypeForm[Any] | None = None,
+) -> str:
     """Render a collection item, unwrapping ``Enum`` members to their values.
 
     ``str(Color.RED)`` is ``"Color.RED"``, which fails coercion when the
@@ -509,18 +528,53 @@ def _render_collection_item(item: object, *, dotenv: bool = False) -> str:
     its password verbatim.
 
     ``dotenv`` selects the wire form for scalar items (``timedelta``,
-    ``datetime``, ``Decimal``, ``UUID``) so the joined value parses back;
-    display rendering keeps ``str(item)``.
+    ``datetime``, ``Decimal``, ``UUID``) and UTF-8-decodes Literal bytes so
+    the joined value parses back; ``interpolate`` controls reference escaping
+    for those bytes. Display rendering keeps ``str(item)``.
     """
     if isinstance(item, Enum):
-        return _format_enum_member_value(item.value)
-    if isinstance(item, SecretStr):
-        return "<secret>"
-    if isinstance(item, BaseDsn):
-        return redact_url_password(str.__str__(item))
-    if dotenv and (formatted := _format_dotenv_scalar(item)) is not None:
-        return formatted
-    return str(item)
+        rendered = _format_enum_member_value(item.value)
+    elif isinstance(item, SecretStr):
+        rendered = "<secret>"
+    elif isinstance(item, BaseDsn):
+        rendered = redact_url_password(str.__str__(item))
+    elif dotenv and isinstance(item, bytes):
+        rendered = item.decode("utf-8")
+    elif dotenv and (formatted := _format_dotenv_scalar(item)) is not None:
+        rendered = formatted
+    else:
+        rendered = str(item)
+
+    if (
+        dotenv
+        and field_type is not None
+        and type(item) is not str
+        and not isinstance(item, (SecretStr, BaseDsn))
+        and _literal_string_member_matches(field_type, rendered)
+    ):
+        # Let format_default() replace the whole collection, not one joined
+        # fragment, with its established non-loadable-default placeholder.
+        raise _ShadowedLiteralDefault
+    if dotenv and isinstance(item, bytes) and interpolate:
+        rendered = _escape_interpolation(rendered)
+    return rendered
+
+
+def _collection_argument(field_type: TypeForm[Any], index: int) -> Any:
+    """Return one element/key/value annotation from an optionally wrapped collection."""
+    members = _union_members(field_type)
+    args = get_args(members[0]) if len(members) == 1 else ()
+    return args[index] if len(args) > index else None
+
+
+def _literal_string_member_matches(field_type: TypeForm[Any], rendered: str) -> bool:
+    """Whether exact string precedence would capture a non-string default's spelling."""
+    return any(
+        type(member) is str and member == rendered
+        for union_member in _union_members(field_type)
+        if get_origin(union_member) is Literal
+        for member in get_args(union_member)
+    )
 
 
 def _bounded(rendered: str, truncate: bool) -> str:
@@ -624,9 +678,19 @@ def _render_default_value(
     file form rather than the display form (see the ``Path`` branch and the
     non-``Json[...]`` scalar branch for
     ``timedelta``/``datetime``/``Decimal``/``UUID``, which applies top-level
-    and to collection items and ``dict`` keys and values).
+    and to collection items and ``dict`` keys and values). Literal bytes
+    defaults use their UTF-8 spelling in dotenv output; a non-string Literal
+    default captured by an exact string member uses the placeholder instead.
     """
     if value is None:
+        # render_dotenv turns a None default into an empty value. If an exact
+        # empty string member exists, that line would load the string instead.
+        if (
+            dotenv
+            and not is_optional_type(field_type)
+            and _literal_string_member_matches(field_type, "")
+        ):
+            return SET_PER_ENVIRONMENT
         return "None"
 
     # An opt-in sensitive field never renders secret material, whatever form
@@ -649,7 +713,10 @@ def _render_default_value(
             # Match the scalar DSN default render: password redacted, bounded
             # before surrounding quotes so forced truncation stays parseable.
             return f'"{_bounded(_format_enum_member_value(member_value), truncate)}"'
-        return _bounded(str(member_value), truncate)
+        rendered = str(member_value)
+        if dotenv and _literal_string_member_matches(field_type, rendered):
+            return SET_PER_ENVIRONMENT
+        return _bounded(rendered, truncate)
 
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
     # (e.g. `PostgresDsn | RedisDsn | None`) or when held by a loosely typed
@@ -683,6 +750,22 @@ def _render_default_value(
     if contains_sensitive_type(field_type):
         return "<secret>"
 
+    if (
+        dotenv
+        and isinstance(value, bytes)
+        and any(get_origin(member) is Literal for member in _union_members(field_type))
+    ):
+        # Literal bytes compare against the environment's UTF-8 encoding, so
+        # repr(value) ("b'x'") is not a loadable example. JSON quoting keeps
+        # dotenv-significant characters intact; undecodable bytes use the
+        # standard rendering-failure placeholder via format_default().
+        rendered = value.decode("utf-8")
+        if _literal_string_member_matches(field_type, rendered):
+            return SET_PER_ENVIRONMENT
+        if field_info.interpolate:
+            rendered = _escape_interpolation(rendered)
+        return json.dumps(_bounded(rendered, truncate), ensure_ascii=False)
+
     if isinstance(value, str):
         if is_string_like_type(field_type):
             # Str-typed fields keep the quoted rendering (pinned behavior).
@@ -697,10 +780,16 @@ def _render_default_value(
         return value
 
     if isinstance(value, bool):
-        return str(value)
+        rendered = str(value)
+        if dotenv and _literal_string_member_matches(field_type, rendered):
+            return SET_PER_ENVIRONMENT
+        return rendered
 
     if isinstance(value, (int, float)):
-        return str(value)
+        rendered = str(value)
+        if dotenv and _literal_string_member_matches(field_type, rendered):
+            return SET_PER_ENVIRONMENT
+        return rendered
 
     # Scalar types whose repr/str is not what the .env parser accepts get their
     # wire form only for dotenv output. Json[...] is excluded so a Json[Decimal]
@@ -737,9 +826,16 @@ def _render_default_value(
     # would parse back as a list containing the string "[]"). Enum items
     # unwrap to their values so the joined output parses back.
     if isinstance(value, (list, tuple)):
+        item_type = _collection_argument(field_type, 0)
         return _bounded(
             field_info.separator.join(
-                _render_collection_item(item, dotenv=dotenv) for item in value
+                _render_collection_item(
+                    item,
+                    dotenv=dotenv,
+                    interpolate=field_info.interpolate,
+                    field_type=item_type,
+                )
+                for item in value
             ),
             truncate,
         )
@@ -747,17 +843,28 @@ def _render_default_value(
     if isinstance(value, (set, frozenset)):
         # Hash order varies with PYTHONHASHSEED; sort the rendered strings
         # so .env.example output is deterministic (no diff churn).
-        items = sorted(_render_collection_item(item, dotenv=dotenv) for item in value)
+        item_type = _collection_argument(field_type, 0)
+        items = sorted(
+            _render_collection_item(
+                item,
+                dotenv=dotenv,
+                interpolate=field_info.interpolate,
+                field_type=item_type,
+            )
+            for item in value
+        )
         return _bounded(field_info.separator.join(items), truncate)
 
     # Keys route through the same item renderer as values: ``dict`` keys are
     # rendered in either mode so an ``Enum`` key unwraps and a sensitive key
     # (``BaseDsn``/``SecretStr``) masks instead of printing its secret.
     if isinstance(value, dict):
+        key_type = _collection_argument(field_type, 0)
+        value_type = _collection_argument(field_type, 1)
         return _bounded(
             field_info.separator.join(
-                f"{_render_collection_item(k, dotenv=dotenv)}"
-                f"={_render_collection_item(v, dotenv=dotenv)}"
+                f"{_render_collection_item(k, dotenv=dotenv, interpolate=field_info.interpolate, field_type=key_type)}"
+                f"={_render_collection_item(v, dotenv=dotenv, interpolate=field_info.interpolate, field_type=value_type)}"
                 for k, v in value.items()
             ),
             truncate,
@@ -786,7 +893,10 @@ def format_default(
     never crashes: a factory that raises, or a value that fails to render
     (e.g. a non-serializable ``Json[...]`` default), logs a warning and
     returns the ``SET_PER_ENVIRONMENT`` placeholder instead. Warnings
-    carry the exception type only — messages can embed secret values.
+    carry the exception type only — messages can embed secret values. A
+    shadowed non-string ``Literal`` default (see
+    ``_ShadowedLiteralDefault``) renders the same placeholder with no
+    warning: it is the documented output, not a failure.
     When ``truncate`` is ``None`` (the default), it resolves to ``not dotenv``
     so dotenv output defaults to full values while display output truncates.
     When truncating, joined/JSON/DSN/Path renders are capped at
@@ -824,6 +934,10 @@ def format_default(
         return _render_default_value(
             value, field_info, field_type, effective_truncate, dotenv=dotenv
         )
+    except _ShadowedLiteralDefault:
+        # The documented placeholder for a default that cannot be written as a
+        # loadable line; not a rendering failure, so it does not warn.
+        return SET_PER_ENVIRONMENT
     except Exception as exc:
         # The rendering pipeline must never crash generation (a broken
         # repr, an unserializable Json default, an exotic __str__). Log

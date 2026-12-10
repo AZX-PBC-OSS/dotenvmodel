@@ -8,6 +8,7 @@ path. `truncate` controls value-level truncation on every public entry point.
 import json
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -575,3 +576,145 @@ class TestTruncate:
         assert "d" * 60 not in output
         assert "v" * 40 not in output
         assert "..." in output
+
+
+class HealthState(Enum):
+    """Enum reached through an alias in the assembled config below."""
+
+    HEALTHY = "healthy"
+    DEGRADED = "degraded"
+
+
+type EndpointMode = Literal["push", "poll"]
+type RetryCount = Literal[3, 5]
+type HealthStateAlias = HealthState
+type ReportingKey = SecretStr
+
+
+class TelemetrySection(DotEnvConfig):
+    """Declares no policies, so it inherits all three from the root."""
+
+    env_prefix = "ASSEMBLY_TELEMETRY_"
+    retries: RetryCount = Field(default=3)
+    mode: EndpointMode = Field(default="poll")
+    state: HealthStateAlias = Field(default=HealthState.HEALTHY)
+    api_key: ReportingKey = Field(min_length=8)
+
+
+type TelemetrySectionAlias = TelemetrySection
+
+
+class BillingSection(DotEnvConfig):
+    """Overrides strip_strings and inherits the other two policies."""
+
+    env_prefix = "ASSEMBLY_BILLING_"
+    strip_strings = False
+
+    plan: str = Field(default="free")
+    api_key: ReportingKey = Field(min_length=8)
+    template: str = Field(default="${BASE}/v1")
+
+
+type BillingSectionAlias = BillingSection
+
+
+class AssemblyDescribeApp(DotEnvConfig):
+    """Root with every section policy non-default, hosting aliased sections."""
+
+    env_prefix = "ASSEMBLY_"
+    strip_strings = True
+    url_unquote_secrets = False
+    interpolate_values = False
+
+    mode: EndpointMode = Field(default="poll")
+    telemetry: TelemetrySectionAlias = Field(default_factory=TelemetrySection)
+    billing: BillingSectionAlias = Field(default_factory=BillingSection)
+
+
+class TestAssembledAliasedSectionsDescribe:
+    """describe() and generate_env_example() render the fully assembled
+    composition: PEP 695 aliases on nested sections and Literal/Enum/SecretStr
+    field types, with inherited and overridden section policies.
+    """
+
+    def test_recursive_describe_expands_aliased_sections_with_policies(self) -> None:
+        _, _, fields = describe_class(AssemblyDescribeApp)
+
+        assert [f.field_name for f in fields] == [
+            "mode",
+            "telemetry.retries",
+            "telemetry.mode",
+            "telemetry.state",
+            "telemetry.api_key",
+            "billing.plan",
+            "billing.api_key",
+            "billing.template",
+        ]
+
+        rows = {f.field_name: f for f in fields}
+        # Aliased field types render expanded, like their underlying types.
+        assert rows["telemetry.retries"].type_name == "Literal[3, 5]"
+        assert rows["telemetry.state"].type_name == "HealthState (healthy, degraded)"
+        assert rows["telemetry.api_key"].type_name == "SecretStr"
+
+        # The inheriting section shows every root policy...
+        assert "strip" in rows["telemetry.mode"].constraints
+        assert "url_unquote=False" in rows["telemetry.api_key"].constraints
+        assert "interpolate=False" in rows["telemetry.mode"].constraints
+        # ...the overriding section shows only the two it inherits.
+        assert "strip" not in rows["billing.plan"].constraints
+        assert "url_unquote=False" in rows["billing.api_key"].constraints
+        assert "interpolate=False" in rows["billing.template"].constraints
+
+    def test_shallow_describe_keeps_aliased_sections_opaque(self) -> None:
+        _, _, fields = describe_class(AssemblyDescribeApp, recursive=False)
+
+        assert [f.field_name for f in fields] == ["mode", "telemetry", "billing"]
+        assert [f.type_name for f in fields] == [
+            "Literal[push, poll]",
+            "TelemetrySection",
+            "BillingSection",
+        ]
+        # The root's own Literal[str] leaf keeps its real markers; the two
+        # section rows stay section-only, with no leaf policy leakage.
+        assert "strip" in fields[0].constraints
+        for row in fields[1:]:
+            assert row.constraints == "-"
+
+    def test_public_describe_json_renders_the_assembled_tree(self) -> None:
+        output = AssemblyDescribeApp.describe(output_format="json")
+
+        data = json.loads(output)
+        assert [f["field_name"] for f in data["fields"]] == [
+            "mode",
+            "telemetry.retries",
+            "telemetry.mode",
+            "telemetry.state",
+            "telemetry.api_key",
+            "billing.plan",
+            "billing.api_key",
+            "billing.template",
+        ]
+        assert data["fields"][1]["type_name"] == "Literal[3, 5]"
+
+    def test_env_example_renders_aliased_sections_and_masks_secrets(self) -> None:
+        example = AssemblyDescribeApp.generate_env_example()
+
+        assert "# All variables prefixed with: ASSEMBLY_" in example
+        # Non-string Literal and Enum defaults render as their values.
+        assert "# ASSEMBLY_TELEMETRY_RETRIES=3" in example
+        assert "# ASSEMBLY_TELEMETRY_STATE=healthy" in example
+        # Required aliased secrets render as an uncommented placeholder...
+        assert "\nASSEMBLY_TELEMETRY_API_KEY=\n" in example
+        # ...and the policy markers reach the example's constraint comments.
+        assert "# Type: Literal[3, 5] | Constraints: interpolate=False" in example
+        assert (
+            "# Type: SecretStr | Constraints: min_length=8, strip, interpolate=False, url_unquote=False"
+            in example
+        )
+        assert (
+            "# Type: SecretStr | Constraints: min_length=8, interpolate=False, url_unquote=False"
+            in example
+        )
+        # The overriding section keeps its inherited interpolation opt-out.
+        assert '# ASSEMBLY_BILLING_TEMPLATE="${BASE}/v1"' in example

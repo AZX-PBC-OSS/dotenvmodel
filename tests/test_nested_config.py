@@ -10,10 +10,18 @@ bare-constructs the nested class without ever calling _load_fields() on it,
 so every one of its fields stayed at that reset-to-None class attribute.
 """
 
+from enum import Enum
+from pathlib import Path
+from typing import Literal
+
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
-from dotenvmodel.exceptions import ConstraintViolationError, MultipleValidationErrors
+from dotenvmodel import DotEnvConfig, Field, SecretStr
+from dotenvmodel.exceptions import (
+    ConstraintViolationError,
+    MultipleValidationErrors,
+    TypeCoercionError,
+)
 
 
 class Nested(DotEnvConfig):
@@ -294,3 +302,148 @@ class TestDeeplyNestedConfig:
         config = Top.load_from_dict({"APP_MID_INNER_VALUE": "42"})
 
         assert config.mid.inner.value == 42
+
+
+class DeployMode(Enum):
+    """Enum reached through an alias in the assembled configs below."""
+
+    BLUE = "blue"
+    GREEN = "green"
+
+
+type RestartMode = Literal["graceful", "hard"]
+type WorkerCount = Literal[2, 3]
+type DeployModeAlias = DeployMode
+type ServiceToken = SecretStr
+
+
+class CacheSection(DotEnvConfig):
+    """Declares no policies, so it inherits all three from the root."""
+
+    env_prefix = "ASSEMBLY_CACHE_"
+    workers: WorkerCount = Field(default=3)
+    restart: RestartMode = Field(default="graceful")
+    mode: DeployModeAlias = Field(default=DeployMode.GREEN)
+    token: ServiceToken = Field(min_length=8)
+
+
+type CacheSectionAlias = CacheSection
+
+
+class AssetsSection(DotEnvConfig):
+    """Overrides strip_strings and inherits the other two policies."""
+
+    env_prefix = "ASSEMBLY_ASSETS_"
+    strip_strings = False
+
+    label: str = Field(default="assets")
+    token: ServiceToken = Field(min_length=8)
+    template: str = Field(default="${BASE}/v1")
+
+
+type AssetsSectionAlias = AssetsSection
+
+
+class AssemblyApp(DotEnvConfig):
+    """Root with every section policy non-default, hosting aliased sections."""
+
+    env_prefix = "ASSEMBLY_"
+    strip_strings = True
+    url_unquote_secrets = False
+    interpolate_values = False
+
+    restart: RestartMode = Field(default="graceful")
+    cache: CacheSectionAlias = Field(default_factory=CacheSection)
+    assets: AssetsSectionAlias = Field(default_factory=AssetsSection)
+
+
+def _write_assembly_env(
+    path: Path,
+    *,
+    workers: str = "",
+    restart: str = "  hard  ",
+    cache_token: str = "a%2Fb-${BASE}-cache-token-value",
+) -> None:
+    path.write_text(
+        f"ASSEMBLY_RESTART={restart}\n"
+        f"ASSEMBLY_CACHE_WORKERS={workers}\n"
+        "ASSEMBLY_CACHE_RESTART=  graceful  \n"
+        'ASSEMBLY_CACHE_MODE="   "\n'
+        f"ASSEMBLY_CACHE_TOKEN={cache_token}\n"
+        'ASSEMBLY_ASSETS_LABEL="  padded  "\n'
+        "ASSEMBLY_ASSETS_TOKEN=c%2Fd-assets-token-value\n"
+        "ASSEMBLY_ASSETS_TEMPLATE=${BASE}/v1\n"
+    )
+
+
+class TestAssembledAliasedSections:
+    """The composed behaviour loads through the real load()/reload() entry
+    points against a real .env file: PEP 695 aliases on nested sections and on
+    Literal/Enum/SecretStr field types, non-string Literal members, blank-value
+    default fallback, and nested section policy inheritance/override.
+    """
+
+    def test_real_dotenv_load_applies_every_policy_through_aliases(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        _write_assembly_env(tmp_path / ".env")
+        monkeypatch.setenv("BASE", "resolved")
+
+        config = AssemblyApp.load(env_dir=tmp_path)
+
+        # Root policy, applied to a Literal[str] field: padded value stripped.
+        assert config.restart == "hard"
+        # Inherited strip_strings: padded Literal[str] stripped in the section too.
+        assert config.cache.restart == "graceful"
+        # Both inherited fidelity opt-outs preserve the aliased SecretStr verbatim.
+        assert config.cache.token.get_secret_value() == "a%2Fb-${BASE}-cache-token-value"
+        # Overridden strip_strings: padding survives in the overriding section.
+        assert config.assets.label == "  padded  "
+        # ...while the other two policies are still inherited there.
+        assert config.assets.token.get_secret_value() == "c%2Fd-assets-token-value"
+        assert config.assets.template == "${BASE}/v1"
+
+    @pytest.mark.parametrize("workers_raw", ["", "   "], ids=["empty", "whitespace_only"])
+    def test_blank_values_fall_back_to_defaults_through_aliases(
+        self, tmp_path, workers_raw
+    ) -> None:
+        # A blank value for the non-string Literal resolves its default, and a
+        # whitespace-only value for the aliased Enum does the same.
+        _write_assembly_env(tmp_path / ".env", workers=workers_raw)
+
+        config = AssemblyApp.load(env_dir=tmp_path)
+
+        assert config.cache.workers == 3
+        assert config.cache.mode is DeployMode.GREEN
+
+    def test_reload_reloads_composed_sections_from_the_dotfile(self, tmp_path, monkeypatch) -> None:
+        _write_assembly_env(tmp_path / ".env")
+        monkeypatch.setenv("BASE", "resolved")
+
+        config = AssemblyApp.load(env_dir=tmp_path)
+        assert config.cache.workers == 3
+
+        _write_assembly_env(tmp_path / ".env", workers="2", restart="  graceful  ")
+        config.reload()
+
+        assert config.cache.workers == 2
+        assert config.restart == "graceful"
+        # Reload keeps every composed policy, not just the overridden one.
+        assert config.assets.label == "  padded  "
+        assert config.cache.token.get_secret_value() == "a%2Fb-${BASE}-cache-token-value"
+        assert config.assets.template == "${BASE}/v1"
+
+    def test_constraint_failure_masks_the_aliased_secret(self, tmp_path) -> None:
+        _write_assembly_env(tmp_path / ".env", cache_token="short")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            AssemblyApp.load(env_dir=tmp_path)
+
+        assert "short" not in str(exc_info.value)
+        assert "**********" in str(exc_info.value)
+
+    def test_invalid_non_string_literal_member_reports_the_allowed_values(self, tmp_path) -> None:
+        _write_assembly_env(tmp_path / ".env", workers="4", restart="hard")
+
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            AssemblyApp.load(env_dir=tmp_path)
