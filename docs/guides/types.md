@@ -274,9 +274,11 @@ Collection types are parsed from comma-separated strings by default. Use the `se
 
 === "Timedelta"
 
-    `timedelta` accepts human-readable duration strings.
+    `timedelta` accepts human-readable duration strings and ISO-8601 durations.
 
     **Supported units (case-insensitive):** `ms`, `s`, `m`, `h`, `d`, `w`
+
+    **ISO-8601 designators (case-insensitive):** `W` (weeks), `D` (days), and `H`, `M`, `S` after `T`
 
     ```python
     from datetime import timedelta
@@ -287,10 +289,10 @@ Collection types are parsed from comma-separated strings by default. Use the `se
     ```
 
     ```bash
-    # .env — all of these produce timedelta(hours=1, minutes=30):
+    # .env — human-readable or ISO-8601, both produce timedelta(hours=1, minutes=30):
     CACHE_TTL=1h30m
-    # or as plain seconds:
-    CACHE_TTL=5400
+    # or: CACHE_TTL=PT1H30M
+    # or as plain seconds: CACHE_TTL=5400
     ```
 
     ```python
@@ -308,9 +310,20 @@ Collection types are parsed from comma-separated strings by default. Use the `se
         | `500ms` | 500 milliseconds |
         | `1w` | 1 week |
         | `1d2h30m` or `1d 2h 30m` | 1 day 2 hours 30 minutes |
+        | `PT5S` | 5 seconds (ISO-8601) |
+        | `PT24H` or `P1D` | 1 day (ISO-8601) |
+        | `P2W` | 2 weeks (ISO-8601) |
+        | `P1W2DT3H4M5S` | 1 week 2 days 3 hours 4 minutes 5 seconds (ISO-8601) |
+        | `PT0.5S` or `PT0,5S` | half a second (ISO-8601, `.` or `,`) |
+        | `-PT30M` | minus 30 minutes (ISO-8601, leading sign) |
 
     !!! note "The whole string must parse"
         Optional whitespace is allowed around the value and between `<amount><unit>` components, but trailing or embedded non-duration characters are rejected rather than ignored: `1hour` and `1h; rm -rf /` raise `TypeCoercionError` instead of silently becoming one hour. Out-of-range durations (e.g. `1e20` seconds) also raise `TypeCoercionError`.
+
+    !!! warning "ISO-8601 durations"
+        ISO-8601 durations must use the canonical order `P[n]W[n]D[T[n]H[n]M[n]S]` (combining weeks with days or time follows ISO 8601-2); a decimal `.` or `,` is allowed only on the final present component (`PT0.5S` and `P1DT2.5H` parse, `PT1.5H30M` does not). Empty designators (`P`, `PT`), a dangling `T`, scientific notation, internal whitespace, and non-ASCII digits raise `TypeCoercionError`.
+
+        Calendar years (`P1Y`) and date-position months (`P1M`, before `T`) are rejected with an actionable message because a `timedelta` cannot represent them; use days or weeks (`P30D`, `P2W`) instead. `PT1M` after `T` is one minute and parses normally.
 
 ---
 
@@ -407,6 +420,28 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     print(config.database_url.password)  # pass (URL-decoded)
     ```
 
+    libpq's comma-separated multi-host form is accepted too, including IPv6
+    literals. Every endpoint is validated when the DSN is constructed, `hosts`
+    exposes all of them, and `host`/`port` report the primary (first) one:
+
+    ```bash
+    # .env
+    DATABASE_URL=postgresql://user:pass@primary.db.internal:5432,replica.db.internal:5433/mydb?target_session_attrs=read-write
+    ```
+
+    ```python
+    config = Config.load()
+    print(config.database_url.hosts)  # (('primary.db.internal', 5432), ('replica.db.internal', 5433))
+    print(config.database_url.host)  # primary.db.internal
+    print(config.database_url.port)  # 5432
+    ```
+
+    An entry without a port resolves to `5432`, and `str(config.database_url)`
+    stays the raw connection string for drivers. `.parsed` returns the raw
+    `urllib.parse.ParseResult`, whose `.port` is single-host-oriented and on a
+    multi-host DSN can raise, return `None`, or report another endpoint's port;
+    `.hostname` can likewise be the combined host list. Use `hosts` for endpoints.
+
 === "RedisDsn"
 
     Validates Redis connection strings. Accepts `redis://` and `rediss://` (SSL) schemes. Default port: `6379`.
@@ -432,10 +467,16 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     ```
 
 !!! info "Available properties"
-    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property.
+    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint.
 
-!!! note "Port validation"
-    DSNs use standard single-host URL syntax (`urllib.parse.urlparse`). A malformed or out-of-range port (anything outside `0`–`65535`) — including non-standard multi-host netlocs such as `postgresql://h1:5432,h2:5433/db` — is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
+!!! note "Port and host validation"
+    A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
+
+    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`).
+
+    All DSN types reject C0 control characters in a `scheme://` authority. In particular, stdlib parsing removes tabs and newlines that would otherwise remain in the raw string passed to a driver.
+
+    `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`).
 
 ---
 

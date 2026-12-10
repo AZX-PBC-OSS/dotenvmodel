@@ -141,7 +141,7 @@ except ConstraintViolationError as e:
 
 ### Masked values
 
-For `SecretStr` and plain `Field(sensitive=True)` fields, the `value` attribute and message show the mask (`**********`) instead of the plaintext. A sensitive plain-field coercion failure carries no chained cause or context. DSN-formatted errors instead keep their existing URL-password redaction (`user:***@host`) on constraint errors and mask `value` as `SecretStr('**********')` while retaining the scheme/host diagnostic on coercion errors. Because DSN redaction only covers userinfo, query-string, and fragment credentials (not URL path tokens), treat `value` on a DSN constraint error as secret if credentials appear in the path.
+For `SecretStr` and plain `Field(sensitive=True)` fields, the `value` attribute and message show the mask (`**********`) instead of the plaintext. A sensitive plain-field coercion failure carries no chained cause or context. DSN-formatted errors instead keep their existing URL-password redaction (`user:***@host`) on constraint errors and mask `value` as `SecretStr('**********')` while retaining the scheme/host diagnostic on coercion errors. Because DSN redaction only covers userinfo, invalid-port-position, query-string, and fragment credentials (not URL path tokens), treat `value` on a DSN constraint error as secret if credentials appear in the path.
 
 ## UnknownFieldError
 

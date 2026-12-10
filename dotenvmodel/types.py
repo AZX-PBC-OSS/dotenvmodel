@@ -5,7 +5,7 @@ import json
 import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING, Any, Self, get_origin
+from typing import TYPE_CHECKING, Any, Self, get_origin, override
 from urllib.parse import ParseResult, unquote, urlparse
 from uuid import UUID
 
@@ -14,6 +14,12 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.exceptions import TypeCoercionError
+
+# Fixed URL-validation messages. They carry no part of the rejected value, so a
+# credential pasted into a DSN cannot surface through a construction error.
+_MISSING_HOST = "URL must have a host"
+_INVALID_PORT = "URL contains an invalid port; expected an integer from 0 to 65535"
+_MALFORMED_URL = "URL is malformed"
 
 
 class SecretStr:
@@ -135,6 +141,48 @@ class SecretStr:
         return hash(self.__secret)
 
 
+def _parse_url_or_none(value: str) -> ParseResult | None:
+    """Return `urlparse(value)`, or `None` when it rejects the value.
+
+    Catching the `ValueError` here keeps the caller's `raise` outside an
+    `except` block, so the reported error never chains the original message —
+    which can quote the raw netloc, password included.
+    """
+    try:
+        return urlparse(value)
+    except ValueError:
+        return None
+
+
+def _split_scheme_authority(value: str) -> tuple[str, str, str] | None:
+    """Split a `scheme://authority` URL into scheme, authority, and tail.
+
+    The authority boundary mirrors `urllib.parse` (it ends at the first `/`,
+    `?`, or `#`; `;` is data), but the text is unmodified, so the characters
+    `urlparse` silently strips (tab, CR, LF) are still visible. Returns `None`
+    when the value has no `://`.
+    """
+    scheme, separator, rest = value.partition("://")
+    if not separator:
+        return None
+    for index, char in enumerate(rest):
+        if char in "/?#":
+            return scheme, rest[:index], rest[index:]
+    return scheme, rest, ""
+
+
+def _authority_has_control_characters(value: str) -> bool:
+    """True when a `scheme://` URL's authority contains a C0 control character.
+
+    `urlparse` drops tab, CR, and LF from the whole URL before splitting, so
+    such a character disappears from `netloc` while still sitting in the raw
+    string handed to a database driver. Rejecting it keeps validation and
+    driver input in agreement.
+    """
+    split = _split_scheme_authority(value)
+    return split is not None and any(ord(char) < 0x20 for char in split[1])
+
+
 class BaseDsn(str):
     """Base class for DSN (Data Source Name) types.
 
@@ -146,6 +194,12 @@ class BaseDsn(str):
         - When you need a custom DSN type with specific scheme validation
         - When you need parsed URL components as properties
 
+    Subclasses can override two protected classmethod hooks:
+        - `_parse_url`: turn the raw string into a `ParseResult` (default:
+          `urllib.parse.urlparse`)
+        - `_validate_authority`: validate the parsed authority (default: one
+          host when `require_host` is true, no host lists, and a valid port)
+
     Class Attributes:
         allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https"))
         require_host: Whether the URL must have a host/netloc component (default True)
@@ -154,8 +208,9 @@ class BaseDsn(str):
     Properties:
         parsed: The `urllib.parse.ParseResult` for the URL
         scheme: URL scheme (e.g., "https")
-        host: URL hostname
-        port: URL port number (or `default_port` if not specified)
+        host: URL hostname (the primary host for a multi-host `PostgresDsn`)
+        port: URL port number (or `default_port` if not specified; the primary
+            endpoint's port for a multi-host `PostgresDsn`)
         path: URL path
         query: URL query string
         username: URL username (or None)
@@ -174,14 +229,7 @@ class BaseDsn(str):
 
     def __new__(cls, value: str) -> Self:
         """Validate and create DSN instance."""
-        try:
-            parsed = urlparse(value)
-        except ValueError:
-            # NFKC validation can quote the raw netloc, including a password.
-            # Assign a sentinel and raise only after leaving the except block.
-            parsed = None
-        if parsed is None:
-            raise ValueError("URL is malformed")
+        parsed = cls._parse_url(value)
 
         # Check for scheme
         if not parsed.scheme:
@@ -193,24 +241,53 @@ class BaseDsn(str):
             schemes_str = " or ".join(cls.allowed_schemes)
             raise ValueError(f"URL scheme must be {schemes_str}, got: {parsed.scheme}")
 
-        # Check for host if required
-        if cls.require_host and not parsed.netloc:
-            raise ValueError("URL must have a host")
+        cls._validate_authority(parsed)
 
-        # Validate the port eagerly. urlparse validates it lazily through the
-        # `.port` accessor, whose ValueError can quote the text occupying the
-        # port position — a netloc missing its "@host" puts the plaintext
-        # password there. Raise outside the except so __cause__/__context__
-        # stay empty and the quoted text cannot ride along.
+        return str.__new__(cls, value)
+
+    @classmethod
+    def _parse_url(cls, value: str) -> ParseResult:
+        """Parse `value` into a `ParseResult`, rejecting malformed URLs.
+
+        The default uses `urllib.parse.urlparse` and additionally rejects C0
+        control characters in the raw authority, which `urlparse` may otherwise
+        strip. A subclass that supports extra authority syntax overrides this.
+        A parse failure is reported with a fixed message raised outside any `except`
+        block, so `__cause__`/`__context__` stay empty and the raw netloc text
+        CPython may quote (which can include a password) never reaches the
+        caller.
+        """
+        parsed = _parse_url_or_none(value)
+        if parsed is None or _authority_has_control_characters(value):
+            raise ValueError(_MALFORMED_URL)
+        return parsed
+
+    @classmethod
+    def _validate_authority(cls, parsed: ParseResult) -> None:
+        """Validate the authority of a single-host URL.
+
+        Rejects an empty hostname (`http://user:pass@/`, `redis://:6379/0`), a
+        comma-separated host list, and a port that is not an integer in
+        0-65535. Commas remain legal in the userinfo, so
+        `http://u,1:p,w@example.com/path` is still accepted.
+        """
+        if cls.require_host and not parsed.hostname:
+            raise ValueError(_MISSING_HOST)
+
+        hostlist = parsed.netloc.rpartition("@")[2]
+        if "," in hostlist:
+            raise ValueError(_MALFORMED_URL)
+
+        # urlparse validates the port lazily through `.port`, whose ValueError
+        # can quote the text occupying the port position. Raise a fixed message
+        # outside the except so no quoted text rides along.
         invalid_port = False
         try:
             _ = parsed.port
         except ValueError:
             invalid_port = True
         if invalid_port:
-            raise ValueError("URL contains an invalid port; expected an integer from 0 to 65535")
-
-        return str.__new__(cls, value)
+            raise ValueError(_INVALID_PORT)
 
     def __repr__(self) -> str:
         """Return a redacted ``repr`` with any password masked.
@@ -227,8 +304,16 @@ class BaseDsn(str):
 
     @property
     def parsed(self) -> ParseResult:
-        """Get the parsed URL components."""
-        return urlparse(self)
+        """Get the parsed URL components.
+
+        Parsing goes through the same hook construction used, so a DSN form a
+        subclass supports (a multi-host `PostgresDsn`, for example) parses here
+        too. The result is the raw `ParseResult`: stdlib `parsed.port` is
+        single-host-oriented and on a multi-host DSN can raise, return `None`,
+        or report another endpoint's port; `parsed.hostname` can likewise be the
+        combined host list. Use `hosts` for those endpoints.
+        """
+        return type(self)._parse_url(str.__str__(self))
 
     @property
     def scheme(self) -> str:
@@ -282,6 +367,8 @@ class HttpUrl(BaseDsn):
 
     Allowed schemes: `http`, `https`
     Default port: None (uses port from URL or protocol default)
+    Hosts: exactly one; a comma-separated host list or an empty hostname is
+        rejected at construction.
 
     Example:
         ```python
@@ -305,36 +392,142 @@ class HttpUrl(BaseDsn):
     allowed_schemes = ("http", "https")
 
 
+# The built-in PostgreSQL endpoint port and the fallback when a subclass sets
+# `default_port` to None.
+_POSTGRES_DEFAULT_PORT = 5432
+
+
+def _recover_libpq_multi_host(value: str) -> ParseResult | None:
+    """Parse a libpq multi-host URL that `urllib.parse` rejects.
+
+    CPython's bracketed-host validation accepts an IPv6 literal only as the
+    whole host, so a comma-separated list that mixes IPv6 literals
+    (`h1:5432,[::1]:5433`, `[::1],[2001:db8::1]`) raises "Invalid IPv6 URL"
+    even though libpq accepts it. The authority is sliced by hand and re-parsed
+    with a placeholder host so CPython still validates the scheme, the
+    userinfo (NFKC included), and the tail; the raw authority is restored onto
+    the result afterwards.
+
+    Returns `None` when the value is not a recoverable multi-host authority, so
+    the caller reports a fixed error.
+    """
+    split = _split_scheme_authority(value)
+    if split is None:
+        return None
+    scheme, raw_netloc, tail = split
+
+    # Splitting userinfo at the last ``@`` keeps a literal ``@`` or ``,`` in
+    # the password with the userinfo instead of hiding it in the host list.
+    userinfo, at, hostlist = raw_netloc.rpartition("@")
+    if "," not in hostlist or ("[" not in hostlist and "]" not in hostlist):
+        return None
+
+    placeholder = _parse_url_or_none(f"{scheme}://{userinfo}{at}placeholder{tail}")
+    if placeholder is None:
+        return None
+    return placeholder._replace(netloc=raw_netloc)
+
+
+def _parse_postgres_hosts(
+    netloc: str, default_port: int, *, require_host: bool = True
+) -> tuple[tuple[str, int], ...]:
+    """Resolve every endpoint in a libpq (possibly multi-host) authority.
+
+    The single source of truth for `PostgresDsn.hosts` and for construction-time
+    validation, so the two can never disagree. libpq separates endpoints with
+    literal commas and each entry is a `host[:port]` with bracketed IPv6
+    literals; the split happens after the last ``@`` and without unquoting, so
+    ``@`` and ``,`` inside the password and percent-encoded socket hosts
+    (`%2Fvar%2Frun%2Fpostgresql`) survive.
+
+    Raises:
+        ValueError: when the authority has no host (and `require_host` is true),
+            an empty or whitespace entry, a malformed bracket literal, or an
+            invalid port.
+    """
+    _, _, hostlist = netloc.rpartition("@")
+    if not hostlist:
+        if require_host:
+            raise ValueError(_MISSING_HOST)
+        return ()
+
+    hosts: list[tuple[str, int]] = []
+    for entry in hostlist.split(","):
+        if not entry:
+            raise ValueError(_MISSING_HOST)
+        if any(char.isspace() or ord(char) < 0x20 for char in entry):
+            raise ValueError(_MALFORMED_URL)
+        # urlparse reads a trailing empty port as "no port" and silently falls
+        # back to the default, so reject it explicitly.
+        if entry.endswith(":"):
+            raise ValueError(_INVALID_PORT)
+
+        # Parsing the entry standalone re-runs stdlib's bracket and NFKC
+        # validation on every host, not just the first one.
+        parsed = _parse_url_or_none(f"//{entry}")
+        if parsed is None:
+            raise ValueError(_MALFORMED_URL)
+        hostname = parsed.hostname
+        if not hostname:
+            raise ValueError(_MISSING_HOST)
+
+        invalid_port = False
+        port: int | None = None
+        try:
+            port = parsed.port
+        except ValueError:
+            invalid_port = True
+        if invalid_port:
+            raise ValueError(_INVALID_PORT)
+
+        hosts.append((hostname, default_port if port is None else port))
+    return tuple(hosts)
+
+
 class PostgresDsn(BaseDsn):
     """A DSN type for PostgreSQL database URLs.
 
-    Validates that the URL follows PostgreSQL connection string format.
-    Accepts both `postgresql://` and `postgres://` schemes.
-    Default port is 5432 if not specified in the URL.
+    Validates PostgreSQL connection strings, including libpq's
+    comma-separated multi-host form. Accepts both `postgresql://` and
+    `postgres://` schemes. Default port is 5432 for any endpoint that omits
+    one.
 
     When to use:
         - For PostgreSQL connection strings
         - When you need to extract database name, username, or password
+        - When the connection targets several hosts (failover, read replicas)
 
     Allowed schemes: `postgresql`, `postgres`
     Default port: 5432
 
     Additional Properties:
         database: Database name extracted from the URL path
+        hosts: Every endpoint as an ordered tuple of `(host, port)` pairs, one
+            for a single-host DSN and one per comma-separated entry otherwise
+        host: The primary (first) endpoint's host
+        port: The primary (first) endpoint's port
 
     Example:
         ```python
         class Config(DotEnvConfig):
             database_url: PostgresDsn = Field()
-            # Environment: DATABASE_URL=postgresql://user:pass@localhost:5432/mydb
+            # Environment:
+            # DATABASE_URL=postgresql://user:pass@primary:5432,replica:5432/mydb
 
         config = Config.load()
-        print(config.database_url.host)      # localhost
+        print(config.database_url.hosts)     # (('primary', 5432), ('replica', 5432))
+        print(config.database_url.host)      # primary
         print(config.database_url.port)      # 5432
         print(config.database_url.database)  # mydb
         print(config.database_url.username)  # user
         print(config.database_url.password)  # pass (URL-decoded)
         ```
+
+    Note:
+        `.parsed` returns the raw `urllib.parse.ParseResult`, whose `.port` is
+        single-host-oriented and on a multi-host DSN can raise, return `None`,
+        or report another endpoint's port. Its `.hostname` can likewise be the
+        combined host list. Use `.hosts` for endpoints.
 
     See Also:
         - [`BaseDsn`][dotenvmodel.types.BaseDsn]: Base class with all properties.
@@ -342,7 +535,71 @@ class PostgresDsn(BaseDsn):
     """
 
     allowed_schemes = ("postgresql", "postgres")
-    default_port = 5432
+    default_port = _POSTGRES_DEFAULT_PORT
+
+    @classmethod
+    @override
+    def _parse_url(cls, value: str) -> ParseResult:
+        """Parse a single- or multi-host PostgreSQL URL.
+
+        `urlparse` handles most DSNs; a multi-host list containing IPv6
+        literals fails its bracketed-host check and is recovered by
+        `_recover_libpq_multi_host`.
+        """
+        if _authority_has_control_characters(value):
+            raise ValueError(_MALFORMED_URL)
+        parsed = _parse_url_or_none(value)
+        if parsed is not None:
+            return parsed
+        recovered = _recover_libpq_multi_host(value)
+        if recovered is None:
+            raise ValueError(_MALFORMED_URL)
+        return recovered
+
+    @classmethod
+    def _effective_default_port(cls) -> int:
+        """Return `default_port`, falling back to PostgreSQL's 5432 when unset."""
+        return _POSTGRES_DEFAULT_PORT if cls.default_port is None else cls.default_port
+
+    @classmethod
+    @override
+    def _validate_authority(cls, parsed: ParseResult) -> None:
+        """Validate every endpoint in the (possibly multi-host) authority."""
+        _parse_postgres_hosts(
+            parsed.netloc,
+            cls._effective_default_port(),
+            require_host=cls.require_host,
+        )
+
+    @property
+    def hosts(self) -> tuple[tuple[str, int], ...]:
+        """Get every endpoint as an ordered `(host, port)` pair.
+
+        A single-host DSN yields a 1-tuple; a multi-host DSN yields one pair per
+        comma-separated entry, in URL order; a hostless subclass with
+        `require_host = False` yields `()`. An entry without a port resolves to
+        this DSN's `default_port`.
+        """
+        cls = type(self)
+        return _parse_postgres_hosts(
+            self.parsed.netloc,
+            cls._effective_default_port(),
+            require_host=cls.require_host,
+        )
+
+    @property
+    @override
+    def host(self) -> str:
+        """Get the primary (first) endpoint's host, or `""` when hostless."""
+        hosts = self.hosts
+        return hosts[0][0] if hosts else ""
+
+    @property
+    @override
+    def port(self) -> int:
+        """Get the primary (first) endpoint's port, or `default_port` when hostless."""
+        hosts = self.hosts
+        return hosts[0][1] if hosts else type(self)._effective_default_port()
 
     @property
     def database(self) -> str:
@@ -363,6 +620,8 @@ class RedisDsn(BaseDsn):
 
     Allowed schemes: `redis`, `rediss` (SSL)
     Default port: 6379
+    Hosts: exactly one; a comma-separated host list or an empty hostname is
+        rejected at construction.
 
     Additional Properties:
         database: Redis database number extracted from the URL path (default 0)
@@ -540,12 +799,49 @@ _UNIT_SECONDS = {
     "w": 604800.0,
 }
 
+# A single ISO-8601 amount: integer digits with an optional fractional part
+# written with a full stop or a comma.
+_ISO_AMOUNT = r"[0-9]+(?:[.,][0-9]+)?"
+
+# The ISO-8601 duration grammar. Calendar years (`Y`) and date-position months
+# (`M` before `T`) are deliberately part of the pattern so a well-formed
+# "P1Y"/"P1M" reaches the actionable unrepresentable-unit error instead of the
+# generic invalid-format hint. `M` after `T` is minutes. re.ASCII keeps
+# non-ASCII digits and Unicode case pairs (U+017F long s matching `s`, for
+# example) out of the match while re.IGNORECASE makes the designators
+# case-insensitive.
+_ISO_DURATION = re.compile(
+    rf"""
+    (?P<sign>[+-]?)
+    p
+    (?:(?P<years>{_ISO_AMOUNT})y)?
+    (?:(?P<months>{_ISO_AMOUNT})m)?
+    (?:(?P<weeks>{_ISO_AMOUNT})w)?
+    (?:(?P<days>{_ISO_AMOUNT})d)?
+    (?:
+        (?P<time_separator>t)
+        (?:(?P<hours>{_ISO_AMOUNT})h)?
+        (?:(?P<minutes>{_ISO_AMOUNT})m)?
+        (?:(?P<seconds>{_ISO_AMOUNT})s)?
+    )?
+    """,
+    re.ASCII | re.IGNORECASE | re.VERBOSE,
+)
+
+# Only P-designated input enters the ISO path, keeping the legacy grammar
+# (plain seconds, scientific notation, "1h30m", ...) on its existing path.
+_ISO_DURATION_PREFIX = re.compile(r"[+-]?[Pp]")
+
+_ISO_DURATION_UNITS = ("weeks", "days", "hours", "minutes", "seconds")
+_ISO_DURATION_TIME_UNITS = ("hours", "minutes", "seconds")
+
 
 def _invalid_timedelta(value: str) -> ValueError:
     """Build the error for a duration string that does not fully parse."""
     return ValueError(
         f"Invalid timedelta format: {value}. "
-        "Expected format like '90' (seconds), '1h30m', '-30m', '2d', etc."
+        "Expected format like '90' (seconds), '1h30m', '-30m', '2d', "
+        "or an ISO-8601 duration such as 'PT5S' or 'P1DT2H'."
     )
 
 
@@ -581,8 +877,79 @@ def _duration_seconds(text: str, original: str) -> float:
     return total
 
 
+def _has_iso_fraction(amount: str) -> bool:
+    """Return whether an ISO-8601 amount carries a fractional part."""
+    return "." in amount or "," in amount
+
+
+def _iso_component_value(amount: str | None) -> int | float:
+    """Convert one ISO-8601 amount, treating an absent component as zero.
+
+    Whole amounts stay ``int`` so very large day or week counts keep their
+    exact value instead of being rounded through a float.
+    """
+    if amount is None:
+        return 0
+    if _has_iso_fraction(amount):
+        return float(amount.replace(",", "."))
+    return int(amount)
+
+
+def _iso_calendar_unit_error(value: str) -> ValueError:
+    """Build the actionable error for an ISO-8601 duration timedelta cannot hold."""
+    return ValueError(
+        f"Invalid timedelta format: {value}. ISO-8601 years ('Y') and calendar months "
+        "(date 'M') cannot be represented by timedelta; use days or weeks instead "
+        "('P30D', 'P2W') and put sub-day units after 'T' ('PT30M' is 30 minutes)."
+    )
+
+
+def _parse_iso_duration(text: str, original: str) -> timedelta:
+    """Parse a stripped ISO-8601 duration string.
+
+    ``text`` starts with an optional sign and a ``P`` designator; anything that
+    is not the exact duration grammar is rejected rather than partially
+    consumed, including empty designators (``P``, ``PT``), a dangling ``T``,
+    fractions on non-final components, and non-ASCII input.
+    """
+    match = _ISO_DURATION.fullmatch(text)
+    if match is None:
+        raise _invalid_timedelta(original)
+    if match["years"] is not None or match["months"] is not None:
+        raise _iso_calendar_unit_error(original)
+
+    components = [
+        (name, amount) for name in _ISO_DURATION_UNITS if (amount := match[name]) is not None
+    ]
+    if not components:
+        raise _invalid_timedelta(original)
+    if match["time_separator"] is not None and all(
+        match[name] is None for name in _ISO_DURATION_TIME_UNITS
+    ):
+        raise _invalid_timedelta(original)
+    # A decimal fraction describes a remainder, so it only makes sense on the
+    # final (lowest-order) component: "PT0.5S" is valid, "PT1.5H30M" is not.
+    if any(_has_iso_fraction(amount) for _, amount in components[:-1]):
+        raise _invalid_timedelta(original)
+
+    try:
+        duration = timedelta(
+            weeks=_iso_component_value(match["weeks"]),
+            days=_iso_component_value(match["days"]),
+            hours=_iso_component_value(match["hours"]),
+            minutes=_iso_component_value(match["minutes"]),
+            seconds=_iso_component_value(match["seconds"]),
+        )
+        return -duration if match["sign"] == "-" else duration
+    except (OverflowError, ValueError) as e:
+        # An enormous component, or negating a duration at the very edge of the
+        # representable range, must surface as this function's documented
+        # ValueError rather than a raw OverflowError.
+        raise ValueError(f"Duration out of range: {original}") from e
+
+
 def parse_timedelta(value: str) -> timedelta:
-    """Parse a human-readable duration string into a timedelta.
+    """Parse a human-readable or ISO-8601 duration string into a timedelta.
 
     When to use:
         - Called automatically when a field is typed as `timedelta`
@@ -592,6 +959,7 @@ def parse_timedelta(value: str) -> timedelta:
         - Plain seconds: "90", "1.5", "1e2" (scientific notation)
         - With units: "1h30m", "1h 30m", "90s", "1.5h", "2d"
         - Combined: "1d2h30m", "1d 2h 30m"
+        - ISO-8601: "PT5S", "PT24H", "P120D", "P2W", "P1DT2H", "-PT30M"
 
     Units (case-insensitive):
         - ms: milliseconds
@@ -601,12 +969,19 @@ def parse_timedelta(value: str) -> timedelta:
         - d: days
         - w: weeks
 
-    The entire string must be a valid duration (surrounding whitespace and
-    whitespace between components are allowed); trailing or embedded
-    non-duration characters such as "1hour" are rejected.
+    ISO-8601 durations accept weeks, days, and time components in canonical
+    order (`P1W2DT3H4M5S`; combining weeks with days/time follows ISO 8601-2),
+    an optional leading `+`/`-`, and a decimal `.` or `,` on the final present
+    component (`PT0.5S`, `P1DT2.5H`). Calendar years (`Y`) and date-position
+    months (`M` before `T`) are rejected because a `timedelta` cannot represent
+    them; minutes after `T` (`PT1M`) are accepted.
+
+    The entire string must be a valid duration (surrounding whitespace and,
+    for the human-readable form, whitespace between components are allowed);
+    trailing or embedded non-duration characters such as "1hour" are rejected.
 
     Args:
-        value: Duration string (e.g., "90", "1h30m", "2d")
+        value: Duration string (e.g., "90", "1h30m", "PT5S")
 
     Returns:
         timedelta object representing the parsed duration
@@ -623,12 +998,18 @@ def parse_timedelta(value: str) -> timedelta:
         timedelta(days=2)
         >>> parse_timedelta("500ms")
         timedelta(milliseconds=500)
+        >>> parse_timedelta("PT5S")
+        timedelta(seconds=5)
 
     See Also:
         - [`coerce_timedelta`][dotenvmodel.types.coerce_timedelta]: Wrapper that raises
           `TypeCoercionError` instead of `ValueError`.
     """
-    total_seconds = _duration_seconds(value.strip(), value)
+    text = value.strip()
+    if _ISO_DURATION_PREFIX.match(text):
+        return _parse_iso_duration(text, original=value)
+
+    total_seconds = _duration_seconds(text, value)
     try:
         return timedelta(seconds=total_seconds)
     except (OverflowError, ValueError) as e:
@@ -680,6 +1061,8 @@ def coerce_timedelta(value: str, field_name: str, env_var_name: str) -> timedelt
     Supports:
         - Plain seconds: "90", "1.5", "1e2" (scientific notation)
         - Human-readable: "1h30m", "90s", "2d"
+        - ISO-8601: "PT5S", "P1DT2H", "-PT30M" (see
+          [`parse_timedelta`][dotenvmodel.types.parse_timedelta] for the full grammar)
 
     Args:
         value: Duration string

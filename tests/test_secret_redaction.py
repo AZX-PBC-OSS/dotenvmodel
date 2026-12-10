@@ -1,6 +1,6 @@
-"""Secret-redaction regression tests (GitHub issue #27).
+"""Secret-redaction regression tests.
 
-Contract after review (PR #29):
+Contract:
 - ``repr(dsn)`` / ``repr(config)`` mask the password (safe display).
 - ``str(dsn)`` / f-strings stay RAW so the DSN is usable as a connection
   string (drivers read the object's buffer). Masking ``str`` broke that idiom.
@@ -8,7 +8,8 @@ Contract after review (PR #29):
   including ``Optional[DSN]`` fields.
 - A ``SecretStr`` constraint error carries no plaintext anywhere in its
   exception chain (``__cause__`` / ``__context__``).
-- ``redact_url_password`` masks userinfo AND sensitive query-string keys.
+- ``redact_url_password`` masks userinfo, port-position, AND sensitive
+  query-string keys.
 
 Known, documented limitation: because DSN types subclass ``str``, raw buffer
 operations (``.encode()``, ``json.dumps``, concatenation) still expose the
@@ -21,12 +22,22 @@ from enum import Enum
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, MultipleValidationErrors, TypeCoercionError
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    MultipleValidationErrors,
+    TypeCoercionError,
+)
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.types import BaseDsn, PostgresDsn, RedisDsn, SecretStr
 
 SECRET = "s3cr3t-pw"
 DSN = f"postgresql://dbuser:{SECRET}@db.example.com:5432/appdb"
+MULTI_HOST_DSN = (
+    f"postgresql://dbuser:{SECRET}@primary.db.internal:5432,"
+    "replica.db.internal:5432/appdb?target_session_attrs=read-write"
+)
 
 
 class _DsnConfig(DotEnvConfig):
@@ -63,7 +74,7 @@ class TestDsnStillUsable:
     """The DSN must remain usable as a real connection string."""
 
     def test_str_returns_the_raw_connection_string(self) -> None:
-        # Reverted the __str__ override: str(dsn) is the real value so the
+        # str(dsn) is the raw value so the
         # create_engine(str(url)) / redis.from_url(str(url)) idiom keeps working.
         assert str(_config().database_url) == DSN
 
@@ -313,6 +324,103 @@ class TestDsnDefaultRedactionInDocs:
         assert SECRET not in Config.generate_env_example()
         assert SECRET not in Config.describe(output_format="markdown")
 
+    def test_one_slash_scheme_typo_default_masked_in_describe_and_env_example(self) -> None:
+        typo_dsn = f"postgresql:/dbuser:{SECRET}@host/db"
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field(default=typo_dsn)
+
+        env_example = Config.generate_env_example()
+        described_table = Config.describe(output_format="table", truncate=False)
+        described_markdown = Config.describe(output_format="markdown", truncate=False)
+
+        assert SECRET not in env_example
+        assert "postgresql:/dbuser:***@host/db" in env_example
+        assert SECRET not in described_table
+        assert "postgresql:/dbuser:***@host/db" in described_table
+        assert SECRET not in described_markdown
+
+
+class TestMultiHostDsnRedaction:
+    """libpq multi-host DSNs redact credentials on every display path."""
+
+    def _loaded(self, url: str) -> PostgresDsn:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        return Config.load_from_dict({"DATABASE_URL": url}).database_url
+
+    def _described_default(self, url: str) -> tuple[str, str]:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field(default=url)
+
+        return (
+            Config.describe(output_format="markdown", truncate=False),
+            Config.generate_env_example(),
+        )
+
+    def test_repr_masks_password_and_keeps_every_host(self) -> None:
+        shown = repr(self._loaded(MULTI_HOST_DSN))
+
+        assert SECRET not in shown
+        assert "primary.db.internal" in shown
+        assert "replica.db.internal" in shown
+
+    def test_describe_and_env_example_mask_default(self) -> None:
+        described, env_example = self._described_default(MULTI_HOST_DSN)
+
+        assert SECRET not in described
+        assert SECRET not in env_example
+        assert "replica" in described
+        assert "replica.db.internal" in env_example
+
+    def test_str_stays_the_raw_connection_string(self) -> None:
+        assert str(self._loaded(MULTI_HOST_DSN)) == MULTI_HOST_DSN
+
+    @pytest.mark.parametrize(
+        ("url", "secrets"),
+        [
+            ("postgresql://dbuser:my pass@[::1],[2001:db8::1]/appdb", ("my pass",)),
+            ("postgresql://dbuser:p@ss@[::1],[2001:db8::1]/appdb", ("p@ss",)),
+            (
+                f"postgresql://dbuser:{SECRET}@[::1],[2001:db8::1]/appdb?sslpassword=query-secret",
+                (SECRET, "query-secret"),
+            ),
+        ],
+        ids=["password-with-space", "password-with-at-sign", "sslpassword-query"],
+    )
+    def test_ipv6_secrets_never_displayed(self, url: str, secrets: tuple[str, ...]) -> None:
+        """Unparseable multi-host IPv6 DSNs redact on repr and dotenv output."""
+        loaded = self._loaded(url)
+        described, env_example = self._described_default(url)
+
+        for secret in secrets:
+            assert secret not in repr(loaded)
+            assert secret not in env_example
+            assert secret not in described
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            f"postgresql://dbuser:{SECRET}@h1.app:5432,[not-ipv6]:5433/appdb",
+            f"postgresql://dbuser:{SECRET},other/appdb",
+            f"postgresql://dbuser:{SECRET}@h1.app:5432,h2.app:notaport/appdb",
+        ],
+        ids=["malformed-bracket", "port-position-with-comma", "invalid-port"],
+    )
+    def test_malformed_multi_host_coercion_error_is_sanitized(self, bad: str) -> None:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        error = exc_info.value
+        assert SECRET not in str(error)
+        assert SECRET not in repr(error.value)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
 
 class TestRedactionHelper:
     """The standalone helper masks userinfo and sensitive query keys."""
@@ -370,6 +478,191 @@ class TestRedactionHelper:
 
     def test_non_url_string_returned_unchanged(self) -> None:
         assert redact_url_password("just-a-plain-value") == "just-a-plain-value"
+
+    def test_unparseable_non_anchored_url_still_masks_userinfo(self) -> None:
+        # The malformed scheme-less authority takes the non-anchored fallback;
+        # its query contains an embedded URL whose password still needs masking.
+        value = "//[::1?redirect=postgresql://user:pw@host/db"
+        assert redact_url_password(value) == "//[::1?redirect=postgresql://user:***@host/db"
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "postgresql://user:my pass@[::1],[2001:db8::1]/db",
+                "postgresql://user:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                " postgresql://user:my pass@[::1],[2001:db8::1]/db",
+                " postgresql://user:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                "postgresql://user:pa:ss@[::1],[2001:db8::1]/db",
+                "postgresql://user:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                "postgresql://user:pa;ss@[::1],[2001:db8::1]/db",
+                "postgresql://user:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                "postgresql://u:p@ss@[::1],[2001:db8::1]/db",
+                "postgresql://u:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                "postgresql://user:my\npass@[::1],[2001:db8::1]/db",
+                "postgresql://user:***@[::1],[2001:db8::1]/db",
+            ),
+        ],
+        ids=["space", "leading-space", "colon", "semicolon", "at-sign", "newline"],
+    )
+    def test_unparseable_multi_host_password_masked_whole(self, url: str, expected: str) -> None:
+        # urlparse() rejects the multi-bracket netloc, so the anchored fallback
+        # must mask the whole userinfo password, not stop at whitespace.
+        assert redact_url_password(url) == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "postgresql://user:my pass@[::1],[2001:db8::1]/db?password=s3cr3t&sslmode=require",
+                "postgresql://user:***@[::1],[2001:db8::1]/db?password=***&sslmode=require",
+            ),
+            (
+                "postgresql://user:my pass@[::1],[2001:db8::1]/db#access_token=tok3n&state=x",
+                "postgresql://user:***@[::1],[2001:db8::1]/db#access_token=***&state=x",
+            ),
+            (
+                "postgresql://user:my pass@[::1],[2001:db8::1]/db;password=s3cr3t?q=1",
+                "postgresql://user:***@[::1],[2001:db8::1]/db;password=***?q=1",
+            ),
+        ],
+        ids=["query", "fragment", "semicolon-params"],
+    )
+    def test_unparseable_multi_host_url_still_masks_sensitive_parts(
+        self, url: str, expected: str
+    ) -> None:
+        assert redact_url_password(url) == expected
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("postgresql://dbuser:secret/db", "postgresql://dbuser:***/db"),
+            ("postgresql://dbuser:pa:ss/db", "postgresql://dbuser:***/db"),
+            ("postgresql://dbuser:pa:123/db", "postgresql://dbuser:***/db"),
+            ("postgresql://dbuser:12\n34/db", "postgresql://dbuser:***/db"),
+            ("//dbuser:12\n34/db", "//dbuser:***/db"),
+            (" //dbuser:12\n34/db", "//dbuser:***/db"),
+            ("postgresql://dbuser:secret,other/db", "postgresql://dbuser:***/db"),
+            ("postgresql://dbuser:my,secret/db", "postgresql://dbuser:***/db"),
+            ("postgresql://h1:5432,dbuser:secret/db", "postgresql://h1:5432,dbuser:***/db"),
+            (
+                "postgresql://dbuser@db.example.com:secret/db",
+                "postgresql://dbuser@db.example.com:***/db",
+            ),
+            ("postgresql://dbuser:65536/db", "postgresql://dbuser:***/db"),
+            ("postgresql://[::1]junk:secret/db", "postgresql://[::1]junk:***/db"),
+            (
+                "postgresql://[::1],[2001:db8::1],dbuser:secret/db",
+                "postgresql://[::1],[2001:db8::1],dbuser:***/db",
+            ),
+        ],
+        ids=[
+            "single-segment-password",
+            "password-with-literal-colon",
+            "password-with-colon-and-numeric-tail",
+            "numeric-password-with-newline",
+            "network-path-numeric-password-with-newline",
+            "leading-space-network-path-numeric-password-with-newline",
+            "password-then-comma-tail",
+            "password-with-literal-comma",
+            "valid-entry-before-password",
+            "userinfo-and-port-position-password",
+            "port-above-range",
+            "malformed-bracket-suffix",
+            "unparseable-multi-host-password",
+        ],
+    )
+    def test_port_position_credential_masked(self, url: str, expected: str) -> None:
+        # A forgotten '@host' leaves the password where the port belongs; neither
+        # the single-segment nor the comma-containing forms may leak it, and a
+        # present username must not hide a stray password in the port slot.
+        assert redact_url_password(url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "postgresql://db.example.com/db",
+            "postgresql://h1:5432,h2:5433/db",
+            "postgresql://h1:0,h2:65535/db",
+            "postgresql://h:0000005432/db",
+            "postgresql://[::1]:5432,[2001:db8::1]:5433/db",
+            "postgresql://[::1],[2001:db8::1]/db",
+        ],
+        ids=[
+            "single-host-no-port",
+            "multi-host-ports",
+            "port-range-bounds",
+            "leading-zero-port",
+            "multi-host-ipv6-ports",
+            "multi-host-ipv6-no-ports",
+        ],
+    )
+    def test_credential_free_host_list_preserved(self, url: str) -> None:
+        assert redact_url_password(url) == url
+
+    def test_long_port_position_secret_masked_without_error(self) -> None:
+        # A pasted opaque token can be thousands of digits; the port check must
+        # not hand it to int() (which rejects >4300 digit strings).
+        assert (
+            redact_url_password(f"postgresql://dbuser:{'9' * 5000}/db")
+            == "postgresql://dbuser:***/db"
+        )
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("postgresql:/dbuser:S3CR3T@host/db", "postgresql:/dbuser:***@host/db"),
+            ("postgresql:/dbuser:my p@ss@host/db", "postgresql:/dbuser:***@host/db"),
+            (
+                "postgresql:/dbuser:S3CR3T@[::1],[2001:db8::1]/db",
+                "postgresql:/dbuser:***@[::1],[2001:db8::1]/db",
+            ),
+            (
+                "postgresql:/dbuser:S3CR3T@host/db?password=qsec&sslmode=require",
+                "postgresql:/dbuser:***@host/db?password=***&sslmode=require",
+            ),
+        ],
+        ids=[
+            "basic",
+            "whitespace-and-at-in-password",
+            "multi-host-ipv6",
+            "with-query-secret",
+        ],
+    )
+    def test_one_slash_scheme_typo_masks_userinfo(self, url: str, expected: str) -> None:
+        # A missing second slash moves userinfo into urlparse().path; masking
+        # must still redact the password without losing query redaction.
+        assert redact_url_password(url) == expected
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "file:/dir:v1/foo",
+            "postgresql:///mydb",
+            "postgresql:/path/u:p@h",
+            "postgresql:/user@host/db",
+            "postgresql:/user:@host/db",
+        ],
+        ids=[
+            "benign-colon-path",
+            "three-slash-empty-authority",
+            "deeper-path-segment",
+            "username-without-password",
+            "empty-password",
+        ],
+    )
+    def test_one_slash_non_userinfo_paths_preserved(self, url: str) -> None:
+        assert redact_url_password(url) == url
 
 
 class TestRedactionInternals:
@@ -446,9 +739,9 @@ class TestRedactionInternals:
             assert not _is_sensitive_key(key), key
 
     def test_qualified_key_and_token_compounds_mask_by_design(self) -> None:
-        # Formerly carved out as benign; the carve-out lists were themselves
-        # a leak surface (each entry a potential false negative), so any
-        # `*_key`/`*_token` now masks. Over-masking here is the cheap failure.
+        # A benign carve-out list is itself a leak surface (each entry a
+        # potential false negative), so any `*_key`/`*_token` masks.
+        # Over-masking here is the cheap failure.
         from dotenvmodel._redaction import _is_sensitive_key
 
         for key in (
@@ -512,7 +805,7 @@ class TestRedactionInternals:
 
     def test_unparseable_url_still_masks_query_secret(self) -> None:
         # Malformed URL (bad IPv6) that also carries a query secret must not
-        # leak it (this reintroduced the issue-#27 leak via a one-char typo).
+        # leak it (a one-character typo must not reintroduce it).
         out = redact_url_password("redis://[::1:6379?password=s3cret")
         assert "s3cret" not in out
         out2 = redact_url_password("postgresql://user:pw@[::1:5432/db?sslpassword=SECRET")
@@ -576,7 +869,7 @@ class TestRedactionInternals:
 
     def test_leading_userinfo_masked_even_with_later_scheme(self) -> None:
         # A scheme-less leading user:pw@host must mask even when '://' appears
-        # later (e.g. in a redirect param) — the classic issue-#27 leak.
+        # later (e.g. in a redirect param) — the classic scheme-less userinfo leak.
         out = redact_url_password(
             "dbuser:s3cret@db.example.com/db?redirect=https://app.example.com"
         )
@@ -592,6 +885,10 @@ class TestRedactionInternals:
         out = redact_url_password("https://[::1/path;password=s3cret?q=1")
         assert "s3cret" not in out
         assert "q=1" in out
+
+    def test_fallback_masks_semicolon_params_without_path(self) -> None:
+        out = redact_url_password("postgresql://user:pw@[::1:5432;sslpassword=s3cret")
+        assert out == "postgresql://user:***@[::1:5432;sslpassword=***"
 
     def test_saml_pkce_session_and_plural_keys_masked(self) -> None:
         from dotenvmodel._redaction import _is_sensitive_key
@@ -713,13 +1010,12 @@ class TestSecretStrExceptionChain:
             exc = exc.__cause__ or exc.__context__
 
 
-class TestReviewLeakRegressions:
-    """Leak paths confirmed by execution during the multi-model review.
+class TestCredentialLeakRegressions:
+    """Leak paths that must stay masked on every display and error surface.
 
-    Philosophy shift pinned here: the classifier now masks on ANY secret-word
-    token (not just the last), with no benign carve-out lists. Over-masking a
-    ``sort_key`` in an error message costs nothing; under-masking a credential
-    is a leak.
+    The classifier masks on ANY secret-word token (not just the last), with no
+    benign carve-out lists. Over-masking a ``sort_key`` in an error message
+    costs nothing; under-masking a credential is a leak.
     """
 
     def test_schemeless_userinfo_password_masked(self) -> None:
@@ -738,6 +1034,17 @@ class TestReviewLeakRegressions:
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"DATABASE_URL": bad})
         assert SECRET not in str(exc_info.value)
+
+    def test_one_slash_scheme_typo_not_leaked_in_error_display(self) -> None:
+        class Config(DotEnvConfig):
+            database_url: str = Field(min_length=999)
+
+        bad = f"postgresql:/dbuser:{SECRET}@host/db"
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        assert SECRET not in str(exc_info.value)
+        assert "postgresql:/dbuser:***@host/db" in str(exc_info.value)
 
     def test_additional_credential_words_masked(self) -> None:
         from dotenvmodel._redaction import _is_sensitive_key
