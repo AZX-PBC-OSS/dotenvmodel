@@ -1,6 +1,6 @@
 """Edge case tests for Enum handling."""
 
-from enum import Enum, IntEnum, IntFlag, auto
+from enum import Enum, IntEnum, IntFlag, StrEnum, auto
 
 import pytest
 
@@ -47,8 +47,8 @@ class TestIntEnum:
         config = Config.load_from_dict({"COLOR": "green"})
         assert config.color == Color.GREEN
 
-    def test_int_enum_whitespace_only_value_is_not_unset(self) -> None:
-        """An IntEnum is an int subclass but keeps its own coercion, whitespace included."""
+    def test_int_enum_whitespace_only_value_uses_default(self) -> None:
+        """A blank value matches no IntEnum member, so the declared default applies."""
 
         class Color(IntEnum):
             RED = 1
@@ -57,6 +57,19 @@ class TestIntEnum:
 
         class Config(DotEnvConfig):
             color: Color = Field(default=Color.GREEN)
+
+        assert Config.load_from_dict({"COLOR": "   "}).color is Color.GREEN
+
+    def test_int_enum_whitespace_only_value_rejected_when_required(self) -> None:
+        """A required IntEnum keeps rejecting a whitespace-only value."""
+
+        class Color(IntEnum):
+            RED = 1
+            GREEN = 2
+            BLUE = 3
+
+        class Config(DotEnvConfig):
+            color: Color = Field()
 
         with pytest.raises(TypeCoercionError) as exc_info:
             Config.load_from_dict({"COLOR": "   "})
@@ -259,8 +272,8 @@ class TestEnumDefaultAndOptional:
         config = Config.load_from_dict({})
         assert config.status == Status.PENDING
 
-    def test_enum_default_rejects_empty_string(self) -> None:
-        """Enum rejects an empty external value even when a default is declared."""
+    def test_enum_default_applies_to_empty_string(self) -> None:
+        """An empty external value matches no member, so the Enum default applies."""
 
         class Status(Enum):
             PENDING = "pending"
@@ -269,11 +282,10 @@ class TestEnumDefaultAndOptional:
         class Config(DotEnvConfig):
             status: Status = Field(default=Status.PENDING)
 
-        with pytest.raises(TypeCoercionError):
-            Config.load_from_dict({"STATUS": ""})
+        assert Config.load_from_dict({"STATUS": ""}).status is Status.PENDING
 
-    def test_enum_default_rejects_whitespace_only_string(self) -> None:
-        """Enum keeps whitespace as content, so a blank value is not treated as unset."""
+    def test_enum_default_applies_to_whitespace_only_string(self) -> None:
+        """A whitespace-only value matches no member, so the Enum default applies."""
 
         class Status(Enum):
             PENDING = "pending"
@@ -281,11 +293,62 @@ class TestEnumDefaultAndOptional:
 
         class Config(DotEnvConfig):
             status: Status = Field(default=Status.PENDING)
+
+        assert Config.load_from_dict({"STATUS": "   "}).status is Status.PENDING
+
+    @pytest.mark.parametrize("raw", ["", "   "], ids=["empty", "whitespace_only"])
+    def test_enum_blank_value_rejected_when_required(self, raw: str) -> None:
+        """A required Enum keeps rejecting a blank value."""
+
+        class Config(DotEnvConfig):
+            status: _Status = Field()
 
         with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"STATUS": "   "})
+            Config.load_from_dict({"STATUS": raw})
 
-        assert exc_info.value.value == "   "
+        assert exc_info.value.value == raw
+
+    def test_enum_member_with_empty_value_wins_over_blank_rejection(self) -> None:
+        """An Enum member that declares '' is matched before the blank rejection."""
+
+        class Prefix(Enum):
+            NONE = ""
+            V1 = "v1"
+
+        class Config(DotEnvConfig):
+            prefix: Prefix = Field(default=Prefix.V1)
+
+        assert Config.load_from_dict({"PREFIX": ""}).prefix is Prefix.NONE
+
+    @pytest.mark.parametrize("raw", ["   ", "\t\n"], ids=["spaces", "tabs_newline"])
+    def test_enum_member_with_whitespace_value_wins_over_default(self, raw: str) -> None:
+        """A whitespace-only member value stays reachable with stripping off."""
+
+        class Spacing(Enum):
+            SPACES = "   "
+            TABS = "\t\n"
+            WORD = "word"
+
+        class Config(DotEnvConfig):
+            spacing: Spacing = Field(default=Spacing.WORD)
+
+        assert Config.load_from_dict({"SPACING": raw}).spacing.value == raw
+
+    @pytest.mark.parametrize("strip_strings", [False, True], ids=["strip_off", "strip_on"])
+    @pytest.mark.parametrize("raw", ["", "   "], ids=["empty", "whitespace_only"])
+    def test_str_enum_default_applies_to_blank_value(self, raw: str, strip_strings: bool) -> None:
+        """A StrEnum default applies once stripping leaves nothing to match."""
+        strip_default = strip_strings
+
+        class Region(StrEnum):
+            US = "us"
+            EU = "eu"
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = strip_default
+            region: Region = Field(default=Region.US)
+
+        assert Config.load_from_dict({"REGION": raw}).region is Region.US
 
     def test_optional_enum_none(self) -> None:
         class Status(Enum):

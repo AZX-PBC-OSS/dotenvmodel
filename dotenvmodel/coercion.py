@@ -127,6 +127,29 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     return (get_origin(inner_type) or inner_type) not in (list, dict)
 
 
+def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type is a ``Literal[...]`` or an ``Enum`` subclass.
+
+    Both match the external string against their declared members, so a value
+    they cannot match is reported as a coercion error instead of normalizing
+    onto the blank-value path. Aliases are expanded first; a type whose aliases
+    cannot be resolved is reported as neither.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``Literal[...]`` or an ``Enum`` field type
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    if get_origin(resolved) is Literal:
+        return True
+    return inspect.isclass(resolved) and issubclass(resolved, Enum)
+
+
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     """Apply a strip mode to a raw string value.
 
@@ -222,7 +245,8 @@ def coerce_value(
         Coerced value of the target type. An empty value yields `""` for `str`,
         `False` for `bool`, `None` for Optional and other scalar types, and an
         empty collection for collection types (including `Json[list]` / `Json[dict]`).
-        Enum rejects an empty value; Literal accepts one only when `""` is an
+        Enum rejects an empty value that matches no member (a declared `""`
+        member still matches); Literal accepts one only when `""` is an
         allowed member.
 
     Raises:
@@ -488,6 +512,14 @@ def _coerce_enum(
     Raises:
         TypeCoercionError: If value doesn't match any enum member
     """
+    if value is not None:
+        # Match members before rejecting a blank value, so an enum that
+        # declares ``""`` (or a whitespace-only value) stays reachable from the
+        # environment.
+        matched = _match_enum_member(field_type, value)
+        if matched is not None:
+            return matched
+
     if value is None or value == "":
         raise TypeCoercionError(
             field_name=field_name,
@@ -496,10 +528,6 @@ def _coerce_enum(
             field_type=field_type,
             env_var_name=env_var_name,
         )
-
-    matched = _match_enum_member(field_type, value)
-    if matched is not None:
-        return matched
 
     # No match found - provide helpful error (redacting sensitive member values)
     has_sensitive_member = any(isinstance(m.value, (SecretStr, BaseDsn)) for m in field_type)

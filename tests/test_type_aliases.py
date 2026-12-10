@@ -29,6 +29,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.coercion import (
     coerce_value,
+    is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
     unwrap_optional,
@@ -209,6 +210,24 @@ class TestAliasCoercion:
         assert Config.load_from_dict({"MODE": "fast"}).mode == "fast"
         with pytest.raises(TypeCoercionError, match="must be one of"):
             Config.load_from_dict({"MODE": "turbo"})
+
+    @pytest.mark.parametrize("raw", ["", "   "], ids=["empty", "whitespace_only"])
+    def test_aliased_literal_blank_value_uses_default(self, raw: str) -> None:
+        """Blank-value default fallback reaches through an alias to the Literal."""
+
+        class Config(DotEnvConfig):
+            mode: Mode = Field(default="slow")
+
+        assert Config.load_from_dict({"MODE": raw}).mode == "slow"
+
+    @pytest.mark.parametrize("raw", ["", "   "], ids=["empty", "whitespace_only"])
+    def test_aliased_enum_blank_value_uses_default(self, raw: str) -> None:
+        """Blank-value default fallback reaches through an alias to the Enum."""
+
+        class Config(DotEnvConfig):
+            region: RegionAlias = Field(default=Region.US)
+
+        assert Config.load_from_dict({"REGION": raw}).region is Region.US
 
     def test_aliased_non_string_literal_coerces_its_members(self) -> None:
         class Config(DotEnvConfig):
@@ -658,6 +677,7 @@ class TestAliasFailures:
     def test_alias_predicates_do_not_raise_on_cycles(self) -> None:
         assert is_string_like_type(SelfCycle) is False
         assert is_non_string_scalar_type(SelfCycle) is False
+        assert is_literal_or_enum_type(SelfCycle) is False
 
 
 class TestDescribeAliases:

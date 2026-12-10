@@ -2,13 +2,22 @@
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 import pytest
 
-from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, MissingFieldError
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    MissingFieldError,
+    TypeCoercionError,
+    ValidatorContext,
+    field_validator,
+)
 
 
 class TestEmptyStringHandling:
@@ -155,6 +164,8 @@ _WHITESPACE_VALUES = [
     pytest.param("\t\n", id="tabs_newline"),
 ]
 
+_BLANK_VALUES = [pytest.param("", id="empty"), *_WHITESPACE_VALUES]
+
 _STRIP_MODES = [
     pytest.param(False, id="default_strip"),
     pytest.param(True, id="class_strip"),
@@ -297,3 +308,183 @@ class TestWhitespaceOnlyExternalValue:
         field_type = Optional[int]  # noqa: UP045
 
         assert _config_class(field_type).load_from_dict({"VALUE": "   "}).dict()["value"] is None
+
+
+class _Mode(Enum):
+    FAST = "fast"
+    SLOW = "slow"
+
+
+class TestLiteralAndEnumBlankValueUsesDefault:
+    """A blank value matching no member is unset for a defaulted Literal/Enum field.
+
+    ``Enum`` and ``Literal`` match their members before any blank-value
+    handling, so an explicit ``""``/whitespace member still wins. When nothing
+    matches, the value joins the same default-resolution path as the other
+    non-string scalars: default or factory, string-default coercion,
+    constraints, and validator hooks.
+    """
+
+    @pytest.mark.parametrize("strip_strings", _STRIP_MODES)
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_literal_default_applies(self, raw: str, strip_strings: bool) -> None:
+        """A blank value resolves a str Literal default."""
+        config_cls = _config_class(
+            Literal["fast", "slow"], strip_strings=strip_strings, default="fast"
+        )
+
+        assert config_cls.load_from_dict({"VALUE": raw}).dict()["value"] == "fast"
+
+    @pytest.mark.parametrize("strip_strings", _STRIP_MODES)
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_enum_default_applies(self, raw: str, strip_strings: bool) -> None:
+        """A blank value resolves an Enum default."""
+        config_cls = _config_class(_Mode, strip_strings=strip_strings, default=_Mode.SLOW)
+
+        assert config_cls.load_from_dict({"VALUE": raw}).dict()["value"] is _Mode.SLOW
+
+    @pytest.mark.parametrize(
+        ("field_type", "default"),
+        [(Literal["fast", "slow"], "fast"), (_Mode, _Mode.FAST)],
+        ids=["literal", "enum"],
+    )
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_default_factory_applies(self, field_type: Any, default: Any, raw: str) -> None:
+        """A blank value invokes the default_factory once and uses its result."""
+        factory_calls: list[int] = []
+
+        def factory() -> Any:
+            factory_calls.append(1)
+            return default
+
+        config = _config_class(field_type, default_factory=factory).load_from_dict({"VALUE": raw})
+
+        assert config.dict()["value"] == default
+        assert factory_calls == [1]
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_str_default_is_coerced(self, raw: str) -> None:
+        """A str default reached by a blank value still goes through coercion."""
+        config_cls = _config_class(_Mode, default="slow")
+
+        assert config_cls.load_from_dict({"VALUE": raw}).dict()["value"] is _Mode.SLOW
+
+    def test_invalid_str_default_fails_clearly(self) -> None:
+        """A default the field type cannot accept is reported, never loaded verbatim."""
+        config_cls = _config_class(_Mode, default="bogus")
+
+        with pytest.raises(TypeCoercionError, match="Invalid _Mode value"):
+            config_cls.load_from_dict({"VALUE": ""})
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_constraints_run_on_resolved_default(self, raw: str) -> None:
+        """The resolved default is validated, so an invalid one still fails."""
+        config_cls = _config_class(Literal["a", "b"], default="a", min_length=3)
+
+        with pytest.raises(ConstraintViolationError):
+            config_cls.load_from_dict({"VALUE": raw})
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_validate_false_skips_constraints_on_resolved_default(self, raw: str) -> None:
+        """``validate=False`` resolves the default without constraint checks."""
+        config_cls = _config_class(Literal["a", "b"], default="a", min_length=3)
+
+        assert config_cls.load_from_dict({"VALUE": raw}, validate=False).dict()["value"] == "a"
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_after_validator_runs_on_resolved_default(self, raw: str) -> None:
+        """After-hooks see the resolved default, not the blank external value."""
+        seen: list[Any] = []
+
+        class Config(DotEnvConfig):
+            mode: _Mode = Field(default=_Mode.FAST)
+
+            @field_validator("mode")
+            def record(self, value: _Mode, ctx: ValidatorContext) -> _Mode:
+                seen.append(value)
+                return value
+
+        assert Config.load_from_dict({"MODE": raw}).mode is _Mode.FAST
+        assert seen == [_Mode.FAST]
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_string_default_interpolation_applies(
+        self, raw: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A blank value resolves interpolated string defaults exactly like a missing value."""
+        monkeypatch.setenv("FALLBACK_MODE", "slow")
+        monkeypatch.setenv("FALLBACK_LITERAL", "fast")
+
+        class Config(DotEnvConfig):
+            mode: _Mode = Field(default="${FALLBACK_MODE}")
+            literal: Literal["fast", "slow"] = Field(default="${FALLBACK_LITERAL}")
+
+        missing = Config.load_from_dict({})
+        blank = Config.load_from_dict({"MODE": raw, "LITERAL": raw})
+
+        assert (blank.mode, blank.literal) == (missing.mode, missing.literal)
+        assert blank.mode is _Mode.SLOW
+        assert blank.literal == "fast"
+
+    def test_before_validator_can_turn_a_blank_value_into_a_member(self) -> None:
+        """Before-hooks normalize external input before member matching and fallback."""
+        seen: list[str] = []
+
+        class Config(DotEnvConfig):
+            mode: _Mode = Field(default=_Mode.FAST)
+
+            @field_validator("mode", mode="before")
+            def normalize(self, value: str, ctx: ValidatorContext) -> str:
+                seen.append(value)
+                return "slow" if not value.strip() else value
+
+        assert Config.load_from_dict({"MODE": " \t"}).mode is _Mode.SLOW
+        assert seen == [" \t"]
+
+    def test_reload_uses_the_default_for_a_blank_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Reload reaches the same blank-value default pipeline as the initial load."""
+
+        class Config(DotEnvConfig):
+            mode: _Mode = Field(default=_Mode.FAST)
+
+        monkeypatch.setenv("MODE", "slow")
+        config = Config.load(read_dotfiles=False)
+        assert config.mode is _Mode.SLOW
+
+        monkeypatch.setenv("MODE", "   ")
+
+        assert config.reload().mode is _Mode.FAST
+
+    def test_blank_process_environment_value_suppresses_a_dotfile_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A blank value in the winning layer resolves the default, never a lower value."""
+        (tmp_path / ".env").write_text("MODE=slow\n")
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field(default="fast")
+
+        # The dotfile layer is wired: without the blank environment entry this
+        # load picks up its value, so the assertion below proves suppression
+        # rather than an unread file.
+        assert Config.load(env_dir=tmp_path, env="dev", read_environ=False).mode == "slow"
+
+        monkeypatch.setenv("MODE", "")
+
+        assert Config.load(env_dir=tmp_path, env="dev").mode == "fast"
+
+    def test_blank_value_in_a_winning_dotfile_suppresses_a_lower_file(self, tmp_path: Path) -> None:
+        """A blank value in the winning dotfile masks the merged lower file."""
+        (tmp_path / ".env").write_text("MODE=slow\n")
+        (tmp_path / ".env.dev").write_text("MODE=\n")
+
+        class Config(DotEnvConfig):
+            mode: Literal["fast", "slow"] = Field(default="fast")
+
+        # Another environment still reads the lower file's value, so the
+        # blank winning file is what masks it below.
+        assert Config.load(env_dir=tmp_path, env="prod", read_environ=False).mode == "slow"
+
+        assert Config.load(env_dir=tmp_path, env="dev", read_environ=False).mode == "fast"

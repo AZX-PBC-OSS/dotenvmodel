@@ -64,6 +64,26 @@ class TestCoerceValue:
 
         assert coerce_value("test_field", "   ", str, "TEST_FIELD") == "   "
 
+    def test_coerce_enum_blank_value_raises(self) -> None:
+        """Direct Enum coercion keeps rejecting blank values; defaults are load-time only."""
+        with pytest.raises(TypeCoercionError, match="Value cannot be None or empty"):
+            coerce_value("test_field", "", _Priority, "TEST_FIELD")
+
+        with pytest.raises(TypeCoercionError, match="Value cannot be None or empty"):
+            coerce_value("test_field", None, _Priority, "TEST_FIELD")
+
+        with pytest.raises(TypeCoercionError, match="Invalid _Priority value"):
+            coerce_value("test_field", "   ", _Priority, "TEST_FIELD")
+
+    def test_coerce_enum_matches_a_member_whose_value_is_empty(self) -> None:
+        """A declared empty member wins over the blank-value rejection."""
+
+        class Prefix(Enum):
+            NONE = ""
+            V1 = "v1"
+
+        assert coerce_value("test_field", "", Prefix, "TEST_FIELD") is Prefix.NONE
+
     # pyright mistypes the Json[...] alias expressions as GenericAlias, which
     # its provisional TypeForm support rejects — the casts assert the runtime type.
     @pytest.mark.parametrize(

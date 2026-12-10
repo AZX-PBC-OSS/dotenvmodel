@@ -32,6 +32,7 @@ from dotenvmodel.caching import (
 from dotenvmodel.coercion import (
     apply_strip,
     coerce_value,
+    is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
 )
@@ -138,6 +139,22 @@ def _coerce_field_value(
             env_var_name=env_var_name,
         ) from None
     return result
+
+
+def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info: FieldInfo) -> bool:
+    """True when a blank external value means "unset" for this field type.
+
+    Only ``Literal`` and ``Enum`` reach this question: every other non-string
+    scalar normalizes a blank value to ``""`` before coercion, while these two
+    coerce first so a declared ``""``/whitespace member still wins. When no
+    member matched, a defaulted non-``Optional`` field resolves its default
+    exactly like the scalars; a required field has no default to resolve and an
+    ``Optional`` one keeps its own blank-value contract, so both surface the
+    coercion error.
+    """
+    if field_info.required or is_optional_type(field_type):
+        return False
+    return not raw_value.strip() and is_literal_or_enum_type(field_type)
 
 
 def _run_sensitive_validator(
@@ -1096,9 +1113,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 if raw_value == "" and unwrap_optional(field_type) is bool:
                     value = None
                 else:
-                    value = _coerce_field_value(
-                        field_name, raw_value, field_type, env_var_name, field_info
-                    )
+                    try:
+                        value = _coerce_field_value(
+                            field_name, raw_value, field_type, env_var_name, field_info
+                        )
+                    except TypeCoercionError:
+                        # A blank value that matched no Literal/Enum member is
+                        # "unset" like the scalars above, so it joins the same
+                        # default-resolution block below instead of surfacing a
+                        # coercion error. An explicit "" or whitespace-only
+                        # member never reaches here: matching runs first.
+                        if not _blank_value_is_unset(raw_value, field_type, field_info):
+                            raise
+                        raw_value = ""
+                        value = None
             else:
                 value = _typed_before_hook_result(
                     field_name, raw_value, field_type, field_info, env_var_name
@@ -1339,11 +1367,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         external layers rather than falling through to them, after which an
         empty or whitespace-only value on a non-`Optional` non-string scalar
         falls back to the field default (or raises `MissingFieldError` if
-        required), and an `Optional` one resolves to `None`. Whitespace-only
-        is unset only for non-string scalars. String-like fields retain their
-        configured stripping, collections retain their item/pair parsing, and
-        `Json[list]`/`Json[dict]`, `Enum`/`IntEnum`, and `Literal` retain their
-        existing coercion without this whitespace-only unset normalization.
+        required), and an `Optional` one resolves to `None`. `Enum`,
+        `IntEnum`, and `Literal` fields match their members before any
+        blank-value handling, so an explicitly declared `""` or
+        whitespace-only member still wins; a value that matches no member is
+        unset like the scalars above, so a defaulted non-`Optional` field
+        resolves its default, a required one raises `TypeCoercionError`, and an
+        `Optional` one keeps its own blank-value behaviour (empty becomes
+        `None`, whitespace-only is rejected unless stripping empties it).
+        String-like fields retain their configured stripping, collections
+        retain their item/pair parsing, and `Json[list]`/`Json[dict]` keep
+        their declared shape.
 
         Every parameter follows explicit argument > environment variable > default:
 
