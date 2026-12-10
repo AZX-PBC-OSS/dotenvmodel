@@ -21,6 +21,11 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import is_nested_config_type, leaf_fields
+from dotenvmodel._typing import (
+    TypeAliasResolutionError,
+    resolve_type_aliases,
+    unwrap_type_alias,
+)
 from dotenvmodel.coercion import is_string_like_type
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
 from dotenvmodel.loading import _escape_interpolation
@@ -103,20 +108,20 @@ class FieldDescription:
 
 def _extract_enum_from_type(field_type: TypeForm[Any]) -> type[Enum] | None:
     """Extract enum type from a type annotation, including Union types."""
-    if inspect.isclass(field_type) and issubclass(field_type, Enum):
-        return field_type
-
-    origin = get_origin(field_type)
-    if origin is types.UnionType or origin is Union:
-        for arg in get_args(field_type):
-            if arg is not type(None) and inspect.isclass(arg) and issubclass(arg, Enum):
-                return arg
-
+    resolved = resolve_type_aliases(field_type)
+    if inspect.isclass(resolved) and issubclass(resolved, Enum):
+        return resolved
+    for member in _union_members(resolved):
+        if inspect.isclass(member) and issubclass(member, Enum):
+            return member
     return None
 
 
 def format_type_name(field_type: TypeForm[Any]) -> str:
     """Format a type annotation as a readable string.
+
+    Type aliases are expanded first, so an aliased field is rendered as the
+    type it stands for.
 
     Examples:
         int -> "int"
@@ -124,6 +129,7 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
         str | None -> "str | None"
         LogLevel -> "LogLevel (debug, info, warning, error)"
     """
+    field_type = resolve_type_aliases(field_type)
     if field_type is type(None):
         return "None"
 
@@ -168,6 +174,19 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
 
     type_name_str = getattr(field_type, "__name__", "")
     if isinstance(type_name_str, str) and type_name_str.startswith("Json["):
+        inner_type = getattr(field_type, "__inner_type__", None)
+        if inner_type is not None:
+            # Shallow-unwrapping failures are declaration errors and propagate.
+            # Only recursive payloads that resist full expansion use the named
+            # reference fallback below.
+            inner_type = unwrap_type_alias(inner_type)
+            try:
+                resolved_inner = resolve_type_aliases(inner_type)
+            except TypeAliasResolutionError as exc:
+                if not exc.is_cycle:
+                    raise
+            else:
+                return f"Json[{format_type_name(resolved_inner)}]"
         return type_name_str.replace("<class 'dict'>", "dict").replace("<class 'list'>", "list")
 
     name = getattr(field_type, "__name__", None)
@@ -179,6 +198,7 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
 
 def get_type_parsing_hint(field_type: type, field_info: FieldInfo | None = None) -> str:
     """Get parsing hint for a type to help developers format values."""
+    field_type = resolve_type_aliases(field_type)
     origin = get_origin(field_type)
 
     if field_info and field_info.separator != "," and origin in (list, set, tuple, dict):
@@ -210,6 +230,7 @@ def get_type_parsing_hint(field_type: type, field_info: FieldInfo | None = None)
 
 def generate_constraint_examples(field_type: type, field_info: FieldInfo) -> dict[str, list[str]]:
     """Generate valid and invalid examples for field constraints."""
+    field_type = resolve_type_aliases(field_type)
     valid: list[str] = []
     invalid: list[str] = []
 
@@ -298,6 +319,8 @@ def format_constraints(
     class_strip_strings: bool = False,
 ) -> str:
     """Format field constraints as a readable string."""
+    if field_type is not None:
+        field_type = resolve_type_aliases(field_type)
     constraints: list[str] = []
 
     enum_type = _extract_enum_from_type(field_type) if field_type is not None else None
@@ -391,8 +414,11 @@ def _union_members(field_type: TypeForm[Any] | types.UnionType) -> list[Any]:
     """Return the non-None members of an Optional/Union, else ``[field_type]``.
 
     Handles multi-member unions (``PostgresDsn | RedisDsn | None``) so a DSN or
-    SecretStr anywhere in the union is still recognised for redaction.
+    SecretStr anywhere in the union is still recognised for redaction. Aliases
+    are expanded first, so an aliased union is inspected as the union it
+    stands for.
     """
+    field_type = resolve_type_aliases(field_type)
     origin = get_origin(field_type)
     if origin is types.UnionType or origin is Union:
         return [a for a in get_args(field_type) if a is not type(None)]

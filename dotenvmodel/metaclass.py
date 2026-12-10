@@ -23,6 +23,7 @@ from typing import (
     get_type_hints,
 )
 
+from dotenvmodel._typing import is_optional_type
 from dotenvmodel.fields import (
     _MISSING,
     _VALIDATOR_SPECS_ATTR,
@@ -81,21 +82,12 @@ def _reject_pydantic_validators(namespace: dict[str, Any]) -> None:
             )
 
 
-def _is_optional_type(field_type: object) -> bool:
-    """Check if a type is Optional (Union with None)."""
-    origin = get_origin(field_type)
-    if origin is not None:
-        args = get_args(field_type)
-        return type(None) in args
-    return False
-
-
 def _apply_optional_default(field_info: FieldInfo, field_type: object) -> None:
     """Default an Optional field with no explicit default or factory to ``None``."""
     if (
         field_info.default is _MISSING
         and field_info.default_factory is None
-        and _is_optional_type(field_type)
+        and is_optional_type(field_type)
     ):
         field_info.default = None
         field_info.required = False
@@ -192,8 +184,6 @@ def _restore_shadowed_annotation(
     if origin is types.UnionType or origin is Union:
         return Union[resolved_args]  # noqa: UP007  # Dynamic alias reconstruction.
     return origin[resolved_args]
-
-
 # Annotations that configure field processing for the whole class instead of
 # defining fields. They are skipped by field discovery and keep their value as
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
@@ -791,7 +781,7 @@ class ConfigMeta(type):
             elif isinstance(field_value, _RequiredSentinel):
                 field_info = FieldInfo()
             elif field_value is _MISSING:
-                if _is_optional_type(field_type):
+                if is_optional_type(field_type):
                     field_info = FieldInfo(default=None)
                 else:
                     field_info = FieldInfo()

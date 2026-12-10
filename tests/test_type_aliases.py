@@ -1,0 +1,720 @@
+"""Behavioural coverage for PEP 695 and ``typing_extensions`` type aliases.
+
+A type alias must be transparent everywhere a field's declared annotation is
+inspected: loading and coercion, optionality, sensitive-value redaction, the
+schema walk, and describe rendering. These tests drive the public entry points
+(``load``/``load_from_dict``, ``coerce_value``, ``describe``, strict unknown-key
+scanning) instead of the resolver, so a missing consumer of alias resolution
+fails here rather than only in the resolver's own unit tests.
+"""
+
+import collections.abc
+import typing
+from enum import Enum, IntEnum, StrEnum
+from pathlib import Path
+from typing import Annotated, Any, Concatenate, Literal, TypeVar
+
+import pytest
+import typing_extensions
+
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    Json,
+    MissingFieldError,
+    PostgresDsn,
+    SecretStr,
+    TypeCoercionError,
+    UnknownFieldError,
+)
+from dotenvmodel.coercion import (
+    coerce_value,
+    is_non_string_scalar_type,
+    is_string_like_type,
+    unwrap_optional,
+)
+from dotenvmodel.describe import describe_class
+from dotenvmodel.describe.formatters import format_type_name
+from dotenvmodel.types import coerce_json, is_sensitive_type
+
+
+class Region(StrEnum):
+    US = "us"
+    EU = "eu"
+
+
+class Status(IntEnum):
+    OK = 200
+    FAIL = 500
+
+
+class SecretChoice(Enum):
+    TOKEN = SecretStr("hunter2")
+
+
+type Port = int
+type MaybePort = int | None
+type PortChain = Port
+type RegionAlias = Region
+type StatusAlias = Status
+type SecretChoiceAlias = Literal[SecretChoice.TOKEN]
+type Mode = Literal["fast", "slow"]
+type Swap[A, B] = dict[B, A]
+type Id[T] = T
+type Const[T] = int
+type FixedList[T] = list[str]
+type JustNone = None
+type Callback[**P] = collections.abc.Callable[P, str]
+type PrefixedCallback[**P] = collections.abc.Callable[Concatenate[int, P], str]
+type BareCallable = typing.Callable
+type PortPair = tuple[Port, Port]
+type ApiKey = SecretStr
+type DatabaseDsn = PostgresDsn
+type DsnList = list[PostgresDsn]
+type JsonDict = dict[str, int]
+type JsonValue = str | int | list[JsonValue] | dict[str, JsonValue]
+type JsonPayload = Json[dict[str, str]]
+type JsonShape[T] = Json[T]
+type FixedJson[T] = Json[dict[str, str]]
+type MaybeValue[T] = T | None
+type Wrapper[T] = list[T]
+type VariadicAlias[*Ts] = tuple[*Ts]
+
+# A structural cycle is a legitimate recursive annotation; loading it must
+# surface a clear coercion failure rather than a hang or RecursionError.
+type TreeCycle = int | list[TreeCycle]
+type SecretCycle = SecretStr | list[SecretCycle]
+
+# Direct, mutual and polymorphic alias recursion is always a declaration
+# defect. Type checkers reject the declaration itself, so these are built from
+# source: the runtime behaviour (PEP 695 evaluates alias bodies lazily) is what
+# is under test, and the checker's real findings elsewhere stay unsuppressed.
+_invalid_aliases: dict[str, Any] = {"Id": Id}
+exec(
+    "type SelfCycle = SelfCycle\n"
+    "type FirstCycle = SecondCycle\n"
+    "type SecondCycle = FirstCycle\n"
+    "type Grow[T] = Grow[list[T]]\n"
+    "type BadArity = Id[int, str]\n"
+    "type Broken = UndefinedAliasTarget\n",
+    _invalid_aliases,
+)
+SelfCycle = _invalid_aliases["SelfCycle"]
+FirstCycle = _invalid_aliases["FirstCycle"]
+Grow = _invalid_aliases["Grow"]
+BadArity = _invalid_aliases["BadArity"]
+Broken = _invalid_aliases["Broken"]
+
+# The ``typing_extensions`` class is a distinct TypeAliasType from the stdlib
+# one on 3.12-3.14; the explicit assignments exercise that class (UP040's
+# ``type`` statement would only ever build the stdlib class).
+extensions_port_alias = typing_extensions.TypeAliasType("extensions_port_alias", int)  # noqa: UP040
+extensions_type_param = TypeVar("extensions_type_param")
+extensions_id_alias = typing_extensions.TypeAliasType(  # noqa: UP040
+    "extensions_id_alias",
+    extensions_type_param,
+    type_params=(extensions_type_param,),
+)
+
+
+class AliasDatabase(DotEnvConfig):
+    """Nested section reached through an alias in the configs below."""
+
+    env_prefix = "ALIAS_DB_"
+    host: str = Field(default="localhost")
+    port: Port = Field(default=5432)
+
+
+type AliasDatabaseSection = AliasDatabase
+
+
+class AliasApp(DotEnvConfig):
+    env_prefix = "ALIAS_APP_"
+    db: AliasDatabaseSection = Field(default_factory=AliasDatabase)
+
+
+class StrictAliasApp(DotEnvConfig):
+    env_prefix = "ALIAS_APP_"
+    extra_policy = "forbid"
+    db: AliasDatabaseSection = Field(default_factory=AliasDatabase)
+
+
+class TestAliasCoercion:
+    """Aliased annotations load exactly like the annotations they stand for."""
+
+    def test_plain_alias_loads_like_its_underlying_type(self) -> None:
+        class Config(DotEnvConfig):
+            port: Port = Field()
+
+        config = Config.load_from_dict({"PORT": "8080"})
+
+        assert config.port == 8080
+        assert type(config.port) is int
+
+    def test_environment_load_expands_alias(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "ALIASLOAD_"
+            port: Port = Field()
+
+        monkeypatch.setenv("ALIASLOAD_PORT", "9090")
+
+        assert Config.load(env_dir=tmp_path).port == 9090
+
+    def test_chained_alias_loads_like_its_underlying_type(self) -> None:
+        class Config(DotEnvConfig):
+            port: PortChain = Field()
+
+        assert Config.load_from_dict({"PORT": "8081"}).port == 8081
+
+    def test_typing_extensions_alias_loads_like_its_underlying_type(self) -> None:
+        class Config(DotEnvConfig):
+            port: extensions_port_alias = Field()
+
+        assert Config.load_from_dict({"PORT": "8082"}).port == 8082
+
+    def test_coerce_value_expands_alias(self) -> None:
+        assert coerce_value("port", "8000", Port, "PORT") == 8000
+
+    def test_parameterized_typing_extensions_alias_loads(self) -> None:
+        class Config(DotEnvConfig):
+            port: extensions_id_alias[int] = Field()
+
+        assert Config.load_from_dict({"PORT": "8085"}).port == 8085
+
+    def test_alias_inside_collection_and_optional(self) -> None:
+        class Config(DotEnvConfig):
+            ports: list[Port] = Field(default_factory=list)
+            fallback: MaybePort = Field(default=None)
+
+        config = Config.load_from_dict({"PORTS": "1,2", "FALLBACK": "3"})
+
+        assert config.ports == [1, 2]
+        assert config.fallback == 3
+
+    def test_aliased_enum_validates_like_the_enum(self) -> None:
+        class Config(DotEnvConfig):
+            region: RegionAlias = Field()
+
+        assert Config.load_from_dict({"REGION": "us"}).region is Region.US
+        with pytest.raises(TypeCoercionError, match="Invalid Region value"):
+            Config.load_from_dict({"REGION": "mars"})
+
+    def test_aliased_literal_validates_like_the_literal(self) -> None:
+        class Config(DotEnvConfig):
+            mode: Mode = Field(default="slow")
+
+        assert Config.load_from_dict({"MODE": "fast"}).mode == "fast"
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            Config.load_from_dict({"MODE": "turbo"})
+
+    def test_unwrap_optional_remains_importable_from_coercion(self) -> None:
+        assert unwrap_optional(MaybePort) is int
+        assert unwrap_optional(Port) is int
+
+
+class TestAliasOptionality:
+    """Optionality is decided by what an alias means, not by identity."""
+
+    def test_optional_alias_annotation_defaults_to_none(self) -> None:
+        class Config(DotEnvConfig):
+            port: MaybePort
+
+        config = Config.load_from_dict({})
+
+        assert config.port is None
+        assert Config.get_fields()["port"][1].required is False
+
+    def test_plain_alias_annotation_stays_required(self) -> None:
+        class Config(DotEnvConfig):
+            port: Port
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({})
+
+    def test_defaulted_plain_alias_uses_default_for_blank_value(self) -> None:
+        class Config(DotEnvConfig):
+            port: Port = Field(default=8000)
+
+        assert Config.load_from_dict({"PORT": ""}).port == 8000
+
+    def test_defaulted_optional_alias_keeps_none_for_blank_value(self) -> None:
+        class Config(DotEnvConfig):
+            port: MaybePort = Field(default=8000)
+
+        assert Config.load_from_dict({"PORT": ""}).port is None
+
+    def test_collection_skips_blank_items_for_plain_alias_only(self) -> None:
+        class Config(DotEnvConfig):
+            plain: list[Port] = Field(default_factory=list)
+            optional: list[MaybePort] = Field(default_factory=list)
+
+        config = Config.load_from_dict({"PLAIN": "1,,2", "OPTIONAL": "1,,2"})
+
+        assert config.plain == [1, 2]
+        assert config.optional == [1, None, 2]
+
+    def test_optional_alias_accepts_none_from_validator(self) -> None:
+        class Config(DotEnvConfig):
+            port: MaybePort = Field(
+                default=None, validator=lambda value, ctx: None if value == 1 else value
+            )
+
+        assert Config.load_from_dict({"PORT": "1"}).port is None
+
+    def test_plain_alias_rejects_none_from_validator(self) -> None:
+        class Config(DotEnvConfig):
+            port: Port = Field(default=1, validator=lambda value, ctx: None)
+
+        with pytest.raises(TypeCoercionError, match="returned None for non-optional field"):
+            Config.load_from_dict({"PORT": "2"})
+
+    def test_blank_value_is_unset_for_aliased_scalar(self) -> None:
+        assert is_non_string_scalar_type(Port) is True
+        assert is_non_string_scalar_type(PortChain) is True
+        assert is_string_like_type(Port) is False
+
+
+class TestGenericAliases:
+    """Parameterized aliases substitute their arguments by declaration order."""
+
+    def test_identity_alias_coerces_its_argument(self) -> None:
+        class Config(DotEnvConfig):
+            port: Id[int] = Field()
+
+        assert Config.load_from_dict({"PORT": "8083"}).port == 8083
+
+    def test_reordered_parameters_apply_by_declaration_order(self) -> None:
+        class Config(DotEnvConfig):
+            mapping: Swap[str, int] = Field()
+
+        # Swap[str, int] means A=str, B=int, so its body dict[B, A] is
+        # dict[int, str]: keys are ints, values are strings.
+        assert Config.load_from_dict({"MAPPING": "1=one,2=two"}).mapping == {1: "one", 2: "two"}
+
+    def test_nested_specialization_coerces(self) -> None:
+        class Config(DotEnvConfig):
+            port: Id[Id[int]] = Field()
+
+        assert Config.load_from_dict({"PORT": "8084"}).port == 8084
+
+    def test_constant_alias_ignores_its_argument(self) -> None:
+        class Config(DotEnvConfig):
+            value: Const[str] = Field()
+
+        assert Config.load_from_dict({"VALUE": "7"}).value == 7
+
+    def test_parameter_unused_inside_a_container_leaves_it_unchanged(self) -> None:
+        class Config(DotEnvConfig):
+            items: FixedList[int] = Field(default_factory=list)
+
+        assert Config.load_from_dict({"ITEMS": "a,b"}).items == ["a", "b"]
+
+    def test_bare_none_alias_makes_an_optional_union(self) -> None:
+        class Config(DotEnvConfig):
+            count: int | JustNone = Field(default=None)
+
+        assert Config.load_from_dict({"COUNT": "5"}).count == 5
+        assert Config.load_from_dict({"COUNT": ""}).count is None
+
+    def test_none_type_argument_becomes_an_optional(self) -> None:
+        class Config(DotEnvConfig):
+            count: MaybeValue[None] = Field(default=None)
+
+        assert Config.load_from_dict({"COUNT": ""}).count is None
+
+    def test_sibling_reuse_of_one_alias_succeeds(self) -> None:
+        class Config(DotEnvConfig):
+            pair: PortPair = Field()
+
+        assert Config.load_from_dict({"PAIR": "1,2"}).pair == (1, 2)
+
+    def test_paramspec_alias_is_rendered_expanded(self) -> None:
+        class Config(DotEnvConfig):
+            callback: Callback[[int, str]] = Field(default=None)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["callback"].type_name == "Callable[[int, str], str]"
+
+    def test_paramspec_alias_with_concatenate_is_rendered_expanded(self) -> None:
+        class Config(DotEnvConfig):
+            callback: PrefixedCallback[[str]] = Field(default=None)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["callback"].type_name == "Callable[[int, str], str]"
+
+    def test_bare_typing_callable_alias_fails_as_an_unsupported_type(self) -> None:
+        assert format_type_name(BareCallable) == "Callable"
+        with pytest.raises(TypeCoercionError, match="Unsupported generic type"):
+            coerce_value("callback", "value", BareCallable, "CALLBACK")
+
+
+class TestSensitiveAliases:
+    """Sensitive detection and redaction see through aliases."""
+
+    def test_aliased_secret_type_is_sensitive(self) -> None:
+        assert is_sensitive_type(ApiKey) is True
+        assert is_sensitive_type(DatabaseDsn) is True
+        assert is_sensitive_type(MaybePort) is False
+
+    def test_aliased_dsn_error_masks_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            dsn: DatabaseDsn = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DSN": "notaurl-secret"})
+
+        assert "notaurl-secret" not in str(exc_info.value)
+
+    def test_aliased_sensitive_collection_masks_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            dsn_list: DsnList = Field(default_factory=list)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DSN_LIST": "postgresql://user:password@host/db,notaurl"})
+
+        assert "password" not in str(exc_info.value)
+        assert "notaurl" not in str(exc_info.value)
+
+    def test_aliased_secret_default_is_masked_in_describe(self) -> None:
+        class Config(DotEnvConfig):
+            key: ApiKey = Field(default=SecretStr("hunter2"))
+
+        rows = describe_class(Config)[2]
+
+        assert rows[0].default == "<secret>"
+        assert "hunter2" not in rows[0].default
+
+    def test_unresolvable_alias_fails_closed_as_sensitive(self) -> None:
+        assert is_sensitive_type(SecretCycle) is True
+
+    def test_aliased_sensitive_literal_member_masks_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            choices: list[SecretChoiceAlias] = Field(default_factory=list)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"CHOICES": "hunter2"})
+
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_aliased_sensitive_literal_member_masks_a_direct_field_value(self) -> None:
+        class Config(DotEnvConfig):
+            choice: SecretChoiceAlias = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"CHOICE": "hunter2"})
+
+        assert "hunter2" not in str(exc_info.value)
+
+
+class TestJsonAliases:
+    """``Json[...]`` keeps its shape check when its payload type is aliased."""
+
+    def test_aliased_json_payload_validates_shape(self) -> None:
+        class Config(DotEnvConfig):
+            flags: Json[JsonDict] = Field(default_factory=dict)
+
+        assert Config.load_from_dict({"FLAGS": '{"enabled": 1}'}).flags == {"enabled": 1}
+        with pytest.raises(TypeCoercionError, match="Expected JSON object"):
+            Config.load_from_dict({"FLAGS": "[1, 2]"})
+
+    def test_recursive_json_payload_parses(self) -> None:
+        class Config(DotEnvConfig):
+            raw: Json[dict[str, JsonValue]] = Field(default_factory=dict)
+
+        config = Config.load_from_dict({"RAW": '{"items": [1, "two", {"three": 3}]}'})
+
+        assert config.raw == {"items": [1, "two", {"three": 3}]}
+
+    def test_aliased_json_type_parses(self) -> None:
+        class Config(DotEnvConfig):
+            payload: JsonPayload = Field(default_factory=dict)
+
+        assert Config.load_from_dict({"PAYLOAD": '{"name": "value"}'}).payload == {"name": "value"}
+        assert describe_class(Config)[2][0].type_name == "Json[dict[str, str]]"
+
+    def test_parameterized_alias_to_json_substitutes_its_payload(self) -> None:
+        class Config(DotEnvConfig):
+            payload: JsonShape[dict[str, int]] = Field(default_factory=dict)
+
+        with pytest.raises(TypeCoercionError, match="Expected JSON object"):
+            Config.load_from_dict({"PAYLOAD": "[1]"})
+        assert describe_class(Config)[2][0].type_name == "Json[dict[str, int]]"
+
+    def test_parameterized_alias_to_json_allows_a_recursive_payload(self) -> None:
+        class Config(DotEnvConfig):
+            payload: JsonShape[JsonValue] = Field(default=None)
+
+        config = Config.load_from_dict({"PAYLOAD": '{"items": [1, "two"]}'})
+
+        assert config.payload == {"items": [1, "two"]}
+
+    def test_json_body_with_an_unused_parameter_keeps_its_shape(self) -> None:
+        class Config(DotEnvConfig):
+            payload: FixedJson[int] = Field(default_factory=dict)
+
+        assert Config.load_from_dict({"PAYLOAD": '{"a": "b"}'}).payload == {"a": "b"}
+        assert Config.load_from_dict({"PAYLOAD": ""}).payload == {}
+        with pytest.raises(TypeCoercionError, match="Expected JSON object"):
+            Config.load_from_dict({"PAYLOAD": "[1]"})
+
+    def test_directly_used_recursive_alias_fails_cleanly(self) -> None:
+        class Config(DotEnvConfig):
+            tree: TreeCycle = Field(default=None)
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            Config.load_from_dict({"TREE": "1"})
+
+    @pytest.mark.parametrize("value", ["s3cr3t", ""], ids=["nonempty", "empty"])
+    def test_cyclic_json_payload_fails_cleanly(self, value: str) -> None:
+        # A recursive payload under Json[...] has no usable shape. The
+        # declaration is built from source because the payload alias is a
+        # runtime-only cycle, which static tools reject as an annotation.
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Json": Json,
+            "SelfCycle": SelfCycle,
+        }
+        exec(
+            "class Config(DotEnvConfig):\n"
+            "    value: Json[SelfCycle] = Field(default_factory=dict)\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match="Unsupported type") as exc_info:
+            namespace["Config"].load_from_dict({"VALUE": value})
+
+        assert "s3cr3t" not in str(exc_info.value)
+
+    def test_optional_cyclic_json_payload_rejects_blank_input(self) -> None:
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Json": Json,
+            "SelfCycle": SelfCycle,
+        }
+        exec(
+            "class Config(DotEnvConfig):\n"
+            "    value: Json[SelfCycle] | None = Field(default=None)\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match="Unsupported type") as exc_info:
+            namespace["Config"].load_from_dict({"VALUE": ""})
+
+        assert "VALUE" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "value",
+        ['{"token": "s3cr3t"}', "s3cr3t"],
+        ids=["valid-json", "invalid-json"],
+    )
+    def test_coerce_json_reports_an_unresolvable_payload_alias(self, value: str) -> None:
+        with pytest.raises(TypeCoercionError, match="cyclic type alias") as exc_info:
+            coerce_json(value, "value", "VALUE", expected_type=SelfCycle)
+
+        assert "s3cr3t" not in str(exc_info.value)
+
+
+class TestAliasedNestedConfig:
+    """An aliased nested section is loaded, walked, and described like a direct one."""
+
+    def test_aliased_section_loads_from_dict(self) -> None:
+        config = AliasApp.load_from_dict({"ALIAS_DB_PORT": "6000"})
+
+        assert isinstance(config.db, AliasDatabase)
+        assert config.db.port == 6000
+        assert config.db.host == "localhost"
+
+    def test_aliased_section_is_walked_by_describe(self) -> None:
+        fields = {field.field_name: field for field in describe_class(AliasApp)[2]}
+
+        assert fields["db.host"].env_var == "ALIAS_DB_HOST"
+        assert fields["db.port"].type_name == "int"
+
+    def test_shallow_describe_renders_aliased_section_as_one_row(self) -> None:
+        rows = describe_class(AliasApp, recursive=False)[2]
+
+        assert [row.field_name for row in rows] == ["db"]
+        assert rows[0].type_name == "AliasDatabase"
+
+    def test_strict_policy_recognises_aliased_section_variables(self) -> None:
+        # The nested leaf's own prefixed name is recognised...
+        assert (
+            StrictAliasApp.load_from_dict({"ALIAS_DB_HOST": "db.example"}).db.host == "db.example"
+        )
+        # ...and a typo in that section is reported by the same walk.
+        with pytest.raises(UnknownFieldError, match="ALIAS_DB_BOGUS"):
+            StrictAliasApp.load_from_dict({"ALIAS_DB_BOGUS": "1"})
+
+
+class TestAliasFailures:
+    """Unusable aliases fail clearly through the field pipeline."""
+
+    def test_direct_cycle_raises_coercion_error(self) -> None:
+        with pytest.raises(TypeCoercionError, match="cyclic type alias 'SelfCycle'"):
+            coerce_value("value", "1", SelfCycle, "VALUE")
+
+    def test_mutual_cycle_names_the_chain(self) -> None:
+        with pytest.raises(TypeCoercionError, match="FirstCycle -> SecondCycle -> FirstCycle"):
+            coerce_value("value", "1", FirstCycle, "VALUE")
+
+    def test_structural_cycle_raises_coercion_error(self) -> None:
+        with pytest.raises(TypeCoercionError, match="cyclic type alias 'TreeCycle'"):
+            coerce_value("value", "1", TreeCycle, "VALUE")
+
+    def test_polymorphic_recursion_exceeds_the_depth_bound(self) -> None:
+        with pytest.raises(TypeCoercionError, match="nesting exceeds 32 levels"):
+            coerce_value("value", "1", Grow[int], "VALUE")
+
+    def test_unspecialized_generic_alias_raises_coercion_error(self) -> None:
+        with pytest.raises(TypeCoercionError, match="must be parameterized"):
+            coerce_value("value", "1", Wrapper, "VALUE")
+
+    def test_variadic_alias_is_rejected_clearly(self) -> None:
+        for application in (VariadicAlias[int], VariadicAlias[int, str]):
+            with pytest.raises(
+                TypeCoercionError,
+                match="variadic type alias 'VariadicAlias' is not supported",
+            ):
+                coerce_value("value", "1,2", application, "VALUE")
+
+    def test_generic_alias_arity_mismatch_raises_coercion_error(self) -> None:
+        with pytest.raises(TypeCoercionError, match="takes 1 type argument"):
+            coerce_value("value", "1", BadArity, "VALUE")
+
+    def test_load_reports_alias_failure_as_coercion_error(self) -> None:
+        class Config(DotEnvConfig):
+            value: TreeCycle = Field(default=None)
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            Config.load_from_dict({"VALUE": "1"})
+
+    def test_strict_load_reports_alias_failure_as_coercion_error(self) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            value: TreeCycle = Field(default=None)
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias") as exc_info:
+            Config.load_from_dict({"VALUE": "s3cr3t"})
+
+        assert "s3cr3t" not in str(exc_info.value)
+
+    def test_strict_environment_load_reports_alias_failure_as_coercion_error(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            value: TreeCycle = Field(default=None)
+
+        monkeypatch.setenv("VALUE", "s3cr3t")
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias") as exc_info:
+            Config.load(env_dir=tmp_path)
+
+        assert "s3cr3t" not in str(exc_info.value)
+
+    def test_unresolvable_alias_masks_the_reported_value(self) -> None:
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("value", "s3cr3t", SecretCycle, "VALUE")
+
+        assert "s3cr3t" not in str(exc_info.value)
+
+    def test_alias_with_an_unevaluable_body_reports_it(self) -> None:
+        with pytest.raises(TypeCoercionError, match="could not evaluate type alias 'Broken'"):
+            coerce_value("value", "1", Broken, "VALUE")
+
+    def test_class_definition_tolerates_an_unresolvable_alias(self) -> None:
+        # Field discovery asks about optionality at class-definition time; an
+        # unresolvable alias must not turn that into a crash, only a required
+        # field whose load reports the real problem.
+        class Config(DotEnvConfig):
+            value: TreeCycle
+
+        assert Config.get_fields()["value"][1].required is True
+
+    def test_alias_predicates_do_not_raise_on_cycles(self) -> None:
+        assert is_string_like_type(SelfCycle) is False
+        assert is_non_string_scalar_type(SelfCycle) is False
+
+
+class TestDescribeAliases:
+    """Describe renders the expanded annotation an aliased field stands for."""
+
+    def test_plain_and_optional_alias_type_names(self) -> None:
+        class Config(DotEnvConfig):
+            port: Port = Field(default=8000)
+            fallback: MaybePort = Field(default=None)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["port"].type_name == "int"
+        assert fields["fallback"].type_name == "int | None"
+
+    def test_generic_alias_type_name_is_expanded(self) -> None:
+        class Config(DotEnvConfig):
+            mapping: Swap[str, int] = Field(default_factory=dict)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["mapping"].type_name == "dict[int, str]"
+
+    def test_json_payload_alias_type_name_is_expanded(self) -> None:
+        class Config(DotEnvConfig):
+            flags: Json[JsonDict] = Field(default_factory=dict)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["flags"].type_name == "Json[dict[str, int]]"
+
+    def test_recursive_json_payload_type_name_remains_renderable(self) -> None:
+        class Config(DotEnvConfig):
+            raw: Json[dict[str, JsonValue]] = Field(default_factory=dict)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["raw"].type_name == "Json[dict[str, JsonValue]]"
+
+    @pytest.mark.parametrize("payload_type", ["Broken", "list[Broken]"], ids=["direct", "nested"])
+    def test_unevaluable_json_payload_alias_is_not_rendered_as_valid(
+        self, payload_type: str
+    ) -> None:
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Json": Json,
+            "Broken": Broken,
+        }
+        exec(
+            "class Config(DotEnvConfig):\n"
+            f"    payload: Json[{payload_type}] = Field(default_factory=dict)\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeError, match="could not evaluate type alias 'Broken'"):
+            namespace["Config"].describe()
+
+    def test_annotated_alias_is_expanded_without_touching_its_metadata(self) -> None:
+        assert format_type_name(Annotated[Port, "metadata"]) == "Annotated[int, metadata]"
+
+    def test_aliased_enum_choices_are_rendered(self) -> None:
+        class Config(DotEnvConfig):
+            region: RegionAlias = Field(default=Region.US)
+            status: StatusAlias = Field(default=Status.OK)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["region"].constraints == "choices: us, eu"
+        assert fields["status"].constraints == "choices: 200, 500"
+
+    def test_aliased_constraint_applies_to_expanded_type(self) -> None:
+        class Config(DotEnvConfig):
+            port: Port = Field(default=8000, ge=1, le=65535)
+
+        fields = {field.field_name: field for field in describe_class(Config)[2]}
+
+        assert fields["port"].constraints == "ge=1, le=65535"

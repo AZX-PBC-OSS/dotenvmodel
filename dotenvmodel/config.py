@@ -15,6 +15,12 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._schema import ConfigEnvSchema, env_schema, is_nested_config_type
+from dotenvmodel._typing import (
+    TypeAliasResolutionError,
+    is_optional_type,
+    resolve_type_aliases,
+    unwrap_optional,
+)
 from dotenvmodel.caching import (
     acquire_cached,
     begin_override,
@@ -28,7 +34,6 @@ from dotenvmodel.coercion import (
     coerce_value,
     is_non_string_scalar_type,
     is_string_like_type,
-    unwrap_optional,
 )
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
@@ -294,7 +299,7 @@ def _run_field_validator(
     """
     unwrapped_type = unwrap_optional(field_type)
     sensitive = _is_sensitive_field(field_info, field_type)
-    is_optional = unwrapped_type is not field_type
+    is_optional = is_optional_type(field_type)
     name = _validator_name(validator)
     context = ValidatorContext(field_name=field_name, env_var_name=env_var_name)
 
@@ -621,8 +626,16 @@ def _check_unknown_env_vars(
     policy = cls.extra_policy
     if policy == "ignore":
         return
+    if schema is None:
+        try:
+            schema = env_schema(cls)
+        except TypeAliasResolutionError:
+            # Field processing resolves the same annotation and reports a
+            # field-scoped TypeCoercionError with its input masked. A partial
+            # schema cannot support unknown-key classification, so defer to it.
+            return
     unknown = _unknown_env_var_names(
-        schema if schema is not None else env_schema(cls),
+        schema,
         env_source=env_source,
         dotenv_layer=dotenv_layer,
         read_environ=read_environ,
@@ -676,7 +689,12 @@ def _check_strict_policy_scope(
         return None
     # Cyclic configs raise their existing ValueError from this walk, before
     # any dotfile I/O — the same fail-fast point as the scope check itself.
-    schema = env_schema(cls)
+    try:
+        schema = env_schema(cls)
+    except TypeAliasResolutionError:
+        # _load_fields() reports the bad annotation through _process_field(),
+        # preserving the public TypeCoercionError and redacted field value.
+        return None
     if not schema.prefixes:
         raise ValueError(
             f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
@@ -917,7 +935,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Args:
             field_name: Name of the field
-            field_type: Type annotation for the field
+            field_type: Type annotation for the field; type aliases are
+                expanded before any other processing
             field_info: Field metadata, with the class-level `url_unquote` /
                 `interpolate` defaults already resolved into it by
                 `_load_fields`
@@ -944,12 +963,31 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Raises:
             MissingFieldError: If required field is missing
             TypeCoercionError: If the value cannot be coerced to the field type,
-                or if a custom validator returns None for a non-optional field
+                if a custom validator returns None for a non-optional field,
+                or if the field's declared type contains an alias that cannot
+                be expanded
             ConstraintViolationError: If the value fails a built-in constraint
                 or the custom validator hook rejects it
             ValidationError: If validation fails (umbrella; the specific
                 subclasses above are the common cases)
         """
+        try:
+            field_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError as exc:
+            # A cyclic or otherwise unexpandable alias is a defect in the
+            # class declaration, reported through the same error path as any
+            # other unusable field type. An unresolvable alias is treated as
+            # sensitive, so the reported value never carries a secret.
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=_masked_report_value(raw_value, field_type)
+                if _is_sensitive_field(field_info, field_type)
+                else raw_value,
+                error_msg=str(exc),
+                field_type=field_type,
+                env_var_name=env_var_name,
+            ) from exc
+
         # Nested DotEnvConfig fields (e.g. `oidc: OIDCSettings`) are not a
         # scalar to coerce — a nested config resolves its own fields from
         # the same env_source using its own env_prefix, so it must always
@@ -1085,7 +1123,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 value is None
                 and isinstance(raw_value, str)
                 and raw_value == ""
-                and unwrap_optional(field_type) is field_type
+                and not is_optional_type(field_type)
             ):
                 logger.debug(
                     f"{env_var_name}: empty value in winning layer, using the field default"

@@ -15,6 +15,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
+from dotenvmodel._typing import TypeAliasResolutionError, unwrap_optional, unwrap_type_alias
 from dotenvmodel.exceptions import TypeCoercionError
 
 # Fixed URL-validation messages. They carry no part of the rejected value, so a
@@ -984,8 +985,11 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
 
     A field is sensitive when its ``Optional``/``Union``-unwrapped type is
     ``SecretStr`` or a ``BaseDsn`` subclass (e.g. ``HttpUrl``, ``PostgresDsn``,
-    ``RedisDsn``). The scalar check drives bare-``str`` re-wrapping after a
-    validator hook; recursive masking decisions use ``contains_sensitive_type``.
+    ``RedisDsn``); aliases are expanded first. The scalar check drives
+    bare-``str`` re-wrapping after a validator hook; recursive masking
+    decisions use ``contains_sensitive_type``. A type whose aliases cannot be
+    resolved is reported as sensitive (fail closed): its contents are unknown,
+    so the only safe rendering is the mask.
 
     This is deliberately scalar-only: it answers "can this annotation be
     constructed to wrap a bare ``str``?", so ``list[SecretStr]`` is ``False``.
@@ -998,9 +1002,10 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
     Returns:
         True if the field is declared as a sensitive scalar type
     """
-    from dotenvmodel.coercion import unwrap_optional
-
-    unwrapped = unwrap_optional(tp)
+    try:
+        unwrapped = unwrap_optional(tp)
+    except TypeAliasResolutionError:
+        return True
     return inspect.isclass(unwrapped) and issubclass(unwrapped, (SecretStr, BaseDsn))
 
 
@@ -1144,11 +1149,26 @@ def _json_inner_type(field_type: object) -> Any:
     distinguishable from non-Json annotations. Coercion and describe rendering
     share this detection so they agree on which annotations are Json-typed and
     what they parse to.
+
+    Both the annotation and its inner type are unwrapped one alias level only
+    (``unwrap_type_alias``): a JSON payload alias such as
+    ``type JsonDict = dict[str, JsonValue]`` resolves to its container shape,
+    while a recursive payload alias is never descended into. A payload alias
+    that cannot be resolved leaves nothing a shape check could validate, so
+    the annotation is reported as non-Json and coercion rejects it as
+    unsupported.
     """
-    if field_type is Json:
+    resolved = unwrap_type_alias(field_type)
+    if resolved is Json:
         return None
-    if isinstance(field_type, type) and field_type.__name__.startswith("Json["):
-        return getattr(field_type, "__inner_type__", None)
+    if isinstance(resolved, type) and resolved.__name__.startswith("Json["):
+        inner_type = getattr(resolved, "__inner_type__", None)
+        if inner_type is None:
+            return None
+        try:
+            return unwrap_type_alias(inner_type)
+        except TypeAliasResolutionError:
+            return _NOT_JSON
     return _NOT_JSON
 
 
@@ -1540,6 +1560,22 @@ def coerce_json[T](
     Raises:
         TypeCoercionError: If parsing fails or type doesn't match
     """
+    # Resolve the declared shape before parsing so malformed external input
+    # cannot bypass an alias failure or its fail-closed value redaction.
+    shape = None
+    if expected_type is not None:
+        try:
+            resolved_expected = unwrap_type_alias(expected_type)
+        except TypeAliasResolutionError as exc:
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=SecretStr(SENSITIVE_MASK),
+                error_msg=str(exc),
+                field_type=expected_type,
+                env_var_name=env_var_name,
+            ) from exc
+        shape = get_origin(resolved_expected) or resolved_expected
+
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as e:
@@ -1554,8 +1590,8 @@ def coerce_json[T](
     # Basic shape validation if expected_type provided. A parameterized inner
     # type (Json[dict[str, bool]], Json[list[str]]) is a generic alias, so
     # normalize to its origin before comparing; element types stay unchecked.
+    # An aliased inner type resolves to the same shape.
     if expected_type is not None:
-        shape = get_origin(expected_type) or expected_type
         if shape is dict and not isinstance(parsed, dict):
             raise TypeCoercionError(
                 field_name=field_name,

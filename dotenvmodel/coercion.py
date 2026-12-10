@@ -15,6 +15,16 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
+
+# ``unwrap_optional`` is re-exported here for callers that imported it from
+# this module before it moved to ``dotenvmodel._typing``.
+from dotenvmodel._typing import (
+    TypeAliasResolutionError,
+    is_optional_type,
+    resolve_type_aliases,
+    unwrap_optional,
+    unwrap_type_alias,
+)
 from dotenvmodel.exceptions import TypeCoercionError
 from dotenvmodel.types import (
     _NOT_JSON,
@@ -39,28 +49,6 @@ _NON_STRING_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
 )
 
 
-def unwrap_optional(field_type: TypeForm[Any]) -> TypeForm[Any]:
-    """Return the non-None member of an ``Optional[T]`` / ``T | None`` type.
-
-    ``Optional[T]`` and ``T | None`` resolve to ``T``. Any other type —
-    including non-Optional Unions with multiple non-None members, which this
-    library rejects elsewhere — is returned unchanged.
-
-    Args:
-        field_type: The field's type annotation
-
-    Returns:
-        The Optional-unwrapped type, or ``field_type`` itself when it is not
-        a single-member Optional.
-    """
-    origin = get_origin(field_type)
-    if origin is types.UnionType or origin is Union:
-        non_none = [arg for arg in get_args(field_type) if arg is not type(None)]
-        if len(non_none) == 1:
-            return non_none[0]
-    return field_type
-
-
 def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
     """Mask ``value`` when ``field_type`` carries sensitive data."""
     if value is not None and contains_sensitive_type(field_type):
@@ -75,6 +63,9 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     ``str`` subclass (e.g. ``HttpUrl``, ``PostgresDsn``, ``RedisDsn``), or a
     ``Literal[...]`` whose every argument is ``str`` (e.g.
     ``Literal["dev", "prod"]``), so that strip is applied before coercion.
+    Aliases are expanded first; a type whose aliases cannot be resolved is
+    reported as non-string-like so class construction and stripping never
+    crash on it.
 
     Args:
         field_type: The field's type annotation
@@ -82,12 +73,17 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     Returns:
         True if the field holds a string-like value
     """
-    unwrapped = unwrap_optional(field_type)
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    unwrapped = unwrap_optional(resolved)
     if inspect.isclass(unwrapped):
         return issubclass(unwrapped, (str, SecretStr))
     origin = get_origin(unwrapped)
     if origin is Literal:
-        return all(isinstance(arg, str) for arg in get_args(unwrapped))
+        args = get_args(unwrapped)
+        return bool(args) and all(isinstance(arg, str) for arg in args)
     return False
 
 
@@ -112,7 +108,11 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     Returns:
         True if a blank external value is unset for this field type
     """
-    unwrapped = unwrap_optional(field_type)
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    unwrapped = unwrap_optional(resolved)
     if isinstance(unwrapped, type) and unwrapped in _NON_STRING_SCALAR_TYPES:
         return True
     inner_type = _json_inner_type(unwrapped)
@@ -141,6 +141,21 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     if isinstance(mode, str):
         return value.strip(mode)
     return mode.sub("", value)
+
+
+def _is_unusable_json(field_type: TypeForm[Any]) -> bool:
+    """True for a ``Json[...]`` annotation whose payload cannot be resolved.
+
+    ``types._json_inner_type`` answers ``_NOT_JSON`` both for a non-Json type
+    and for a ``Json[...]`` whose payload alias failed to resolve; only the
+    runtime class keeps the two apart. Coercion must not treat the latter as
+    an ordinary empty scalar.
+    """
+    return (
+        isinstance(field_type, type)
+        and field_type.__name__.startswith("Json[")
+        and _json_inner_type(field_type) is _NOT_JSON
+    )
 
 
 def _empty_json_value(field_type: TypeForm[Any]) -> Any:
@@ -184,6 +199,9 @@ def coerce_value(
         - Special: `SecretStr`, `HttpUrl`, `PostgresDsn`, `RedisDsn`, `Json[T]`
         - Optional: `T | None`, `Optional[T]`
         - Literal: `Literal["a", "b"]`
+        - Aliases: `type Port = int` (and `typing_extensions.TypeAliasType`)
+          behave exactly like the annotation they stand for, including inside
+          collections, unions, and `Json[...]` payloads
 
     Args:
         field_name: Name of the field being coerced (for error messages)
@@ -208,6 +226,16 @@ def coerce_value(
         - [`TypeCoercionError`][dotenvmodel.exceptions.TypeCoercionError]: Exception on failure.
     """
     # Handle None/Optional types
+    try:
+        field_type = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError as exc:
+        raise TypeCoercionError(
+            field_name=field_name,
+            value=_coercion_error_value(value, field_type),
+            error_msg=str(exc),
+            field_type=field_type,
+            env_var_name=env_var_name,
+        ) from exc
     origin = get_origin(field_type)
 
     # Handle Literal types first
@@ -254,10 +282,11 @@ def coerce_value(
                 env_var_name=env_var_name,
             )
 
-        # This is Optional[T] or T | None
-        if value is None or value == "":
-            return None
+        # This is Optional[T] or T | None. A blank value still reaches an
+        # unusable Json payload so its declaration error cannot be bypassed.
         actual_type = non_none_types[0]
+        if value is None or (value == "" and not _is_unusable_json(actual_type)):
+            return None
         return coerce_value(field_name, value, actual_type, env_var_name, field_info)
 
     # Handle other generic types (list, dict, set, tuple)
@@ -283,8 +312,11 @@ def coerce_value(
     # For other non-collection types (not str, not bool), an empty string is
     # treated as None, which makes a required field fail and lets a defaulted
     # non-Optional field resolve its default. The Json container shapes are
-    # the exception: they fill their empty collection instead.
-    if value == "":
+    # the exception: they fill their empty collection instead. A ``Json[...]``
+    # whose payload cannot be resolved is no exception: it falls through to the
+    # masked unsupported-type error instead of silently loading a default for a
+    # declaration that can never coerce.
+    if value == "" and not _is_unusable_json(field_type):
         return _empty_json_value(field_type)
 
     # Import types module here to avoid circular imports
@@ -508,10 +540,15 @@ def _coerce_literal(
     if value in allowed_values:
         return value
 
+    sensitive = contains_sensitive_type(field_type)
     raise TypeCoercionError(
         field_name=field_name,
-        value=value,
-        error_msg=f"Value must be one of: {allowed_values}",
+        value=_REDACTED_VALUE if sensitive else value,
+        error_msg=(
+            "Value must be one of the allowed sensitive values"
+            if sensitive
+            else f"Value must be one of: {allowed_values}"
+        ),
         field_type=field_type,
         env_var_name=env_var_name,
     )
@@ -591,14 +628,8 @@ def _coerce_list(
             # Skip None values for non-optional types (empty items in non-str lists)
             # For list[str], empty items are preserved as ""
             # For list[int], empty items are skipped entirely
-            if coerced is None and element_type is not str:
-                # Check if element type is Optional
-                from typing import get_args, get_origin
-
-                origin = get_origin(element_type)
-                if origin is None or type(None) not in get_args(element_type):
-                    # Not Optional, skip None values
-                    continue
+            if coerced is None and element_type is not str and not is_optional_type(element_type):
+                continue
             result.append(coerced)
         except TypeCoercionError as e:
             reported_item = SENSITIVE_MASK if sensitive else item
@@ -678,12 +709,8 @@ def _coerce_dict(
             coerced_val = coerce_value(field_name, val_str, value_type, env_var_name, field_info)
 
             # Skip None keys (empty keys for non-str types) - this would be invalid
-            if coerced_key is None and key_type is not str:
-                from typing import get_args, get_origin
-
-                origin = get_origin(key_type)
-                if origin is None or type(None) not in get_args(key_type):
-                    continue  # Skip this pair
+            if coerced_key is None and key_type is not str and not is_optional_type(key_type):
+                continue  # Skip this pair
 
             # For values, we allow None if value_type is Optional
             result[coerced_key] = coerced_val

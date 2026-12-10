@@ -7,8 +7,9 @@ owns the single recursive tree walk and the single nested-section predicate
 (`is_nested_config_type`).
 
 The walk mirrors runtime loading: a nested section resolves through its own
-`env_prefix` (never a composed parent prefix), and each leaf is typed exactly
-as the class's field map records it. Field annotations are resolved (or
+`env_prefix` (never a composed parent prefix), each field's type aliases are
+expanded so aliased nested sections are recognised, and each leaf is typed
+exactly as the class's field map records it. Field annotations are resolved (or
 rejected with a clear error) when the class is created, so a leaf's recorded
 type is always a live runtime object, exactly as `load()` treats it.
 """
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from typing_extensions import TypeIs
 
+from dotenvmodel._typing import resolve_type_aliases
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import get_env_var_name
 
@@ -35,7 +37,8 @@ class LeafField:
     Attributes:
         field_name: Dotted path from the described class to the leaf
             (e.g. `"nested.port"`).
-        field_type: The field's declared type annotation.
+        field_type: The field's declared type annotation, with type aliases
+            expanded so it can be inspected directly.
         field_info: The field's metadata.
         env_var: The env var name, computed with the owning class's own
             `env_prefix`.
@@ -157,6 +160,9 @@ def leaf_fields(
             (a true `A -> B -> A` cycle). Sibling reuse of the same section
             class is fine: the guard tracks the path being walked, not every
             class ever visited.
+        TypeAliasResolutionError: If a field's declared type contains a type
+            alias that cannot be expanded (the same failure coercion reports
+            for that field at load time).
     """
     yield from _walk(config_cls, path=(), ancestors=(config_cls,), recursive=recursive)
 
@@ -199,17 +205,18 @@ def _walk(
     class_url_unquote_secrets = config_cls.url_unquote_secrets
     class_interpolate_values = config_cls.interpolate_values
     for field_name, (field_type, field_info) in config_cls._fields.items():
-        if recursive and is_nested_config_type(field_type):
-            if field_type in ancestors:
-                chain = " -> ".join(cls.__name__ for cls in (*ancestors, field_type))
+        resolved_type = resolve_type_aliases(field_type)
+        if recursive and is_nested_config_type(resolved_type):
+            if resolved_type in ancestors:
+                chain = " -> ".join(cls.__name__ for cls in (*ancestors, resolved_type))
                 raise ValueError(
                     f"cyclic nested configuration: {chain}; a DotEnvConfig class "
                     "cannot contain itself directly or indirectly"
                 )
             yield from _walk(
-                field_type,
+                resolved_type,
                 path=(*path, field_name),
-                ancestors=(*ancestors, field_type),
+                ancestors=(*ancestors, resolved_type),
                 recursive=recursive,
                 prefixes=prefixes,
                 ignored_vars=ignored_vars,
@@ -223,7 +230,7 @@ def _walk(
             unprefixed_field_names.add(dotted_name)
         yield LeafField(
             field_name=dotted_name,
-            field_type=field_type,
+            field_type=resolved_type,
             field_info=field_info,
             env_var=get_env_var_name(field_name, field_info.alias, prefix),
             class_strip_strings=class_strip_strings,
