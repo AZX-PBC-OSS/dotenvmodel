@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.4.0...v1.4.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* **types:** accept libpq query-parameter Unix socket and endpoint hosts in PostgresDsn ([#125](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/125)) ([9a34903](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/9a349032ab5c04f8957292512009cb3f67afd267))
+
 ## [1.4.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.3.0...v1.4.0) (2026-12-10)
 
 
