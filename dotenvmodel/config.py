@@ -554,7 +554,8 @@ def _unknown_env_var_names(
     application's own dotfiles with `read_environ=False` and for validating
     dict loads (whose candidates the caller's dict bounds); loads that read
     the process environment are gated by `_check_strict_policy_scope`, which
-    requires a non-empty root `env_prefix` or prefixed nested sections.
+    requires a non-empty root `env_prefix`, or prefixed nested sections that
+    cover every leaf.
 
     A key named in any class's `extra_ignored_vars` is recognised even though
     no field reads it, so applications sharing a prefix can exempt their own
@@ -1570,8 +1571,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         instance = cls()
         # read_environ=True keeps the documented dict-load behavior: the dict
         # is the field-value source, and template defaults resolve against
-        # os.environ (see the Note in this method's docstring). No strict-
-        # prefix guard here: a dict load's unknown-key candidates are exactly
+        # os.environ (see the Note in this method's docstring). No prefix-scope
+        # guard here: a dict load's unknown-key candidates are exactly
         # its own keys, never `os.environ`, so strict policies stay bounded
         # without a prefix.
         instance._load_fields(data, validate=validate, read_environ=True, is_root=True)

@@ -177,11 +177,43 @@ The rules:
 
 - **The root class's policy governs the whole nested tree.** Loading `AppConfig` above checks every nested class's prefix too, using the nested fields' own env-var names. A nested class's own `extra_policy` applies only when it is loaded directly; nested loads never warn or raise a second time.
 - **Recognised names are the declared field-input surface plus any `extra_ignored_vars` entries**: every leaf field's env-var name at every level, including absolute aliases. Dictionary loads also recognise each leaf's Python field name, matching `load_from_dict()`'s documented fallback. A variable used only as a `${VAR}` interpolation reference is not a declared field input and is not exempt unless its exact name is listed in `extra_ignored_vars`; otherwise keep such helper variables outside the checked prefixes or declare a matching field. The root class's `env_selector_var` is exempt because it is load-control configuration rather than a field. A nested class's selector is inert during a parent load, so it is not exempt there; it becomes the root selector when that nested class is loaded directly.
-- **Candidate scope** is the union of non-empty `env_prefix` values in the tree. A variable outside every prefix is invisible to the check, so unrelated process variables cannot trip it. When the tree declares no prefix at all, every candidate is in scope: all keys of a dotfile-only load (`read_environ=False`), or all keys of a dictionary load (`load_from_dict()`), which the caller's dict bounds. When the tree declares at least one non-empty `env_prefix`, a prefix-less nested class's unprefixed variables sit outside that union — they are neither scanned nor reported.
+- **Candidate scope** is the union of non-empty `env_prefix` values in the tree. A variable outside every prefix is invisible to the check, so unrelated process variables cannot trip it. When the tree declares no prefix at all, every candidate is in scope: all keys of a dotfile-only load (`read_environ=False`), or all keys of a dictionary load (`load_from_dict()`), which the caller's dict bounds. When the tree declares at least one non-empty `env_prefix`, a prefix-less nested class's unprefixed variables sit outside that union — they are neither scanned nor reported. For loads that read the process environment, that tolerance belongs to prefixed roots only: an empty-prefix root under a strict policy must instead give every leaf prefix scope or a non-empty alias (see [Empty-Prefix Root Containers](#empty-prefix-root-containers) below).
 - **Both environment layers are inspected**: `os.environ` (when `read_environ=True`) and the merged `.env` files, even when `override` makes only one of them the value source.
-- **A non-empty root `env_prefix` is required** when the policy is `warn`/`forbid` and the load reads the process environment (`read_environ=True`, the default for `load()` / `reload()`): `os.environ` is a shared, unbounded namespace, and without a prefix every unrelated process variable would be reported as unknown. Dotfile-only loads (`read_environ=False`) and dictionary loads (`load_from_dict()`, bounded by the caller's dict) need no prefix. The error is raised by `load()` / `reload()` (at load time, not class-definition time, so a reusable `StrictBase` mixin can exist without a prefix).
+- **Prefix scope is required** when the policy is `warn`/`forbid` and the load reads the process environment (`read_environ=True`, the default for `load()` / `reload()`): `os.environ` is a shared, unbounded namespace, and without a prefix every unrelated process variable would be reported as unknown. The scope can come from either a non-empty root `env_prefix` or an empty-prefix root container whose leaves all sit under prefixed child sections (see [Empty-Prefix Root Containers](#empty-prefix-root-containers) below). Dotfile-only loads (`read_environ=False`) and dictionary loads (`load_from_dict()`, bounded by the caller's dict) need no prefix. The check runs at load time, not class-definition time (so a reusable `StrictBase` mixin can exist without a prefix), and raises `ValueError` before any dotfile I/O when the tree has no prefix scope at all or an unprefixed, unaliased leaf would read a bare variable.
 - **`load_from_dict(validate=False)` performs no unknown-key enforcement**, so a test dict with extra keys loads unchanged.
 - **Warnings and errors are values-free**: only key names appear, so a secret that happens to sit in an unknown variable never reaches a log line or an exception.
+
+### Empty-Prefix Root Containers
+
+The root class itself does not need a prefix. A common shape is an empty-prefix root container whose fields are all nested sections with their own `env_prefix`:
+
+```python
+class DatabaseConfig(DotEnvConfig):
+    env_prefix = "DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432)
+
+
+class CacheConfig(DotEnvConfig):
+    env_prefix = "CACHE_"
+    ttl: int = Field(default=60)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = ""  # container only — prefix scope comes from the child sections
+    extra_policy = "forbid"
+
+    db: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    cache: CacheConfig = Field(default_factory=CacheConfig)
+
+
+# Reads DB_HOST, DB_PORT, CACHE_TTL; ambient variables like PATH are invisible
+config = AppConfig.load()
+```
+
+With `warn`/`forbid` and `read_environ=True` (the default), an empty-prefix root loads only when **every leaf field in the tree reads a prefixed variable or declares a non-empty alias**. At least one non-empty child `env_prefix` is still required; an alias-only root is rejected. A leaf with an absolute `alias="EXPLICIT_FLAG"` is fine; `alias=""` is not — it means no prefix. If any leaf would read an unprefixed variable, `load()` / `reload()` raise a `ValueError` naming the dotted field paths before any dotfile I/O.
+
+The difference from a prefixed root is scope, not leniency. A root with `env_prefix = "APP_"` brings its own boundary: the candidate scope is the union of every non-empty prefix in the tree, so a prefix-less nested class's unprefixed variables sit outside it and are never scanned. An empty-prefix root has no boundary of its own, so a strict policy requires every leaf to bring one — a child `env_prefix` or a non-empty alias — so no leaf resolves a bare ambient name like `HOST` from its field name alone. An alias is taken exactly as written, so `alias="HOST"` does read ambient `HOST`: a deliberate absolute name, not an accident of field naming.
 
 ### Exempting Known Variables
 
@@ -201,7 +233,7 @@ class AppConfig(DotEnvConfig):
 - **Inheritance follows normal class override rules**: omit the setting to inherit it, redeclare `frozenset()` to clear it, or extend the inherited allowlist with `Base.extra_ignored_vars | frozenset({...})`.
 - **Nested sections contribute their allowlists**: a nested config's `extra_ignored_vars` joins the root load's recognised names, so it can exempt a variable in its own prefix. An `Optional[Nested]` field is not a section (matching the loader) and contributes nothing.
 - **The declaration is validated at class-definition time, even when `extra_policy="ignore"`**: it must be a `frozenset` of non-empty, non-whitespace strings. A non-`frozenset` container, a non-`str` entry, or a blank entry raises `TypeError` or `ValueError` where the class is defined.
-- **Harmless cases stay harmless**: entries outside every checked prefix, entries absent from the environment, and entries that overlap a real field's env var do not change loading — the real field still loads normally. Exempting names never relaxes the non-empty root `env_prefix` requirement above.
+- **Harmless cases stay harmless**: entries outside every checked prefix, entries absent from the environment, and entries that overlap a real field's env var do not change loading — the real field still loads normally. Exempting names never relaxes the prefix-scope requirement above.
 - **`extra_ignored_vars` is configuration, not a field**: it never appears in `get_fields()`, `describe()`, or `generate_env_example()`.
 
 A reusable mixin can carry both the policy and its allowlist, leaving subclasses to supply only the prefix:
