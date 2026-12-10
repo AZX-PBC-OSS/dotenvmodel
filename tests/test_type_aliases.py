@@ -32,6 +32,7 @@ from dotenvmodel.coercion import (
     is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
+    matches_declared_member,
     unwrap_optional,
 )
 from dotenvmodel.describe import describe_class
@@ -745,6 +746,7 @@ class TestAliasFailures:
         assert is_string_like_type(SelfCycle) is False
         assert is_non_string_scalar_type(SelfCycle) is False
         assert is_literal_or_enum_type(SelfCycle) is False
+        assert matches_declared_member(SelfCycle, "value") is False
 
 
 class TestDescribeAliases:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections.abc
 import inspect
+import io
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
 from uuid import UUID
 
+from dotenv import dotenv_values
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
@@ -27,7 +29,11 @@ from dotenvmodel._typing import (
     resolve_type_aliases,
     unwrap_type_alias,
 )
-from dotenvmodel.coercion import is_string_like_type
+from dotenvmodel.coercion import (
+    _match_literal_members,
+    is_string_like_type,
+    matches_declared_member,
+)
 from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
 from dotenvmodel.loading import _escape_interpolation
 from dotenvmodel.types import (
@@ -492,14 +498,16 @@ def _format_choice_value(
 
 
 class _ShadowedLiteralDefault(Exception):
-    """A non-string default's rendered spelling is captured by an exact ``str`` member.
+    """A Literal default's rendered spelling would not reload as that member.
 
-    The generated line would reload with the wrong type, so the whole field
-    renders as ``SET_PER_ENVIRONMENT``. Collection items are rendered inside a
-    joined generator, where one fragment cannot substitute the field's
-    placeholder, so the item renderer signals it out to ``format_default``.
-    This is a documented rendering result rather than a failure, and is caught
-    before the never-crash handler so it does not log a warning.
+    Exact ``str`` precedence, an ambiguous multi-type match, or a blank
+    non-string member can capture the spelling. The whole field renders as
+    ``SET_PER_ENVIRONMENT`` rather than emitting a plausible wrong value.
+    Collection items are rendered inside a joined generator, where one
+    fragment cannot substitute the field's placeholder, so the item renderer
+    signals it out to ``format_default``. This is a documented rendering
+    result rather than a failure, and is caught before the never-crash
+    handler so it does not log a warning.
     """
 
 
@@ -548,9 +556,8 @@ def _render_collection_item(
     if (
         dotenv
         and field_type is not None
-        and type(item) is not str
         and not isinstance(item, (SecretStr, BaseDsn))
-        and _literal_string_member_matches(field_type, rendered)
+        and _literal_default_needs_placeholder(field_type, rendered, item, collection_item=True)
     ):
         # Let format_default() replace the whole collection, not one joined
         # fragment, with its established non-loadable-default placeholder.
@@ -567,14 +574,51 @@ def _collection_argument(field_type: TypeForm[Any], index: int) -> Any:
     return args[index] if len(args) > index else None
 
 
-def _literal_string_member_matches(field_type: TypeForm[Any], rendered: str) -> bool:
-    """Whether exact string precedence would capture a non-string default's spelling."""
-    return any(
-        type(member) is str and member == rendered
-        for union_member in _union_members(field_type)
-        if get_origin(union_member) is Literal
-        for member in get_args(union_member)
-    )
+def _unquoted_dotenv_value_is_lossy(rendered: str) -> bool:
+    """Whether python-dotenv would rewrite an unquoted value.
+
+    Check the actual parser rather than duplicating its quoting, whitespace,
+    and comment rules. Literal defaults that cannot be quoted must use the
+    placeholder rather than risk reloading as a different declared member.
+    """
+    try:
+        parsed = dotenv_values(stream=io.StringIO(f"VALUE={rendered}\n"), interpolate=False)
+    except ValueError:
+        return True
+    return parsed.get("VALUE") != rendered
+
+
+def _literal_default_needs_placeholder(
+    field_type: TypeForm[Any],
+    rendered: str,
+    value: object,
+    *,
+    collection_item: bool = False,
+    dotenv_quoted: bool = False,
+) -> bool:
+    """Whether a rendered Literal default would not reload as the same member.
+
+    Use the coercer's matcher so exact-string precedence and multi-type
+    ambiguity are judged exactly as they are on load, and reject unquoted
+    spellings dotenv would rewrite. A collection item has no top-level
+    blank-default fallback, and an empty rendered item would collapse into
+    an empty collection before item coercion.
+    """
+    for union_member in _union_members(field_type):
+        if get_origin(union_member) is not Literal:
+            continue
+        if collection_item and rendered == "":
+            # A wholly empty line means an empty collection, not one empty item.
+            return True
+        if not dotenv_quoted and _unquoted_dotenv_value_is_lossy(rendered):
+            return True
+        matches = _match_literal_members(get_args(union_member), rendered)
+        if len(matches) != 1:
+            return True
+        matched = matches[0]
+        if type(matched) is not type(value) or matched != value:
+            return True
+    return False
 
 
 def _bounded(rendered: str, truncate: bool) -> str:
@@ -679,17 +723,14 @@ def _render_default_value(
     non-``Json[...]`` scalar branch for
     ``timedelta``/``datetime``/``Decimal``/``UUID``, which applies top-level
     and to collection items and ``dict`` keys and values). Literal bytes
-    defaults use their UTF-8 spelling in dotenv output; a non-string Literal
-    default captured by an exact string member uses the placeholder instead.
+    defaults use their UTF-8 spelling in dotenv output; a Literal default
+    whose spelling would reload as another member (or ambiguously) uses the
+    placeholder instead.
     """
     if value is None:
-        # render_dotenv turns a None default into an empty value. If an exact
-        # empty string member exists, that line would load the string instead.
-        if (
-            dotenv
-            and not is_optional_type(field_type)
-            and _literal_string_member_matches(field_type, "")
-        ):
+        # render_dotenv turns a None default into an empty value. A declared
+        # blank member would capture that line instead of reaching the default.
+        if dotenv and not is_optional_type(field_type) and matches_declared_member(field_type, ""):
             return SET_PER_ENVIRONMENT
         return "None"
 
@@ -714,7 +755,7 @@ def _render_default_value(
             # before surrounding quotes so forced truncation stays parseable.
             return f'"{_bounded(_format_enum_member_value(member_value), truncate)}"'
         rendered = str(member_value)
-        if dotenv and _literal_string_member_matches(field_type, rendered):
+        if dotenv and _literal_default_needs_placeholder(field_type, rendered, value):
             return SET_PER_ENVIRONMENT
         return _bounded(rendered, truncate)
 
@@ -760,7 +801,7 @@ def _render_default_value(
         # dotenv-significant characters intact; undecodable bytes use the
         # standard rendering-failure placeholder via format_default().
         rendered = value.decode("utf-8")
-        if _literal_string_member_matches(field_type, rendered):
+        if _literal_default_needs_placeholder(field_type, rendered, value, dotenv_quoted=True):
             return SET_PER_ENVIRONMENT
         if field_info.interpolate:
             rendered = _escape_interpolation(rendered)
@@ -775,19 +816,21 @@ def _render_default_value(
         # A str default for a non-str field is coerced at load (e.g.
         # list[str] splits it on the separator); quoting it would corrupt
         # the round trip (['"a', 'b"']), so render it unquoted.
+        if dotenv and _literal_default_needs_placeholder(field_type, value, value):
+            return SET_PER_ENVIRONMENT
         if truncate and len(value) > TRUNCATE_THRESHOLD_SHORT:
             return value[: TRUNCATE_THRESHOLD_SHORT - 3] + "..."
         return value
 
     if isinstance(value, bool):
         rendered = str(value)
-        if dotenv and _literal_string_member_matches(field_type, rendered):
+        if dotenv and _literal_default_needs_placeholder(field_type, rendered, value):
             return SET_PER_ENVIRONMENT
         return rendered
 
     if isinstance(value, (int, float)):
         rendered = str(value)
-        if dotenv and _literal_string_member_matches(field_type, rendered):
+        if dotenv and _literal_default_needs_placeholder(field_type, rendered, value):
             return SET_PER_ENVIRONMENT
         return rendered
 
@@ -894,9 +937,10 @@ def format_default(
     (e.g. a non-serializable ``Json[...]`` default), logs a warning and
     returns the ``SET_PER_ENVIRONMENT`` placeholder instead. Warnings
     carry the exception type only — messages can embed secret values. A
-    shadowed non-string ``Literal`` default (see
-    ``_ShadowedLiteralDefault``) renders the same placeholder with no
-    warning: it is the documented output, not a failure.
+    ``Literal`` default whose rendered spelling would not reload as the same
+    member (see ``_ShadowedLiteralDefault``), or a non-Optional ``Enum``
+    ``None`` default with an empty member, renders the same placeholder with
+    no warning: it is the documented output, not a failure.
     When ``truncate`` is ``None`` (the default), it resolves to ``not dotenv``
     so dotenv output defaults to full values while display output truncates.
     When truncating, joined/JSON/DSN/Path renders are capped at
@@ -972,10 +1016,10 @@ def describe_class(
             `Path` branch and the scalar branch for non-`Json[...]`
             `timedelta`/`datetime`/`Decimal`/`UUID` defaults — top-level and for
             collection items and `dict` keys and values — change shape (see
-            `_render_default_value`); other defaults
-            containing `${` are emitted unescaped, so an uncommented line
-            interpolates them on reload unless the default is a literal `str` —
-            the one kind `load()` interpolates too.
+            `_render_default_value`). `Path` and `Literal` `bytes` defaults
+            escape `${`; other defaults containing it are emitted unescaped,
+            so an uncommented line interpolates them on reload unless the
+            default is a literal `str` — the one kind `load()` interpolates too.
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)

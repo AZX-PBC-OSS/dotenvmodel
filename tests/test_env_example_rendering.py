@@ -195,6 +195,7 @@ class TestParseableRendering:
         class Config(DotEnvConfig):
             marker: Literal[b"x"] = Field(default=b"x")
             markers: list[Literal[b"x"]] = Field(default=[b"x"])
+            empty: Literal[b""] = Field(default=b"")
             template: Literal[b"${BASE}"] = Field(default=b"${BASE}")
             templates: list[Literal[b"${BASE}"]] = Field(default=[b"${BASE}"])
 
@@ -202,6 +203,7 @@ class TestParseableRendering:
 
         assert _generated_value(example, "MARKER") == '"x"'
         assert _generated_value(example, "MARKERS") == "x"
+        assert _generated_value(example, "EMPTY") == '""'
         assert _generated_value(example, "TEMPLATE") == '"${{BASE}"'
         assert _generated_value(example, "TEMPLATES") == "${{BASE}"
         raw = _write_generated_env_file(tmp_path, example)
@@ -212,6 +214,7 @@ class TestParseableRendering:
         assert loaded.marker == b"x"
         assert type(loaded.marker) is bytes
         assert loaded.markers == [b"x"]
+        assert loaded.empty == b""
         assert loaded.template == b"${BASE}"
         assert loaded.templates == [b"${BASE}"]
 
@@ -238,6 +241,146 @@ class TestParseableRendering:
         # The placeholder is this declaration's documented rendering, not a
         # rendering failure, so it must not trip the never-crash warning.
         assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+
+    def test_ambiguous_literal_default_renders_placeholder(self) -> None:
+        """An ambiguous external spelling must not stand in for a valid typed default."""
+
+        class Config(DotEnvConfig):
+            number: Literal[1, True] = Field(default=1)
+            numbers: list[Literal[1, True]] = Field(default=[1])
+            flag: Literal[1, True] = Field(default=True)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "NUMBER") == "<<set per environment>>"
+        assert _generated_value(example, "NUMBERS") == "<<set per environment>>"
+        assert _generated_value(example, "FLAG") == "True"
+
+    def test_blank_bytes_member_does_not_capture_none_default(self) -> None:
+        """An empty bytes member must not capture a None default's empty line."""
+
+        class Config(DotEnvConfig):
+            value: Literal[None, b""] = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "VALUE") == "<<set per environment>>"
+
+    def test_blank_enum_member_does_not_capture_none_default(self) -> None:
+        """An empty Enum member must not capture a None default's empty line."""
+
+        class Empty(Enum):
+            VALUE = ""
+
+        class Config(DotEnvConfig):
+            value: Literal[None, Empty.VALUE] = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "VALUE") == "<<set per environment>>"
+
+    def test_blank_member_does_not_capture_direct_enum_none_default(self) -> None:
+        """A direct Enum's empty member must not capture a None default's empty line."""
+
+        class Empty(Enum):
+            VALUE = ""
+
+        class Config(DotEnvConfig):
+            value: Empty = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "VALUE") == "<<set per environment>>"
+
+    def test_empty_non_string_literal_collection_items_render_placeholder(self) -> None:
+        """Empty non-string items cannot share the empty collection's external spelling."""
+
+        class Empty(Enum):
+            VALUE = ""
+
+        class Config(DotEnvConfig):
+            bytes_items: list[Literal[b""]] = Field(default=[b""])
+            enum_items: list[Literal[Empty.VALUE]] = Field(default=[Empty.VALUE])
+            mixed_items: list[Literal[b"", b"x"]] = Field(default=[b"x", b""])
+
+        example = Config.generate_env_example()
+
+        for env_var in ("BYTES_ITEMS", "ENUM_ITEMS", "MIXED_ITEMS"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_none_literal_collection_item_renders_placeholder(self) -> None:
+        """A collection has no blank-default path that could supply a None item."""
+
+        class Config(DotEnvConfig):
+            values: list[Literal[None, "a"]] = Field(default=[None])
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "VALUES") == "<<set per environment>>"
+
+    def test_padded_literal_enum_default_renders_placeholder(self) -> None:
+        """Dotenv trimming must not change an Enum member's declared value."""
+
+        class Choice(Enum):
+            PADDED = " value "
+
+        class Config(DotEnvConfig):
+            choice: Literal[Choice.PADDED] = Field(default=Choice.PADDED)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "CHOICE") == "<<set per environment>>"
+
+    def test_dotenv_syntax_in_literal_defaults_renders_placeholder(self) -> None:
+        """Unquoted dotenv syntax must not select a different declared member on reload."""
+
+        class Choice(Enum):
+            COMMENT = "a # b"
+            PLAIN = "a"
+
+        class Config(DotEnvConfig):
+            choice: Literal[Choice.COMMENT, Choice.PLAIN] = Field(default=Choice.COMMENT)
+            mixed: Literal[1, "a # b", "a"] = Field(default="a # b")
+            quoted: Literal[1, '"a"', "a"] = Field(default='"a"')
+            values: list[Literal["a # b", "a"]] = Field(default=["a # b"])
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "CHOICE") == "<<set per environment>>"
+        assert _generated_value(example, "MIXED") == "<<set per environment>>"
+        assert _generated_value(example, "QUOTED") == "<<set per environment>>"
+        assert _generated_value(example, "VALUES") == "<<set per environment>>"
+
+    def test_blank_or_padded_literal_collection_items_render_placeholder(self) -> None:
+        """Collection item trimming must not rewrite a declared Literal member."""
+
+        class Choice(Enum):
+            PADDED = " value "
+
+        class Config(DotEnvConfig):
+            empty_string: list[Literal[""]] = Field(default=[""])
+            padded_string: list[Literal[" value "]] = Field(default=[" value "])
+            padded_bytes: list[Literal[b" value "]] = Field(default=[b" value "])
+            padded_enum: list[Literal[Choice.PADDED]] = Field(default=[Choice.PADDED])
+
+        example = Config.generate_env_example()
+
+        for env_var in ("EMPTY_STRING", "PADDED_STRING", "PADDED_BYTES", "PADDED_ENUM"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_none_literal_default_without_blank_member_keeps_empty_example(
+        self, tmp_path: Path
+    ) -> None:
+        """With no blank member, a non-Optional None default still uses blank fallback."""
+
+        class Config(DotEnvConfig):
+            value: Literal[None, "a"] = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "VALUE") == ""
+        _write_generated_env_file(tmp_path, example)
+        assert Config.load(env_dir=tmp_path, read_environ=False, load_local=False).value is None
 
     def test_optional_none_literal_default_keeps_empty_example(self, tmp_path: Path) -> None:
         """Optional empty handling resolves None before an empty Literal member is considered."""

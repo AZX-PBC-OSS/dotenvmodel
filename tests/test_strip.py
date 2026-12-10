@@ -1,6 +1,7 @@
 """Tests for the Field(strip=...) string-processing option and strip_strings."""
 
 import re
+from enum import StrEnum
 from typing import Literal, Optional
 
 import pytest
@@ -257,6 +258,19 @@ class TestStripNestedSections:
 
         assert config.inheriting.name == "x"
         assert config.overriding.name == "  x  "
+
+    def test_inherited_policy_yields_to_a_declared_member(self) -> None:
+        """An inherited strip_strings does not rewrite a member the section declares verbatim."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            mode: Literal["   ", "fast"] = Field(default="fast")
+
+        class Outer(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        assert Outer.load_from_dict({"INNER_MODE": "   "}).inner.mode == "   "
 
     def test_intermediate_mixin_declaration_overrides_the_parent(self) -> None:
         """A mixin shared by a section counts as that section's own declaration."""
@@ -695,3 +709,59 @@ class TestStripOnLiteralAllStr:
 
         with pytest.raises(TypeCoercionError):
             Config.load_from_dict({"ENV": "  dev  "})
+
+
+class TestStripYieldsToDeclaredMembers:
+    """A value the declaration names verbatim is that member; strip never rewrites it."""
+
+    def test_whitespace_only_literal_member_wins_over_class_strip(self) -> None:
+        """Literal['   ', 'fast'] resolves its whitespace member under strip_strings=True."""
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            mode: Literal["   ", "fast"] = Field(default="fast")
+
+        assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
+    def test_padded_literal_member_wins_over_field_strip(self) -> None:
+        """A padded member is not normalized away by Field(strip=True)."""
+
+        class Config(DotEnvConfig):
+            mode: Literal["  dev  ", "prod"] = Field(default="prod", strip=True)
+
+        assert Config.load_from_dict({"MODE": "  dev  "}).mode == "  dev  "
+
+    def test_required_literal_member_wins_over_class_strip(self) -> None:
+        """A required Literal resolves its whitespace member instead of rejecting it."""
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            mode: Literal["   ", "fast"] = Field()
+
+        assert Config.load_from_dict({"MODE": "   "}).mode == "   "
+
+    def test_whitespace_only_str_enum_member_wins_over_class_strip(self) -> None:
+        """A StrEnum member is matched verbatim although StrEnum is string-like."""
+
+        class Spacing(StrEnum):
+            PADDED = "   "
+            WORD = "word"
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            spacing: Spacing = Field(default=Spacing.WORD)
+
+        assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED
+
+    def test_whitespace_only_literal_str_enum_member_wins_over_class_strip(self) -> None:
+        """A StrEnum member nested in a Literal keeps its declared spelling."""
+
+        class Spacing(StrEnum):
+            PADDED = "   "
+            WORD = "word"
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            spacing: Literal[Spacing.PADDED, Spacing.WORD] = Field(default=Spacing.WORD)
+
+        assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED

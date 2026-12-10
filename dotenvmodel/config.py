@@ -42,6 +42,7 @@ from dotenvmodel.coercion import (
     is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
+    matches_declared_member,
 )
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
@@ -161,7 +162,13 @@ def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info:
     """
     if field_info.required or is_optional_type(field_type):
         return False
-    return not raw_value.strip() and is_literal_or_enum_type(field_type)
+    return (
+        not raw_value.strip()
+        and is_literal_or_enum_type(field_type)
+        # A match that still failed coercion is an ambiguity, not an unset
+        # value; never hide it behind a default.
+        and not matches_declared_member(field_type, raw_value)
+    )
 
 
 def _run_sensitive_validator(
@@ -1141,7 +1148,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     strip_mode = field_info.strip
                     if strip_mode is None:
                         strip_mode = section_policies.strip_strings
-                    raw_value = apply_strip(raw_value, strip_mode)
+                    # A value the declaration names verbatim is that member:
+                    # member matching outranks normalization, so stripping
+                    # never rewrites it.
+                    if not matches_declared_member(field_type, raw_value):
+                        raw_value = apply_strip(raw_value, strip_mode)
 
                 # A whitespace-only external value is "unset" for a
                 # non-string scalar, exactly like "". Normalizing here

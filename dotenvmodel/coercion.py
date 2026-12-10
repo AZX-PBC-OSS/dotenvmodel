@@ -150,6 +150,37 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
     return inspect.isclass(resolved) and issubclass(resolved, Enum)
 
 
+def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
+    """Check whether ``value`` is already one of the type's declared members.
+
+    Member matching outranks value normalization: a value the author declared
+    verbatim — including a whitespace-bearing ``Literal``/``Enum`` member — is
+    that member, so ``strip`` must not rewrite it into a different value (or
+    into no match at all). Uses coercion's own matching, so this answer and the
+    value actually loaded cannot disagree about which spellings are members.
+
+    Only ``Literal`` and ``Enum`` fields declare members; every other type —
+    ``str``, ``SecretStr``, DSNs — has none and always normalizes.
+
+    Args:
+        field_type: The field's type annotation
+        value: The raw external value, before any stripping
+
+    Returns:
+        True when ``value`` matches a declared member of the field type
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    resolved = unwrap_optional(resolved)
+    if get_origin(resolved) is Literal:
+        return bool(_match_literal_members(get_args(resolved), value))
+    if inspect.isclass(resolved) and issubclass(resolved, Enum):
+        return _match_enum_member(resolved, value) is not None
+    return False
+
+
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     """Apply a strip mode to a raw string value.
 
@@ -631,6 +662,26 @@ def _match_non_string_literal_members(allowed_values: tuple[Any, ...], value: st
     return list(matches.values())
 
 
+def _match_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[Any]:
+    """Return every distinct declared ``Literal`` member ``value`` matches.
+
+    An exact plain ``str`` member wins outright, so ``Literal[1, "1"]`` with
+    ``"1"`` matches only ``"1"``. Otherwise the non-string members are matched
+    by their own exact type (see :func:`_match_non_string_literal_members`).
+
+    Args:
+        allowed_values: The ``Literal`` arguments, in declaration order
+        value: The raw external string
+
+    Returns:
+        The matching members, in declaration order
+    """
+    for member in allowed_values:
+        if type(member) is str and member == value:
+            return [member]
+    return _match_non_string_literal_members(allowed_values, value)
+
+
 def _coerce_literal(
     field_name: str, value: str | None, field_type: TypeForm[Any], env_var_name: str
 ) -> Any:
@@ -638,10 +689,10 @@ def _coerce_literal(
 
     An exact plain ``str`` member wins first, so ``Literal[1, "1"]`` with
     ``"1"`` returns ``"1"``. Non-string members are then matched by their own
-    exact type (see :func:`_match_non_string_literal_members`); more than one
-    distinct match is ambiguous and fails closed rather than picking by
-    declaration order. ``Literal[None]`` has no external spelling, so a blank
-    value never becomes ``None`` here.
+    exact type (see :func:`_match_literal_members`); more than one distinct
+    match is ambiguous and fails closed rather than picking by declaration
+    order. ``Literal[None]`` has no external spelling, so a blank value never
+    becomes ``None`` here.
     """
     if value is None:
         raise TypeCoercionError(
@@ -653,11 +704,7 @@ def _coerce_literal(
         )
 
     allowed_values = get_args(field_type)
-    for member in allowed_values:
-        if type(member) is str and member == value:
-            return member
-
-    matches = _match_non_string_literal_members(allowed_values, value)
+    matches = _match_literal_members(allowed_values, value)
     if len(matches) == 1:
         return matches[0]
 

@@ -267,6 +267,9 @@ class Config(DotEnvConfig):
 
 A nested config section inherits the enclosing section's `strip_strings` unless the nested class — or a base or mixin between it and `DotEnvConfig` — declares its own, so the setting reaches the whole subtree except where a descendant overrides it. A per-field `strip` still wins over both.
 
+!!! note "A declared `Literal`/`Enum` member is taken verbatim"
+    Member matching outranks stripping: when the raw value already is one of the field's declared `Literal` members, or an `Enum`/`StrEnum` member's value or name, it loads as that member and is not stripped. A whitespace-bearing member such as `Literal["   ", "fast"]` (or a padded `StrEnum` value) therefore stays reachable under `strip_strings = True`. Every other value is still stripped first, so `Literal["dev", "prod"]` keeps accepting `"  dev  "`.
+
 !!! note "Stripping is processing, not validation"
     `strip` runs even with `validate=False`, and constraints see the stripped value — `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`.
 

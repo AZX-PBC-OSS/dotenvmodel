@@ -7,6 +7,7 @@ for ``DOTENV_DIR`` / ``env_dir``, and ``tmp_path / ".env"`` for .env files.
 """
 
 from pathlib import Path
+from typing import Literal
 
 from dotenvmodel import DotEnvConfig, Field
 from dotenvmodel.fields import ValidatorContext
@@ -126,3 +127,23 @@ class TestStripOnQuotedDotenvValue:
         (tmp_path / ".env").write_text('NAME="  hello  "\n')
         config = Config.load(env_dir=tmp_path)
         assert config.name == "  hello  "
+
+    def test_quoted_whitespace_member_wins_over_inherited_strip(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """A declared whitespace member survives the section's inherited strip."""
+
+        class Inner(DotEnvConfig):
+            env_prefix = "INNER_"
+            mode: Literal["   ", "fast"] = Field(default="fast")
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            inner: Inner = Field()
+
+        monkeypatch.delenv("INNER_MODE", raising=False)
+        (tmp_path / ".env").write_text('INNER_MODE="   "\n')
+
+        config = Config.load(env_dir=tmp_path)
+
+        assert config.inner.mode == "   "

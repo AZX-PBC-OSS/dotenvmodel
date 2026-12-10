@@ -633,13 +633,13 @@ class Config(DotEnvConfig):
 ```
 
 !!! note "Blank values and defaults"
-    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Enum` field raises `TypeCoercionError` instead, and an `Optional` one keeps the `Optional` blank contract (`LOG_LEVEL=` → `None`). A member whose value is `""` still matches before blank handling, so enums that deliberately declare an empty value remain loadable.
+    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Enum` field raises `TypeCoercionError` instead, and an `Optional` one keeps the `Optional` blank contract (`LOG_LEVEL=` → `None`). A member whose value is `""` — or whitespace, for an `Enum` or `StrEnum` — still matches before blank handling and before [stripping](fields.md#string-stripping), so enums that deliberately declare a blank value remain loadable.
 
 ---
 
 ## Literal Types
 
-A `Literal` field accepts only its declared members. String members match the environment value exactly, and a `Literal` whose members are all strings is a string-like field: it honours [string stripping](fields.md#string-stripping).
+A `Literal` field accepts only its declared members. String members match the environment value exactly, and a `Literal` whose members are all strings is a string-like field: it honours [string stripping](fields.md#string-stripping), except that a value which already is a declared member is taken verbatim rather than stripped.
 
 ```python
 from typing import Literal
@@ -669,7 +669,7 @@ Members do not have to be strings. A value from the environment matches a non-st
 - `Enum` members match by value, or by name case-insensitively, just like `Enum` fields;
 - `bytes` members compare the value's UTF-8 encoding (`Literal[b"x"]` with `X=x` → `b"x"`).
 
-An exact plain-string member always wins when a value could match both spellings: `Literal[1, "1"]` with the value `"1"` produces the string `"1"`, not `1`. In `.env.example` output, a non-string default whose rendered spelling is captured this way uses `<<set per environment>>` rather than a plausible line that would reload with the wrong type.
+An exact plain-string member always wins when a value could match both spellings: `Literal[1, "1"]` with the value `"1"` produces the string `"1"`, not `1`. In `.env.example` output, a default whose rendered spelling would not reload as that member uses `<<set per environment>>` rather than a plausible incorrect line. This covers exact-string capture, ambiguous multi-type matches, unquoted text that dotenv would trim or parse as a quote/comment, a blank non-string member capturing a non-Optional `None` default's empty line, and empty or `None` collection items (which cannot share the empty collection's spelling).
 
 When a value matches members of more than one type — `Literal[1, True]` or `Literal[0, False]` with `"1"`/`"0"` — the load fails with a `TypeCoercionError` naming the matched types instead of silently picking one:
 

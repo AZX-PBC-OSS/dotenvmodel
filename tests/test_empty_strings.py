@@ -426,6 +426,18 @@ class TestLiteralAndEnumBlankValueUsesDefault:
         assert blank.mode is _Mode.SLOW
         assert blank.literal == "fast"
 
+    def test_blank_ambiguity_does_not_fall_back_to_default(self) -> None:
+        """A blank value matching members of multiple types remains an error."""
+
+        class Empty(Enum):
+            VALUE = ""
+
+        class Config(DotEnvConfig):
+            value: Literal[b"", Empty.VALUE] = Field(default=None)
+
+        with pytest.raises(TypeCoercionError, match="Ambiguous value"):
+            Config.load_from_dict({"VALUE": ""})
+
     def test_before_validator_can_turn_a_blank_value_into_a_member(self) -> None:
         """Before-hooks normalize external input before member matching and fallback."""
         seen: list[str] = []
