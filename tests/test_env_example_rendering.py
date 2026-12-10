@@ -18,13 +18,12 @@ import os
 import re
 import subprocess
 import sys
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import ClassVar, Literal
 from uuid import UUID
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -839,6 +838,19 @@ class TestTimedeltaDefaultEnvExampleRendering:
         assert loaded.ttl == value
 
 
+class _FoldAwareTz(tzinfo):
+    """Deterministic DST-like tzinfo for hermetic fold/offset tests without system tzdata."""
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=-4) if dt is None or dt.fold == 0 else timedelta(hours=-5)
+
+    def dst(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=1) if dt is None or dt.fold == 0 else timedelta(0)
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "EDT" if dt is None or dt.fold == 0 else "EST"
+
+
 class TestDatetimeDefaultEnvExampleRendering:
     """datetime defaults render as ISO-8601 timestamps ``fromisoformat`` reads back."""
 
@@ -872,24 +884,22 @@ class TestDatetimeDefaultEnvExampleRendering:
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
         assert loaded.moment == value
 
-    def test_zoneinfo_default_preserves_the_instant_but_not_zone_or_fold(
+    def test_dynamic_tzinfo_default_preserves_the_instant_but_not_zone_or_fold(
         self, tmp_path: Path
     ) -> None:
-        value = datetime(2025, 3, 9, 2, 30, tzinfo=ZoneInfo("America/New_York"), fold=1)
+        value = datetime(2025, 11, 2, 1, 30, tzinfo=_FoldAwareTz(), fold=1)
 
         class Config(DotEnvConfig):
             moment: datetime = Field(default=value)
 
         raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
-        assert raw["MOMENT"] == "2025-03-09T02:30:00-04:00"
+        assert raw["MOMENT"] == "2025-11-02T01:30:00-05:00"
 
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
-        assert value.utcoffset() == timedelta(hours=-4)
-        assert loaded.moment.utcoffset() == timedelta(hours=-4)
-        # Direct ``==`` is unreliable for a nonexistent ZoneInfo local time;
-        # compare both values at UTC to assert the documented instant contract.
+        assert value.utcoffset() == timedelta(hours=-5)
+        assert loaded.moment.utcoffset() == timedelta(hours=-5)
         assert loaded.moment.astimezone(UTC) == value.astimezone(UTC)
-        assert not isinstance(loaded.moment.tzinfo, ZoneInfo)
+        assert type(loaded.moment.tzinfo) is timezone
         assert loaded.moment.fold == 0
 
 

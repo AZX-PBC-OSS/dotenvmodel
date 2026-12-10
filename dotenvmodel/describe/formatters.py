@@ -260,7 +260,7 @@ def generate_constraint_examples(field_type: type, field_info: FieldInfo) -> dic
             invalid.append(f"{'x' * (max_len + 1)} (too long)")
 
     if field_info.choices is not None:
-        valid.extend([str(c) for c in field_info.choices[:3]])
+        valid.extend(_format_choice_value(c, field_type) for c in field_info.choices[:3])
         if len(field_info.choices) > 0:
             invalid.append("invalid_choice (not in allowed choices)")
 
@@ -333,7 +333,7 @@ def format_constraints(
             constraints.append(f"ends_with={field_info.ends_with!r}")
 
     if field_info.choices is not None:
-        choices_str = ", ".join(str(c) for c in field_info.choices)
+        choices_str = ", ".join(_format_choice_value(c, field_type) for c in field_info.choices)
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
             choices_str = choices_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
         constraints.append(f"choices=[{choices_str}]")
@@ -453,6 +453,26 @@ def _format_enum_member_value(value: object) -> str:
     if isinstance(value, BaseDsn):
         return redact_url_password(str.__str__(value))
     return str(value)
+
+
+def _format_choice_value(
+    choice: object, field_type: TypeForm[Any] | types.UnionType | None = None
+) -> str:
+    """Render a ``choices`` entry for display or examples, masking sensitive values.
+
+    Unwraps ``Enum`` members, masks ``SecretStr`` instances, redacts ``BaseDsn``
+    instances, and redacts plain-string choices when ``field_type`` includes a
+    ``BaseDsn`` member so credentials embedded in choice URLs never leak.
+    """
+    value = choice.value if isinstance(choice, Enum) else choice
+    if (
+        isinstance(value, str)
+        and not isinstance(value, BaseDsn)
+        and field_type is not None
+        and _is_type_in_union(field_type, BaseDsn)
+    ):
+        return redact_url_password(value)
+    return _format_enum_member_value(value)
 
 
 def _render_collection_item(item: object, *, dotenv: bool = False) -> str:
@@ -617,8 +637,9 @@ def _render_default_value(
         return _bounded(str(member_value), truncate)
 
     # Recognise DSN/SecretStr even inside an Optional/multi-member Union
-    # (e.g. `PostgresDsn | RedisDsn | None`) so nested defaults are redacted.
-    if _is_type_in_union(field_type, SecretStr):
+    # (e.g. `PostgresDsn | RedisDsn | None`) or when held by a loosely typed
+    # annotation (e.g. `str`/`object`), matching `_render_collection_item`.
+    if _is_type_in_union(field_type, SecretStr) or isinstance(value, SecretStr):
         # An empty SecretStr default carries no secret material; anything
         # else (including whitespace-only) stays masked.
         if _is_empty_default(value):
@@ -627,7 +648,9 @@ def _render_default_value(
 
     # DSN defaults may embed credentials; redact the password before bounding
     # and add surrounding quotes afterwards so truncated dotenv lines stay valid.
-    if _is_type_in_union(field_type, BaseDsn) and isinstance(value, str):
+    if isinstance(value, BaseDsn) or (
+        _is_type_in_union(field_type, BaseDsn) and isinstance(value, str)
+    ):
         return f'"{_bounded(redact_url_password(str.__str__(value)), truncate)}"'
 
     if _is_json_typed(field_type) and isinstance(value, (list, dict)):
