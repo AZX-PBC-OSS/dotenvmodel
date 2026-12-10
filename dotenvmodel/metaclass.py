@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
 import inspect
 import sys
 import types
+from collections.abc import Callable
 from typing import (
     Annotated,
     Any,
@@ -88,7 +90,15 @@ def _is_optional_type(field_type: object) -> bool:
     return False
 
 
-def _restore_shadowed_annotation(annotation: Any, field_name: str, assigned: Any) -> Any:
+def _restore_shadowed_annotation(
+    annotation: Any,
+    field_name: str,
+    assigned: Any,
+    *,
+    _nested: bool = False,
+    _preserve_ellipsis: bool = False,
+    _restore_assigned: bool = False,
+) -> Any:
     """Replace an assigned field value captured where its type was intended.
 
     Python evaluates an annotated assignment's annotation with the assigned
@@ -101,10 +111,16 @@ def _restore_shadowed_annotation(annotation: Any, field_name: str, assigned: Any
     metadata must remain unchanged.
     """
     if annotation is assigned:
-        if assigned is None or assigned is ...:
-            # `None` and `Ellipsis` are annotation components in their own
-            # right (`None` a type, `...` the variadic marker and the
-            # required-field spelling), never a placeholder shadowing a name.
+        if assigned is ... and _preserve_ellipsis:
+            # tuple and Callable use Ellipsis as syntax in fixed positions.
+            return annotation
+        if _restore_assigned and (assigned is None or assigned is ... or isinstance(assigned, str)):
+            return field_name
+        if assigned is None and not _nested:
+            # A complete None annotation is a real type, not a placeholder.
+            return annotation
+        if assigned is ... and not _nested:
+            # A complete Ellipsis annotation is the required-field spelling.
             return annotation
         annotation_name = (
             assigned if isinstance(assigned, str) else getattr(assigned, "__name__", None)
@@ -114,7 +130,16 @@ def _restore_shadowed_annotation(annotation: Any, field_name: str, assigned: Any
         return annotation
 
     if isinstance(annotation, list):
-        items = [_restore_shadowed_annotation(item, field_name, assigned) for item in annotation]
+        items = [
+            _restore_shadowed_annotation(
+                item,
+                field_name,
+                assigned,
+                _nested=True,
+                _restore_assigned=_restore_assigned,
+            )
+            for item in annotation
+        ]
         if all(new is old for new, old in zip(items, annotation, strict=True)):
             return annotation
         return items
@@ -127,12 +152,30 @@ def _restore_shadowed_annotation(annotation: Any, field_name: str, assigned: Any
         return annotation
 
     if origin is Annotated:
-        resolved = _restore_shadowed_annotation(args[0], field_name, assigned)
+        resolved = _restore_shadowed_annotation(
+            args[0],
+            field_name,
+            assigned,
+            _nested=True,
+            _restore_assigned=_restore_assigned,
+        )
         if resolved is args[0]:
             return annotation
         return Annotated[(resolved, *args[1:])]
 
-    resolved_args = tuple(_restore_shadowed_annotation(arg, field_name, assigned) for arg in args)
+    resolved_args = tuple(
+        _restore_shadowed_annotation(
+            arg,
+            field_name,
+            assigned,
+            _nested=True,
+            _preserve_ellipsis=(
+                (origin is tuple and index == 1) or (origin == Callable and index == 0)
+            ),
+            _restore_assigned=_restore_assigned,
+        )
+        for index, arg in enumerate(args)
+    )
     if all(new is old for new, old in zip(resolved_args, args, strict=True)):
         return annotation
     if origin is types.UnionType or origin is Union:
@@ -709,7 +752,20 @@ class ConfigMeta(type):
         for field_name, field_type in hints.items():
             if field_name in namespace:
                 field_type = _restore_shadowed_annotation(
-                    field_type, field_name, namespace[field_name]
+                    field_type,
+                    field_name,
+                    namespace[field_name],
+                    _restore_assigned=(
+                        hasattr(builtins, field_name)
+                        or any(
+                            field_name in scope
+                            and (
+                                inspect.isclass(scope[field_name])
+                                or get_origin(scope[field_name]) is not None
+                            )
+                            for scope in (localns, module_globals)
+                        )
+                    ),
                 )
             if field_name.startswith("_"):
                 continue

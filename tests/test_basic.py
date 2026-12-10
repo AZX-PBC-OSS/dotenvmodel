@@ -589,6 +589,59 @@ class TestFieldTypeAnnotationFidelity:
         assert Config.get_fields()["int"][0] == list[int]
         assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
 
+    @pytest.mark.parametrize("default", [None, ...], ids=["none", "ellipsis"])
+    def test_builtin_named_field_with_sentinel_default_inside_generic(self, default: Any) -> None:
+        """A sentinel default must not replace a builtin used as a type argument."""
+
+        class Config(DotEnvConfig):
+            int: list[int] = default  # type: ignore[assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] == list[int]
+        assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+    def test_builtin_named_string_field_with_string_default_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            str: str = "default"  # type: ignore[assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["str"][0] is str
+        assert Config.load_from_dict({}).str == "default"
+        assert Config.load_from_dict({"STR": "loaded"}).str == "loaded"
+
+    def test_builtin_named_field_with_none_default_uses_the_builtin_type(self) -> None:
+        class Config(DotEnvConfig):
+            int: int = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] is int
+        assert Config.load_from_dict({"INT": "5"}).int == 5
+
+    def test_builtin_named_field_with_none_default_inside_optional_generic(self) -> None:
+        class Config(DotEnvConfig):
+            int: list[int] | None = None  # type: ignore[assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["int"][0] == (list[int] | None)
+        assert Config.load_from_dict({"INT": "1,2"}).int == [1, 2]
+
+    def test_builtin_named_field_with_string_default_inside_generic(self) -> None:
+        class Config(DotEnvConfig):
+            str: list[str] = "a,b"  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        assert Config.get_fields()["str"][0] == list[str]
+        assert Config.load_from_dict({}).str == ["a", "b"]
+        assert Config.load_from_dict({"STR": "c,d"}).str == ["c", "d"]
+
+    def test_builtin_named_required_field_preserves_ellipsis_type_syntax(self) -> None:
+        class Variadic(DotEnvConfig):
+            str: tuple[str, ...] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        class Callback(DotEnvConfig):
+            str: Callable[..., str] = ...  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Builtin shadowing is intentional.
+
+        assert Variadic.get_fields()["str"][0] == tuple[str, ...]
+        assert Variadic.load_from_dict({"STR": "a,b"}).str == ("a", "b")
+        assert Callback.get_fields()["str"][0] == Callable[..., str]
+        with pytest.raises(MissingFieldError):
+            Callback.load_from_dict({})
+
     def test_ellipsis_default_keeps_ellipsis_inside_the_annotation(self) -> None:
         """`...` marks a field required; it is never a shadowed type name."""
 
