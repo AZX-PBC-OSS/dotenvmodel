@@ -907,12 +907,18 @@ class PostgresDsn(BaseDsn):
         return self.path.lstrip("/") if self.path else ""
 
 
+# The built-in Redis endpoint port and the fallback when a subclass sets
+# `default_port` to None.
+_REDIS_DEFAULT_PORT = 6379
+
+
 class RedisDsn(BaseDsn):
     """A DSN type for Redis URLs.
 
     Validates that the URL follows Redis connection string format.
     Accepts both `redis://` and `rediss://` (SSL) schemes.
-    Default port is 6379 if not specified in the URL.
+    `port` is always an `int`: the URL's explicit port, or 6379 when the
+    URL omits one (an explicit `:0` is preserved).
 
     When to use:
         - For Redis connection strings
@@ -924,6 +930,7 @@ class RedisDsn(BaseDsn):
         rejected at construction.
 
     Additional Properties:
+        port: The URL's port as an `int` (default 6379 when the URL omits one)
         database: Redis database number extracted from the URL path (default 0)
 
     Example:
@@ -944,7 +951,23 @@ class RedisDsn(BaseDsn):
     """
 
     allowed_schemes = ("redis", "rediss")
-    default_port = 6379
+    default_port = _REDIS_DEFAULT_PORT
+
+    @property
+    @override
+    def port(self) -> int:
+        """Get the URL port, or the Redis default (6379) when the URL omits one.
+
+        Unlike `BaseDsn.port`, the return is never `None`: an explicit `:0` is
+        preserved, and a subclass that unsets `default_port` still falls back
+        to Redis's 6379 rather than reporting a missing port.
+        """
+        port = self.parsed.port
+        if port is not None:
+            return port
+        if self.default_port is not None:
+            return self.default_port
+        return _REDIS_DEFAULT_PORT
 
     @property
     def database(self) -> int:

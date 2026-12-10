@@ -472,7 +472,7 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
 === "RedisDsn"
 
-    Validates Redis connection strings. Accepts `redis://` and `rediss://` (SSL) schemes. Default port: `6379`.
+    Validates Redis connection strings. Accepts `redis://` and `rediss://` (SSL) schemes. `port` is always an `int`: the URL's explicit port, or the default `6379` when the URL omits one (an explicit `:0` is preserved).
 
     ```python
     from dotenvmodel.types import RedisDsn
@@ -496,6 +496,8 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
 !!! info "Available properties"
     All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters.
+
+    For `PostgresDsn` and `RedisDsn`, `port` is typed `int` — the default port fills in when the URL omits one — while `HttpUrl.port` is `int | None`.
 
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.

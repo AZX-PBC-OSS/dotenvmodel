@@ -857,6 +857,22 @@ class TestRedisDsn:
         config = Config.load_from_dict({"REDIS_URL": "redis://localhost/abc"})
         assert config.redis_url.database == 0
 
+    def test_redis_dsn_subclass_default_port_override(self) -> None:
+        """A subclass override sets the port used when the URL omits one."""
+
+        class AlternatePortRedisDsn(RedisDsn):
+            default_port = 6380
+
+        assert AlternatePortRedisDsn("redis://localhost/0").port == 6380
+
+    def test_redis_dsn_subclass_without_default_port_falls_back_to_6379(self) -> None:
+        """Unsetting `default_port` still reports Redis's 6379, never `None`."""
+
+        class UnsetPortRedisDsn(RedisDsn):
+            default_port = None
+
+        assert UnsetPortRedisDsn("redis://localhost/0").port == 6379
+
 
 class TestUrlDsnProperties:
     """Test URL/DSN property access."""
