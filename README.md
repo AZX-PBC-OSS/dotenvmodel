@@ -10,7 +10,7 @@
 - **Type Safety**: Full type hint support with automatic type coercion
 - **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, Json[T], and more
 - **Developer Experience**: Intuitive Pydantic-style API
-- **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files
+- **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
 - **Configuration Documentation**: Generate docs in multiple formats (table, markdown, JSON, HTML, dotenv) with `describe()`
 - **.env.example Generation**: Automatically generate `.env.example` files with type hints, constraints, and examples
@@ -615,7 +615,7 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 Five behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
-- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`) — note `read_env_files()` has no class context, so it does not consult `env_selector_var`.
+- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`) — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
 - **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).

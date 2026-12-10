@@ -1269,7 +1269,7 @@ class TestDuplicateKeyWarnings:
             "CACHE_ENABLED=false\n# keep me\nOTHER=x\n# and me\nCACHE_ENABLED=true\n"
         )
 
-        with caplog.at_level("WARNING", logger="dotenvmodel"):
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
             layer = read_env_files(env="dev", env_dir=tmp_path)
 
         assert layer.values["CACHE_ENABLED"] == "true"
@@ -1281,6 +1281,10 @@ class TestDuplicateKeyWarnings:
         assert duplicate_warnings[0].message == (
             f"Duplicate key 'CACHE_ENABLED' in {env_file} (lines 1, 5): "
             "the later definition wins. Remove the duplicate entry."
+        )
+        messages = [record.message for record in caplog.records]
+        assert messages.index(f"Reading .env file: {env_file}") < messages.index(
+            duplicate_warnings[0].message
         )
 
     @pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
@@ -1468,13 +1472,16 @@ class TestDuplicateKeyWarnings:
         )
 
     def test_directory_named_dotenv_does_not_raise_or_warn(self, tmp_path: Path, caplog) -> None:
-        (tmp_path / ".env").mkdir()
+        env_dir = tmp_path / ".env"
+        env_dir.mkdir()
 
-        with caplog.at_level("WARNING", logger="dotenvmodel"):
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
             layer = read_env_files(env="dev", env_dir=tmp_path)
 
         assert layer.values == {}
-        assert [r for r in caplog.records if "Duplicate key" in r.message] == []
+        assert layer.files == (env_dir,)
+        assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+        assert not any("Reading .env file" in record.message for record in caplog.records)
 
     @pytest.mark.parametrize("mutation", ["rewrite", "delete"])
     def test_single_snapshot_survives_concurrent_rewrite_or_delete(
@@ -1943,18 +1950,19 @@ class TestResolveEnvValueInterpolation:
 
 
 class TestPackageRootExports:
-    """The reader, its layer type, and its lookup helper are public at the root."""
+    """The readers, their layer type, and their lookup helper are public at the root."""
 
-    def test_reader_and_its_layer_type_are_importable_from_the_package_root(self) -> None:
+    def test_readers_and_their_layer_type_are_importable_from_the_package_root(self) -> None:
         import dotenvmodel
         import dotenvmodel.loading as loading_module
 
-        assert "read_env_files" in dotenvmodel.__all__
-        assert "DotenvLayer" in dotenvmodel.__all__
+        for name in ("read_env_files", "read_env_file", "DotenvLayer"):
+            assert name in dotenvmodel.__all__
 
-        from dotenvmodel import DotenvLayer, read_env_files
+        from dotenvmodel import DotenvLayer, read_env_file, read_env_files
 
         assert read_env_files is loading_module.read_env_files
+        assert read_env_file is loading_module.read_env_file
         assert DotenvLayer is loading_module.DotenvLayer
 
     def test_cascade_and_field_helpers_are_importable_from_the_package_root(self) -> None:

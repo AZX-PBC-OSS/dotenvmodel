@@ -51,8 +51,11 @@ Public API:
       and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
       process environment
-    - `DotenvLayer`: The merged-cascade record (values, base_dir, files,
-      raw_values) returned by `read_env_files()`
+    - `read_env_file`: Read one explicit .env file hermetically — no sibling
+      cascade, no `DOTENV_*` knobs, and no process-environment values by
+      default
+    - `DotenvLayer`: The layer record (values, base_dir, files, raw_values)
+      returned by `read_env_files()` and `read_env_file()`
     - `describe_configs`: Generate docs for multiple config classes
     - `generate_env_example`: Generate .env.example files
     - `configure_logging`, `disable_logging`: Logging utilities
@@ -84,6 +87,7 @@ from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
     get_env_var_name,
+    read_env_file,
     read_env_files,
     resolve_env_value,
     resolve_load_params,
@@ -125,6 +129,7 @@ __all__ = [
     "field_validator",
     "generate_env_example",
     "get_env_var_name",
+    "read_env_file",
     "read_env_files",
     "resolve_env_value",
     "resolve_load_params",

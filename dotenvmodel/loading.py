@@ -1,5 +1,6 @@
 """Environment variable and .env file reading, plus load-parameter resolution."""
 
+import errno
 import io
 import logging
 import os
@@ -60,25 +61,30 @@ class LoadParams:
 
 @dataclass(frozen=True, repr=False)
 class DotenvLayer:
-    """The merged `.env` cascade for one load — read, never injected.
+    """The `.env` values for one read — the merged cascade or one explicit file.
 
     Attributes:
-        values: Merged key/value pairs; a later (more specific) file wins,
-            and bare keys (`KEY` with no `=`) are left unset — python-dotenv's
-            `load_dotenv()` skips them too, so a bare key never satisfies a
-            field with `""`. Each value is interpolated unless the reader was
-            called with `interpolate=False`.
-        base_dir: The directory the cascade was read from.
-        files: The files that existed and were read, in cascade order.
-        raw_values: The same keys holding the merged text *before* the
+        values: Key/value pairs; in a cascade read a later (more specific)
+            file wins, and bare keys (`KEY` with no `=`) are left unset —
+            python-dotenv's `load_dotenv()` skips them too, so a bare key
+            never satisfies a field with `""`. Each value is interpolated
+            unless the reader was called with `interpolate=False`.
+        base_dir: The directory the values were read from — the cascade
+            base directory, or the single file's parent for
+            `read_env_file()`.
+        files: Existing cascade candidates in cascade order, including a
+            directory-named `.env` that is recorded but not parsed. For
+            `read_env_file()`, `(path,)` after a successful read, or empty
+            when a tolerated missing file left nothing to read.
+        raw_values: The same keys holding the text *before* the
             `${VAR}` interpolation pass, so a field that opted out of
             interpolation can take the text exactly as the files wrote it
             while its siblings see `values`. Excluded from equality and
             hashing (`compare=False`); with `interpolate=False` it is the
             same dict as `values`. A non-empty snapshot is used exclusively
-            for raw lookups; an empty one means none was captured (e.g. a
-            hand-built layer omitting it), so `values` serves as the literal
-            view.
+            for raw lookups. An empty snapshot has no raw keys to offer —
+            whether captured from an empty read or omitted by a hand-built
+            layer — so `values` serves as the fallback literal view.
 
     Note:
         `repr()` is masked by design: it shows key names and counts, never
@@ -139,6 +145,16 @@ def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) ->
     return env
 
 
+def _absolutize_path(path: Path | str) -> Path:
+    """Join a relative path onto the current working directory, lexically.
+
+    No `resolve()`, no symlink following, no `..` normalization, and no
+    `expanduser()` — the path is recorded exactly as spelled from the cwd.
+    """
+    resolved = Path(path) if isinstance(path, str) else path
+    return resolved if resolved.is_absolute() else Path.cwd() / resolved
+
+
 def resolve_env_dir(env_dir: Path | str | None) -> Path:
     """Resolve the `.env` base directory: explicit argument > `DOTENV_DIR` > cwd.
 
@@ -164,14 +180,11 @@ def resolve_env_dir(env_dir: Path | str | None) -> Path:
     Returns:
         The resolved base directory — always absolute.
     """
-    if isinstance(env_dir, str):
-        env_dir = Path(env_dir)
     if env_dir is not None:
-        return env_dir if env_dir.is_absolute() else Path.cwd() / env_dir
+        return _absolutize_path(env_dir)
     env_dir_str = os.getenv("DOTENV_DIR")
     if env_dir_str:
-        from_env_var = Path(env_dir_str)
-        return from_env_var if from_env_var.is_absolute() else Path.cwd() / from_env_var
+        return _absolutize_path(env_dir_str)
     return Path.cwd()
 
 
@@ -341,8 +354,9 @@ def resolve_env_value(
             (`False`). A layer read with `interpolate=False` holds the literal
             text in both views. When a layer carries a raw snapshot
             (`raw_values` non-empty), `interpolate=False` reads it exclusively;
-            an empty snapshot means none was captured (e.g. a hand-built layer
-            omitting it), so `values` is the literal view.
+            an empty snapshot has no raw keys to offer, so `values` is the
+            fallback literal view (including for a hand-built layer that
+            omitted the snapshot).
 
     Returns:
         The winning raw value, or None when no layer has the variable.
@@ -541,6 +555,21 @@ def _interpolate(values: dict[str, str], *, environ: Mapping[str, str]) -> dict[
     return resolved
 
 
+def _interpolated_view(
+    values: dict[str, str], *, read_environ: bool, interpolate: bool
+) -> dict[str, str]:
+    """Return the resolved view of parsed values, or the literal values when interpolation is off.
+
+    The one place both readers decide what seeds the interpolation base: the
+    process environment when `read_environ` is true, otherwise an empty base.
+    With `interpolate=False` no pass runs and the caller keeps `values` itself,
+    so its two views stay the same dict.
+    """
+    if not interpolate:
+        return values
+    return _interpolate(values, environ=os.environ if read_environ else {})
+
+
 def _warn_on_duplicate_keys(file_path: Path, content: str) -> None:
     """Warn, per key, when one `.env` file assigns the same key more than once.
 
@@ -595,6 +624,22 @@ def _warn_on_duplicate_keys(file_path: Path, content: str) -> None:
                 f"Duplicate key {key!r} in {file_path} (lines {line_list}): "
                 "the later definition wins. Remove the duplicate entry."
             )
+
+
+def _parse_dotenv_file(file_path: Path) -> dict[str, str]:
+    """Read one `.env` file as UTF-8, parse raw pairs, and warn on duplicate keys.
+
+    The whole file is read into one snapshot before parsing, so a FIFO is
+    opened exactly once and a concurrent rewrite cannot make the duplicate-key
+    warning disagree with the parsed values. Interpolation is deferred to the
+    caller's single pass over the merged layer. Bare keys (`KEY` with no `=`)
+    parse as `None` and are dropped, matching `load_dotenv()`.
+    """
+    content = file_path.read_text(encoding="utf-8")
+    logger.info(f"Reading .env file: {file_path}")
+    file_values = dotenv_values(stream=io.StringIO(content), interpolate=False)
+    _warn_on_duplicate_keys(file_path, content)
+    return {key: value for key, value in file_values.items() if value is not None}
 
 
 def read_env_files(
@@ -659,6 +704,8 @@ def read_env_files(
     When to use:
         - Called automatically by `DotEnvConfig.load()` — you rarely call this directly
         - Call directly if you need the merged dotfile layer without creating a config
+        - For exactly one named file with no sibling probing and no `DOTENV_*`
+          knobs, use `read_env_file()` instead
 
     Args:
         env: Environment name (e.g., "dev", "prod", "test"). If None, reads from
@@ -693,7 +740,8 @@ def read_env_files(
 
     Returns:
         A `DotenvLayer` with the merged values, the base directory, the
-        files that were read, and the pre-interpolation merged text
+        existing cascade candidates in `files`, and the pre-interpolation
+        merged text
 
     Raises:
         ValueError: If `env` contains invalid characters (only alphanumeric,
@@ -721,6 +769,7 @@ def read_env_files(
 
     See Also:
         - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Loads config, applying its override policy against this layer.
+        - [`read_env_file`][dotenvmodel.loading.read_env_file]: Read one explicit file, hermetically.
         - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read one key from a layer, interpolated or as written.
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get a single env var by field name.
     """
@@ -783,28 +832,14 @@ def read_env_files(
     values: dict[str, str] = {}
     loaded_files: list[Path] = []
     for file_path in env_files:
-        if file_path.exists():
-            logger.info(f"Reading .env file: {file_path}")
-            file_values: dict[str, str | None]
-            if file_path.is_file() or file_path.is_fifo():
-                content = file_path.read_text(encoding="utf-8")
-                # dotenv_values() is pure (no os.environ writes). Reading with
-                # interpolate=False defers ${VAR} resolution to one pass over
-                # the whole merged layer below, so a later file's references
-                # can see an earlier file's values without any injection.
-                # Parsing and duplicate scanning share this single snapshot so
-                # FIFOs are not opened twice and concurrent writes cannot make
-                # warnings disagree with merged values.
-                file_values = dotenv_values(stream=io.StringIO(content), interpolate=False)
-                _warn_on_duplicate_keys(file_path, content)
-            else:
-                file_values = {}
-            # A bare key (`KEY` with no `=`) comes back as None and is
-            # dropped, matching load_dotenv(), which never sets such keys.
-            values.update({k: v for k, v in file_values.items() if v is not None})
-            loaded_files.append(file_path)
-        else:
+        if not file_path.exists():
             logger.debug(f"{file_path} not found (skipping)")
+            continue
+        # A directory named `.env` yields no values but still counts as
+        # present in `loaded_files`; only regular files and FIFOs are parsed.
+        if file_path.is_file() or file_path.is_fifo():
+            values.update(_parse_dotenv_file(file_path))
+        loaded_files.append(file_path)
 
     # The merged text before the pass is the single source for opted-out
     # fields. `_interpolate` returns a new dict, so this stays untouched.
@@ -823,8 +858,9 @@ def read_env_files(
     # / ${VAR:-default} only; $VAR shorthand is not interpolated; ${{VAR}
     # escapes to a literal ${VAR}), and no None values entered the merge, so
     # none leave — every output is a str.
-    if interpolate:
-        values = _interpolate(raw_values, environ=os.environ if resolved_read_environ else {})
+    values = _interpolated_view(
+        raw_values, read_environ=resolved_read_environ, interpolate=interpolate
+    )
 
     if loaded_files:
         logger.info(
@@ -836,6 +872,153 @@ def read_env_files(
 
     return DotenvLayer(
         values=values, base_dir=base_dir, files=tuple(loaded_files), raw_values=raw_values
+    )
+
+
+def read_env_file(
+    path: Path | str,
+    *,
+    read_environ: bool = False,
+    interpolate: bool = True,
+    missing_ok: bool = False,
+) -> DotenvLayer:
+    """Read one explicit `.env` file — purely, hermetically by default, without mutating os.environ.
+
+    The single-file counterpart to `read_env_files()`: exactly the file you
+    name is read, with no sibling `.env*` probing, no `ENV` selector, and no
+    `DOTENV_*` knob consulted — every option is the argument itself. Use it
+    for operational scripts, preflight checks, and test harnesses that need
+    one file parsed in isolation. The result is a `DotenvLayer` that
+    `resolve_env_value()` accepts like any other.
+
+    The path is absolutized lexically: a relative spelling is joined onto the
+    current working directory with no `resolve()`, no symlink following, no
+    `..` normalization, and no `expanduser()` — the same rule `env_dir`
+    follows. `base_dir` is that path's parent and `files` holds the path as
+    spelled (absolute), so a symlink to a file keeps its lexical link path in
+    the metadata while the target's content is parsed. A relative path whose
+    parent is `..` keeps the `..` component.
+
+    Interpolation happens once, progressively in file-key order: a `${VAR}`
+    reference sees the keys defined earlier in the same file, with their
+    already-resolved values, over the process environment. The process
+    environment seeds only that interpolation base and is never merged into
+    `values`, so a key defined in the file always carries the file's value in
+    `values`, whatever `read_environ` is. `read_environ=False` (the default)
+    excludes `os.environ` from the base entirely: a reference to a variable
+    defined only in the process environment resolves to `""` (or its `:-`
+    default). This knob is a plain `bool`, completely decoupled from
+    `DOTENV_READ_ENVIRON` — an ambient value of that variable (valid or not)
+    is ignored without a warning. `raw_values` always keeps the parsed text
+    before the pass, so an opted-out lookup
+    (`resolve_env_value(..., interpolate=False)`) reads the file exactly as
+    written. The `${VAR}` / `${VAR:-default}` syntax and the `${{VAR}` escape
+    are the same ones `read_env_files()` implements.
+
+    A key assigned more than once in the file is reported with one `WARNING`
+    per key, naming the key, the file, and every 1-based line — never the
+    values. Bare keys (`KEY` with no `=`) are left unset. Leading UTF-8 BOM,
+    quoting, escapes, `export` prefixes, and inline comments are handled by
+    `python-dotenv`, as in the cascade reader. Values are never logged at any
+    level, and `DotenvLayer.__repr__` stays masked.
+
+    When to use:
+        - When you need exactly one named file rather than the directory cascade
+        - In scripts, preflight checks, and test harnesses that must stay
+          independent of ambient `DOTENV_*` / `ENV` configuration
+
+    Args:
+        path: The `.env` file to read — a `str` or `Path`, relative to the
+            current working directory when not absolute. A directory raises
+            `IsADirectoryError` (even with `missing_ok=True`); `""` and `"."`
+            resolve to the cwd and therefore raise the same error.
+        read_environ: Whether `os.environ` seeds the `${VAR}` interpolation
+            base (default `False`). It is never merged into `values` and
+            never mutated. With `interpolate=False` it has no effect.
+        interpolate: Whether to run the `${VAR}` interpolation pass (default
+            `True`). When `False`, `values` is the same dict as `raw_values`
+            and holds the literal file text.
+        missing_ok: When `True`, a missing file (including a missing parent
+            directory and a broken symlink) logs `DEBUG` and returns an empty
+            `DotenvLayer` (`files == ()`, `values is raw_values`) instead of
+            raising. Only `FileNotFoundError` is suppressed: any other
+            failure — a non-directory ancestor, an unreadable file, invalid
+            UTF-8 — still propagates.
+
+    Returns:
+        A `DotenvLayer` with `base_dir == resolved_path.parent`, `files ==
+        (resolved_path,)` when the file was read (even when empty), the
+        interpolated (or literal) `values`, and the pre-interpolation
+        `raw_values`.
+
+    Raises:
+        IsADirectoryError: If the resolved path is a directory, regardless of
+            `missing_ok` (`.errno == errno.EISDIR`).
+        FileNotFoundError: If the file does not exist and `missing_ok` is
+            `False`, after logging the failure at `ERROR`.
+        PermissionError: If the file exists but cannot be read — propagated
+            even when `missing_ok=True`.
+        NotADirectoryError: If a path component is not a directory —
+            propagated even when `missing_ok=True`.
+        UnicodeDecodeError: If the file is not valid UTF-8 — propagated even
+            when `missing_ok=True`.
+
+    Example:
+        ```python
+        from dotenvmodel import read_env_file
+
+        layer = read_env_file("/etc/myapp/.env.production")
+        layer.values["DATABASE_URL"]
+
+        # Optional file: tolerate absence, fail on everything else
+        layer = read_env_file("/etc/myapp/.env.local", missing_ok=True)
+
+        # Keep every value exactly as written, never resolving ${VAR}
+        layer = read_env_file(".env", interpolate=False)
+        ```
+
+    Note:
+        This is a pure read, not an authorization check — do not treat a
+        successful read as permission for the values' use. Reading a FIFO
+        blocks until a writer closes it, exactly like any file open.
+
+    See Also:
+        - [`read_env_files`][dotenvmodel.loading.read_env_files]: The `.env`
+          cascade reader this mirrors.
+        - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read
+          one key from the layer, interpolated or as written.
+    """
+    resolved_path = _absolutize_path(path)
+
+    # Upfront and regardless of `missing_ok`: a directory is the wrong kind of
+    # path, never a tolerable absence. Checking here also gives every platform
+    # the same exception — opening a directory raises PermissionError on
+    # Windows and IsADirectoryError on POSIX.
+    if resolved_path.is_dir():
+        logger.error(f"Environment file path is a directory: {resolved_path}")
+        raise IsADirectoryError(
+            errno.EISDIR, "Environment file path is a directory", str(resolved_path)
+        )
+
+    try:
+        raw_values = _parse_dotenv_file(resolved_path)
+    except FileNotFoundError:
+        if not missing_ok:
+            logger.error(f"Environment file not found: {resolved_path}")
+            raise
+        # `missing_ok` suppresses absence only; every other OSError above
+        # keeps propagating. One emptied dict in both views keeps
+        # `values is raw_values` true for the returned layer.
+        logger.debug(f"Environment file not found (missing_ok=True): {resolved_path}")
+        empty: dict[str, str] = {}
+        return DotenvLayer(values=empty, base_dir=resolved_path.parent, files=(), raw_values=empty)
+
+    values = _interpolated_view(raw_values, read_environ=read_environ, interpolate=interpolate)
+    return DotenvLayer(
+        values=values,
+        base_dir=resolved_path.parent,
+        files=(resolved_path,),
+        raw_values=raw_values,
     )
 
 
