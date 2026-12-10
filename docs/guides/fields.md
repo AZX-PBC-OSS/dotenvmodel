@@ -88,6 +88,8 @@ DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` form
 
 `sensitive` follows inheritance like any other `Field` parameter: a subclass that inherits the field keeps the masking, while redeclaring it with a fresh `Field(...)` resets `sensitive` to `False` unless you pass `sensitive=True` again.
 
+A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
+
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
 
@@ -145,7 +147,7 @@ There are three equivalent ways to mark a field as required. All produce identic
 
 === "`default` — Immutable values"
 
-    Use `default` for immutable values like `str`, `int`, `float`, `bool`, and `None`. Literal mutable defaults (`list`, `dict`, `set`) are safe too — each `load()` deep-copies them, so instances never share the same object. Literal defaults must be deep-copyable: a default holding state that `copy.deepcopy` cannot handle (a lock, a socket) raises at load time. A literal default containing a `SecretStr` (or other un-deepcopyable value) inside a collection raises `TypeError` on load — use `default_factory` for those.
+    Use `default` for immutable values like `str`, `int`, `float`, `bool`, and `None`. Literal mutable defaults (`list`, `dict`, `set`) are safe too — each `load()` deep-copies them, so instances never share the same object. Literal defaults must be deep-copyable: a default holding state that `copy.deepcopy` cannot handle (a lock, a socket) raises at load time. Use `default_factory` for such values.
 
     ```python
     class Config(DotEnvConfig):

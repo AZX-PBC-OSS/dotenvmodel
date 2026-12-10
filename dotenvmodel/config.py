@@ -48,25 +48,31 @@ from dotenvmodel.loading import (
     resolve_load_params,
 )
 from dotenvmodel.metaclass import ConfigMeta
-from dotenvmodel.types import BaseDsn, SecretStr, is_sensitive_type, is_sensitive_value
+from dotenvmodel.types import (
+    BaseDsn,
+    SecretStr,
+    contains_sensitive_type,
+    is_sensitive_type,
+    is_sensitive_value,
+)
 from dotenvmodel.validation import validate_field
 
 logger = logging.getLogger(LOGGER_NAME)
 
 
-def _masked_report_value(value: Any, field_info: FieldInfo, field_type: TypeForm[Any]) -> Any:
+def _masked_report_value(value: Any, field_type: TypeForm[Any]) -> Any:
     """Return a value whose ``repr`` masks the secret, for use in errors.
 
     A self-masking ``SecretStr``/``BaseDsn`` is returned as-is. A declared
-    sensitive type that has not been wrapped yet gets a ``SecretStr`` mask so
-    redaction matches the field's declared type. A ``sensitive=True`` field
-    declared as a plain type reports the shared plain mask instead, matching
-    the constraint paths and ``repr(config)`` — never claiming a ``SecretStr``
-    type the field does not have.
+    sensitive scalar type that has not been wrapped yet gets a ``SecretStr``
+    mask so redaction matches the field's declared type. Any other sensitive
+    field — an opt-in plain type, or a collection whose elements are
+    ``SecretStr``/DSN values — reports the shared plain mask instead, never
+    claiming a ``SecretStr`` type the field does not have.
     """
     if is_sensitive_value(value):
         return value
-    if field_info.sensitive and not is_sensitive_type(field_type):
+    if not is_sensitive_type(field_type):
         return SENSITIVE_MASK
     return SecretStr(SENSITIVE_MASK)
 
@@ -74,11 +80,12 @@ def _masked_report_value(value: Any, field_info: FieldInfo, field_type: TypeForm
 def _is_sensitive_field(field_info: FieldInfo, field_type: TypeForm[Any]) -> bool:
     """True when a field's value must be masked on error/display paths.
 
-    Combines the declared-type rule (``SecretStr``/``BaseDsn``) with the
-    per-field ``sensitive=True`` opt-in, so every masking site makes the same
-    decision from one predicate.
+    Combines the declared-type rule — ``SecretStr``, ``BaseDsn``, or a
+    collection/nested generic holding one of them — with the per-field
+    ``sensitive=True`` opt-in, so every masking site makes the same decision
+    from one predicate.
     """
-    return field_info.sensitive or is_sensitive_type(field_type)
+    return field_info.sensitive or contains_sensitive_type(field_type)
 
 
 def _is_dsn_field(field_type: TypeForm[Any]) -> bool:
@@ -273,9 +280,10 @@ def _run_field_validator(
 
     Masking is decided by the field's declared type and its ``sensitive`` flag,
     not by ``isinstance(value)``, so a default-path value that has not been
-    wrapped cannot bypass redaction. For sensitive fields (``SecretStr``/
-    ``BaseDsn``/``sensitive=True``) any hook failure is masked generically with
-    the secret appearing nowhere in the error or its chain; for non-sensitive
+    wrapped cannot bypass redaction. For sensitive fields (``SecretStr``,
+    ``BaseDsn``, a collection holding either, or ``sensitive=True``) any hook
+    failure is masked generically with the secret appearing nowhere in the
+    error or its chain; for non-sensitive
     fields ``ValueError``/``TypeError`` text is embedded and chained.
 
     Raises:
@@ -295,7 +303,7 @@ def _run_field_validator(
         return _run_sensitive_validator(
             field_name,
             value,
-            _masked_report_value(value, field_info, field_type),
+            _masked_report_value(value, field_type),
             unwrapped_type,
             validator,
             env_var_name,
@@ -368,7 +376,7 @@ def _typed_before_hook_result(
         # Masking is decided by the field's declared type and sensitive flag,
         # like every other hook error path: a value returned for a sensitive
         # field may itself carry a secret even though it is the wrong type.
-        value=_masked_report_value(value, field_info, field_type)
+        value=_masked_report_value(value, field_type)
         if _is_sensitive_field(field_info, field_type)
         else value,
         error_msg=(
@@ -1015,11 +1023,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         # Validate the value (whether from default or coerced)
         if validate:
+            # One declared-type decision shared by both constraint paths below,
+            # so an unwrapped collection default or before-hook result cannot
+            # leak through a size/choice failure on a sensitive field.
+            is_sensitive = _is_sensitive_field(field_info, field_type)
             # A sensitive field already masks its own value to
             # "**********" and that is the stronger guarantee, so the
             # template substitution defers to it rather than replacing it.
-            if template is None or _is_sensitive_field(field_info, field_type):
-                validate_field(field_name, value, field_info, env_var_name)
+            if template is None or is_sensitive:
+                validate_field(field_name, value, field_info, env_var_name, sensitive=is_sensitive)
             else:
                 # A str field skips the coercion route above, so the
                 # constraint path needs the same template substitution
@@ -1030,7 +1042,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # ``__context__`` None.
                 constraint_failure: tuple[str, str] | None = None
                 try:
-                    validate_field(field_name, value, field_info, env_var_name)
+                    validate_field(
+                        field_name, value, field_info, env_var_name, sensitive=is_sensitive
+                    )
                 except ConstraintViolationError as err:
                     constraint_failure = (err.constraint, err.error_msg)
                 if constraint_failure is not None:

@@ -7,7 +7,7 @@ import re
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from itertools import zip_longest
-from typing import TYPE_CHECKING, Any, Self, get_origin, override
+from typing import TYPE_CHECKING, Any, Self, get_args, get_origin, override
 from urllib.parse import ParseResult, unquote, urlparse
 from uuid import UUID
 
@@ -984,20 +984,51 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
 
     A field is sensitive when its ``Optional``/``Union``-unwrapped type is
     ``SecretStr`` or a ``BaseDsn`` subclass (e.g. ``HttpUrl``, ``PostgresDsn``,
-    ``RedisDsn``). Masking decisions in ``config.py`` use this on the declared
-    type rather than ``isinstance(value, ...)`` so a default-path value that
-    has not yet been wrapped cannot bypass redaction.
+    ``RedisDsn``). The scalar check drives bare-``str`` re-wrapping after a
+    validator hook; recursive masking decisions use ``contains_sensitive_type``.
+
+    This is deliberately scalar-only: it answers "can this annotation be
+    constructed to wrap a bare ``str``?", so ``list[SecretStr]`` is ``False``.
+    Use [`contains_sensitive_type`][dotenvmodel.types.contains_sensitive_type]
+    for the recursive "does this field hold a secret?" question.
 
     Args:
         tp: The field's type annotation
 
     Returns:
-        True if the field is declared as a sensitive type
+        True if the field is declared as a sensitive scalar type
     """
     from dotenvmodel.coercion import unwrap_optional
 
     unwrapped = unwrap_optional(tp)
     return inspect.isclass(unwrapped) and issubclass(unwrapped, (SecretStr, BaseDsn))
+
+
+def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
+    """True when a declared type holds a sensitive value at any nesting depth.
+
+    Recurses through the type's arguments, so collection wrappers, nested
+    generics, unions, and ``Annotated[...]`` metadata all count:
+    ``list[SecretStr]``, ``dict[str, SecretStr]``, ``set[BaseDsn]``,
+    ``list[list[SecretStr]]``, ``list[SecretStr] | None``, and
+    ``Annotated[list[SecretStr], ...]`` are all sensitive. Masking decisions
+    use this on the declared type rather than ``isinstance(value, ...)`` so a
+    value that has not been wrapped yet cannot bypass redaction.
+
+    ``Enum`` member values and runtime ``Json[...]`` inner types are
+    deliberately not inspected. Enum members keep their value-based rendering;
+    JSON fields carrying secrets need ``Field(sensitive=True)`` for wholesale
+    masking.
+
+    Args:
+        tp: The field's type annotation
+
+    Returns:
+        True if the type or any type argument is a sensitive type
+    """
+    if inspect.isclass(tp) and issubclass(tp, (SecretStr, BaseDsn)):
+        return True
+    return any(contains_sensitive_type(arg) for arg in get_args(tp))
 
 
 def is_sensitive_value(value: Any) -> bool:

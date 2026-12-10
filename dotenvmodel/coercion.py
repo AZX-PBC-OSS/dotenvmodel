@@ -16,7 +16,13 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel.exceptions import TypeCoercionError
-from dotenvmodel.types import _NOT_JSON, BaseDsn, SecretStr, _json_inner_type, is_sensitive_type
+from dotenvmodel.types import (
+    _NOT_JSON,
+    BaseDsn,
+    SecretStr,
+    _json_inner_type,
+    contains_sensitive_type,
+)
 
 if TYPE_CHECKING:
     from dotenvmodel.fields import FieldInfo
@@ -55,20 +61,9 @@ def unwrap_optional(field_type: TypeForm[Any]) -> TypeForm[Any]:
     return field_type
 
 
-def _contains_sensitive_type(field_type: TypeForm[Any]) -> bool:
-    """True when a type or any nested type argument holds sensitive values.
-
-    Collection wrappers need the recursive check: masking only the immediate
-    DSN error still lets an outer list/dict wrapper quote the raw input.
-    """
-    return is_sensitive_type(field_type) or any(
-        _contains_sensitive_type(arg) for arg in get_args(field_type)
-    )
-
-
 def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
     """Mask ``value`` when ``field_type`` carries sensitive data."""
-    if value is not None and _contains_sensitive_type(field_type):
+    if value is not None and contains_sensitive_type(field_type):
         return _REDACTED_VALUE
     return value
 
@@ -588,7 +583,7 @@ def _coerce_list(
 
     # Coerce each item to the element type
     element_type = args[0]
-    sensitive = _contains_sensitive_type(element_type)
+    sensitive = contains_sensitive_type(element_type)
     result = []
     for item in items:
         try:
@@ -661,7 +656,7 @@ def _coerce_dict(
 
     key_type = args[0] if len(args) >= 1 else str
     value_type = args[1] if len(args) >= 2 else str
-    sensitive = _contains_sensitive_type(key_type) or _contains_sensitive_type(value_type)
+    sensitive = contains_sensitive_type(key_type) or contains_sensitive_type(value_type)
 
     for pair in pairs:
         if "=" not in pair:

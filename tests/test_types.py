@@ -1,9 +1,12 @@
-"""Tests for advanced type coercion (Path, UUID, Decimal, datetime, timedelta)."""
+"""Tests for advanced type coercion (Path, UUID, Decimal, datetime, timedelta)
+and the declared-type sensitive-value predicates."""
 
 from copy import deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
+from typing import Annotated, Any
 from uuid import UUID
 
 import pytest
@@ -12,10 +15,27 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    HttpUrl,
+    Json,
     MissingFieldError,
+    PostgresDsn,
     TypeCoercionError,
 )
-from dotenvmodel.types import SecretStr, coerce_timedelta, parse_timedelta
+from dotenvmodel.types import (
+    BaseDsn,
+    SecretStr,
+    coerce_timedelta,
+    contains_sensitive_type,
+    is_sensitive_type,
+    parse_timedelta,
+)
+
+
+class EnumWithSensitiveValues(Enum):
+    """Enum members wrapping secrets; the predicate deliberately ignores them."""
+
+    API_KEY = SecretStr("sk-enum-secret")
+    DSN = PostgresDsn("postgresql://user:hunter2@localhost/db")
 
 
 class TestPathType:
@@ -704,3 +724,57 @@ class TestSecretStrType:
 
         with pytest.raises(ConstraintViolationError):
             Config.load_from_dict({"JWT_SECRET": "short"})
+
+
+class TestContainsSensitiveType:
+    """The recursive sensitive-type predicate and its scalar-only sibling.
+
+    Masking decisions key off the declared annotation, so ``list[SecretStr]``
+    must be recognised as sensitive before any element is wrapped. Both
+    predicates live in ``dotenvmodel.types``: ``contains_sensitive_type``
+    answers the recursive question, while ``is_sensitive_type`` stays
+    scalar-only because it also gates constructing a declared wrapper.
+    """
+
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            pytest.param(SecretStr, id="secretstr"),
+            pytest.param(BaseDsn, id="base-dsn"),
+            pytest.param(HttpUrl, id="http-url"),
+            pytest.param(SecretStr | None, id="optional-secretstr"),
+            pytest.param(list[SecretStr], id="list"),
+            pytest.param(dict[str, SecretStr], id="dict-value"),
+            pytest.param(dict[SecretStr, str], id="dict-key"),
+            pytest.param(set[SecretStr], id="set"),
+            pytest.param(frozenset[SecretStr], id="frozenset"),
+            pytest.param(tuple[SecretStr, ...], id="tuple"),
+            pytest.param(list[PostgresDsn], id="list-dsn"),
+            pytest.param(list[list[SecretStr]], id="nested-list"),
+            pytest.param(list[SecretStr] | None, id="optional-list"),
+            pytest.param(Annotated[list[SecretStr], "meta"], id="annotated"),
+        ],
+    )
+    def test_detects_sensitive_types_at_any_depth(self, annotation: Any) -> None:
+        assert contains_sensitive_type(annotation) is True
+
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            pytest.param(str, id="str"),
+            pytest.param(list[str], id="list-str"),
+            pytest.param(dict[str, int], id="dict-str-int"),
+            pytest.param(EnumWithSensitiveValues, id="enum"),
+            pytest.param(list[EnumWithSensitiveValues], id="list-enum"),
+            pytest.param(Json[list[SecretStr]], id="json"),
+        ],
+    )
+    def test_ignores_annotations_without_sensitive_types(self, annotation: Any) -> None:
+        assert contains_sensitive_type(annotation) is False
+
+    def test_scalar_predicate_does_not_unwrap_collections(self) -> None:
+        """Bare-``str`` re-wrapping must never construct a generic alias."""
+        assert is_sensitive_type(SecretStr) is True
+        assert is_sensitive_type(PostgresDsn | None) is True
+        assert is_sensitive_type(list[SecretStr]) is False
+        assert is_sensitive_type(dict[str, PostgresDsn]) is False

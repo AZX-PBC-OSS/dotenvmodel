@@ -20,6 +20,7 @@ import json
 import logging
 import traceback
 from enum import Enum
+from typing import Any
 
 import pytest
 
@@ -47,6 +48,27 @@ class _DsnConfig(DotEnvConfig):
 
 def _config() -> _DsnConfig:
     return _DsnConfig.load_from_dict({"DATABASE_URL": DSN})
+
+
+def _assert_absent_from_chain(error: BaseException, needle: str) -> None:
+    """Assert ``needle`` appears nowhere in ``error`` or its cause/context chain."""
+    current: BaseException | None = error
+    while current is not None:
+        assert needle not in str(current)
+        assert needle not in repr(current)
+        assert needle not in repr(getattr(current, "value", ""))
+        assert needle not in str(getattr(current, "error_msg", ""))
+        assert needle not in str(getattr(current, "constraint", ""))
+        current = current.__cause__ or current.__context__
+
+
+def _single_field_config(field_type: Any, **field_kwargs: Any) -> type[DotEnvConfig]:
+    """Build a config class with one ``payload`` field of ``field_type``."""
+    namespace: dict[str, Any] = {
+        "__annotations__": {"payload": field_type},
+        "payload": Field(**field_kwargs),
+    }
+    return type("Config", (DotEnvConfig,), namespace)
 
 
 class TestDsnDisplayRedaction:
@@ -102,12 +124,7 @@ class TestDsnCoercionErrorRedaction:
     """A DSN that fails coercion must not echo its password in the error."""
 
     def _assert_password_masked(self, error: TypeCoercionError) -> None:
-        current: BaseException | None = error
-        while current is not None:
-            assert SECRET not in str(current)
-            assert SECRET not in repr(getattr(current, "value", ""))
-            assert SECRET not in str(getattr(current, "error_msg", ""))
-            current = current.__cause__ or current.__context__
+        _assert_absent_from_chain(error, SECRET)
 
     def test_type_coercion_error_masks_password(self) -> None:
         class Config(DotEnvConfig):
@@ -1187,12 +1204,89 @@ class TestSecretStrExceptionChain:
         assert "super-secret-value-that-is-long" not in rendered
 
     def test_no_plaintext_anywhere_in_chain(self) -> None:
-        exc: BaseException | None = self._raise()
-        secret_value = "super-secret-value-that-is-long"
-        while exc is not None:
-            assert secret_value not in str(exc)
-            assert secret_value not in str(getattr(exc, "value", ""))
-            exc = exc.__cause__ or exc.__context__
+        _assert_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
+
+
+class TestSensitiveCollectionRedaction:
+    """A collection of ``SecretStr``/DSN values masks wholesale.
+
+    The collection is sensitive by declaration, so values are masked before any
+    element is wrapped: an uncoerced default (plain ``str`` items) or a
+    before-hook result must not reach a constraint error or ``repr(config)``.
+    """
+
+    @pytest.mark.parametrize(
+        ("field_kwargs", "expected_constraint"),
+        [
+            pytest.param(
+                {"default": ["tok-one", "tok-two"], "min_items": 3},
+                "min_items=3",
+                id="min_items",
+            ),
+            pytest.param(
+                {"default": ["tok-one", "tok-two"], "max_items": 1},
+                "max_items=1",
+                id="max_items",
+            ),
+            pytest.param(
+                {"default": ["tok-one"], "choices": [["other"]]},
+                "choices=[['other']]",
+                id="choices",
+            ),
+        ],
+    )
+    def test_constraint_failure_on_unwrapped_default_masks_items(
+        self, field_kwargs: dict[str, Any], expected_constraint: str
+    ) -> None:
+        config_cls = _single_field_config(list[SecretStr], **field_kwargs)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        err = exc_info.value
+        assert err.constraint == expected_constraint
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        _assert_absent_from_chain(err, "tok-one")
+        _assert_absent_from_chain(err, "tok-two")
+
+    @pytest.mark.parametrize(
+        ("field_type", "default"),
+        [
+            pytest.param(list[SecretStr], ["tok-one"], id="list"),
+            pytest.param(dict[str, SecretStr], {"api": "tok-one"}, id="dict-value"),
+            pytest.param(dict[SecretStr, str], {"tok-one": "v"}, id="dict-key"),
+            pytest.param(set[SecretStr], {"tok-one"}, id="set"),
+            pytest.param(tuple[SecretStr, ...], ("tok-one",), id="tuple"),
+            pytest.param(list[list[SecretStr]], [["tok-one"]], id="nested-list"),
+            pytest.param(list[SecretStr] | None, ["tok-one"], id="optional-list"),
+        ],
+    )
+    def test_config_repr_masks_sensitive_collections_wholesale(
+        self, field_type: Any, default: Any
+    ) -> None:
+        config_cls = _single_field_config(field_type, default=default)
+
+        rendered = repr(config_cls.load_from_dict({}))
+
+        assert "payload='**********'" in rendered
+        assert "tok-one" not in rendered
+
+    def test_config_repr_keeps_none_and_scalar_masks(self) -> None:
+        """``None`` stays ``None``; scalar sensitive values keep their own repr."""
+
+        class Config(DotEnvConfig):
+            tokens: list[SecretStr] | None = Field(default=None)
+            api_key: SecretStr = Field(default=SECRET)
+            database_url: PostgresDsn = Field(default=DSN)
+
+        rendered = repr(Config.load_from_dict({}))
+
+        assert "tokens=None" in rendered
+        assert "api_key=SecretStr('**********')" in rendered
+        assert "database_url='postgresql://dbuser:***@db.example.com:5432/appdb'" in rendered
+        assert SECRET not in rendered
 
 
 class TestCredentialLeakRegressions:

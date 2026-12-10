@@ -1256,6 +1256,19 @@ class TestSensitiveCollectionMasking:
         assert "dict-secret" not in output
         assert "primary" not in output
 
+    def test_nested_list_of_secretstr_masked(self) -> None:
+        """A sensitive type nested one level deeper still masks the whole default."""
+
+        class Config(DotEnvConfig):
+            matrix: list[list[SecretStr]] = Field(
+                default=[[SecretStr("nested-secret")], [SecretStr("other-secret")]]
+            )
+
+        output = Config.describe()
+        assert "<secret>" in output
+        assert "nested-secret" not in output
+        assert "other-secret" not in output
+
     def test_empty_sensitive_collection_renders_empty_with_example(self) -> None:
         """An empty list[SecretStr] default keeps the empty render and generic example."""
 
@@ -1267,6 +1280,27 @@ class TestSensitiveCollectionMasking:
         assert "# Example: TOKENS=value1,value2,value3" in output
         assert "<secret>" not in output
         assert "your_secret_here" not in output
+
+    @pytest.mark.parametrize(
+        "field_kwargs",
+        [
+            pytest.param({}, id="declared-type"),
+            pytest.param({"sensitive": True}, id="opt-in"),
+        ],
+    )
+    def test_empty_frozenset_sensitive_default_renders_empty(
+        self, field_kwargs: dict[str, Any]
+    ) -> None:
+        """Empty frozenset defaults render empty for either sensitivity declaration."""
+
+        class Config(DotEnvConfig):
+            tokens: frozenset[SecretStr] = Field(default_factory=frozenset, **field_kwargs)
+
+        output = Config.describe()
+        example = Config.generate_env_example()
+        assert "<secret>" not in output
+        assert "# TOKENS=" in example.splitlines()
+        assert "your_secret_here" not in example
 
     def test_non_sensitive_collection_still_joins_values(self) -> None:
         """list[str] defaults keep the parseable joined rendering."""
@@ -1282,7 +1316,7 @@ class TestSensitiveCollectionMasking:
 class TestLooselyTypedSensitiveCollectionMasking:
     """Secret instances mask by value where the annotation-based check cannot see them.
 
-    ``_is_sensitive_collection`` inspects annotation arguments, so bare
+    ``contains_sensitive_type`` inspects annotation arguments, so bare
     ``list``, ``list[object]``, ``set[object]``, ``dict[str, object]``, and
     ``Enum`` classes whose members wrap secrets escape the wholesale mask.
     ``_render_collection_item`` masks those by value instead: a

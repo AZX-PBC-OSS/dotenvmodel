@@ -24,7 +24,7 @@ We follow coordinated disclosure. Once a fix is released, we will publish a GitH
 
 ## Secret-Handling Boundary
 
-dotenvmodel masks secrets on the common display and error paths for `SecretStr` fields, DSN-typed fields, and fields declared with `Field(sensitive=True)`:
+dotenvmodel masks secrets on the common display and error paths for `SecretStr` fields, DSN-typed fields, collection fields whose declared type holds either of them (`list[SecretStr]`, `dict[str, PostgresDsn]`, nested generics included), and fields declared with `Field(sensitive=True)`:
 
 - constraint, sensitive plain-field coercion, and validator-hook errors — the reported `value`, the message, and the `__cause__`/`__context__` chain; DSN-formatted errors retain their existing URL-password redaction and diagnostics,
 - `repr(config)` and a sensitive literal default in `repr(FieldInfo)`,

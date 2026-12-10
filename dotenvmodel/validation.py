@@ -11,26 +11,38 @@ from dotenvmodel.fields import FieldInfo
 from dotenvmodel.types import SecretStr, is_sensitive_value
 
 
-def _reported_value(value: Any, field_info: FieldInfo) -> Any:
+def _reported_value(value: Any, field_info: FieldInfo, *, sensitive: bool) -> Any:
     """Return the value to expose in a raised error.
 
     ``SecretStr``/``BaseDsn`` values mask themselves on ``repr``, so they are
-    reported as-is. A ``sensitive=True`` field whose value would otherwise
-    render verbatim is reported as the shared mask instead: the plaintext is
-    never placed in the exception, so nothing can leak through its message or
+    reported as-is. A sensitive field whose value would otherwise render
+    verbatim is reported as the shared mask instead: the plaintext is never
+    placed in the exception, so nothing can leak through its message or
     ``__cause__``/``__context__`` chain.
+
+    ``sensitive`` carries the caller's declared-type decision (a collection of
+    ``SecretStr``/DSN values is sensitive without ``Field(sensitive=True)``),
+    and is combined here with the field's own flag so every constraint path
+    masks for the same reasons.
 
     Invariant: every ``error_msg`` raised in this module is built from the
     constraint parameters and scalar metadata (length or UUID version) and
     never embeds the field's value, because ``DotEnvConfig._process_field``
     forwards it verbatim for an unresolved ``${VAR}`` template default.
     """
-    if field_info.sensitive and not is_sensitive_value(value):
+    if (field_info.sensitive or sensitive) and not is_sensitive_value(value):
         return SENSITIVE_MASK
     return value
 
 
-def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_name: str) -> None:
+def validate_field(
+    field_name: str,
+    value: Any,
+    field_info: FieldInfo,
+    env_var_name: str,
+    *,
+    sensitive: bool = False,
+) -> None:
     """Validate a field value against its constraints.
 
     When to use:
@@ -50,6 +62,10 @@ def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_n
         value: Value to validate (already type-coerced)
         field_info: Field metadata containing validation constraints
         env_var_name: Name of the environment variable (for error messages)
+        sensitive: Whether the declared field type holds secret values, as
+            decided by `dotenvmodel.types.contains_sensitive_type`. The
+            reported value is masked when the field is sensitive either by
+            declaration or by `Field(sensitive=True)`.
 
     Raises:
         ConstraintViolationError: If any constraint is violated
@@ -62,7 +78,7 @@ def validate_field(field_name: str, value: Any, field_info: FieldInfo, env_var_n
     if value is None:
         return
 
-    reported = _reported_value(value, field_info)
+    reported = _reported_value(value, field_info, sensitive=sensitive)
 
     # Numeric validation (int, float, Decimal)
     if isinstance(value, (int, float, Decimal)):

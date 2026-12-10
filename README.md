@@ -532,7 +532,7 @@ Semantics to know:
 - The hook receives the **coerced** value. A `SecretStr` stays wrapped — use `get_secret_value()` to inspect the plaintext.
 - Runs **after** built-in constraints, on non-`None` values only, and even with `validate=False` (transformation is part of loading).
 - Built-in constraints are **not** re-run on a transformed value.
-- For sensitive fields (`SecretStr`, DSN types), returning a plain `str` re-wraps it in the declared type so the secret stays masked in `repr`. A `Field(sensitive=True)` plain-type field keeps its declared type (the mask is display-only).
+- A plain `str` result from a hook is re-wrapped in a declared `SecretStr`/DSN type so the secret stays masked in `repr`; a `Field(sensitive=True)` plain-type field — and a collection field — keeps its declared type (the mask is display-only).
 - Returning `None` on a non-`Optional` field raises `TypeCoercionError`.
 - For sensitive fields, **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's message is never embedded, so a carelessly written hook can't leak the secret. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
 - Raise `ConstraintViolationError` directly for a fully custom message on non-sensitive fields (it passes through untouched).
@@ -604,7 +604,7 @@ Semantics to know:
 - The hook does **not** run on bare `Cls()` construction — no load path is involved.
 - If the hook both mutates and returns errors, the load still fails — on `load()`/`load_from_dict()` the half-built instance is discarded and the mutations vanish with it, but on `reload()` the caller already holds the instance, so hook mutations persist even though the reload raised (see the partial-reload caveat above).
 
-> **Warning — keep secrets out of `post_load()` errors.** The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN/`Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
+> **Warning — keep secrets out of `post_load()` errors.** The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN types, collections holding them, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 The pattern follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).
 

@@ -164,9 +164,10 @@ def field_validator(
         A `ValueError`/`TypeError` raised by the hook is wrapped in
         `ConstraintViolationError` (`constraint="validator=<method name>"`)
         in either mode; other exceptions propagate unchanged. For sensitive
-        fields (`SecretStr`, DSN types, or `Field(sensitive=True)`) any failure
-        is masked generically — including `mode="before"` hooks, which see the
-        raw plaintext — so the secret cannot leak through the hook's error text.
+        fields (`SecretStr`, DSN types, collection types holding either, or
+        `Field(sensitive=True)`) any failure is masked generically — including
+        `mode="before"` hooks, which see the raw plaintext — so the secret
+        cannot leak through the hook's error text.
 
     Inheritance:
         Hooks are inherited. Redefining a same-named method in a subclass
@@ -909,8 +910,9 @@ def Field(
             value (built-in constraints are NOT re-run on a transformed value).
             Runs even when `validate=False`, but never on None values. A `ValueError`
             or `TypeError` from the hook is wrapped in `ConstraintViolationError`.
-            For sensitive fields (`SecretStr`, DSN types, or `sensitive=True`), any
-            hook exception is masked with a generic message and no exception chain;
+            For sensitive fields (`SecretStr`, DSN types, collection types
+            holding either, or `sensitive=True`), any hook exception is masked
+            with a generic message and no exception chain;
             raising `ConstraintViolationError` directly passes through with your
             custom message only for non-sensitive fields.
             Example: `validator=lambda v, ctx: v.lower()`
@@ -940,7 +942,9 @@ def Field(
         sensitive: Mask this field's value in error messages, `repr()`,
             `describe()`, and generated `.env.example` output, without changing
             its runtime type. Use it for secrets declared as a plain `str` (or
-            another plain type) instead of `SecretStr`. Default False. Masking
+            another plain type) instead of `SecretStr`. Default False. A field
+            typed as `SecretStr`, a DSN type, or a collection holding either is
+            masked without this flag. Masking
             covers display and validation paths only: `dict()`, `post_load()`
             values, and traceback frame locals are outside the guarantee.
 
