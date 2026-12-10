@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -860,6 +860,22 @@ class TestEdgeCases:
         # Full description should be present
         assert "should not be truncated in JSON format" in data["fields"][0]["description"]
         assert "..." not in data["fields"][0]["description"]
+
+
+class TestClassVarExclusion:
+    """`ClassVar` class state never appears as a described environment field."""
+
+    def test_classvar_is_absent_from_every_describe_format(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            VERSION: ClassVar[str] = "1.0"
+            port: int = Field(default=8000, description="Server port")
+
+        for output_format in ("table", "markdown", "json", "html", "dotenv"):
+            assert "VERSION" not in Config.describe(output_format=output_format)
+
+        fields = json.loads(Config.describe(output_format="json"))["fields"]
+        assert [field["env_var"] for field in fields] == ["APP_PORT"]
 
 
 class TestRenderFunctions:

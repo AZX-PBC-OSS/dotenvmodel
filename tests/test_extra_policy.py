@@ -15,7 +15,7 @@ rejected before any dotfile I/O, naming the exact field.
 
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import pytest
 
@@ -259,6 +259,20 @@ class TestForbidPolicy:
 
         assert config.port == 2
         assert caplog.records == []
+
+
+class TestClassVarIsNotAnEnvironmentVariable:
+    def test_classvar_name_is_an_unknown_variable_under_forbid(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            TOKEN: ClassVar[str] = "class-state"
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_TOKEN": "from-environment"})
+
+        assert exc_info.value.env_var_name == "APP_TOKEN"
+        assert Config.TOKEN == "class-state"
 
 
 class TestNestedTree:
@@ -846,7 +860,7 @@ class TestEmptyPrefixCyclicConfig:
     def test_cycle_raises_before_dotfile_io(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """A forward reference stays a string, so the cycle is injected directly."""
+        """A class-level cycle cannot resolve, so the schema is injected directly."""
 
         class NodeA(DotEnvConfig):
             env_prefix = ""

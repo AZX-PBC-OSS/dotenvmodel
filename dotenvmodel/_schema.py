@@ -8,15 +8,16 @@ owns the single recursive tree walk and the single nested-section predicate
 
 The walk mirrors runtime loading: a nested section resolves through its own
 `env_prefix` (never a composed parent prefix), and each leaf is typed exactly
-as the class's field map records it. A string forward reference is therefore
-not resolved here; it stays opaque, exactly as `load()` treats it.
+as the class's field map records it. Field annotations are resolved (or
+rejected with a clear error) when the class is created, so a leaf's recorded
+type is always a live runtime object, exactly as `load()` treats it.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from typing_extensions import TypeIs
 
@@ -47,7 +48,7 @@ class LeafField:
     """
 
     field_name: str
-    field_type: type
+    field_type: Any
     field_info: FieldInfo
     env_var: str
     class_strip_strings: bool

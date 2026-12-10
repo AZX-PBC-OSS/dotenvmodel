@@ -1,5 +1,7 @@
 """Tests for configuration inheritance."""
 
+from typing import ClassVar
+
 import pytest
 
 from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field
@@ -188,3 +190,45 @@ class TestSensitiveInheritance:
 
         assert "token='**********'" in rendered
         assert "hunter2-repeated" not in rendered
+
+
+class TestClassVarInheritance:
+    """A `ClassVar` redeclaration replaces the inherited field with class state."""
+
+    def test_subclass_classvar_removes_the_inherited_field(self) -> None:
+        class BaseConfig(DotEnvConfig):
+            token: str = Field(default="base")
+
+        class AppConfig(BaseConfig):
+            # Static checkers forbid changing a name's kind; the metaclass
+            # supports it at runtime, which is the behaviour under test.
+            token: ClassVar[str] = "class-state"  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+
+        assert "token" in BaseConfig.get_fields()
+        assert "token" not in AppConfig.get_fields()
+        assert AppConfig.token == "class-state"
+        assert AppConfig.load_from_dict({"TOKEN": "ignored"}).token == "class-state"
+
+    def test_subclass_can_replace_an_inherited_classvar_with_a_field(self) -> None:
+        class BaseConfig(DotEnvConfig):
+            token: ClassVar[str] = "class-state"
+
+        class AppConfig(BaseConfig):
+            # Static checkers forbid changing a name's kind; the metaclass
+            # supports it at runtime, which is the behaviour under test.
+            token: str = Field(default="field-default")  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+
+        assert "token" not in BaseConfig.get_fields()
+        assert "token" in AppConfig.get_fields()
+        assert AppConfig.load_from_dict({"TOKEN": "loaded"}).token == "loaded"
+
+    def test_inherited_classvar_stays_class_state(self) -> None:
+        class BaseConfig(DotEnvConfig):
+            region: ClassVar[str] = "eu-west-1"
+            host: str = Field(default="localhost")
+
+        class AppConfig(BaseConfig):
+            port: int = Field(default=8000)
+
+        assert set(AppConfig.get_fields()) == {"host", "port"}
+        assert AppConfig.region == "eu-west-1"

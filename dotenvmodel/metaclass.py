@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import sys
-from typing import Any, Final, cast, get_args, get_origin, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Final,
+    ForwardRef,
+    Literal,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 from dotenvmodel.fields import (
     _MISSING,
@@ -64,7 +77,7 @@ def _reject_pydantic_validators(namespace: dict[str, Any]) -> None:
             )
 
 
-def _is_optional_type(field_type: type) -> bool:
+def _is_optional_type(field_type: object) -> bool:
     """Check if a type is Optional (Union with None)."""
     origin = get_origin(field_type)
     if origin is not None:
@@ -116,8 +129,10 @@ def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]
 
     On Python 3.14+ (PEP 649/749), annotations are lazily evaluated and
     __annotations__ is not in the namespace during metaclass __new__.
-    Instead, an __annotate_func__ is present and must be called to get
-    the actual annotation values.
+    Instead, an __annotate_func__ is present and must be called to get the
+    annotation values. `Format.FORWARDREF` reports an unresolvable name as a
+    forward reference instead of raising, so hint resolution decides its fate
+    once per field.
     """
     if "__annotations__" in namespace:
         return namespace["__annotations__"]
@@ -127,29 +142,287 @@ def _get_annotations_from_namespace(namespace: dict[str, Any]) -> dict[str, Any]
 
         annotate_func = annotationlib.get_annotate_from_class_namespace(namespace)
         if annotate_func is not None:
+            # A lazy class annotation closes over the class dictionary. Remove
+            # annotated attributes while evaluating it so a field's assigned
+            # value cannot shadow a builtin or outer type of the same name.
+            annotation_names = annotationlib.call_annotate_function(
+                annotate_func, annotationlib.Format.STRING
+            )
+            assigned = {
+                field_name: namespace.pop(field_name)
+                for field_name in annotation_names
+                if field_name in namespace
+            }
             try:
-                return annotate_func(annotationlib.Format.VALUE)
-            except Exception:
-                pass
+                return annotationlib.call_annotate_function(
+                    annotate_func, annotationlib.Format.FORWARDREF
+                )
+            finally:
+                namespace.update(assigned)
 
     return {}
 
 
-def _resolve_type_hints(cls: ConfigMeta) -> dict[str, Any]:
-    """Resolve string annotations to actual types.
+def _module_globals(namespace: dict[str, Any]) -> dict[str, Any]:
+    """The defining module's globals, used as `get_type_hints` globalns."""
+    module_name = namespace.get("__module__")
+    if not isinstance(module_name, str):
+        return {}
+    module = sys.modules.get(module_name)
+    return vars(module) if module is not None else {}
 
-    Uses get_type_hints which handles both PEP 563 (future import)
-    and Python 3.14+ lazy annotations (PEP 649/749).
+
+def _defining_frame_locals(namespace: dict[str, Any]) -> dict[str, Any]:
+    """Snapshot the enclosing function's locals for a locally-defined class.
+
+    Annotations on a class defined inside a function may name types that only
+    exist in that function's scope (a nested config, a local Enum). Capturing
+    the defining frame's locals gives hint resolution the same scope the
+    annotation was written in. Module-level classes return `{}` without
+    touching frames, and the snapshot is never stored on the class or logged.
     """
-    field_names = set(cls._fields.keys())
-    if not field_names:
+    qualname = namespace.get("__qualname__")
+    module_name = namespace.get("__module__")
+    if not isinstance(qualname, str) or ".<locals>." not in qualname:
+        return {}
+    if not isinstance(module_name, str):
         return {}
 
+    frame = inspect.currentframe()
     try:
-        hints = get_type_hints(cls)
-        return {k: v for k, v in hints.items() if k in field_names}
-    except Exception:
-        return {}
+        frame = frame.f_back if frame is not None else None
+        while frame is not None:
+            # Skip this module's own frames (the metaclass machinery) so the
+            # snapshot comes from the frame that defined the class.
+            if frame.f_globals.get("__name__") == module_name and module_name != __name__:
+                return dict(frame.f_locals)
+            frame = frame.f_back
+    finally:
+        del frame
+    return {}
+
+
+_NOT_FOUND: Final = object()
+_BROKEN_HEAD: Final = object()
+
+
+def _resolve_head(node: ast.expr, namespaces: tuple[dict[str, Any], ...]) -> object:
+    """Resolve a qualifier (``CV``, ``typing.ClassVar``) against live namespaces.
+
+    Only the qualifier chain is looked up; a subscript's type arguments are
+    never evaluated. Returns `_NOT_FOUND` when no namespace defines the base
+    name and `_BROKEN_HEAD` when the base name resolves but the attribute does
+    not, so a qualified spelling is only treated as absent when the whole head
+    is absent.
+    """
+    attributes: list[str] = []
+    cursor: ast.expr = node
+    while isinstance(cursor, ast.Attribute):
+        attributes.append(cursor.attr)
+        cursor = cursor.value
+    if not isinstance(cursor, ast.Name):
+        return _NOT_FOUND
+
+    for namespace in namespaces:
+        if cursor.id not in namespace:
+            continue
+        value: object = namespace[cursor.id]
+        for attribute in reversed(attributes):
+            value = getattr(value, attribute, _BROKEN_HEAD)
+            if value is _BROKEN_HEAD:
+                return _BROKEN_HEAD
+        return value
+    return _NOT_FOUND
+
+
+def _head_name(node: ast.expr) -> str | None:
+    """The final identifier of a qualifier: ``CV`` or ``typing.ClassVar``."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def _first_subscript_arg(node: ast.Subscript) -> ast.expr:
+    """The first type argument of a subscript expression."""
+    if isinstance(node.slice, ast.Tuple) and node.slice.elts:
+        return node.slice.elts[0]
+    return node.slice
+
+
+def _is_textual_wrapper(node: ast.expr, namespaces: tuple[dict[str, Any], ...]) -> bool:
+    """Whether *node* names ``Annotated`` or ``Final``, resolved when possible."""
+    resolved = _resolve_head(node, namespaces)
+    if resolved is not _NOT_FOUND:
+        return resolved is Annotated or resolved is Final
+    # Imported only under TYPE_CHECKING: the textual name is all we have, and
+    # skipping a nested ClassVar is still the safe reading.
+    return _head_name(node) in ("Annotated", "Final")
+
+
+def _parse_annotation_string(annotation: str) -> ast.expr | None:
+    """Parse a string annotation to an expression, unwrapping one quoted layer.
+
+    PEP 563 stores ``X: "ClassVar[int]"`` as the string
+    ``"'ClassVar[int]'"``, so a string constant round-trips through the
+    parser twice. Invalid annotation text yields `None` instead of a
+    `SyntaxError`; field hint resolution then reports it against its field.
+    """
+    node = _parse_expression(annotation)
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return _parse_expression(node.value)
+    return node
+
+
+def _parse_expression(source: str) -> ast.expr | None:
+    try:
+        return ast.parse(source.strip(), mode="eval").body
+    except SyntaxError:
+        return None
+
+
+def _is_string_classvar(
+    annotation: str,
+    namespaces: tuple[dict[str, Any], ...],
+) -> bool:
+    """Whether a string annotation declares a `ClassVar`."""
+    node = _parse_annotation_string(annotation)
+    if node is None:
+        return False
+    while isinstance(node, ast.Subscript) and _is_textual_wrapper(node.value, namespaces):
+        node = _first_subscript_arg(node)
+    head = node.value if isinstance(node, ast.Subscript) else node
+    resolved = _resolve_head(head, namespaces)
+    if resolved is not _NOT_FOUND:
+        return resolved is ClassVar
+    return _head_name(head) == "ClassVar"
+
+
+def _is_classvar_annotation(
+    annotation: object,
+    module_globals: dict[str, Any],
+    namespace: dict[str, Any],
+    localns: dict[str, Any],
+) -> bool:
+    """Whether *annotation* declares a `ClassVar` rather than a config field.
+
+    Handles the runtime forms (`ClassVar`, `ClassVar[T]`, outer `Annotated`
+    and `Final` wrappers), `ForwardRef`, and PEP 563 string annotations,
+    including qualified, aliased, and quoted spellings. The qualifier is
+    resolved against the class body, the defining function's locals, and the
+    module globals, so a runtime alias is recognised while a user-defined
+    `ClassVar` class is not. Inner subscript types are never evaluated, so
+    `ClassVar[UndefinedType]` is skipped without a lookup.
+
+    Args:
+        annotation: The declared annotation value from the class body.
+        module_globals: The defining module's globals.
+        namespace: The class namespace being created.
+        localns: Snapshot of the defining function's locals, or `{}`.
+    """
+    namespaces = (namespace, localns, module_globals)
+    if isinstance(annotation, str):
+        return _is_string_classvar(annotation, namespaces)
+    if isinstance(annotation, ForwardRef):
+        return _is_string_classvar(annotation.__forward_arg__, namespaces)
+
+    candidate = annotation
+    while True:
+        origin = get_origin(candidate)
+        if origin is not Annotated and origin is not Final:
+            break
+        candidate = get_args(candidate)[0]
+    if isinstance(candidate, str):
+        return _is_string_classvar(candidate, namespaces)
+    if isinstance(candidate, ForwardRef):
+        return _is_string_classvar(candidate.__forward_arg__, namespaces)
+    return candidate is ClassVar or get_origin(candidate) is ClassVar
+
+
+def _needs_hint_resolution(annotation: object) -> bool:
+    """Whether *annotation* still contains an unresolved name.
+
+    Recurses into generic arguments so a `list[ForwardRef(...)]` produced by
+    Python 3.14+ forward-reference annotations is resolved rather than left
+    half-evaluated. `Annotated` metadata and `Literal` values are user data, not
+    annotations, so only `Annotated`'s first argument is inspected.
+    """
+    if isinstance(annotation, (str, ForwardRef)):
+        return True
+    if isinstance(annotation, list):
+        # Callable stores its parameter types in a list inside get_args().
+        return any(_needs_hint_resolution(arg) for arg in annotation)
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated:
+        # Only the annotation itself can be unresolved; metadata is arbitrary
+        # user data and resolving would strip the wrapper from get_fields().
+        return bool(args) and _needs_hint_resolution(args[0])
+    if origin is Literal:
+        return False
+    return any(_needs_hint_resolution(arg) for arg in args)
+
+
+def _resolve_own_field_hints(
+    cls: ConfigMeta,
+    own_fields: set[str],
+    module_globals: dict[str, Any],
+    localns: dict[str, Any],
+) -> None:
+    """Resolve forward references in this class's own field annotations.
+
+    Each unresolved field resolves against a one-field holder class, so a
+    failure is attributed to the field that caused it rather than collapsing
+    the whole class's annotations. Class-body names (nested classes, Enums,
+    aliases) are in scope; this class's own field names are not, because
+    their class attributes are placeholders and a field named after a builtin
+    (``int: int``) must not shadow the builtin. An inherited field is never
+    re-resolved: the class that declared it already resolved or rejected it.
+
+    Raises:
+        TypeError: If a field annotation names a type that is unavailable at
+            runtime, chained to the original resolution error.
+    """
+    unresolved = [
+        field_name
+        for field_name in cls._fields
+        if field_name in own_fields and _needs_hint_resolution(cls._fields[field_name][0])
+    ]
+    if not unresolved:
+        return
+
+    class_names = {name: value for name, value in vars(cls).items() if name not in own_fields}
+    effective_localns = {**localns, **class_names}
+    for field_name in unresolved:
+        annotation = cls._fields[field_name][0]
+        holder = type(
+            "_FieldHintHolder",
+            (),
+            {
+                "__module__": cls.__module__,
+                "__annotations__": {field_name: annotation},
+                "__type_params__": getattr(cls, "__type_params__", ()),
+            },
+        )
+        try:
+            hints = get_type_hints(holder, globalns=module_globals, localns=effective_localns)
+        except (NameError, AttributeError, SyntaxError, TypeError) as exc:
+            raise TypeError(
+                f"cannot resolve annotation {annotation!r} for {cls.__name__}.{field_name}; "
+                "ensure the type is importable at runtime rather than only under "
+                "TYPE_CHECKING"
+            ) from exc
+        resolved = hints[field_name]
+        field_info = cls._fields[field_name][1]
+        if (
+            field_info.default is _MISSING
+            and field_info.default_factory is None
+            and _is_optional_type(resolved)
+        ):
+            field_info.default = None
+            field_info.required = False
+        cls._fields[field_name] = (resolved, field_info)
 
 
 # Attributes through which a wrapper object can hold the function a
@@ -236,7 +509,7 @@ def _clone_field_info(info: FieldInfo) -> FieldInfo:
 def _wire_validator_hooks(
     class_name: str,
     namespace: dict[str, Any],
-    fields: dict[str, tuple[type, FieldInfo]],
+    fields: dict[str, tuple[Any, FieldInfo]],
     own_fields: set[str],
 ) -> None:
     """Attach `@field_validator` hooks from a class namespace onto their fields.
@@ -304,19 +577,21 @@ class ConfigMeta(type):
     """Metaclass that discovers field definitions on DotEnvConfig subclasses.
 
     Collects type annotations, associates them with FieldInfo metadata,
-    inherits fields from parent classes, handles Optional defaults, and
-    resolves string annotations when PEP 563 is active.
+    inherits fields from parent classes, skips `ClassVar` class state, handles
+    Optional defaults, and resolves forward-reference annotations once per
+    field, failing class creation when a field's type is unavailable at
+    runtime.
     """
 
     # Installed per-class in __new__ (namespace["_fields"]); declared here so
     # classes using this metaclass expose it to type checkers.
-    _fields: dict[str, tuple[type, FieldInfo]]
+    _fields: dict[str, tuple[Any, FieldInfo]]
 
     def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
-        fields: dict[str, tuple[type, FieldInfo]] = {}
+        fields: dict[str, tuple[Any, FieldInfo]] = {}
         for base in bases:
             if hasattr(base, "_fields"):
-                base_fields = cast("dict[str, tuple[type, FieldInfo]]", base._fields)
+                base_fields = cast("dict[str, tuple[Any, FieldInfo]]", base._fields)
                 fields.update(base_fields)
 
         # Eagerly validate the class-level boolean settings: a non-bool value
@@ -370,13 +645,35 @@ class ConfigMeta(type):
             _validate_extra_ignored_vars(namespace["extra_ignored_vars"])
 
         hints = _get_annotations_from_namespace(namespace)
+        module_globals = _module_globals(namespace)
+        localns = _defining_frame_locals(namespace)
         own_fields: set[str] = set()
 
         for field_name, field_type in hints.items():
+            if field_name in namespace and field_type is namespace[field_name]:
+                # Eager annotated assignment can record the value just assigned
+                # to a same-named type (``int: int = Field()``). Re-resolve that
+                # name later with field placeholders excluded. Identity alone is
+                # not enough: ``value: type = type``, ``value: "str" = "str"``,
+                # and ``value: None = None`` already record the intended annotation.
+                annotation_name = (
+                    field_type
+                    if isinstance(field_type, str)
+                    else getattr(field_type, "__name__", None)
+                )
+                if field_type is not None and (
+                    annotation_name is None or annotation_name == field_name
+                ):
+                    field_type = field_name
             if field_name.startswith("_"):
                 continue
             # Class-level settings, not fields
             if field_name in _CLASS_SETTINGS:
+                continue
+            # ClassVar declares class state, not an environment-backed field.
+            # A subclass redeclaring an inherited field as ClassVar removes it.
+            if _is_classvar_annotation(field_type, module_globals, namespace, localns):
+                fields.pop(field_name, None)
                 continue
 
             field_value = namespace.get(field_name, _MISSING)
@@ -424,23 +721,8 @@ class ConfigMeta(type):
         _wire_validator_hooks(name, namespace, fields, own_fields)
 
         namespace["_fields"] = fields
-        cls = super().__new__(mcs, name, bases, namespace)
+        cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
-        # Resolve string annotations (PEP 563 future import or Python 3.14+ lazy annotations)
-        if any(isinstance(ft, str) for ft, _ in cls._fields.values()):
-            resolved = _resolve_type_hints(cls)
-            if resolved:
-                new_fields: dict[str, tuple[type, FieldInfo]] = {}
-                for fname, (ftype, finfo) in cls._fields.items():
-                    rtype = resolved.get(fname, ftype)
-                    if (
-                        finfo.default is _MISSING
-                        and finfo.default_factory is None
-                        and _is_optional_type(rtype)
-                    ):
-                        finfo.default = None
-                        finfo.required = False
-                    new_fields[fname] = (rtype, finfo)
-                cls._fields = new_fields
+        _resolve_own_field_hints(cls, own_fields, module_globals, localns)
 
         return cls

@@ -2,7 +2,7 @@
 
 import functools
 import logging
-from typing import Annotated, Any
+from typing import Annotated, Any, ClassVar
 from uuid import UUID
 
 import pytest
@@ -1174,3 +1174,14 @@ class TestFieldValidatorDecoratorContract:
         """Builtins cannot carry the marker; the decorator says so clearly."""
         with pytest.raises(TypeError, match="attribute"):
             field_validator("name")(print)
+
+    def test_classvar_target_rejected_as_unknown_field(self) -> None:
+        """`ClassVar` is not a field, so a hook targeting it fails class creation."""
+        with pytest.raises(ValueError, match=r"does not match any field"):
+
+            class Config(DotEnvConfig):
+                version: ClassVar[str] = "1.0"
+
+                @field_validator("version")
+                def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                    return value.upper()

@@ -852,7 +852,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         - [`load_from_dict`][dotenvmodel.config.DotEnvConfig.load_from_dict]: For testing.
     """
 
-    _fields: builtins.dict[str, tuple[type, FieldInfo]]
+    _fields: builtins.dict[str, tuple[Any, FieldInfo]]
     _loaded: bool = False
     # Resolved load settings from the most recent load()/reload(); None
     # until an environment load succeeds. load_from_dict() records nothing
@@ -2127,7 +2127,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         return f"{self.__class__.__name__}({', '.join(field_strs)})"
 
     @classmethod
-    def get_fields(cls) -> builtins.dict[str, tuple[type, FieldInfo]]:
+    def get_fields(cls) -> builtins.dict[str, tuple[Any, FieldInfo]]:
         """Get all fields defined on this configuration class.
 
         Returns a copy of the fields dictionary to prevent external modification.
@@ -2138,7 +2138,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         callers only and does not alter schema rendering or loading.
 
         Returns:
-            Dictionary mapping field names to tuples of (type, FieldInfo)
+            Dictionary mapping field names to tuples of (field type, FieldInfo).
 
         Example:
             ```python

@@ -1303,6 +1303,21 @@ class TestScalarDefaultGuards:
         assert all("SECRET_IN_MESSAGE" not in record.message for record in caplog.records)
 
 
+class TestClassVarExclusion:
+    """`ClassVar` class state is not an environment variable to document."""
+
+    def test_classvar_is_not_rendered(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            VERSION: ClassVar[str] = "1.0"
+            port: int = Field(default=8000)
+
+        example = Config.generate_env_example()
+
+        assert "VERSION" not in example
+        assert "APP_PORT" in example
+
+
 class TestAssembledRoundTrip:
     """One realistic config combining every slice, end to end.
 
