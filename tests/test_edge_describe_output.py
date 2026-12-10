@@ -96,7 +96,8 @@ class TestGenerateEnvExampleTypeNames:
             ttl: timedelta = Field(default=timedelta(minutes=30))
 
         example = Config.generate_env_example()
-        assert "0:30:00" in example
+        assert "PT30M" in example
+        assert "0:30:00" not in example
         assert "datetime.timedelta" not in example
 
 

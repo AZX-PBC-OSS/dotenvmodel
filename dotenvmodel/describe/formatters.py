@@ -9,10 +9,12 @@ import logging
 import re
 import types
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from uuid import UUID
 
 from typing_extensions import TypeForm
 
@@ -215,8 +217,6 @@ def generate_constraint_examples(field_type: type, field_info: FieldInfo) -> dic
         or field_info.gt is not None
         or field_info.lt is not None
     ) and type_name in ("int", "float"):
-        from decimal import Decimal
-
         lower_raw = field_info.ge if field_info.ge is not None else field_info.gt
         upper_raw = field_info.le if field_info.le is not None else field_info.lt
         lower = Decimal(str(lower_raw)) if lower_raw is not None else None
@@ -489,6 +489,64 @@ def _bounded(rendered: str, truncate: bool) -> str:
     return rendered
 
 
+def _format_timedelta_iso8601(value: timedelta) -> str:
+    """Render a ``timedelta`` as the ISO-8601 duration ``parse_timedelta`` reads back.
+
+    Decomposes the value with integer divmod on total microseconds, never
+    ``total_seconds()``: that returns a float and rounds away the microsecond
+    at the ``timedelta.max`` boundary. ``timedelta`` normalises itself to whole
+    days, seconds, and microseconds, so a negative value is a leading ``-`` on
+    the absolute total (matching ``str(timedelta)``'s sign-first form). Days are
+    the largest unit emitted — the value is already normalised to days, so
+    weeks would add nothing — and the ``T`` section is omitted when it would be
+    empty (``P2D``).
+    """
+    total_us = ((value.days * 86_400) + value.seconds) * 1_000_000 + value.microseconds
+    if total_us == 0:
+        return "PT0S"
+
+    sign = "-" if total_us < 0 else ""
+    days, remainder = divmod(abs(total_us), 86_400_000_000)
+    hours, remainder = divmod(remainder, 3_600_000_000)
+    minutes, remainder = divmod(remainder, 60_000_000)
+    seconds, microseconds = divmod(remainder, 1_000_000)
+
+    time_parts: list[str] = []
+    if hours:
+        time_parts.append(f"{hours}H")
+    if minutes:
+        time_parts.append(f"{minutes}M")
+    if seconds or microseconds:
+        # Trailing zeros in the fractional part carry no information, and the
+        # parser accepts any number of fraction digits.
+        fraction = f".{microseconds:06d}".rstrip("0") if microseconds else ""
+        time_parts.append(f"{seconds}{fraction}S")
+
+    date_part = f"{days}D" if days else ""
+    time_part = f"T{''.join(time_parts)}" if time_parts else ""
+    return f"{sign}P{date_part}{time_part}"
+
+
+def _format_dotenv_scalar(value: object) -> str | None:
+    """Render a scalar in the wire form ``coerce_value`` reads back from a `.env` file.
+
+    Returns ``None`` for any other value so callers fall through to their
+    display rendering. A bare ``datetime.date`` is deliberately excluded: it is
+    not a ``datetime``, and loading has no ``date`` branch to coerce the result.
+    """
+    if isinstance(value, timedelta):
+        return _format_timedelta_iso8601(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        # str() keeps precision, exponent notation, and the special values
+        # (``Infinity``/``NaN``/``-0.00``) that coerce_decimal accepts.
+        return str(value)
+    if isinstance(value, UUID):
+        return str(value)
+    return None
+
+
 def _is_empty_default(value: object) -> bool:
     """True when a default value is exactly empty, so it carries no secret material.
 
@@ -517,7 +575,8 @@ def _render_default_value(
 
     Split out from ``format_default`` so the whole rendering pipeline can
     be guarded by its never-crash handler. ``dotenv`` selects the ``.env``
-    file form rather than the display form (see the ``Path`` branch).
+    file form rather than the display form (see the ``Path`` branch and the
+    ``timedelta``/``datetime``/``Decimal``/``UUID`` scalar branch).
     """
     if value is None:
         return "None"
@@ -592,6 +651,16 @@ def _render_default_value(
     if isinstance(value, (int, float)):
         return str(value)
 
+    # Scalar types whose repr/str is not what the .env parser accepts get their
+    # wire form only for dotenv output. Json[...] is excluded so a Json[Decimal]
+    # default never emits a bare number that json.loads would reload as float.
+    if (
+        dotenv
+        and not _is_json_typed(field_type)
+        and (formatted := _format_dotenv_scalar(value)) is not None
+    ):
+        return _bounded(formatted, truncate)
+
     if isinstance(value, timedelta):
         return str(value)
 
@@ -665,7 +734,9 @@ def format_default(
     When truncating, joined/JSON/DSN/Path renders are capped at
     ``TRUNCATE_THRESHOLD_MEDIUM``. With ``dotenv`` true, a ``Path`` default
     renders as its path string instead of ``Path(...)``, quoted when dotenv
-    syntax requires it.
+    syntax requires it, and a ``timedelta``/``datetime``/``Decimal``/``UUID``
+    default renders in the wire form ``coerce_value`` reads back (ISO-8601
+    duration, ISO-8601 timestamp, plain decimal, canonical UUID).
     """
     if field_info.default is _MISSING and field_info.default_factory is None:
         return "-"
@@ -723,11 +794,12 @@ def describe_class(
         recursive: Whether to descend into nested `DotEnvConfig` fields. When
             true, leaves are flattened with dotted `field_name` paths and the
             nested field itself is not rendered as a row.
-        dotenv: Render values for a `.env` file rather than for display. Only
-            the `Path` branch changes shape (see `_render_default_value`);
-            other defaults containing `${` are emitted unescaped, so an
-            uncommented line interpolates them on reload unless the default
-            is a literal `str` — the one kind `load()` interpolates too.
+        dotenv: Render values for a `.env` file rather than for display. The
+            `Path` branch and the `timedelta`/`datetime`/`Decimal`/`UUID` scalar
+            branch change shape (see `_render_default_value`); other defaults
+            containing `${` are emitted unescaped, so an uncommented line
+            interpolates them on reload unless the default is a literal `str` —
+            the one kind `load()` interpolates too.
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)

@@ -1,28 +1,93 @@
-"""Rendering of parseable example values for collections and factories.
+"""Rendering of parseable example values for scalars, collections and factories.
 
 ``format_default`` renders values in the format dotenvmodel itself parses:
-factories are invoked once, collections are joined with the field's separator,
-dicts as ``key=value`` pairs, and ``Json`` fields as JSON. An empty collection
-renders as an empty value; a callable repr like ``<<lambda()>>`` never appears.
+``timedelta``, ``datetime``, ``Decimal`` and ``UUID`` defaults take their
+``.env`` wire form in ``.env.example`` output, factories are invoked once,
+collections are joined with the field's separator, dicts as ``key=value``
+pairs, and ``Json`` fields as JSON. Display formats keep the 1.x ``str``/``repr``
+rendering. An empty collection renders as an empty value; a callable repr like
+``<<lambda()>>`` never appears.
 """
 
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel.describe.formatters import format_default
+from dotenvmodel.describe.renderers import escape_markdown
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json
 
 
 def _raising_factory() -> list[str]:
     raise RuntimeError("no defaults available")
+
+
+# A generated value line, e.g. ``# TTL=PT30M``. Matches nothing else the dotenv
+# renderer emits: description, ``# Type:``, and ``# Example:`` lines carry no
+# uppercase environment variable directly followed by ``=``.
+_GENERATED_VALUE_LINE = re.compile(r"^# (?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
+
+
+def _generated_value(example: str, env_var: str) -> str:
+    """Return the value the single generated line for *env_var* carries."""
+    values = [
+        match["value"]
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None and match["key"] == env_var
+    ]
+    assert len(values) == 1, f"expected one value line for {env_var} in:\n{example}"
+    return values[0]
+
+
+def _write_generated_env_file(tmp_path: Path, example: str) -> dict[str, str]:
+    """Uncomment the generated value lines into a real `.env` and return its raw values.
+
+    Reading the file back confirms the raw text supplied the value, not the
+    field's own default of the same value.
+    """
+    lines = [
+        f"{match['key']}={match['value']}"
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None
+    ]
+    assert lines, f"no value lines in:\n{example}"
+    (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values
+
+
+_DISPLAY_TTL = timedelta(hours=1)
+_DISPLAY_MOMENT = datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+_DISPLAY_PRICE = Decimal("19.99")
+_DISPLAY_IDENT = UUID("12345678-1234-5678-1234-567812345678")
+
+# The 1.x display rendering of each scalar; only `.env.example` departs from it.
+_DISPLAY_DEFAULTS = {
+    "ttl": "1:00:00",
+    "moment": repr(_DISPLAY_MOMENT),
+    "price": repr(_DISPLAY_PRICE),
+    "ident": repr(_DISPLAY_IDENT),
+}
+
+
+class _ScalarDefaults(DotEnvConfig):
+    """Every scalar whose `.env` wire form differs from its display form."""
+
+    ttl: timedelta = Field(default=_DISPLAY_TTL)
+    moment: datetime = Field(default=_DISPLAY_MOMENT)
+    price: Decimal = Field(default=_DISPLAY_PRICE)
+    ident: UUID = Field(default=_DISPLAY_IDENT)
 
 
 class Color(Enum):
@@ -426,3 +491,332 @@ class TestValueFidelityExampleRendering:
         example = Config.generate_env_example()
         assert "# Type: str | Constraints: interpolate=False" in example
         assert '# SIGNING_KEY="${BASE}/x"' in example
+
+
+class TestTimedeltaDefaultEnvExampleRendering:
+    """timedelta defaults render as the ISO-8601 durations the parser reads back."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (timedelta(0), "PT0S"),
+            (timedelta.min, "-P999999999D"),
+            (timedelta.max, "P999999999DT23H59M59.999999S"),
+            (timedelta(microseconds=500_000), "PT0.5S"),
+            (timedelta(microseconds=123_450), "PT0.12345S"),
+            (timedelta(microseconds=1), "PT0.000001S"),
+            (timedelta(seconds=-1), "-PT1S"),
+            (timedelta(microseconds=-1), "-PT0.000001S"),
+            (timedelta(microseconds=-1_500_000), "-PT1.5S"),
+            (timedelta(days=-1, seconds=3600), "-PT23H"),
+            (
+                timedelta(days=-2, hours=-3, minutes=-4, seconds=-5, microseconds=-6),
+                "-P2DT3H4M5.000006S",
+            ),
+            (timedelta(days=2), "P2D"),
+            (timedelta(weeks=2), "P14D"),
+            (timedelta(hours=1), "PT1H"),
+            (timedelta(seconds=59, microseconds=999_999), "PT59.999999S"),
+            (timedelta(days=1, hours=2, minutes=3, seconds=4, microseconds=5), "P1DT2H3M4.000005S"),
+        ],
+        ids=[
+            "zero",
+            "minimum",
+            "maximum",
+            "half-second",
+            "trailing-zero-fraction-trimmed",
+            "one-microsecond",
+            "negative-second",
+            "negative-microsecond-carry",
+            "negative-fraction",
+            "negative-sub-day",
+            "negative-multiple-days-with-microseconds",
+            "days-only",
+            "weeks-rendered-as-days",
+            "hours-only",
+            "maximum-fraction",
+            "mixed-components",
+        ],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: timedelta, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["TTL"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == value
+
+
+class TestDatetimeDefaultEnvExampleRendering:
+    """datetime defaults render as ISO-8601 timestamps ``fromisoformat`` reads back."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (datetime(2025, 1, 15, 10, 30, tzinfo=UTC), "2025-01-15T10:30:00+00:00"),
+            (
+                datetime(2025, 1, 15, 10, 30, tzinfo=timezone(timedelta(hours=-5))),
+                "2025-01-15T10:30:00-05:00",
+            ),
+            (datetime(2025, 1, 15, 10, 30), "2025-01-15T10:30:00"),  # noqa: DTZ001
+            (
+                datetime(2025, 1, 15, 10, 30, 0, 123456, tzinfo=UTC),
+                "2025-01-15T10:30:00.123456+00:00",
+            ),
+        ],
+        ids=["aware-utc", "fixed-offset", "naive", "microseconds"],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: datetime, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            moment: datetime = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "MOMENT") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["MOMENT"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.moment == value
+
+
+class TestDecimalDefaultEnvExampleRendering:
+    """Decimal defaults keep their exact coefficient and exponent in a `.env` file."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (Decimal("19.99"), "19.99"),
+            (Decimal("3.141592653589793238462643383279"), "3.141592653589793238462643383279"),
+            (Decimal("-0.00"), "-0.00"),
+            (Decimal("1E+3"), "1E+3"),
+            (Decimal("Infinity"), "Infinity"),
+            (Decimal("-Infinity"), "-Infinity"),
+            (Decimal("NaN"), "NaN"),
+        ],
+        ids=[
+            "standard",
+            "high-precision",
+            "negative-zero",
+            "scientific-exponent",
+            "infinity",
+            "negative-infinity",
+            "nan",
+        ],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: Decimal, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            price: Decimal = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "PRICE") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["PRICE"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        # as_tuple compares the exact coefficient and exponent (so -0.00 and
+        # trailing zeros survive) and is the only comparison that matches NaN.
+        assert loaded.price.as_tuple() == value.as_tuple()
+
+
+class TestUuidDefaultEnvExampleRendering:
+    """UUID defaults render as canonical UUID strings that load back identically."""
+
+    @pytest.mark.parametrize(
+        ("value", "wire"),
+        [
+            (
+                UUID("12345678-1234-4678-9234-567812345678"),
+                "12345678-1234-4678-9234-567812345678",
+            ),
+            (UUID(int=0), "00000000-0000-0000-0000-000000000000"),
+            (UUID(int=2**128 - 1), "ffffffff-ffff-ffff-ffff-ffffffffffff"),
+        ],
+        ids=["version-4", "nil", "max"],
+    )
+    def test_default_round_trips_through_env_file(
+        self, tmp_path: Path, value: UUID, wire: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            ident: UUID = Field(default=value)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "IDENT") == wire
+
+        assert _write_generated_env_file(tmp_path, example)["IDENT"] == wire
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ident.int == value.int
+
+
+class TestScalarDisplayParity:
+    """.env.example uses the wire form; display formats keep their 1.x rendering."""
+
+    def test_env_example_uses_wire_form(self) -> None:
+        example = _ScalarDefaults.generate_env_example()
+
+        assert _generated_value(example, "TTL") == "PT1H"
+        assert _generated_value(example, "MOMENT") == "2025-01-15T10:30:00+00:00"
+        assert _generated_value(example, "PRICE") == "19.99"
+        assert _generated_value(example, "IDENT") == "12345678-1234-5678-1234-567812345678"
+        for display in _DISPLAY_DEFAULTS.values():
+            assert display not in example
+
+    def test_table_keeps_display_rendering(self) -> None:
+        table = _ScalarDefaults.describe(output_format="table", truncate=False)
+        for display in _DISPLAY_DEFAULTS.values():
+            assert display in table
+
+    def test_markdown_keeps_display_rendering(self) -> None:
+        markdown = _ScalarDefaults.describe(output_format="markdown", truncate=False)
+        for display in _DISPLAY_DEFAULTS.values():
+            assert escape_markdown(display) in markdown
+
+    def test_html_keeps_display_rendering(self) -> None:
+        html = _ScalarDefaults.describe(output_format="html", truncate=False)
+        for display in _DISPLAY_DEFAULTS.values():
+            assert display in html
+
+    def test_json_keeps_display_rendering(self) -> None:
+        data = json.loads(_ScalarDefaults.describe(output_format="json", truncate=False))
+        defaults = {field["field_name"]: field["default"] for field in data["fields"]}
+        assert defaults == _DISPLAY_DEFAULTS
+
+    def test_format_default_without_dotenv_keeps_display_rendering(self) -> None:
+        for name, display in _DISPLAY_DEFAULTS.items():
+            field_type, field_info = _ScalarDefaults.get_fields()[name]
+            assert format_default(field_info, field_type, truncate=False, dotenv=False) == display
+
+
+class TestJsonScalarExclusion:
+    """A Json[...] scalar default never renders as a bare number."""
+
+    def test_json_decimal_default_is_not_a_bare_number(self) -> None:
+        class Config(DotEnvConfig):
+            price: Json[Decimal] = Field(default=Decimal("19.99"))
+
+        value = _generated_value(Config.generate_env_example(), "PRICE")
+
+        # A bare "19.99" would be read back as a float, silently losing the
+        # Decimal the annotation promised.
+        assert value != "19.99"
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(value)
+
+
+class TestScalarDefaultGuards:
+    """Optional, str, factory, sensitive, truncation and never-crash guards."""
+
+    def test_optional_scalar_defaults_render_wire_form_and_empty(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta | None = Field(default=timedelta(minutes=30))
+            moment: datetime | None = Field(default=None)
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == "PT30M"
+        assert "# MOMENT=\n" in example
+
+        raw_values = _write_generated_env_file(tmp_path, example)
+        assert raw_values["TTL"] == "PT30M"
+        assert raw_values["MOMENT"] == ""
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == timedelta(minutes=30)
+        assert loaded.moment is None
+
+    def test_str_default_on_scalar_field_renders_unquoted(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default="PT5M")
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == "PT5M"
+
+        assert _write_generated_env_file(tmp_path, example)["TTL"] == "PT5M"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == timedelta(minutes=5)
+
+    def test_deterministic_factory_renders_wire_form(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default_factory=lambda: timedelta(hours=2))
+            moment: datetime = Field(default_factory=lambda: datetime(2025, 6, 1, tzinfo=UTC))
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "TTL") == "PT2H"
+        assert _generated_value(example, "MOMENT") == "2025-06-01T00:00:00+00:00"
+
+        assert _write_generated_env_file(tmp_path, example)["TTL"] == "PT2H"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.ttl == timedelta(hours=2)
+
+    def test_nondeterministic_factory_renders_parseable_value(self) -> None:
+        class Config(DotEnvConfig):
+            started: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+        value = _generated_value(Config.generate_env_example(), "STARTED")
+
+        parsed = datetime.fromisoformat(value)
+        assert parsed.utcoffset() == timedelta(0)
+        assert Config.load_from_dict({"STARTED": value}).started == parsed
+
+    def test_sensitive_zero_scalar_defaults_stay_masked(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta(0), sensitive=True)
+            price: Decimal = Field(default=Decimal("0"), sensitive=True)
+            ident: UUID = Field(default=UUID(int=0), sensitive=True)
+
+        example = Config.generate_env_example()
+
+        assert "# TTL=your_secret_here" in example
+        assert "# PRICE=your_secret_here" in example
+        assert "# IDENT=your_secret_here" in example
+        assert "PT0S" not in example
+        assert "00000000-0000-0000-0000-000000000000" not in example
+
+    def test_forced_truncation_bounds_the_wire_form(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta.max)
+
+        full = _generated_value(Config.describe(output_format="dotenv"), "TTL")
+        assert full == "P999999999DT23H59M59.999999S"
+
+        truncated = _generated_value(Config.describe(output_format="dotenv", truncate=True), "TTL")
+
+        # Forcing truncation on dotenv output knowingly yields an incomplete
+        # example; the wire form must still be bounded like every other default.
+        assert truncated.endswith("...")
+        assert full.startswith(truncated.removesuffix("..."))
+        assert len(truncated) < len(full)
+
+    def test_bare_date_default_keeps_repr_fallback(self) -> None:
+        class Config(DotEnvConfig):
+            released: date = Field(default=date(2025, 1, 15))
+
+        value = _generated_value(Config.generate_env_example(), "RELEASED")
+
+        assert value == "datetime.date(2025, 1, 15)"
+
+    def test_scalar_render_failure_uses_placeholder(self, caplog) -> None:
+        class BrokenDecimal(Decimal):
+            def __str__(self) -> str:
+                raise ValueError("SECRET_IN_MESSAGE")
+
+        class Config(DotEnvConfig):
+            price: BrokenDecimal = Field(default=BrokenDecimal("19.99"))
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            example = Config.generate_env_example()
+
+        assert "# PRICE=<<set per environment>>" in example
+        assert any("ValueError" in record.message for record in caplog.records)
+        assert all("SECRET_IN_MESSAGE" not in record.message for record in caplog.records)
