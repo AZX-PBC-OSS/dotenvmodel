@@ -552,8 +552,9 @@ def _unknown_env_var_names(
     A tree with no `env_prefix` anywhere has no scope to filter by, so every
     candidate is in scope. In production that is reachable for the
     application's own dotfiles with `read_environ=False` and for validating
-    dict loads (whose candidates the caller's dict bounds); only loads that
-    read the process environment require a root prefix.
+    dict loads (whose candidates the caller's dict bounds); loads that read
+    the process environment are gated by `_check_strict_policy_scope`, which
+    requires a non-empty root `env_prefix` or prefixed nested sections.
 
     A key named in any class's `extra_ignored_vars` is recognised even though
     no field reads it, so applications sharing a prefix can exempt their own
@@ -581,6 +582,7 @@ def _check_unknown_env_vars(
     dotenv_layer: DotenvLayer | None,
     read_environ: bool,
     errors: list[ValidationError],
+    schema: ConfigEnvSchema | None = None,
 ) -> None:
     """Apply the root class's `extra_policy` to one load.
 
@@ -600,12 +602,16 @@ def _check_unknown_env_vars(
         read_environ: Whether `os.environ` joins the candidate set — an
             environment load only; a dict load's candidates are its own keys.
         errors: The root load's collected errors; `forbid` appends to it.
+        schema: The tree's already-computed `ConfigEnvSchema`, when the caller
+            has one: `load()` / `reload()` compute it once for strict
+            prefix-scope validation and hand it on. `None` computes it here,
+            as a dict load does (an ignored policy returns before either).
     """
     policy = cls.extra_policy
     if policy == "ignore":
         return
     unknown = _unknown_env_var_names(
-        env_schema(cls),
+        schema if schema is not None else env_schema(cls),
         env_source=env_source,
         dotenv_layer=dotenv_layer,
         read_environ=read_environ,
@@ -622,28 +628,63 @@ def _check_unknown_env_vars(
     errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
 
 
-def _check_strict_policy_prefix(cls: "type[DotEnvConfig]", *, read_environ: bool) -> None:
-    """Reject a strict `extra_policy` with no prefix scope to check against.
+def _check_strict_policy_scope(
+    cls: "type[DotEnvConfig]", *, read_environ: bool
+) -> ConfigEnvSchema | None:
+    """Reject a strict `extra_policy` whose load has no prefix scope to check against.
 
     Only guards process-environment loads (`load()` / `reload()` with
     `read_environ=True`): `os.environ` is a shared, unbounded namespace, so
-    without a prefix every unrelated variable would be reported as unknown.
-    A dotfile-only load is config-owned and needs no prefix, and a dict
-    load's candidates are bounded by the caller's dict.
+    without a prefix scope every unrelated variable would be reported as
+    unknown. A dotfile-only load is config-owned and needs no prefix, and a
+    dict load's candidates are bounded by the caller's dict.
+
+    The scope may come from the root class's own `env_prefix`, or from the
+    nested sections that hold its leaves: an empty-prefix container is valid
+    when at least one nested section declares an `env_prefix` and no leaf
+    anywhere in the tree would read an unprefixed variable (every leaf sits
+    under a prefixed section or declares a non-empty alias).
+
+    Args:
+        cls: The root config class being loaded.
+        read_environ: Whether this load reads the process environment.
+
+    Returns:
+        The tree's `ConfigEnvSchema` when strict validation ran and passed, so
+        the caller can reuse it for unknown-key scanning without a second tree
+        walk. `None` when no validation ran — an ignored policy, a
+        `read_environ=False` load, or a non-empty root `env_prefix`.
 
     Raises:
         ValueError: If *cls* sets `extra_policy` to `warn`/`forbid`, the load
-            reads the process environment, and the root class has no
-            `env_prefix`.
+            reads the process environment, the root class has no `env_prefix`,
+            and the tree declares either no `env_prefix` at all or an
+            unprefixed, unaliased leaf field.
     """
     if cls.extra_policy == "ignore" or not read_environ or cls.env_prefix:
-        return
-    raise ValueError(
-        f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
-        "Strict unknown-key handling requires a non-empty root env_prefix whenever "
-        f"read_environ=True. Set env_prefix on {cls.__name__} (for example "
-        "env_prefix='APP_'), or set extra_policy='ignore'."
-    )
+        return None
+    # Cyclic configs raise their existing ValueError from this walk, before
+    # any dotfile I/O — the same fail-fast point as the scope check itself.
+    schema = env_schema(cls)
+    if not schema.prefixes:
+        raise ValueError(
+            f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
+            "Strict unknown-key handling requires a non-empty env_prefix somewhere in "
+            f"the config tree whenever read_environ=True: set it on {cls.__name__} "
+            "itself (for example env_prefix='APP_') or on the nested config sections "
+            "that hold its fields, or set extra_policy='ignore'."
+        )
+    if schema.unprefixed_field_names:
+        unprefixed = ", ".join(schema.unprefixed_field_names)
+        raise ValueError(
+            f"{cls.__name__} sets extra_policy={cls.extra_policy!r} with an empty "
+            "env_prefix and read_environ=True, but these fields would read unprefixed "
+            f"environment variables, so the load has no prefix scope for them: "
+            f"{unprefixed}. Give each one an explicit alias, move them into a nested "
+            "config section with its own env_prefix, set a root env_prefix, or set "
+            "extra_policy='ignore'."
+        )
+    return schema
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -692,7 +733,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `"forbid"` raises an `UnknownFieldError` per key, aggregated like
             any other validation error. The root class's setting governs its
             whole nested tree, and `warn`/`forbid` need a non-empty
-            `env_prefix` whenever the load reads the process environment.
+            `env_prefix` somewhere in that tree whenever the load reads the
+            process environment — either on the root class or on the nested
+            sections that hold its leaves, so an empty-prefix root container
+            of prefixed child sections works too.
         extra_ignored_vars: Exact environment variable names to exempt from
             the `extra_policy` scan (default `frozenset()`, no exemptions).
             Entries are used exactly as written — full, exact, and
@@ -1025,6 +1069,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         override: bool = False,
         read_environ: bool,
         is_root: bool,
+        root_schema: ConfigEnvSchema | None = None,
     ) -> None:
         """Process all fields from the given source, setting attributes on self.
 
@@ -1053,6 +1098,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 nested config field. `extra_policy` is applied once, at the
                 root, so it covers the whole nested tree without duplicate
                 warnings or errors.
+            root_schema: The root tree's `ConfigEnvSchema`, when `load()` /
+                `reload()` already computed it for strict prefix-scope
+                validation. Reused for the unknown-key scan instead of walking
+                the tree again; `None` (dict loads, ignored policy, nested
+                calls) computes it only if the policy actually scans.
 
         Raises:
             ValidationError: If any field fails validation. Collects all errors
@@ -1067,6 +1117,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         if is_root and validate:
             _check_unknown_env_vars(
                 cls,
+                schema=root_schema,
                 env_source=env_source,
                 dotenv_layer=dotenv_layer,
                 read_environ=read_environ,
@@ -1239,8 +1290,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 rather than its parent directory)
             ValueError: If `env` contains invalid characters (path traversal
                 protection), or if `extra_policy` is `"warn"`/`"forbid"`, the
-                load reads the process environment, and the class has no
-                `env_prefix`
+                load reads the process environment, and no prefix scope covers
+                every leaf: the root class has no `env_prefix` and the tree
+                declares no nested `env_prefix` (or some leaf would still read
+                an unprefixed, unaliased variable).
 
         Note:
             `load()` never mutates `os.environ`; code that wants dotfile
@@ -1279,8 +1332,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
         )
         # Reject an unscoped strict policy before any file I/O: with no
-        # prefix every process environment variable would look unknown.
-        _check_strict_policy_prefix(cls, read_environ=params.read_environ)
+        # prefix scope every process environment variable would look unknown.
+        # The returned schema is the tree walk that check just performed, so
+        # the unknown-key scan below reuses it instead of walking again.
+        root_schema = _check_strict_policy_scope(cls, read_environ=params.read_environ)
         dotenv_layer = _layer_for(params)
 
         instance = cls()
@@ -1292,6 +1347,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             override=params.override,
             read_environ=params.read_environ,
             is_root=True,
+            root_schema=root_schema,
         )
 
         logger.info(f"{cls.__name__} configuration loaded successfully")
@@ -1386,8 +1442,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             UnknownFieldError: If `extra_policy="forbid"` finds an unknown key
             MultipleValidationErrors: If multiple validation errors are collected
             ValueError: If `extra_policy` is `"warn"`/`"forbid"`, the reload
-                reads the process environment, and the class has no
-                `env_prefix`
+                reads the process environment, and no prefix scope covers every
+                leaf (see `load()`)
 
         Example:
             ```python
@@ -1428,7 +1484,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ=read_environ,
             load_local=load_local,
         )
-        _check_strict_policy_prefix(self.__class__, read_environ=params.read_environ)
+        root_schema = _check_strict_policy_scope(self.__class__, read_environ=params.read_environ)
         dotenv_layer = _layer_for(params)
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
@@ -1438,6 +1494,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             override=params.override,
             read_environ=params.read_environ,
             is_root=True,
+            root_schema=root_schema,
         )
 
         logger.info(f"{self.__class__.__name__} configuration reloaded successfully")
@@ -1615,8 +1672,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 (only on first call)
             ValueError: If the resolved `env` contains invalid characters (path
                 traversal protection), or if `extra_policy` is `warn`/`forbid`,
-                the load reads the process environment, and the class has no
-                `env_prefix` (only on first call)
+                the load reads the process environment, and no prefix scope
+                covers every leaf (see `load()`) (only on first call)
             RuntimeError: If `cached()` is called reentrantly for the same
                 class from within that class's own `load()` / `post_load()` /
                 field `validator` hooks. The internal lock is reentrant, so

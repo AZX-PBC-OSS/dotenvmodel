@@ -3,9 +3,14 @@
 ``extra_policy`` turns the load's prefix scope into a checked namespace:
 ``"ignore"`` (the default) does not scan, ``"warn"`` logs one names-only
 warning per load, and ``"forbid"`` raises an ``UnknownFieldError`` per unknown
-key. The policy of the class a caller loads governs its whole nested tree, and
-a strict policy needs a non-empty ``env_prefix`` whenever the load reads the
-process environment.
+key. The policy of the class a caller loads governs its whole nested tree.
+
+A strict policy needs a prefix scope whenever the load reads the process
+environment: either a non-empty root ``env_prefix``, or — for an empty-prefix
+root container — nested sections whose ``env_prefix`` values cover every leaf.
+A leaf may also scope itself with an explicit alias, so aliased leaves are
+fine on an empty-prefix root. A leaf with neither a prefix nor an alias is
+rejected before any dotfile I/O, naming the exact field.
 """
 
 import os
@@ -14,6 +19,7 @@ from typing import Any, Literal
 
 import pytest
 
+import dotenvmodel.config as config_module
 from dotenvmodel import (
     DotEnvConfig,
     Field,
@@ -22,20 +28,25 @@ from dotenvmodel import (
     ValidationError,
 )
 from dotenvmodel.exceptions import ConstraintViolationError
+from dotenvmodel.fields import FieldInfo
+
+# Every env-var prefix any test in this module scans through ``os.environ``.
+# Add a prefix here when a test starts scanning it.
+_SCANNED_PREFIXES = ("APP_", "DB_", "CACHE_", "EMPTY_")
 
 
 @pytest.fixture(autouse=True)
 def _isolate_prefixed_environ(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strip ambient ``APP_*`` variables so ``APP_``-scoped tests stay isolated.
+    """Strip ambient variables under every prefix this module scans.
 
-    The module's ``APP_``-prefixed scans read ``os.environ`` — an ambient
-    ``APP_ENV`` or ``APP_PORT`` would silently join the scan (and, under
-    ``forbid``, fail a load the test expects to succeed). Each test sets
-    exactly the keys it exercises; anything else under the prefix is removed
-    and restored by ``monkeypatch`` after the test.
+    The strict-policy tests read ``os.environ`` through ``read_environ=True``,
+    so an ambient ``APP_PORT`` or ``DB_HOST`` would silently join the scan
+    (and, under ``forbid``, fail a load the test expects to succeed). Each
+    test sets exactly the keys it exercises; anything else under a scanned
+    prefix is removed and restored by ``monkeypatch`` after the test.
     """
     for name in list(os.environ):
-        if name.startswith("APP_"):
+        if name.startswith(_SCANNED_PREFIXES):
             monkeypatch.delenv(name)
 
 
@@ -83,6 +94,33 @@ def _nested_configs(
         db: Nested = Field(default_factory=Nested)
 
     return Root, Nested
+
+
+class _DatabaseSection(DotEnvConfig):
+    """A `DB_`-prefixed child section used as a scoped leaf by these tests."""
+
+    env_prefix = "DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432, le=65535)
+
+
+class _CacheSection(DotEnvConfig):
+    """A `CACHE_`-prefixed child section used as a second scope by these tests."""
+
+    env_prefix = "CACHE_"
+    ttl: int = Field(default=60)
+
+
+def _empty_prefix_container(policy: Literal["warn", "forbid"]) -> type[Any]:
+    """An empty-prefix root whose leaves all live under prefixed child sections."""
+
+    class Root(DotEnvConfig):
+        env_prefix = ""
+        extra_policy = policy
+        db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+        cache: _CacheSection = Field(default_factory=_CacheSection)
+
+    return Root
 
 
 class TestIgnorePolicy:
@@ -426,13 +464,23 @@ class TestCandidateScope:
 
 
 class TestPrefixRequirement:
-    def test_strict_policy_without_prefix_is_rejected_by_load(self) -> None:
+    def test_strict_policy_without_prefix_is_rejected_before_dotfile_io(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
         class Strict(DotEnvConfig):
             extra_policy = "forbid"
             port: int = Field(default=1)
 
-        with pytest.raises(ValueError, match="env_prefix"):
-            Strict.load(read_dotfiles=False)
+        monkeypatch.setenv("PORT", "hunter2")
+        with pytest.raises(ValueError, match="no env_prefix") as exc_info:
+            Strict.load(env_dir=tmp_path / "missing")
+
+        message = str(exc_info.value)
+        assert "Strict" in message
+        assert "extra_policy='forbid'" in message
+        assert "env_prefix" in message
+        assert "read_environ=True" in message
+        assert "hunter2" not in message
 
     def test_strict_policy_without_prefix_is_rejected_by_reload(self) -> None:
         class Strict(DotEnvConfig):
@@ -517,6 +565,472 @@ class TestPrefixRequirement:
 
         assert exc_info.value.env_var_name == "BOGUS"
         assert "secret-val" not in str(exc_info.value)
+
+
+class TestEmptyPrefixContainer:
+    """An empty-prefix root is valid when prefixed child sections hold every leaf."""
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_loads_through_the_child_prefixes(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _empty_prefix_container(policy)
+        monkeypatch.setenv("DB_HOST", "db.internal")
+        monkeypatch.setenv("CACHE_TTL", "30")
+        monkeypatch.setenv("UNRELATED_AMBIENT", "ignored")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load(read_dotfiles=False)
+
+        assert config.db.host == "db.internal"
+        assert config.cache.ttl == 30
+        assert caplog.records == []
+
+    def test_warn_reports_one_sorted_values_free_warning(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _empty_prefix_container("warn")
+        monkeypatch.setenv("DB_PROT", "hunter2")
+        monkeypatch.setenv("CACHE_TTLX", "hunter3")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load(read_dotfiles=False)
+
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert message.index("CACHE_TTLX") < message.index("DB_PROT")
+        assert "hunter2" not in message
+        assert "hunter3" not in message
+
+    def test_forbid_reports_a_child_prefix_typo(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        config_cls = _empty_prefix_container("forbid")
+        monkeypatch.setenv("DB_PROT", "1")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "DB_PROT"
+
+    def test_unknown_keys_aggregate_with_child_field_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_cls = _empty_prefix_container("forbid")
+        monkeypatch.setenv("DB_PORT", "99999")
+        monkeypatch.setenv("DB_TYPO", "1")
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        errors = exc_info.value.errors
+        assert [e.env_var_name for e in errors if isinstance(e, UnknownFieldError)] == ["DB_TYPO"]
+        assert any(isinstance(e, ConstraintViolationError) for e in errors)
+
+
+class TestEmptyPrefixNestedContainers:
+    def test_nested_empty_prefix_containers_reach_the_prefixed_child(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Mid(DotEnvConfig):
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            mid: Mid = Field(default_factory=Mid)
+
+        monkeypatch.setenv("DB_HOST", "db.internal")
+        assert Root.load(read_dotfiles=False).mid.db.host == "db.internal"
+
+        monkeypatch.setenv("DB_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+    def test_unprefixed_leaf_on_an_intermediate_container_is_rejected(self) -> None:
+        class Mid(DotEnvConfig):
+            timeout: int = Field(default=5)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            mid: Mid = Field(default_factory=Mid)
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert "mid.timeout" in str(exc_info.value)
+
+    def test_prefixed_intermediate_does_not_scope_a_deeper_unprefixed_leaf(self) -> None:
+        class Inner(DotEnvConfig):
+            timeout: int = Field(default=5)
+
+        class Mid(DotEnvConfig):
+            env_prefix = "MID_"
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            mid: Mid = Field(default_factory=Mid)
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert "for them: mid.inner.timeout." in str(exc_info.value)
+
+
+class TestEmptyPrefixUnprefixedLeaves:
+    def test_direct_unprefixed_leaf_is_named_without_values_before_dotfile_io(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        monkeypatch.setenv("DEBUG", "hunter2")
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(env_dir=tmp_path / "missing")
+
+        message = str(exc_info.value)
+        assert "debug" in message
+        assert "Root" in message
+        assert "extra_policy='forbid'" in message
+        assert "env_prefix" in message
+        assert "read_environ=True" in message
+        assert "hunter2" not in message
+
+    def test_every_unprefixed_name_is_listed_sorted(self) -> None:
+        class Mid(DotEnvConfig):
+            timeout: int = Field(default=5)
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            debug: bool = Field(default=False)
+            mid: Mid = Field(default_factory=Mid)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert "for them: debug, mid.timeout." in str(exc_info.value)
+
+    def test_inherited_unprefixed_leaf_is_rejected(self) -> None:
+        class WithDebug(DotEnvConfig):
+            debug: bool = Field(default=False)
+
+        class Root(WithDebug):
+            env_prefix = ""
+            extra_policy = "forbid"
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert "debug" in str(exc_info.value)
+
+    def test_empty_string_alias_counts_as_unprefixed(self) -> None:
+        """`get_env_var_name` treats a falsy alias as no alias, so the field is unscoped."""
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            legacy: str = Field(default="", alias="")
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert "legacy" in str(exc_info.value)
+
+    def test_optional_prefixed_child_is_an_unprefixed_leaf(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            db: _DatabaseSection | None = Field(default=None)
+            cache: _CacheSection = Field(default_factory=_CacheSection)
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert "db" in str(exc_info.value)
+
+
+class TestEmptyPrefixWithoutAnyScope:
+    def test_completely_empty_root_is_rejected(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "warn"
+
+        with pytest.raises(ValueError, match="no env_prefix"):
+            Root.load(read_dotfiles=False)
+
+    def test_alias_only_root_without_prefixed_children_is_rejected(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            flag: str = Field(default="", alias="EXPLICIT_FLAG")
+
+        with pytest.raises(ValueError, match="no env_prefix"):
+            Root.load(read_dotfiles=False)
+
+
+class TestEmptyPrefixFieldlessChild:
+    def test_fieldless_prefixed_child_supplies_the_scope(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Empty(DotEnvConfig):
+            env_prefix = "EMPTY_"
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            empty: Empty = Field(default_factory=Empty)
+
+        assert isinstance(Root.load(read_dotfiles=False).empty, Empty)
+
+        monkeypatch.setenv("EMPTY_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "EMPTY_TYPO"
+
+
+class TestEmptyPrefixAliasedLeaves:
+    def test_aliased_leaves_alongside_a_prefixed_child_are_in_scope(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            flag: str = Field(default="", alias="EXPLICIT_FLAG")
+            legacy: str = Field(default="", alias="DB_LEGACY")
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        monkeypatch.setenv("EXPLICIT_FLAG", "on")
+        monkeypatch.setenv("DB_LEGACY", "old")
+        config = Root.load(read_dotfiles=False)
+
+        assert config.flag == "on"
+        assert config.legacy == "old"
+
+        monkeypatch.setenv("DB_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+
+class TestEmptyPrefixCyclicConfig:
+    def test_cycle_raises_before_dotfile_io(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A forward reference stays a string, so the cycle is injected directly."""
+
+        class NodeA(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+
+        class NodeB(DotEnvConfig):
+            env_prefix = "DB_"
+
+        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
+        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
+
+        # A missing env_dir would raise FileNotFoundError if any dotfile I/O
+        # ran first; the cyclic ValueError proves the scope check fails fast.
+        with pytest.raises(
+            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+        ):
+            NodeA.load(env_dir=tmp_path / "missing")
+
+
+class TestEmptyPrefixSelector:
+    def test_selector_variable_matching_a_child_prefix_is_recognized(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            env_selector_var = "DB_ENV"
+            extra_policy = "forbid"
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        monkeypatch.setenv("DB_ENV", "prod")
+        config = Root.load(read_dotfiles=False)
+
+        assert config.loaded_with().env == "prod"
+
+
+class TestEmptyPrefixIgnoredVars:
+    def test_root_and_child_allowlists_both_exempt_keys(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Database(DotEnvConfig):
+            env_prefix = "DB_"
+            extra_ignored_vars = frozenset({"DB_RUNTIME_FLAG"})
+            host: str = Field(default="localhost")
+
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            extra_ignored_vars = frozenset({"DB_ROOT_RUNTIME_FLAG"})
+            db: Database = Field(default_factory=Database)
+
+        monkeypatch.setenv("DB_RUNTIME_FLAG", "on")
+        monkeypatch.setenv("DB_ROOT_RUNTIME_FLAG", "on")
+
+        assert Root.load(read_dotfiles=False).db.host == "localhost"
+
+
+class TestEmptyPrefixEntryPoints:
+    @pytest.mark.parametrize(
+        ("override", "typo_in_dotfile"),
+        [(False, True), (True, False)],
+        ids=["process-env-wins", "dotfiles-win"],
+    )
+    def test_unknown_key_in_the_non_winning_layer_is_reported(
+        self,
+        override: bool,
+        typo_in_dotfile: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config_cls = _empty_prefix_container("forbid")
+        dotfile = "DB_HOST=db.internal\n" + ("DB_TYPO=1\n" if typo_in_dotfile else "")
+        (tmp_path / ".env").write_text(dotfile)
+        if not typo_in_dotfile:
+            monkeypatch.setenv("DB_TYPO", "1")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(env_dir=tmp_path, override=override)
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+    def test_warn_reports_a_dotfile_typo_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _empty_prefix_container("warn")
+        (tmp_path / ".env").write_text("DB_HOST=db.internal\nCACHE_TYPO=1\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load(env_dir=tmp_path, read_environ=False)
+
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert config.db.host == "db.internal"
+        assert len(warnings) == 1
+        assert "CACHE_TYPO" in warnings[0].getMessage()
+
+    def test_reload_reports_a_new_unknown_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        config_cls = _empty_prefix_container("forbid")
+        config = config_cls.load(read_dotfiles=False)
+
+        monkeypatch.setenv("DB_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config.reload()
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+    def test_reload_rejects_an_unprefixed_leaf(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        instance = Root.load_from_dict({}, validate=False)
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            instance.reload(read_dotfiles=False)
+
+        assert "debug" in str(exc_info.value)
+
+    def test_cold_cached_loads_a_valid_container(self) -> None:
+        config_cls = _empty_prefix_container("forbid")
+
+        config = config_cls.cached(read_dotfiles=False)
+
+        assert config is config_cls.cached()
+
+    def test_cold_cached_does_not_cache_an_unprefixed_leaf_root(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        with pytest.raises(ValueError, match="prefix scope"):
+            Root.cached(read_dotfiles=False)
+
+        assert not Root.is_cached()
+
+    def test_dict_load_skips_prefix_scope_validation(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        config = Root.load_from_dict({"DEBUG": "true", "DB_HOST": "db.internal"})
+
+        assert config.debug is True
+        assert config.db.host == "db.internal"
+
+
+class TestEmptyPrefixSingleSchemaWalk:
+    def test_load_and_reload_reuse_the_validated_schema(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A strict empty-prefix container walks its tree once per load.
+
+        Scope validation and the unknown-key scan must share one
+        `ConfigEnvSchema` — no second tree walk and no global cache. The walk
+        count is the observable contract, so `env_schema` is wrapped to count.
+        """
+        config_cls = _empty_prefix_container("forbid")
+        real_env_schema = config_module.env_schema
+        calls: list[type[DotEnvConfig]] = []
+
+        def counting_env_schema(cls: type[DotEnvConfig]) -> Any:
+            calls.append(cls)
+            return real_env_schema(cls)
+
+        monkeypatch.setattr(config_module, "env_schema", counting_env_schema)
+
+        config = config_cls.load(read_dotfiles=False)
+        assert calls == [config_cls]
+
+        calls.clear()
+        config.reload()
+        assert calls == [config_cls]
+
+
+class TestPrefixedRootRegression:
+    def test_prefixed_root_with_an_unprefixed_nested_child_is_unchanged(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Nested(DotEnvConfig):
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            nested: Nested = Field(default_factory=Nested)
+
+        monkeypatch.setenv("PORT", "2")
+        assert Root.load(read_dotfiles=False).nested.port == 2
+
+        monkeypatch.setenv("APP_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "APP_TYPO"
 
 
 class TestPolicyClassSetting:
@@ -703,13 +1217,15 @@ class TestIgnoredVarsAllowlist:
 
         assert Config.load_from_dict({"APP_PORT": "2"}).port == 2
 
-    def test_strict_policy_still_requires_a_root_prefix(self) -> None:
+    def test_allowlist_does_not_supply_prefix_scope(self) -> None:
+        """An allowlist exempts names from the scan; it never scopes the lookup."""
+
         class Strict(DotEnvConfig):
             extra_policy = "forbid"
             extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
             port: int = Field(default=1)
 
-        with pytest.raises(ValueError, match="env_prefix"):
+        with pytest.raises(ValueError, match="no env_prefix"):
             Strict.load(read_dotfiles=False)
 
     def test_forbid_error_mentions_the_allowlist_without_values(self) -> None:
