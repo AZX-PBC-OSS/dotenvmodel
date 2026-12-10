@@ -6,8 +6,9 @@ import logging
 import os
 from collections import ChainMap
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
+from types import MemberDescriptorType
 from typing import Any, ClassVar, Literal, Self, cast, get_origin
 
 from typing_extensions import TypeForm
@@ -695,6 +696,68 @@ def _check_strict_policy_scope(
             "extra_policy='ignore'."
         )
     return schema
+
+
+def _iter_slot_names(cls: type) -> list[str]:
+    """Instance attribute names declared in ``__slots__`` across *cls*'s MRO.
+
+    The member descriptors created by ``type`` are the authoritative record:
+    their keys already include private name mangling, and they remain available
+    when ``__slots__`` was a one-shot iterable consumed during class creation.
+    ``__dict__`` / ``__weakref__`` are storage plumbing rather than copyable
+    values, and a name declared by more than one class in the hierarchy names
+    one attribute — the most-derived declaration wins.
+    """
+    names: dict[str, None] = {}
+    for klass in cls.__mro__:
+        for name, descriptor in klass.__dict__.items():
+            if name not in ("__dict__", "__weakref__") and isinstance(
+                descriptor, MemberDescriptorType
+            ):
+                names.setdefault(name, None)
+    return list(names)
+
+
+def _clone_staging_instance(instance: "DotEnvConfig") -> "DotEnvConfig":
+    """Allocate an isolated shallow clone of *instance* to stage a reload on.
+
+    ``object.__new__`` allocates without running ``__init__``, so a subclass
+    with required constructor arguments reloads like any other. The clone is
+    never built through ``copy``, so a subclass's custom ``__copy__`` cannot
+    change or reject reload semantics. Instance state is copied shallowly:
+    ``__dict__`` (field values plus custom attributes a ``post_load()`` hook
+    may read) and every populated MRO slot. The values themselves stay
+    shared, exactly as a direct reload would observe them.
+    """
+    staging = object.__new__(type(instance))
+    object.__setattr__(staging, "__dict__", instance.__dict__.copy())
+    for name in _iter_slot_names(type(instance)):
+        try:
+            value = object.__getattribute__(instance, name)
+        except AttributeError:
+            continue  # Slot declared but never populated on the source instance.
+        object.__setattr__(staging, name, value)
+    return staging
+
+
+def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> None:
+    """Commit a fully staged reload state onto *target* in one replacement step.
+
+    ``__dict__`` is replaced wholesale, so field assignments, hook mutations,
+    and attributes a ``post_load()`` hook deleted all land together. Each MRO
+    slot is then set or deleted to match the staged bindings. Only call this
+    after every load, validation, and ``post_load()`` step has succeeded.
+    """
+    object.__setattr__(target, "__dict__", staging.__dict__.copy())
+    for name in _iter_slot_names(type(target)):
+        try:
+            staged_value = object.__getattribute__(staging, name)
+        except AttributeError:
+            # A slot unset on staging may already be unset on the target too.
+            with suppress(AttributeError):
+                object.__delattr__(target, name)
+        else:
+            object.__setattr__(target, name, staged_value)
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -1431,6 +1494,26 @@ class DotEnvConfig(metaclass=ConfigMeta):
         loaded via `load_from_dict()` has nothing recorded; its `reload()`
         resolves all six from the tiers.
 
+        Reloading instance state is exception-atomic: every field, nested
+        section, `extra_policy` check, `@field_validator`, and `post_load()`
+        runs against an isolated staging clone. Only after all of them
+        succeed is this instance's attribute state (`__dict__` plus any
+        `__slots__` bindings) replaced in one step, together with its
+        `loaded_with()` parameters. A failed `reload()` therefore leaves the
+        values, custom attributes, slots, and load parameters this instance
+        already held exactly as they were — the raised error is the only
+        effect on this instance's own bindings.
+
+        Boundaries worth knowing. Hooks run against the staging clone, not
+        this instance. The clone is shallow, so in-place mutation
+        of a *shared* object made while a hook runs is not rolled back — that
+        covers a shared custom attribute, a shared slot value, and a
+        `default_factory` that deliberately returns a shared object (its
+        identity is preserved). External side effects (I/O, registries,
+        caches outside the config) are never rolled back either. And
+        `reload()` is not thread-safe: other threads reading the instance
+        concurrently are not synchronized with the state replacement.
+
         Args:
             env: Environment name (e.g., "dev", "prod", "test"). If None, uses
                 the env from the original load() call
@@ -1504,7 +1587,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer = _layer_for(params)
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
-        self._load_fields(
+        staging = _clone_staging_instance(self)
+        staging._load_fields(
             None,
             dotenv_layer=dotenv_layer,
             override=params.override,
@@ -1512,11 +1596,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
             is_root=True,
             root_schema=root_schema,
         )
+        # Loading, validation, and post_load() all ran against the staging
+        # clone; any failure above left this instance untouched.
+        staging._loaded = True
+        staging._load_params = params
+        _commit_staged_state(self, staging)
 
         logger.info(f"{self.__class__.__name__} configuration reloaded successfully")
         logger.debug(f"Reloaded fields: {', '.join(self._fields.keys())}")
 
-        self._load_params = params
         return self
 
     @classmethod
@@ -1929,6 +2017,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         the hook: they propagate unmasked, so never interpolate secrets
         into a raised exception's message. The hook runs only when every
         field loaded cleanly, and does not run on bare `Cls()` construction.
+
+        On a successful `reload()`, its mutations are committed to the
+        caller's instance together with the reloaded fields; when it returns
+        errors or raises, the reload is discarded and the caller's instance
+        keeps the state it held before the call. The hook sees a shallow
+        staging clone, so mutating a *shared* object in place — a custom
+        attribute, a slot value, or a `default_factory` returning a shared
+        object — is not rolled back on failure.
 
         Returns:
             `None` or an empty list on success; a list of `ValidationError`

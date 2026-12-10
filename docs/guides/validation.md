@@ -425,7 +425,7 @@ Semantics:
     The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN/`Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 !!! note "When the hook does not run"
-    `post_load()` does not run on bare `Cls()` construction (no load path is involved), and it does not run if any field fails to load. On `reload()` the hook re-runs against the freshly reloaded state; if it (or field validation) fails mid-reload, the instance may be **partially reloaded** — the same caveat as field errors during reload.
+    `post_load()` does not run on bare `Cls()` construction (no load path is involved), and it does not run if any field fails to load. On `reload()` the hook runs against an isolated staging clone: its mutations are committed to your instance only if it succeeds, and a failure (returned errors or a raised exception) discards the entire reload, leaving the instance as it was. The clone is shallow, so in-place mutation of an already-shared object (a mutable custom attribute, a slot value, or a `default_factory` returning a shared object) is not rolled back.
 
 !!! tip "Pattern lineage"
     The hook follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).

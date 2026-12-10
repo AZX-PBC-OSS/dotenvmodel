@@ -237,10 +237,16 @@ class TestForbidPolicy:
     def test_reload_enforces_the_policy(self, monkeypatch) -> None:
         config_cls = _simple_config(policy="forbid")
         config = config_cls.load(read_dotfiles=False)
+        before = dict(vars(config))
 
+        monkeypatch.setenv("APP_PORT", "2")
         monkeypatch.setenv("APP_TYPO", "1")
         with pytest.raises(UnknownFieldError):
             config.reload()
+
+        # A rejected reload commits nothing, including the accepted field.
+        assert vars(config) == before
+        assert config.port == 1
 
     @pytest.mark.parametrize("policy", ["warn", "forbid"])
     def test_validate_false_bypasses_enforcement(

@@ -4,7 +4,16 @@ from pathlib import Path
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, MissingFieldError
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    MissingFieldError,
+    TypeCoercionError,
+    ValidationError,
+    ValidatorContext,
+    field_validator,
+)
 
 
 class TestReload:
@@ -141,7 +150,6 @@ class TestReload:
 
     def test_reload_with_validation(self, monkeypatch) -> None:
         """Test reload with field validation."""
-        from dotenvmodel import ConstraintViolationError
 
         class Config(DotEnvConfig):
             port: int = Field(ge=1, le=65535)
@@ -344,3 +352,316 @@ class TestReload:
         assert params.read_dotfiles is True
         assert params.load_local is True
         assert params.read_environ is True
+
+
+class TestReloadAtomicity:
+    """A failed reload() discards the staged state; a successful one commits it."""
+
+    def test_coercion_failure_leaves_instance_untouched(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            hosts: list[str] = Field()
+            port: int = Field()
+            label: str = Field(default="app")
+
+        monkeypatch.delenv("HOSTS", raising=False)
+        monkeypatch.delenv("LABEL", raising=False)
+        monkeypatch.setenv("HOSTS", "a,b")
+        monkeypatch.setenv("PORT", "8000")
+        config = Config.load()
+        before = dict(vars(config))
+        params_before = config.loaded_with()
+
+        monkeypatch.setenv("HOSTS", "c,d")
+        monkeypatch.setenv("PORT", "not-an-int")
+        monkeypatch.setenv("LABEL", "changed")
+        with pytest.raises(TypeCoercionError):
+            config.reload()
+
+        assert vars(config) == before
+        assert config.loaded_with() is params_before
+        assert (config.hosts, config.port, config.label) == (["a", "b"], 8000, "app")
+
+    def test_constraint_failure_leaves_instance_untouched(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8080, ge=1, le=65535)
+
+        monkeypatch.setenv("PORT", "9000")
+        config = Config.load()
+        before = dict(vars(config))
+
+        monkeypatch.setenv("PORT", "99999")
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert vars(config) == before
+        assert config.port == 9000
+
+    def test_field_validator_failure_leaves_instance_untouched(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            region: str = Field(default="eu")
+
+            @field_validator("region")
+            def accept_eu_only(self, value: str, ctx: ValidatorContext) -> str:
+                if value != "eu":
+                    raise ValueError("unsupported region")
+                return value
+
+        monkeypatch.setenv("REGION", "eu")
+        config = Config.load()
+        before = dict(vars(config))
+
+        monkeypatch.setenv("REGION", "us")
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert vars(config) == before
+        assert config.region == "eu"
+
+    def test_successful_reload_commits_a_hook_attribute_deletion(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            worker_name: str = Field(default="x")
+            derived: str | None = Field(default=None)
+            drop_derived: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.drop_derived:
+                    del self.derived
+                else:
+                    self.derived = f"derived:{self.worker_name}"
+                return None
+
+        monkeypatch.delenv("DROP_DERIVED", raising=False)
+        config = Config.load()
+        assert config.derived == "derived:x"
+
+        monkeypatch.setenv("WORKER_NAME", "y")
+        monkeypatch.setenv("DROP_DERIVED", "true")
+        config.reload()
+
+        assert config.worker_name == "y"
+        # The deletion is committed: the field falls back to its class default.
+        assert config.derived is None
+        assert "derived" not in vars(config)
+
+    def test_successful_reload_commits_slot_updates_and_deletions(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            __slots__ = ("_scratch",)
+            _scratch: str
+            value: str = Field(default="a")
+            drop_scratch: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.drop_scratch:
+                    del self._scratch
+                else:
+                    self._scratch = f"scratch:{self.value}"
+                return None
+
+        monkeypatch.delenv("DROP_SCRATCH", raising=False)
+        config = Config.load()
+        assert config._scratch == "scratch:a"
+
+        monkeypatch.setenv("VALUE", "b")
+        config.reload()
+        assert config._scratch == "scratch:b"
+
+        monkeypatch.setenv("DROP_SCRATCH", "true")
+        config.reload()
+        assert not hasattr(config, "_scratch")
+
+    def test_failed_reload_preserves_slot_bindings(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            __slots__ = ("_added", "_changed", "_removed")
+            _changed: str
+            _removed: str
+            _added: str
+            value: str = Field(default="a")
+            fail: bool = Field(default=False)
+
+            def __init__(self) -> None:
+                self._changed = "original"
+                self._removed = "keep"
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.fail:
+                    self._changed = "staged"
+                    del self._removed
+                    self._added = "staged"
+                    return [ValidationError(field_name="fail", value=True, error_msg="bad")]
+                return None
+
+        monkeypatch.delenv("VALUE", raising=False)
+        monkeypatch.delenv("FAIL", raising=False)
+        config = Config.load(read_dotfiles=False)
+
+        monkeypatch.setenv("VALUE", "b")
+        monkeypatch.setenv("FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload()
+
+        assert config.value == "a"
+        assert config._changed == "original"
+        assert config._removed == "keep"
+        assert not hasattr(config, "_added")
+
+    def test_reload_preserves_slots_declared_with_an_iterator(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            __slots__ = iter(("_state",))
+            _state: str
+            value: str = Field(default="a")
+            seen: str | None = Field(default=None)
+
+            def __init__(self) -> None:
+                self._state = "kept"
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.seen = self._state
+                return None
+
+        config = Config.load(read_dotfiles=False)
+        monkeypatch.setenv("VALUE", "b")
+
+        assert config.reload() is config
+        assert config.value == "b"
+        assert config.seen == "kept"
+
+    def test_reload_preserves_inherited_and_private_slot_values(self, monkeypatch) -> None:
+        class Base(DotEnvConfig):
+            __slots__ = ("_inherited_slot",)
+            _inherited_slot: str
+            value: str = Field(default="a")
+
+        class Config(Base):
+            __slots__ = ("__private_slot",)
+            __private_slot: str
+            seen: str | None = Field(default=None)
+
+            def __init__(self) -> None:
+                self._inherited_slot = "inherited-value"
+                self.__private_slot = "private-value"
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.seen = f"{self._inherited_slot}|{self.__private_slot}"
+                return None
+
+        config = Config.load()
+        assert config.seen == "inherited-value|private-value"
+
+        monkeypatch.setenv("VALUE", "b")
+        config.reload()
+
+        assert config.value == "b"
+        assert config.seen == "inherited-value|private-value"
+
+    def test_reload_preserves_a_single_string_slot(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            __slots__ = "_state"
+            _state: str
+            value: str = Field(default="a")
+            seen: str | None = Field(default=None)
+
+            def __init__(self) -> None:
+                self._state = "kept"
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.seen = self._state
+                return None
+
+        config = Config.load()
+        assert config.seen == "kept"
+
+        monkeypatch.setenv("VALUE", "b")
+        config.reload()
+
+        assert config.value == "b"
+        assert config.seen == "kept"
+
+    def test_reload_tolerates_a_declared_but_unset_slot(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            __slots__ = ("_spare",)
+            _spare: str | None
+            value: str = Field(default="a")
+
+        config = Config.load()
+        assert not hasattr(config, "_spare")
+
+        monkeypatch.setenv("VALUE", "b")
+        config.reload()
+
+        assert config.value == "b"
+        assert not hasattr(config, "_spare")
+
+    def test_reload_ignores_slots_for_dict_and_weakref_storage(self, monkeypatch) -> None:
+        class StorageSlotsMixin:
+            __slots__ = ("__dict__", "__weakref__")
+
+        class Config(StorageSlotsMixin, DotEnvConfig):
+            value: str = Field(default="a")
+
+        config = Config.load()
+
+        monkeypatch.setenv("VALUE", "b")
+        assert config.reload() is config
+        assert config.value == "b"
+
+    def test_bare_instance_reload_ignores_required_init_and_custom_copy(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="a")
+            seen: str | None = Field(default=None)
+
+            def __init__(self, tenant: str) -> None:
+                self.tenant = tenant
+
+            def __copy__(self) -> "Config":
+                raise AssertionError("reload() must not copy through __copy__")
+
+            def post_load(self) -> list[ValidationError] | None:
+                self.seen = self.tenant
+                return None
+
+        monkeypatch.setenv("VALUE", "b")
+        config = Config("acme")
+        with pytest.raises(RuntimeError):
+            config.loaded_with()
+
+        assert config.reload() is config
+
+        assert config.value == "b"
+        assert config.seen == "acme"
+        assert config.tenant == "acme"
+        assert config.loaded_with().read_dotfiles is True
+
+    def test_failed_reload_of_bare_instance_leaves_it_unloaded(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            required_value: str = Field()
+
+        monkeypatch.delenv("REQUIRED_VALUE", raising=False)
+        config = Config()
+
+        with pytest.raises(MissingFieldError):
+            config.reload()
+
+        assert vars(config) == {}
+        with pytest.raises(RuntimeError):
+            config.loaded_with()
+
+    def test_dict_loaded_instance_reload_is_atomic(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="a")
+            port: int = Field(default=1)
+
+        config = Config.load_from_dict({"VALUE": "dict-value", "PORT": "2"})
+
+        monkeypatch.setenv("VALUE", "env-value")
+        monkeypatch.setenv("PORT", "3")
+        assert config.reload() is config
+        assert (config.value, config.port) == ("env-value", 3)
+
+        before = dict(vars(config))
+        monkeypatch.setenv("VALUE", "next-value")
+        monkeypatch.setenv("PORT", "not-an-int")
+        with pytest.raises(TypeCoercionError):
+            config.reload()
+
+        assert vars(config) == before
+        assert (config.value, config.port) == ("env-value", 3)

@@ -600,9 +600,9 @@ Semantics to know:
 
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
 - The hook runs **only when every field loaded cleanly** — cross-field checks always see **coerced** values, constraint-validated too unless you loaded with `validate=False` (which skips constraints but still runs the hook). A nested config's hook fires when the nested instance finishes loading, before the parent's hook; its returned errors flatten into the parent's collection. A `ValidationError` or `MultipleValidationErrors` **raised** (rather than returned) by a nested hook is treated the same way — its errors join the parent's collection like nested field failures: a single collected error is re-raised as-is (a solo raised `MultipleValidationErrors` surfaces as its bare member), several aggregate into `MultipleValidationErrors`.
-- `reload()` re-runs the hook against the freshly reloaded state. If the hook (or field validation) fails during `reload()`, the instance may be **partially reloaded** — the same caveat as field errors during reload.
+- `reload()` re-runs the hook against the freshly reloaded state, on an isolated staging clone. Its mutations are committed to your instance only if it succeeds; if it returns errors or raises, the whole reload is discarded and your instance keeps the state it held before.
 - The hook does **not** run on bare `Cls()` construction — no load path is involved.
-- If the hook both mutates and returns errors, the load still fails — on `load()`/`load_from_dict()` the half-built instance is discarded and the mutations vanish with it, but on `reload()` the caller already holds the instance, so hook mutations persist even though the reload raised (see the partial-reload caveat above).
+- If the hook both mutates and returns errors, the load still fails and every staged mutation vanishes — on `load()`/`load_from_dict()` with the half-built instance, and on `reload()` with the staging clone. In-place mutation of an already-shared object (a mutable custom attribute, a slot value, a `default_factory` returning a shared object) is not rolled back; see the [reload atomicity note](docs/guides/loading.md#reloading-configuration).
 
 > **Warning — keep secrets out of `post_load()` errors.** The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN types, collections holding them, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
@@ -877,6 +877,7 @@ The `reload()` method:
 - By default, reuses the same six recorded parameters (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) from the original `load()` call
 - Allows overriding any parameter by passing new values
 - Validates all fields and raises errors if validation fails
+- Fails atomically: a reload that raises leaves every field binding, custom-attribute binding, `__slots__` binding, and recorded parameter unchanged — the reload is staged on a clone and committed only after `post_load()` succeeds (see [Reloading Configuration](docs/guides/loading.md#reloading-configuration) for the shared-object boundary)
 - Returns the same instance (useful for method chaining)
 
 ## Configuration Documentation
