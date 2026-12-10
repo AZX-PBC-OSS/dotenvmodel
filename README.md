@@ -1261,7 +1261,7 @@ except UnknownFieldError as e:
 - `"warn"` logs one sorted, values-free warning per load naming every unknown variable.
 - `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`.
 
-The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy needs prefix scope when the load reads the process environment: either a non-empty root `env_prefix`, or an empty-prefix root container whose leaves all sit under prefixed child sections (or declare non-empty aliases) — so unrelated ambient variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
+The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy needs prefix scope when the load reads the process environment: either a non-empty root `env_prefix`, or an empty-prefix root container with at least one prefixed child section, where every leaf sits under a prefixed child section or declares a non-empty alias — so unrelated ambient variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
 
 When the prefix is shared with variables the model does not own — an orchestration flag, a runtime toggle, a `${VAR}` interpolation helper — exempt their exact names instead of disabling the policy (matching is exact and case-sensitive, so genuine typos still raise):
 
