@@ -422,6 +422,87 @@ class TestMultiHostDsnRedaction:
         assert error.__context__ is None
 
 
+class TestEmptyAuthorityDsnRedaction:
+    """Empty-authority Unix socket DSNs redact with their structure intact."""
+
+    CASES = (
+        (
+            "postgresql:///taskq?host=/var/run/postgresql&password=secret",
+            "postgresql:///taskq?host=/var/run/postgresql&password=***",
+        ),
+        (
+            "postgresql://?host=/var/run/postgresql&password=secret",
+            "postgresql://?host=/var/run/postgresql&password=***",
+        ),
+        (
+            "postgresql://taskq:secret@/taskq?host=/var/run/postgresql",
+            "postgresql://taskq:***@/taskq?host=/var/run/postgresql",
+        ),
+        (
+            "postgresql://user:p@ss@/db?host=/var/run/postgresql",
+            "postgresql://user:***@/db?host=/var/run/postgresql",
+        ),
+    )
+
+    @pytest.mark.parametrize(
+        ("url", "masked"),
+        CASES,
+        ids=["three-slash", "empty-authority", "userinfo", "at-sign-password"],
+    )
+    def test_loaded_dsn_masks_password_and_keeps_structure(self, url: str, masked: str) -> None:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        config = Config.load_from_dict({"DATABASE_URL": url})
+
+        assert str(config.database_url) == url  # raw value stays usable
+        assert masked in repr(config.database_url)
+        assert masked in repr(config)
+
+    @pytest.mark.parametrize(
+        ("url", "masked"),
+        CASES,
+        ids=["three-slash", "empty-authority", "userinfo", "at-sign-password"],
+    )
+    def test_default_dsn_masked_in_describe_and_env_example(self, url: str, masked: str) -> None:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field(default=url)
+
+        env_example = Config.generate_env_example()
+        described_table = Config.describe(output_format="table", truncate=False)
+        described_markdown = Config.describe(output_format="markdown", truncate=False)
+
+        assert url not in env_example
+        assert masked in env_example
+        assert url not in described_table
+        assert masked in described_table
+        assert url not in described_markdown
+        assert masked.replace("***", r"\*\*\*") in described_markdown
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            f"postgresql:///mydb?password={SECRET}",
+            f"postgresql://?host=&password={SECRET}",
+            f"postgresql://dbuser:{SECRET}/db?host=/var/run/postgresql",
+        ],
+        ids=["hostless-empty-authority", "empty-host-param", "forgotten-at-sign"],
+    )
+    def test_invalid_empty_authority_dsn_error_leaks_nothing(self, bad: str) -> None:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        error = exc_info.value
+        assert SECRET not in str(error)
+        assert SECRET not in error.error_msg
+        assert error.value == SecretStr("**********")
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+
 class TestRedactionHelper:
     """The standalone helper masks userinfo and sensitive query keys."""
 
@@ -623,6 +704,7 @@ class TestRedactionHelper:
         [
             ("postgresql:/dbuser:S3CR3T@host/db", "postgresql:/dbuser:***@host/db"),
             ("postgresql:/dbuser:my p@ss@host/db", "postgresql:/dbuser:***@host/db"),
+            ("postgresql:/user:secret@host/db", "postgresql:/user:***@host/db"),
             (
                 "postgresql:/dbuser:S3CR3T@[::1],[2001:db8::1]/db",
                 "postgresql:/dbuser:***@[::1],[2001:db8::1]/db",
@@ -635,6 +717,7 @@ class TestRedactionHelper:
         ids=[
             "basic",
             "whitespace-and-at-in-password",
+            "userinfo-no-extra-slash",
             "multi-host-ipv6",
             "with-query-secret",
         ],
@@ -663,6 +746,46 @@ class TestRedactionHelper:
     )
     def test_one_slash_non_userinfo_paths_preserved(self, url: str) -> None:
         assert redact_url_password(url) == url
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            (
+                "postgresql:///taskq?host=/var/run/postgresql&password=secret",
+                "postgresql:///taskq?host=/var/run/postgresql&password=***",
+            ),
+            (
+                "postgresql://?host=/var/run/postgresql&password=secret",
+                "postgresql://?host=/var/run/postgresql&password=***",
+            ),
+            (
+                "postgresql://taskq:secret@/taskq?host=/var/run/postgresql",
+                "postgresql://taskq:***@/taskq?host=/var/run/postgresql",
+            ),
+            (
+                "postgresql://user:p@ss@/db?host=/var/run/postgresql",
+                "postgresql://user:***@/db?host=/var/run/postgresql",
+            ),
+            ("postgresql:///db#access_token=tok3n", "postgresql:///db#access_token=***"),
+            ("postgresql:////db?password=secret", "postgresql:////db?password=***"),
+            ("//?password=s3cr3t", "//?password=***"),
+            ("http:///p?password=x", "http:///p?password=***"),
+        ],
+        ids=[
+            "three-slash-query-password",
+            "empty-authority-query-password",
+            "userinfo-empty-authority",
+            "at-sign-password-empty-authority",
+            "fragment-secret",
+            "double-slash-path-prefix",
+            "network-path-query",
+            "uses-netloc-empty-authority",
+        ],
+    )
+    def test_empty_netloc_keeps_double_slash_while_masking(self, url: str, expected: str) -> None:
+        # urllib.parse drops "//" when rebuilding an empty-netloc URI whose
+        # scheme is not in uses_netloc; masking must not corrupt the structure.
+        assert redact_url_password(url) == expected
 
 
 class TestRedactionInternals:

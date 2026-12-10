@@ -17,7 +17,7 @@ Known, documented non-goals (use ``SecretStr`` for these):
 """
 
 import re
-from urllib.parse import unquote_plus, urlparse
+from urllib.parse import unquote_plus, urlparse, uses_netloc
 
 __all__ = ["redact_url_password"]
 
@@ -364,10 +364,15 @@ def redact_url_password(value: str) -> str:
     multi-host URLs whose password contains spaces), a credential sitting in
     an authority's invalid port position (``dbuser:secret`` -> ``dbuser:***``),
     and the value of any sensitive key in the query string, fragment, or
-    ``;``-params component (e.g. ``?password=`` / ``#access_token=`` /
-    ``/path;password=``). Host, port, and non-sensitive parameters are
-    preserved verbatim. A string without any credential-shaped part is
-    returned unchanged, so this is safe to call on arbitrary values.
+    ``;``-params component (``?password=`` / ``#access_token=`` /
+    ``http://h/path;password=`` — ``urlparse`` exposes ``params`` only for
+    ``uses_params`` schemes and scheme-less URLs, so a ``;`` inside another
+    scheme's path, ``postgresql://h/db;password=x``, is unmasked path data).
+    Host, port, and non-sensitive parameters are preserved verbatim, and the
+    URI's ``//`` survives redaction even on an empty-netloc authority whose
+    scheme is outside ``uses_netloc`` (``postgresql:///db?password=x`` ->
+    ``postgresql:///db?password=***``). A string without any credential-shaped
+    part is returned unchanged, so this is safe to call on arbitrary values.
     """
     # Scheme-less userinfo: urlparse would read the username as the scheme, so
     # mask a leading `user:pw@host/…` up front (anchored + a path/port lookahead
@@ -424,4 +429,24 @@ def redact_url_password(value: str) -> str:
     # the existing query/fragment-only redaction path.
     if not authority_changed:
         netloc = parsed.netloc
-    return parsed._replace(netloc=netloc, params=params, query=query, fragment=fragment).geturl()
+    rebuilt = parsed._replace(netloc=netloc, params=params, query=query, fragment=fragment)
+    result = rebuilt.geturl()
+    # ``urlunsplit`` omits ``//`` when the netloc is empty and the scheme is
+    # absent or not in ``uses_netloc`` (e.g. ``postgresql:///db?password=x``
+    # rebuilds as ``postgresql:/db?...``), corrupting the redacted URI. Restore
+    # the ``//`` the input carried: an anchored ``scheme://`` or a network-path
+    # reference. A one-slash typo (``scheme:/...``) has no ``//`` to restore, and
+    # a path that still starts with ``//`` (``scheme:////db``) kept stdlib's
+    # normalization, so both are left alone.
+    if not netloc and (
+        (
+            rebuilt.scheme
+            and rebuilt.scheme not in uses_netloc
+            and _ANCHORED_SCHEME.match(prefix_masked)
+        )
+        or (not rebuilt.scheme and _NETWORK_PATH.match(prefix_masked))
+    ):
+        head = f"{rebuilt.scheme}:" if rebuilt.scheme else ""
+        if not result[len(head) :].startswith("//"):
+            result = f"{head}//{result[len(head) :]}"
+    return result
