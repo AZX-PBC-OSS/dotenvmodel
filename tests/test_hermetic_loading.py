@@ -1257,6 +1257,22 @@ class TestReadEnvFilesUnits:
         with pytest.raises(ValueError, match="Invalid environment name"):
             read_env_files(env="../etc", env_dir=Path("."))
 
+    def test_invalid_utf8_logs_file_path_at_info_before_raising(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_bytes(b"KEY=\xff\xfe\n")
+
+        with (
+            caplog.at_level(logging.INFO, logger="dotenvmodel"),
+            pytest.raises(UnicodeDecodeError),
+        ):
+            read_env_files(env="dev", env_dir=tmp_path)
+
+        assert any(
+            r.levelno == logging.INFO and str(env_file) in r.getMessage() for r in caplog.records
+        )
+
 
 class TestDuplicateKeyWarnings:
     """A within-file duplicate key is reported once; cross-file overrides are not."""
@@ -1468,13 +1484,16 @@ class TestDuplicateKeyWarnings:
         )
 
     def test_directory_named_dotenv_does_not_raise_or_warn(self, tmp_path: Path, caplog) -> None:
-        (tmp_path / ".env").mkdir()
+        env_dir = tmp_path / ".env"
+        env_dir.mkdir()
 
-        with caplog.at_level("WARNING", logger="dotenvmodel"):
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
             layer = read_env_files(env="dev", env_dir=tmp_path)
 
         assert layer.values == {}
-        assert [r for r in caplog.records if "Duplicate key" in r.message] == []
+        assert layer.files == (env_dir,)
+        assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+        assert not any("Reading .env file" in record.message for record in caplog.records)
 
     @pytest.mark.parametrize("mutation", ["rewrite", "delete"])
     def test_single_snapshot_survives_concurrent_rewrite_or_delete(
@@ -1520,6 +1539,8 @@ class TestDuplicateKeyWarnings:
         fifo_path = tmp_path / ".env"
         os.mkfifo(fifo_path)
         write_error: list[BaseException] = []
+        read_error: list[BaseException] = []
+        result: list[DotenvLayer] = []
 
         def _write_fifo() -> None:
             try:
@@ -1528,16 +1549,29 @@ class TestDuplicateKeyWarnings:
             except BaseException as exc:  # pragma: no cover - surfaced below
                 write_error.append(exc)
 
-        thread = threading.Thread(target=_write_fifo, daemon=True)
-        thread.start()
+        def _read_fifo() -> None:
+            try:
+                result.append(read_env_files(env="dev", env_dir=tmp_path))
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                read_error.append(exc)
+
+        writer_thread = threading.Thread(target=_write_fifo, daemon=True)
+        reader = threading.Thread(target=_read_fifo, daemon=True)
+        writer_thread.start()
         try:
             with caplog.at_level("WARNING", logger="dotenvmodel"):
-                layer = read_env_files(env="dev", env_dir=tmp_path)
+                reader.start()
+                reader.join(timeout=5)
         finally:
-            thread.join(timeout=5)
+            writer_thread.join(timeout=5)
 
-        assert not thread.is_alive()
+        assert not reader.is_alive()
+        assert not writer_thread.is_alive()
+        if read_error:
+            raise read_error[0]
         assert write_error == []
+        assert len(result) == 1
+        layer = result[0]
         assert layer.values == {"A": "2"}
         duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.message]
         assert len(duplicate_warnings) == 1
@@ -1943,18 +1977,19 @@ class TestResolveEnvValueInterpolation:
 
 
 class TestPackageRootExports:
-    """The reader, its layer type, and its lookup helper are public at the root."""
+    """The readers, their layer type, and their lookup helper are public at the root."""
 
-    def test_reader_and_its_layer_type_are_importable_from_the_package_root(self) -> None:
+    def test_readers_and_their_layer_type_are_importable_from_the_package_root(self) -> None:
         import dotenvmodel
         import dotenvmodel.loading as loading_module
 
-        assert "read_env_files" in dotenvmodel.__all__
-        assert "DotenvLayer" in dotenvmodel.__all__
+        for name in ("read_env_files", "read_env_file", "DotenvLayer"):
+            assert name in dotenvmodel.__all__
 
-        from dotenvmodel import DotenvLayer, read_env_files
+        from dotenvmodel import DotenvLayer, read_env_file, read_env_files
 
         assert read_env_files is loading_module.read_env_files
+        assert read_env_file is loading_module.read_env_file
         assert DotenvLayer is loading_module.DotenvLayer
 
     def test_cascade_and_field_helpers_are_importable_from_the_package_root(self) -> None:

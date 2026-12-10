@@ -173,6 +173,32 @@ Bare keys (a line with just `KEY`, no `=`) are left unset — python-dotenv's `l
 
 Inline comments on empty values follow `python-dotenv>=1.2.4` rules: an unquoted empty value followed by whitespace and `# comment` (e.g., `KEY= # comment`) parses as `""`, whereas a `#` immediately after `=` with no preceding whitespace (e.g., `KEY=#value`) is kept as literal data `"#value"`.
 
+## Reading a Single .env File
+
+`read_env_file()` parses exactly one explicit file and returns a [`DotenvLayer`][dotenvmodel.loading.DotenvLayer] — no sibling `.env*` probing, no `ENV` selector, and no `DOTENV_*` knobs. It is the reader for operational scripts, preflight checks, and test harnesses that need one file in isolation. Like every dotenvmodel reader, it never mutates `os.environ`.
+
+```python
+from dotenvmodel import read_env_file
+
+layer = read_env_file("/app/config/.env.production")
+layer.values["DATABASE_URL"]
+
+# Optional file: tolerate absence, fail on everything else
+layer = read_env_file("/app/config/.env.local", missing_ok=True)
+
+# Keep every value exactly as written, never resolving ${VAR}
+layer = read_env_file("/app/config/.env", interpolate=False)
+```
+
+The contract relative to `read_env_files()`:
+
+- **One file, no cascade.** Only the named path is read — sibling `.env`, `.env.local`, and `.env.{env}` files are ignored. `files` is `(path,)` (or `()` for a tolerated missing file) and `base_dir` is that path's parent.
+- **Hermetic environment by default.** `read_environ=False` is the default, so ambient environment variables never seed `${VAR}` interpolation — only keys defined earlier in the same file resolve. `read_environ=True` opts in, and still never merges the process environment into `values`. This knob is decoupled from `DOTENV_READ_ENVIRON`, which is not consulted.
+- **`missing_ok=True` suppresses absence only.** A missing file, missing parent directory, or broken symlink logs `DEBUG` and returns an empty layer; a directory always raises `IsADirectoryError`, and a non-directory ancestor, unreadable file, or invalid UTF-8 still raises even when `missing_ok=True`.
+- **Lexical, absolute metadata.** A relative path is joined onto the current working directory without `resolve()`, symlink following, `..` normalization, or `expanduser()`, so a symlink to a file keeps its link path in `files`.
+
+The same interpolation syntax, duplicate-key warnings, bare-key handling, and `raw_values` semantics apply as for the cascade — see [Variable Interpolation](#variable-interpolation).
+
 ## The `env` Parameter
 
 The `env` parameter selects which environment-specific files to load. If not provided, the class's `env_selector_var` (when set) takes precedence, followed by the `ENV` environment variable and then the `"dev"` default.
@@ -596,7 +622,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 ## See Also
 
-- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
+- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
 - [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`
