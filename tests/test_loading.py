@@ -6,9 +6,11 @@ import os
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import dotenvmodel.loading as loading_module
 from dotenvmodel import DotEnvConfig, Field, read_env_file, resolve_env_value
 
 
@@ -258,6 +260,26 @@ def _make_symlink(target: Path, link: Path, *, target_is_directory: bool = False
         raise
 
 
+class _UnreadableEnvironment:
+    """Mapping-shaped stand-in that fails if a reader consults the process environment."""
+
+    def keys(self) -> list[str]:
+        raise AssertionError("the process environment was read")
+
+    def get(self, key: str, default: str | None = None) -> str | None:
+        raise AssertionError(f"the process environment key {key!r} was read")
+
+    def __getitem__(self, key: str) -> str:
+        raise AssertionError(f"the process environment key {key!r} was read")
+
+
+def _guard_against_process_environment_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block environment reads without narrowing unrelated stdlib `os` behaviour."""
+    environ = _UnreadableEnvironment()
+    guarded_os = SimpleNamespace(**(vars(os) | {"environ": environ, "getenv": environ.get}))
+    monkeypatch.setattr(loading_module, "os", guarded_os)
+
+
 class TestReadEnvFile:
     """read_env_file() reads one explicit file, hermetically by default, without mutating os.environ."""
 
@@ -328,6 +350,8 @@ class TestReadEnvFile:
         ):
             read_env_file(missing)
 
+        assert excinfo.value.errno == errno.ENOENT
+        assert excinfo.value.strerror == os.strerror(errno.ENOENT)
         assert excinfo.value.filename == str(missing)
         errors = [r for r in caplog.records if r.levelno == logging.ERROR]
         assert len(errors) == 1
@@ -350,6 +374,17 @@ class TestReadEnvFile:
         records = [r for r in caplog.records if r.name == "dotenvmodel"]
         assert not any(r.levelno >= logging.WARNING for r in records)
         assert any(r.levelno == logging.DEBUG and "not found" in r.getMessage() for r in records)
+
+    def test_missing_optional_file_does_not_read_process_environment(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        _guard_against_process_environment_reads(monkeypatch)
+
+        layer = read_env_file(tmp_path / "missing.env", read_environ=True, missing_ok=True)
+
+        assert layer.values == {}
+        assert layer.values is layer.raw_values
+        assert layer.files == ()
 
     def test_existing_empty_file_is_a_successful_read(self, tmp_path: Path, caplog) -> None:
         env_file = tmp_path / ".env"
@@ -374,6 +409,7 @@ class TestReadEnvFile:
             read_env_file(tmp_path, missing_ok=missing_ok)
 
         assert excinfo.value.errno == errno.EISDIR
+        assert excinfo.value.strerror == "Environment file path is a directory"
         assert excinfo.value.filename == str(tmp_path)
 
     @pytest.mark.parametrize("missing_ok", [False, True])
@@ -490,6 +526,17 @@ class TestReadEnvFile:
         duplicate_warnings = [r for r in caplog.records if "Duplicate key" in r.getMessage()]
         assert len(duplicate_warnings) == 1
         assert "lines 1, 2" in duplicate_warnings[0].getMessage()
+
+    def test_default_read_does_not_access_process_environment(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text("A=1\nB=${A}-suffix\n")
+        _guard_against_process_environment_reads(monkeypatch)
+
+        layer = read_env_file(env_file)
+
+        assert layer.values == {"A": "1", "B": "1-suffix"}
 
     def test_default_is_hermetic_and_ignores_ambient_loading_knobs(
         self, tmp_path: Path, monkeypatch, caplog
