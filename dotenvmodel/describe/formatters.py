@@ -56,8 +56,8 @@ TYPE_PARSING_HINTS = {
     "list": "comma-separated values",
     "set": "comma-separated unique values",
     "tuple": "comma-separated values",
-    "dict": "comma-separated key:value pairs",
-    "timedelta": "duration format (e.g., 5s, 1m, 1h, 1d, 1w) or seconds as int",
+    "dict": "comma-separated key=value pairs",
+    "timedelta": "duration format (e.g., 5s, 1m, 1h, 1d, 1w, PT30M, P1D) or seconds as int",
     "UUID": "UUID string",
     "Decimal": "decimal number string",
     "Path": "file or directory path",
@@ -175,9 +175,10 @@ def get_type_parsing_hint(field_type: type, field_info: FieldInfo | None = None)
     """Get parsing hint for a type to help developers format values."""
     origin = get_origin(field_type)
 
-    if field_info and field_info.separator != "," and origin in (list, set, tuple):
+    if field_info and field_info.separator != "," and origin in (list, set, tuple, dict):
         sep = field_info.separator
-        return f"{sep}-separated values (use {sep} as delimiter)"
+        joined_shape = "key=value pairs" if origin is dict else "values"
+        return f"{sep}-separated {joined_shape} (use {sep} as delimiter)"
 
     if origin is not None:
         origin_name = getattr(origin, "__name__", str(origin))
@@ -586,7 +587,8 @@ def _render_default_value(
     Split out from ``format_default`` so the whole rendering pipeline can
     be guarded by its never-crash handler. ``dotenv`` selects the ``.env``
     file form rather than the display form (see the ``Path`` branch and the
-    ``timedelta``/``datetime``/``Decimal``/``UUID`` scalar branch).
+    ``timedelta``/``datetime``/``Decimal``/``UUID`` scalar branch, which applies
+    top-level and to collection items and ``dict`` keys and values).
     """
     if value is None:
         return "None"
@@ -753,7 +755,8 @@ def format_default(
     renders as its path string instead of ``Path(...)``, quoted when dotenv
     syntax requires it, and a ``timedelta``/``datetime``/``Decimal``/``UUID``
     default renders in the wire form ``coerce_value`` reads back (ISO-8601
-    duration, ISO-8601 timestamp, plain decimal, canonical UUID).
+    duration, ISO-8601 timestamp, plain decimal, canonical UUID) —
+    top-level and as collection items and ``dict`` keys and values.
     """
     if field_info.default is _MISSING and field_info.default_factory is None:
         return "-"
@@ -813,7 +816,8 @@ def describe_class(
             nested field itself is not rendered as a row.
         dotenv: Render values for a `.env` file rather than for display. The
             `Path` branch and the `timedelta`/`datetime`/`Decimal`/`UUID` scalar
-            branch change shape (see `_render_default_value`); other defaults
+            branch — top-level and for collection items and `dict` keys and
+            values — change shape (see `_render_default_value`); other defaults
             containing `${` are emitted unescaped, so an uncommented line
             interpolates them on reload unless the default is a literal `str` —
             the one kind `load()` interpolates too.

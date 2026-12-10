@@ -22,7 +22,9 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from typing import ClassVar, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -55,16 +57,20 @@ def _generated_value(example: str, env_var: str) -> str:
     return values[0]
 
 
-def _write_generated_env_file(tmp_path: Path, example: str) -> dict[str, str]:
+def _write_generated_env_file(
+    tmp_path: Path, example: str, *, skip_values: frozenset[str] = frozenset()
+) -> dict[str, str]:
     """Uncomment the generated value lines into a real `.env` and return its raw values.
 
     Reading the file back confirms the raw text supplied the value, not the
-    field's own default of the same value.
+    field's own default of the same value. A value in *skip_values* stays
+    commented: placeholder lines like the secret sentinel must not be
+    uncommented into a loadable value.
     """
     lines = [
         f"{match['key']}={match['value']}"
         for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
-        if match is not None
+        if match is not None and match["value"] not in skip_values
     ]
     assert lines, f"no value lines in:\n{example}"
     (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -455,6 +461,41 @@ class PriceChoice(Enum):
     HIGH = Decimal("2.00")
 
 
+class ServiceConfig(DotEnvConfig):
+    """A realistic config combining every delivered rendering slice.
+
+    Owned by ``TestAssembledRoundTrip``: the assembled end-to-end round-trip
+    needs one config holding all of the field kinds at once, so it lives at
+    module level beside the other shared fixtures.
+    """
+
+    env_prefix = "SERVICE_"
+
+    request_timeout: timedelta = Field(default=timedelta(hours=1, minutes=30))
+    maintenance_window: datetime = Field(default=datetime(2025, 6, 1, 12, 0, tzinfo=UTC))
+    unit_price: Decimal = Field(default=Decimal("19.99"))
+    instance_id: UUID = Field(default=UUID("12345678-1234-5678-1234-567812345678"))
+
+    retry_windows: list[timedelta] = Field(default=[timedelta(minutes=30), timedelta(days=1)])
+    checkpoints: set[datetime] = Field(
+        default={
+            datetime(2025, 1, 15, 10, 30, tzinfo=UTC),
+            datetime(2026, 1, 15, 10, 30, tzinfo=UTC),
+        }
+    )
+    tolls: tuple[Decimal, ...] = Field(default=(Decimal("0.50"), Decimal("2")))
+    quotas: dict[str, Decimal] = Field(default={"cpu": Decimal("4.5"), "mem": Decimal("2")})
+    signals: dict[Color, str] = Field(default={Color.RED: "stop"})
+    priorities: dict[str, Color] = Field(default={"high": Color.RED})
+    fallback: DurationChoice = Field(default=DurationChoice.HALF_HOUR)
+
+    rate_limit: Json[dict] = Field(default={"beta": True})
+    note: str | None = Field(default=None)
+    tags: list[str] = Field(default_factory=lambda: ["cache", "edge"])
+
+    api_token: str = Field(default="hunter2", sensitive=True)
+
+
 class TestMixedInEnumRendering:
     """Enums wrapping scalars keep their ``str(member.value)`` wire contract everywhere.
 
@@ -807,6 +848,26 @@ class TestDatetimeDefaultEnvExampleRendering:
 
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
         assert loaded.moment == value
+
+    def test_zoneinfo_default_preserves_the_instant_but_not_zone_or_fold(
+        self, tmp_path: Path
+    ) -> None:
+        value = datetime(2025, 3, 9, 2, 30, tzinfo=ZoneInfo("America/New_York"), fold=1)
+
+        class Config(DotEnvConfig):
+            moment: datetime = Field(default=value)
+
+        raw = _write_generated_env_file(tmp_path, Config.generate_env_example())
+        assert raw["MOMENT"] == "2025-03-09T02:30:00-04:00"
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert value.utcoffset() == timedelta(hours=-4)
+        assert loaded.moment.utcoffset() == timedelta(hours=-4)
+        # Direct ``==`` is unreliable for a nonexistent ZoneInfo local time;
+        # compare both values at UTC to assert the documented instant contract.
+        assert loaded.moment.astimezone(UTC) == value.astimezone(UTC)
+        assert not isinstance(loaded.moment.tzinfo, ZoneInfo)
+        assert loaded.moment.fold == 0
 
 
 class TestDecimalDefaultEnvExampleRendering:
@@ -1207,3 +1268,83 @@ class TestScalarDefaultGuards:
         assert "# PRICE=<<set per environment>>" in example
         assert any("ValueError" in record.message for record in caplog.records)
         assert all("SECRET_IN_MESSAGE" not in record.message for record in caplog.records)
+
+
+class TestAssembledRoundTrip:
+    """One realistic config combining every slice, end to end.
+
+    Top-level scalars, scalar/Enum collections (including ``dict`` keys and
+    values), ``Optional``, a mixed-in ``Enum``, ``Json``, a
+    ``default_factory``, and a sensitive field together go through
+    ``generate_env_example()`` -> a real `.env` file -> ``Config.load()`` and
+    reload to the exact typed configuration, while the display formats keep
+    the 1.x rendering.
+    """
+
+    SECRET_PLACEHOLDER = "your_secret_here"
+
+    # The raw `.env` wire value of every uncommentable generated line. The
+    # sensitive field's placeholder is the one line that stays commented.
+    _WIRE_VALUES: ClassVar[dict[str, str]] = {
+        "SERVICE_REQUEST_TIMEOUT": "PT1H30M",
+        "SERVICE_MAINTENANCE_WINDOW": "2025-06-01T12:00:00+00:00",
+        "SERVICE_UNIT_PRICE": "19.99",
+        "SERVICE_INSTANCE_ID": "12345678-1234-5678-1234-567812345678",
+        "SERVICE_RETRY_WINDOWS": "PT30M,P1D",
+        "SERVICE_CHECKPOINTS": "2025-01-15T10:30:00+00:00,2026-01-15T10:30:00+00:00",
+        "SERVICE_TOLLS": "0.50,2",
+        "SERVICE_QUOTAS": "cpu=4.5,mem=2",
+        "SERVICE_SIGNALS": "red=stop",
+        "SERVICE_PRIORITIES": "high=red",
+        "SERVICE_FALLBACK": "0:30:00",
+        "SERVICE_RATE_LIMIT": '{"beta": true}',
+        "SERVICE_NOTE": "",
+        "SERVICE_TAGS": "cache,edge",
+    }
+
+    def test_example_round_trips_through_a_real_env_file(self, tmp_path: Path) -> None:
+        example = ServiceConfig.generate_env_example()
+
+        # The masked default is the only line left commented.
+        assert f"# SERVICE_API_TOKEN={self.SECRET_PLACEHOLDER}" in example
+        raw_values = _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({self.SECRET_PLACEHOLDER})
+        )
+        assert raw_values == self._WIRE_VALUES
+
+        loaded = ServiceConfig.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.request_timeout == timedelta(hours=1, minutes=30)
+        assert loaded.maintenance_window == datetime(2025, 6, 1, 12, 0, tzinfo=UTC)
+        assert loaded.unit_price == Decimal("19.99")
+        assert loaded.instance_id == UUID("12345678-1234-5678-1234-567812345678")
+        assert loaded.retry_windows == [timedelta(minutes=30), timedelta(days=1)]
+        assert loaded.checkpoints == {
+            datetime(2025, 1, 15, 10, 30, tzinfo=UTC),
+            datetime(2026, 1, 15, 10, 30, tzinfo=UTC),
+        }
+        assert loaded.tolls == (Decimal("0.50"), Decimal("2"))
+        assert loaded.quotas == {"cpu": Decimal("4.5"), "mem": Decimal("2")}
+        assert loaded.signals == {Color.RED: "stop"}
+        assert loaded.priorities == {"high": Color.RED}
+        assert loaded.fallback == DurationChoice.HALF_HOUR
+        assert loaded.rate_limit == {"beta": True}
+        assert loaded.note is None
+        assert loaded.tags == ["cache", "edge"]
+        # Never uncommented: the sensitive field kept its own default.
+        assert loaded.api_token == "hunter2"
+
+    @pytest.mark.parametrize("output_format", ["table", "markdown", "html", "json"])
+    def test_display_formats_keep_the_1x_rendering(
+        self, output_format: Literal["table", "markdown", "html", "json"]
+    ) -> None:
+        output = ServiceConfig.describe(output_format=output_format, truncate=False)
+
+        assert "1:30:00" in output
+        # The markdown renderer escapes cell text; the other formats do not.
+        price_repr = (
+            escape_markdown("Decimal('19.99')")
+            if output_format == "markdown"
+            else "Decimal('19.99')"
+        )
+        assert price_repr in output
+        assert "PT1H30M" not in output
