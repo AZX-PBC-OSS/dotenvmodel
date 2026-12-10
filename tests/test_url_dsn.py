@@ -1052,6 +1052,17 @@ class TestSingleHostEnforcement:
 class TestUnsafeUrlCharacters:
     """Every DSN type fails closed on whitespace and ASCII control characters."""
 
+    @staticmethod
+    def _assert_malformed_dsn(dsn_type: type[BaseDsn], url: str) -> ValueError:
+        with pytest.raises(ValueError, match="malformed") as exc_info:
+            dsn_type(url)
+
+        error = exc_info.value
+        assert str(error) == "URL is malformed"
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        return error
+
     @pytest.mark.parametrize(
         ("dsn_type", "url"),
         [
@@ -1085,12 +1096,7 @@ class TestUnsafeUrlCharacters:
     )
     def test_surrounding_whitespace_rejected(self, dsn_type: type[BaseDsn], url: str) -> None:
         """Leading and trailing ASCII or Unicode whitespace fails before parsing."""
-        with pytest.raises(ValueError, match="malformed") as exc_info:
-            dsn_type(url)
-
-        assert str(exc_info.value) == "URL is malformed"
-        assert exc_info.value.__cause__ is None
-        assert exc_info.value.__context__ is None
+        self._assert_malformed_dsn(dsn_type, url)
 
     @pytest.mark.parametrize(
         ("dsn_type", "url"),
@@ -1133,12 +1139,7 @@ class TestUnsafeUrlCharacters:
         self, dsn_type: type[BaseDsn], url: str
     ) -> None:
         """C0/DEL control characters anywhere in the raw value fail before parsing."""
-        with pytest.raises(ValueError, match="malformed") as exc_info:
-            dsn_type(url)
-
-        assert str(exc_info.value) == "URL is malformed"
-        assert exc_info.value.__cause__ is None
-        assert exc_info.value.__context__ is None
+        self._assert_malformed_dsn(dsn_type, url)
 
     @pytest.mark.parametrize(
         ("dsn_type", "url"),
@@ -1173,12 +1174,7 @@ class TestUnsafeUrlCharacters:
     )
     def test_whitespace_in_host_or_port_rejected(self, dsn_type: type[BaseDsn], url: str) -> None:
         """Whitespace inside the host/port segment is malformed on every DSN type."""
-        with pytest.raises(ValueError, match="malformed") as exc_info:
-            dsn_type(url)
-
-        assert str(exc_info.value) == "URL is malformed"
-        assert exc_info.value.__cause__ is None
-        assert exc_info.value.__context__ is None
+        self._assert_malformed_dsn(dsn_type, url)
 
     @pytest.mark.parametrize(
         "dsn_type",
@@ -1216,14 +1212,8 @@ class TestUnsafeUrlCharacters:
         self, dsn_type: type[BaseDsn], url: str
     ) -> None:
         """A rejected URL never leaks its password or chains the original error."""
-        with pytest.raises(ValueError, match="malformed") as exc_info:
-            dsn_type(url)
-
-        error = exc_info.value
-        assert str(error) == "URL is malformed"
+        error = self._assert_malformed_dsn(dsn_type, url)
         assert "super-secret" not in str(error)
-        assert error.__cause__ is None
-        assert error.__context__ is None
 
     @pytest.mark.parametrize(
         ("dsn_type", "url"),
@@ -1243,6 +1233,57 @@ class TestUnsafeUrlCharacters:
 
         assert dsn.password == "my pass"
         assert str(dsn) == url
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url", "expected_path", "expected_query"),
+        [
+            (HttpUrl, "http://example.test/pa th", "/pa th", ""),
+            (HttpUrl, "http://example.test/search?q=hello world", "/search", "q=hello world"),
+            (
+                PostgresDsn,
+                "postgresql://localhost/db?application_name=my app",
+                "/db",
+                "application_name=my app",
+            ),
+            (
+                PostgresDsn,
+                "postgresql://localhost/db?options=-c search_path=a b",
+                "/db",
+                "options=-c search_path=a b",
+            ),
+        ],
+        ids=[
+            "http-path-space",
+            "http-query-space",
+            "postgres-application-name-space",
+            "postgres-options-space",
+        ],
+    )
+    def test_interior_space_in_path_or_query_remains_accepted(
+        self,
+        dsn_type: type[BaseDsn],
+        url: str,
+        expected_path: str,
+        expected_query: str,
+    ) -> None:
+        """Interior spaces in path or non-endpoint query values remain accepted."""
+        dsn = dsn_type(url)
+
+        assert dsn.path == expected_path
+        assert dsn.query == expected_query
+        assert str(dsn) == url
+
+    def test_interior_space_in_postgres_query_loads_through_config(self) -> None:
+        """PostgresDsn with interior query spaces loads through DotEnvConfig."""
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        config = Config.load_from_dict(
+            {"DATABASE_URL": "postgresql://localhost/db?application_name=my app"}
+        )
+
+        assert config.database_url.query == "application_name=my app"
 
     def test_unstripped_surrounding_whitespace_fails_coercion_without_exposing_password(
         self,

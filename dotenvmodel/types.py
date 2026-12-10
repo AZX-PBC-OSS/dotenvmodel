@@ -216,7 +216,7 @@ class BaseDsn(str):
     value before parsing, because `urllib.parse` silently strips some of them
     while the raw string stays visible to an HTTP client or database driver. A
     `scheme://` authority also rejects whitespace in its host and port
-    segment; spaces inside a userinfo password remain accepted.
+    segment; spaces inside userinfo (such as a password) remain accepted.
 
     Class Attributes:
         allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https"))
@@ -955,11 +955,11 @@ class RedisDsn(BaseDsn):
     @property
     @override
     def port(self) -> int:
-        """Get the URL port, or the Redis default (6379) when the URL omits one.
+        """Get the URL port, or `default_port` (`6379` by default) when omitted.
 
         Unlike `BaseDsn.port`, the return is never `None`: an explicit `:0` is
-        preserved, and a subclass that unsets `default_port` still falls back
-        to Redis's 6379 rather than reporting a missing port.
+        preserved, a subclass's non-`None` `default_port` override is honored,
+        and a subclass that sets `default_port = None` falls back to `6379`.
         """
         port = self.parsed.port
         if port is not None:
