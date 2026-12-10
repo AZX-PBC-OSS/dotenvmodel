@@ -1,5 +1,7 @@
 """Tests for URL and DSN types (HttpUrl, PostgresDsn, RedisDsn)."""
 
+from typing import assert_type
+
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
@@ -280,11 +282,12 @@ class TestUrlProperties:
 
 
 class TestDsnConstructorTyping:
-    """Constructor calls must infer as the subclass, not BaseDsn.
+    """Constructor calls and public properties must keep their declared types.
 
     These assignments are type-checked by pyright in CI; they fail if
-    BaseDsn.__new__ stops returning Self, which is how users constructing
-    DSNs directly (outside a config load) keep working type hints.
+    BaseDsn.__new__ stops returning Self or a property's declared type drifts
+    from its default-port guarantee, which is how users constructing DSNs
+    directly (outside a config load) keep working type hints.
     """
 
     def test_constructor_returns_own_type(self) -> None:
@@ -308,3 +311,13 @@ class TestDsnConstructorTyping:
 
         assert hosts == (("primary", 5432), ("replica", 5433))
         assert (host, port) == hosts[0]
+
+    def test_port_types_match_their_default_port_guarantee(self) -> None:
+        """`port` narrows to `int` exactly where a default port guarantees one."""
+        http: HttpUrl = HttpUrl("http://api.example.com")
+        postgres: PostgresDsn = PostgresDsn("postgresql://localhost:5432/db")
+        redis: RedisDsn = RedisDsn("redis://localhost:6379/0")
+
+        assert_type(http.port, int | None)
+        assert_type(postgres.port, int)
+        assert_type(redis.port, int)

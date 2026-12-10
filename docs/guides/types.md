@@ -472,7 +472,7 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
 === "RedisDsn"
 
-    Validates Redis connection strings. Accepts `redis://` and `rediss://` (SSL) schemes. Default port: `6379`.
+    Validates Redis connection strings. Accepts `redis://` and `rediss://` (SSL) schemes. `port` is always an `int`: the URL's explicit port, or the default `6379` when the URL omits one (an explicit `:0` is preserved).
 
     ```python
     from dotenvmodel.types import RedisDsn
@@ -497,14 +497,16 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 !!! info "Available properties"
     All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters.
 
+    For `PostgresDsn` and `RedisDsn`, `port` is typed `int` — the default port fills in when the URL omits one — while `HttpUrl.port` is `int | None`.
+
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
     `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`). They do not read query endpoint parameters, so `http:///path?host=example.com` and `redis:///0?host=localhost` are rejected as hostless.
 
-    All DSN types reject C0 control characters in a `scheme://` authority. In particular, stdlib parsing removes tabs and newlines that would otherwise remain in the raw string passed to a driver.
+    All DSN types reject surrounding whitespace (ASCII or Unicode) and ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw value before parsing: stdlib parsing silently strips some of them while the string passed to a driver or HTTP client keeps them. A `scheme://` authority also rejects any whitespace in its host and port segment (`http://exa mple.test`, `http://example.test: 80`), while spaces inside userinfo (such as a password, e.g. `http://user:my pass@example.test`) remain accepted. If environment variables or secret-manager values may contain leading or trailing whitespace, opt into trimming before DSN validation with `Field(strip=True)` or `strip_strings = True` (see [String Stripping](fields.md#string-stripping)).
 
-    `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`). Its query endpoint parameters are validated under the same rules at construction: an empty host (`?host=`, `postgresql://localhost/db?host=`), an empty slot with no `hostaddr=` fallback (`?host=h1,,h2`), a count mismatch (`?host=h1,h2&hostaddr=10.0.0.1`, `?host=h1,h2&port=5432,5433,5434`), a malformed escape or control character, a port outside `0`–`65535`, and a non-IP `hostaddr=` all fail immediately rather than at connect time. Postgres-only, raw C0 control characters in the query are rejected too.
+    `PostgresDsn` additionally accepts libpq's comma-separated multi-host form and validates every endpoint, including IPv6 literals (`postgresql://[::1],[2001:db8::1]/db`). Its query endpoint parameters are validated under the same rules at construction: an empty host (`?host=`, `postgresql://localhost/db?host=`), an empty slot with no `hostaddr=` fallback (`?host=h1,,h2`), a count mismatch (`?host=h1,h2&hostaddr=10.0.0.1`, `?host=h1,h2&port=5432,5433,5434`), a malformed escape or control character, a port outside `0`–`65535`, and a non-IP `hostaddr=` all fail immediately rather than at connect time.
 
 ---
 
