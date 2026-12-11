@@ -52,18 +52,18 @@ _MISSING = object()
 
 
 class _RedactedTextInput(str):
-    """A raw secret string whose displayed form is the shared mask.
+    """Input to a text-based secret type whose displayed form is the shared mask.
 
-    Pydantic echoes the rejected input in a ``ValidationError``. Secret text is
-    validated on this wrapper rather than the original string, so a password or
-    API key can never surface through Pydantic's ``input_value``, even when a
-    ``SecretStr`` subclass or a DSN constructor rejects it. ``raw`` keeps the
-    untouched text for construction.
+    Pydantic echoes rejected input in a ``ValidationError``. Validation runs on
+    this wrapper rather than the original value, so a password or API key cannot
+    surface through Pydantic's ``input_value`` even when the value has the wrong
+    type or a ``SecretStr`` subclass or DSN constructor rejects it. ``raw`` keeps
+    the untouched input for construction or type rejection.
     """
 
     __slots__ = ("raw",)
 
-    def __new__(cls, raw: str) -> _RedactedTextInput:
+    def __new__(cls, raw: object) -> _RedactedTextInput:
         instance = str.__new__(cls, SENSITIVE_MASK)
         instance.raw = raw
         return instance
@@ -98,14 +98,20 @@ def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
     from pydantic_core import core_schema
 
     def redact_input(value: object) -> object:
-        if isinstance(value, cls) or not isinstance(value, str):
+        if isinstance(value, cls):
             return value
         return _RedactedTextInput(value)
 
     def construct(value: object) -> SecretStr:
         if isinstance(value, cls):
             return value
-        raw = value.raw if isinstance(value, _RedactedTextInput) else value
+        if isinstance(value, _RedactedTextInput):
+            raw = value.raw
+            # Detach the original before any branch can raise into Pydantic's
+            # structured error input, including the wrong-type rejection below.
+            del value.raw
+        else:
+            raw = value
         if not isinstance(raw, str):
             raise ValueError(f"{cls.__name__} must be constructed from str")
         try:
@@ -115,9 +121,6 @@ def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
             # diagnostic. The value is secret by contract, so drop both the
             # message and the chained cause.
             _raise_without_context(ValueError(f"{cls.__name__} rejected the supplied value"))
-        finally:
-            if isinstance(value, _RedactedTextInput):
-                del value.raw
 
     return core_schema.chain_schema(
         [
@@ -155,7 +158,7 @@ def dsn_core_schema(cls: type[BaseDsn]) -> CoreSchema:
     from pydantic_core import core_schema
 
     def redact_input(value: object) -> object:
-        if isinstance(value, cls) or not isinstance(value, str):
+        if isinstance(value, cls):
             return value
         return _RedactedTextInput(value)
 
@@ -187,7 +190,13 @@ def _construct_dsn(cls: type[BaseDsn], value: object) -> BaseDsn:
     """Validate *value* into an instance of *cls*, keeping the cause secret-free."""
     if isinstance(value, cls):
         return value
-    raw = value.raw if isinstance(value, _RedactedTextInput) else value
+    if isinstance(value, _RedactedTextInput):
+        raw = value.raw
+        # The wrong-type rejection below must release the original just as a
+        # constructor failure does: Pydantic retains the wrapper as error input.
+        del value.raw
+    else:
+        raw = value
     if not isinstance(raw, str):
         raise ValueError(f"{cls.__name__} must be validated from a string or instance")
     try:
@@ -198,9 +207,6 @@ def _construct_dsn(cls: type[BaseDsn], value: object) -> BaseDsn:
         # diagnostic stays generic and its exception chain is detached.
         message = str(exc) if cls in _BUILTIN_DSN_TYPES else f"Invalid {cls.__name__} value"
         _raise_without_context(ValueError(message))
-    finally:
-        if isinstance(value, _RedactedTextInput):
-            del value.raw
 
 
 def dsn_json_schema() -> dict[str, Any]:

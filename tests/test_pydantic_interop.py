@@ -3,10 +3,18 @@
 The integration is optional: Pydantic is a development dependency used only to
 prove that ``SecretStr``, the DSN types, and ``DotEnvConfig`` behave as native
 ``BaseModel`` fields without becoming runtime dependencies of the package.
+
+An assembled multi-config application journey additionally proves the delivered
+features compose through the real public entry points: generated documentation,
+a hermetic `.env` load inside ``isolated_env()``, and Pydantic embedding with
+the same secret masking on every surface.
 """
 
+import importlib.metadata
+import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -27,9 +35,13 @@ from dotenvmodel import (
     PostgresDsn,
     RedisDsn,
     SecretStr,
+    ValidatorContext,
+    describe_configs,
+    generate_env_example,
 )
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.loading import LoadParams
+from dotenvmodel.testing import isolated_env
 from tests.conftest import assert_secret_absent_from_chain
 
 
@@ -156,6 +168,18 @@ class TestSecretStrInterop:
 
         assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
+    def test_non_string_input_does_not_leak_secret_bytes(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"key": b"hunter2-from-environb"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-from-environb")
+        assert "hunter2-from-environb" not in exc_info.value.json()
+        error_input = exc_info.value.errors()[0]["input"]
+        assert not hasattr(error_input, "raw")
+
     def test_subclass_rejection_does_not_leak_the_rejected_value(self) -> None:
         class StrictKey(SecretStr):
             def __init__(self, value: str) -> None:
@@ -242,6 +266,18 @@ class TestDsnInterop:
             Model.model_validate({"dsn": "postgresql://dbuser:supersecret@example.com:notaport/db"})
 
         assert_secret_absent_from_chain(exc_info.value, "supersecret")
+
+    def test_non_string_input_does_not_leak_a_dsn_password(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": b"postgresql://dbuser:supersecret@example.com/db"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        assert "supersecret" not in exc_info.value.json()
+        error_input = exc_info.value.errors()[0]["input"]
+        assert not hasattr(error_input, "raw")
 
     def test_scheme_less_input_does_not_leak_its_password(self) -> None:
         class Model(BaseModel):
@@ -670,6 +706,334 @@ class TestDotEnvConfigInterop:
         )
 
 
+def _cap_pool_size(value: int, ctx: ValidatorContext) -> int:
+    """Cap the pool size: a realistic `Field(validator=...)` normalization hook."""
+    return min(value, 64)
+
+
+class AppDatabase(DotEnvConfig):
+    """Nested section: the application's database topology."""
+
+    env_prefix = "APP_DB_"
+    url: PostgresDsn = Field(description="Primary database connection")
+    pool_size: int = Field(default=10, ge=1, validator=_cap_pool_size)
+
+
+class AppConfig(DotEnvConfig):
+    """The web application's configuration root."""
+
+    env_prefix = "APP_"
+    service_name: str = Field(description="Service identity", example="payments-service")
+    secret_key: SecretStr = Field(default=SecretStr("generated-in-prod"))
+    dashboard_url: HttpUrl = Field(default=HttpUrl("https://dashboard.example.com"))
+    announce_webhook: str = Field(
+        default="internal-webhook-token",
+        sensitive=True,
+        example="https://hooks.example.com/announce",
+    )
+    database: AppDatabase = Field(default_factory=AppDatabase)
+
+
+class WorkerConfig(DotEnvConfig):
+    """A second config root: the deployment's background worker."""
+
+    env_prefix = "WORKER_"
+    worker_id: str = Field(example="worker-01")
+    queue_name: str = Field(default="tasks")
+
+
+# What a real deployment of the app above writes into its `.env`.
+DEPLOYMENT = {
+    "APP_SERVICE_NAME": "payments",
+    "APP_SECRET_KEY": "live-secret-value",
+    "APP_ANNOUNCE_WEBHOOK": "live-webhook-token",
+    "APP_DB_URL": "postgresql://dbuser:dbpass@db.example.com:5432/app",
+    "APP_DB_POOL_SIZE": "128",
+    "WORKER_WORKER_ID": "worker-07",
+    "WORKER_QUEUE_NAME": "events",
+}
+DEPLOYED_DSN = DEPLOYMENT["APP_DB_URL"]
+
+# What a developer's or CI shell has exported while the deployment loads.
+_AMBIENT_POLLUTION = {
+    "ENV": "production",
+    "DOTENV_OVERRIDE": "true",
+    "APP_SERVICE_NAME": "from-ambient-shell",
+    "WORKER_QUEUE_NAME": "from-ambient-shell",
+}
+
+
+class RuntimeSnapshot(BaseModel):
+    """The deployment's two config roots embedded as Pydantic model fields."""
+
+    app: AppConfig
+    worker: WorkerConfig
+
+
+@dataclass(frozen=True)
+class _DeployedApp:
+    """What one assembled deployment produced: its docs plus loaded configs."""
+
+    template: str
+    guides: str
+    environ_inside_isolation: frozenset[str]
+    app: AppConfig
+    worker: WorkerConfig
+
+
+@pytest.fixture
+def deployed_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _DeployedApp:
+    """Document, deploy, and load one multi-config application end to end.
+
+    The shared act behind the assembled-journey tests: generate the combined
+    `.env.example` and Markdown guides, write a real `.env` populated from the
+    schema, pollute the shell the way a developer's environment would, and
+    load both config roots inside `isolated_env()`. Nothing here is doubled:
+    real files, real process environment, real loads.
+    """
+    template = generate_env_example(
+        [AppConfig, WorkerConfig],
+        line_ending="\n",
+        group_by_section=True,
+        comment_required=True,
+        include_validators=False,
+    )
+    guides = describe_configs(
+        [AppConfig, WorkerConfig],
+        output_format="markdown",
+        line_ending="\n",
+        heading_level=3,
+        group_by_section=True,
+        include_validators=False,
+    )
+
+    (tmp_path / ".env").write_text(
+        "".join(f"{name}={value}\n" for name, value in DEPLOYMENT.items()),
+        encoding="utf-8",
+    )
+    for name, value in _AMBIENT_POLLUTION.items():
+        monkeypatch.setenv(name, value)
+
+    with isolated_env(
+        AppConfig,
+        WorkerConfig,
+        read_dotfiles=True,
+        env={"WORKER_QUEUE_NAME": "from-deploy-override"},
+    ):
+        environ_inside_isolation = frozenset(os.environ)
+        app = AppConfig.load(env_dir=tmp_path)
+        worker = WorkerConfig.load(env_dir=tmp_path)
+
+    return _DeployedApp(template, guides, environ_inside_isolation, app, worker)
+
+
+class TestAssembledApplicationJourney:
+    """One realistic multi-config deployment through every delivered feature.
+
+    The `deployed_app` fixture performs the real composition — generated
+    documentation, a real `.env` load inside `isolated_env()`, Pydantic
+    embedding — and each test asserts one phase's observable contract.
+    """
+
+    def test_env_example_template_publishes_examples_and_masks_secrets(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        template = deployed_app.template
+
+        # The deployment may only set names the generated schema publishes.
+        for name in DEPLOYMENT:
+            assert name in template
+
+        # Declared examples drive comment hints; commented required lines stay
+        # unset; secret defaults stay masked.
+        assert "# Example: APP_SERVICE_NAME=payments-service" in template
+        assert "\n# APP_SERVICE_NAME=\n" in template
+        assert "\n# APP_DB_URL=\n" in template
+        assert "# APP_SECRET_KEY=your_secret_here" in template
+        assert "# APP_ANNOUNCE_WEBHOOK=https://hooks.example.com/announce" in template
+        assert "generated-in-prod" not in template
+        assert "internal-webhook-token" not in template
+        assert "validator=" not in template
+        assert "# Section: database" in template
+
+    def test_markdown_guides_group_sections_and_add_the_example_column_conditionally(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        guides = deployed_app.guides
+
+        assert guides.startswith("### AppConfig (prefix: `APP\\_`")
+        assert "#### Section: database" in guides
+        example_header = (
+            "| ENV Variable | Type | Required | Default | Description | Constraints | Example |"
+        )
+        # The 7th Example column appears only where an example is declared:
+        # both roots declare one, the nested database section does not.
+        assert guides.count(example_header) == 2
+        app_guide, worker_guide = guides.split("\n---\n")
+        assert "| Example |" not in app_guide.split("#### Section: database")[1]
+        assert "| Example |" in worker_guide
+        assert "<secret>" in guides
+        assert "live-secret-value" not in guides
+
+    def test_deployment_loads_hermetically_and_restores_the_ambient_environment(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        app = deployed_app.app
+        worker = deployed_app.worker
+
+        assert app.service_name == "payments"
+        assert app.secret_key.get_secret_value() == "live-secret-value"
+        assert app.announce_webhook == "live-webhook-token"
+        assert str(app.dashboard_url) == "https://dashboard.example.com"
+        assert str(app.database.url) == DEPLOYED_DSN
+        # The `Field(validator=...)` hook capped the .env's 128.
+        assert app.database.pool_size == 64
+        assert worker.worker_id == "worker-07"
+        # The env= override beat both the scrubbed ambient value and the .env.
+        assert worker.queue_name == "from-deploy-override"
+
+        # Inside the block the ambient shell values and knob variables were
+        # gone, and the dotfile knobs were pinned.
+        assert "ENV" not in deployed_app.environ_inside_isolation
+        assert "DOTENV_OVERRIDE" not in deployed_app.environ_inside_isolation
+        assert "APP_SERVICE_NAME" not in deployed_app.environ_inside_isolation
+        assert "DOTENV_LOAD_LOCAL" in deployed_app.environ_inside_isolation
+
+        # ...and every polluted name is back on exit, nothing left behind.
+        assert os.environ["ENV"] == "production"
+        assert os.environ["DOTENV_OVERRIDE"] == "true"
+        assert os.environ["APP_SERVICE_NAME"] == "from-ambient-shell"
+        assert os.environ["WORKER_QUEUE_NAME"] == "from-ambient-shell"
+        assert "DOTENV_LOAD_LOCAL" not in os.environ
+
+    def test_loaded_configs_embed_into_pydantic_with_the_documented_masking(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        snapshot = RuntimeSnapshot.model_validate(
+            {"app": deployed_app.app, "worker": deployed_app.worker}
+        )
+
+        python_dump = snapshot.model_dump(mode="python")
+        assert isinstance(python_dump["app"]["secret_key"], SecretStr)
+        assert python_dump["app"]["secret_key"].get_secret_value() == "live-secret-value"
+        assert isinstance(python_dump["app"]["database"]["url"], PostgresDsn)
+        assert python_dump["worker"]["worker_id"] == "worker-07"
+
+        json_dump = snapshot.model_dump(mode="json")
+        assert json_dump["app"]["secret_key"] == SENSITIVE_MASK
+        assert json_dump["app"]["announce_webhook"] == SENSITIVE_MASK
+        assert json_dump["app"]["database"]["url"] == DEPLOYED_DSN
+
+        # DSNs round-trip JSON losslessly; a secret only ever re-emerges masked.
+        round_tripped = RuntimeSnapshot.model_validate_json(snapshot.model_dump_json())
+        assert str(round_tripped.app.database.url) == DEPLOYED_DSN
+        assert round_tripped.app.secret_key.get_secret_value() == SENSITIVE_MASK
+
+        schema = snapshot.model_json_schema()
+        assert schema["properties"]["app"]["properties"]["secret_key"]["format"] == "password"
+        database_schema = schema["properties"]["app"]["properties"]["database"]
+        assert database_schema["properties"]["url"]["format"] == "uri"
+
+    def test_dict_payloads_embed_with_the_same_masking_as_loaded_instances(self) -> None:
+        record = RuntimeSnapshot.model_validate(
+            {
+                "app": {
+                    "service_name": "payments",
+                    "secret_key": "payload-secret-value",
+                    "announce_webhook": "payload-webhook-token",
+                    "database": {"url": DEPLOYED_DSN},
+                },
+                "worker": {"worker_id": "worker-08"},
+            }
+        )
+        json_dump = record.model_dump(mode="json")
+
+        assert json_dump["app"]["secret_key"] == SENSITIVE_MASK
+        assert json_dump["app"]["announce_webhook"] == SENSITIVE_MASK
+        assert json_dump["app"]["database"]["url"] == DEPLOYED_DSN
+        assert json_dump["worker"]["worker_id"] == "worker-08"
+
+
+# Runs in a fresh interpreter with pydantic blocked on sys.meta_path: it must
+# import and operate the full delivered surface -- the package root, its
+# testing helpers, and the docs generators -- without Pydantic anywhere.
+_ZERO_PYDANTIC_SURFACE_SCRIPT = """\
+import sys
+
+
+class _BlockedPydanticFinder:
+    BLOCKED = frozenset({"pydantic", "pydantic_core"})
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in self.BLOCKED:
+            raise ImportError(f"{fullname} is blocked for this check")
+
+
+for name in list(sys.modules):
+    if name.split(".")[0] in _BlockedPydanticFinder.BLOCKED:
+        del sys.modules[name]
+sys.meta_path.insert(0, _BlockedPydanticFinder())
+
+import dotenvmodel
+import dotenvmodel.testing
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    PostgresDsn,
+    SecretStr,
+    describe_configs,
+    generate_env_example,
+)
+from dotenvmodel.testing import isolated_env
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "ZD_"
+    token: SecretStr = Field(default=SecretStr("boot-secret"))
+    dsn: PostgresDsn = Field()
+
+
+example = generate_env_example(Settings, line_ending="\\n", comment_required=True)
+guides = describe_configs([Settings], output_format="markdown", line_ending="\\n")
+with isolated_env(Settings, env={"ZD_DSN": "postgresql://user:pass@localhost/db"}):
+    loaded = Settings.load(read_dotfiles=False)
+
+assert loaded.token.get_secret_value() == "boot-secret"
+assert str(loaded.dsn) == "postgresql://user:pass@localhost/db"
+assert "# ZD_TOKEN=your_secret_here" in example
+assert "ZD\\_TOKEN" in guides  # Markdown output escapes the underscore.
+assert "pydantic" not in sys.modules and "pydantic_core" not in sys.modules
+print("ok")
+"""
+
+
+def test_full_public_surface_operates_without_pydantic_installed() -> None:
+    """Every delivered entry point works when pydantic is absent entirely.
+
+    Blocking ``pydantic``/``pydantic_core`` on ``sys.meta_path`` in a fresh
+    interpreter is the real condition: this module imports Pydantic itself,
+    so only a subprocess can observe the dependency-free operation.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _ZERO_PYDANTIC_SURFACE_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    # Surface the child's traceback (blocked import, failed assert) on failure.
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_runtime_metadata_declares_no_pydantic_requirement() -> None:
+    """The installed distribution's runtime requirements never name pydantic."""
+    requires = importlib.metadata.requires("dotenvmodel")
+
+    assert requires is not None
+    assert not any("pydantic" in requirement for requirement in requires)
+
+
 def test_importing_dotenvmodel_does_not_import_pydantic() -> None:
     """The package's own import graph stays free of its optional integration.
 
@@ -683,7 +1047,8 @@ def test_importing_dotenvmodel_does_not_import_pydantic() -> None:
     )
 
     result = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=10
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=10
     )
 
+    assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False False"
