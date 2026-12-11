@@ -1079,7 +1079,8 @@ class TestUnrenderableDefaults:
 
         assert "# BLOB=<<set per environment>>" in example
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("ValueError" in r.message for r in warnings)
+        assert len(warnings) == 1
+        assert "ValueError" in warnings[0].message
         assert all("TOP_SECRET_TOKEN" not in r.message for r in caplog.records)
 
     def test_raising_factory_warning_logs_exception_type_only(self, caplog) -> None:
@@ -2498,3 +2499,582 @@ class TestMultiConfigExampleAndTypeFeatureIntegration:
         )
         assert "\n# INT_REQ_ENDPOINT=\n" in commented
         assert "\nINT_REQ_ENDPOINT=\n" not in commented
+
+
+class _SharedConnection(DotEnvConfig):
+    """Nested section reused by two roots; its own prefix is absolute."""
+
+    env_prefix = "DB_"
+    dsn: str = Field(default="postgresql://localhost/app", description="Database DSN")
+
+
+class _ApiRoot(DotEnvConfig):
+    env_prefix = "API_"
+    port: int = Field(default=8000, description="API port")
+    database: _SharedConnection = Field(default_factory=_SharedConnection)
+
+
+class _WorkerRoot(DotEnvConfig):
+    env_prefix = "WORKER_"
+    concurrency: int = Field(default=4, description="Worker concurrency")
+    database: _SharedConnection = Field(default_factory=_SharedConnection)
+
+
+class _WorkerOnlySharedRoot(DotEnvConfig):
+    env_prefix = "WORKER_"
+    database: _SharedConnection = Field(default_factory=_SharedConnection)
+
+
+class _ServiceDatabase(DotEnvConfig):
+    env_prefix = "SVC_"
+    database_url: PostgresDsn = Field(alias="DATABASE_URL", description="Service database")
+
+
+class _HealthDatabase(DotEnvConfig):
+    env_prefix = "HEALTH_"
+    database_url: PostgresDsn | None = Field(alias="DATABASE_URL", default=None)
+
+
+class _PlainToken(DotEnvConfig):
+    env_prefix = "APP_"
+    token: str = Field(alias="SHARED_TOKEN", default="plain-default")
+
+
+class _SensitiveToken(DotEnvConfig):
+    env_prefix = "APP_"
+    token: str = Field(alias="SHARED_TOKEN", default="secret-default", sensitive=True)
+
+
+class _ApiSection(DotEnvConfig):
+    env_prefix = "API_"
+    region: str = Field(default="us")
+    token: str = Field(alias="SHARED_TOKEN", default="t")
+
+
+class _WorkerSection(DotEnvConfig):
+    env_prefix = "WORKER_"
+    token: str = Field(alias="SHARED_TOKEN", default="t")
+
+
+class _DatabaseSection(DotEnvConfig):
+    env_prefix = "DB_"
+    url: str = Field(alias=["DB_URL", "SHARED_TOKEN"], default="postgresql://localhost/db")
+
+
+class _ApiSectionRoot(DotEnvConfig):
+    api: _ApiSection = Field(default_factory=_ApiSection)
+
+
+class _WorkerSectionRoot(DotEnvConfig):
+    worker: _WorkerSection = Field(default_factory=_WorkerSection)
+
+
+class _DatabaseSectionRoot(DotEnvConfig):
+    db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+
+class TestSharedVariableReconciliation:
+    """A primary env var declared in several places renders exactly once.
+
+    Declarations are grouped by their exact primary env var across roots and
+    inside one flattened config. Compatible ones collapse into a single entry
+    with the safest sensitivity and requiredness, incompatible ones fail closed
+    before anything is written, and the retained entry carries names-only
+    ownership and fallback-coupling notes.
+    """
+
+    def test_identical_roots_render_one_block(self) -> None:
+        assert generate_env_example(
+            [_SharedConnection, _SharedConnection], line_ending="\n"
+        ) == generate_env_example(_SharedConnection, line_ending="\n")
+
+    def test_shared_nested_section_renders_its_variable_once(self) -> None:
+        output = generate_env_example([_ApiRoot, _WorkerRoot], line_ending="\n")
+
+        assert _generated_value(output, "DB_DSN") == '"postgresql://localhost/app"'
+        # Both roots keep their own block and variables.
+        assert "# Configuration for _ApiRoot" in output
+        assert "# Configuration for _WorkerRoot" in output
+        assert _generated_value(output, "API_PORT") == "8000"
+        assert _generated_value(output, "WORKER_CONCURRENCY") == "4"
+        # One declaring class: no ownership note is needed.
+        assert "# Also used by:" not in output
+
+    def test_a_root_and_the_section_it_nests_render_the_variable_once(self) -> None:
+        output = generate_env_example([_ApiRoot, _SharedConnection], line_ending="\n")
+
+        assert _generated_value(output, "DB_DSN") == '"postgresql://localhost/app"'
+        assert "# Configuration for _SharedConnection" not in output
+
+    def test_shared_nested_section_invokes_a_default_factory_once(self) -> None:
+        calls: list[str] = []
+
+        def next_value() -> str:
+            calls.append("called")
+            return f"value-{len(calls)}"
+
+        class Shared(DotEnvConfig):
+            env_prefix = "SHARED_"
+            token: str = Field(default_factory=next_value)
+
+        class First(DotEnvConfig):
+            shared: Shared = Field(default_factory=Shared)
+
+        class Second(DotEnvConfig):
+            shared: Shared = Field(default_factory=Shared)
+
+        output = generate_env_example([First, Second], line_ending="\n")
+
+        assert calls == ["called"]
+        assert _generated_value(output, "SHARED_TOKEN") == '"value-1"'
+
+    def test_duplicate_primary_vars_within_one_config_are_merged(self) -> None:
+        class Primary(DotEnvConfig):
+            url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+
+        class Replica(DotEnvConfig):
+            url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+
+        class App(DotEnvConfig):
+            primary: Primary = Field(default_factory=Primary)
+            replica: Replica = Field(default_factory=Replica)
+
+        output = generate_env_example(App, line_ending="\n")
+
+        assert _generated_value(output, "DATABASE_URL") == '"postgresql://localhost/app"'
+        assert "# Also used by: Replica" in output
+        # describe() stays lossless where the template merges.
+        documented = App.describe(output_format="dotenv", line_ending="\n")
+        assert documented.count("# DATABASE_URL=") == 2
+
+    def test_a_block_emptied_by_deduplication_disappears(self) -> None:
+        output = generate_env_example([_ApiRoot, _WorkerOnlySharedRoot], line_ending="\n")
+
+        assert _generated_value(output, "DB_DSN") == '"postgresql://localhost/app"'
+        assert "# Configuration for _WorkerOnlySharedRoot" not in output
+        assert "\n\n\n" not in output
+        assert output.endswith("\n")
+        assert not output.endswith("\n\n")
+
+    @pytest.mark.parametrize(
+        ("configs", "note"),
+        [
+            ([_ServiceDatabase, _HealthDatabase], "Also used by: _HealthDatabase"),
+            ([_HealthDatabase, _ServiceDatabase], "Also used by: _ServiceDatabase (required)"),
+        ],
+        ids=["required-first", "optional-first"],
+    )
+    def test_required_and_optional_declarations_promote_to_one_required_entry(
+        self, configs: list[type[DotEnvConfig]], note: str
+    ) -> None:
+        output = generate_env_example(configs, line_ending="\n")
+
+        assert output.count("\nDATABASE_URL=\n") == 1
+        assert "# DATABASE_URL=" not in output
+        # The required declaration presents the entry, never the Optional spelling.
+        assert "PostgresDsn | None" not in output
+        assert "# Type: PostgresDsn" in output
+        assert note in output
+
+    def test_promoted_requiredness_honours_comment_required(self) -> None:
+        output = generate_env_example(
+            [_HealthDatabase, _ServiceDatabase], line_ending="\n", comment_required=True
+        )
+
+        assert "\n# DATABASE_URL=\n" in output
+        assert "\nDATABASE_URL=\n" not in output
+
+    def test_required_optional_presenter_uses_its_non_optional_type(self) -> None:
+        class NullableRequired(DotEnvConfig):
+            value: str | None = Field(..., alias="SHARED_VALUE")
+
+        class Defaulted(DotEnvConfig):
+            value: str = Field(alias="SHARED_VALUE", default="fallback")
+
+        output = generate_env_example([Defaulted, NullableRequired], line_ending="\n")
+
+        assert "# Type: str\n" in output
+        assert "str | None" not in output
+        assert "\nSHARED_VALUE=\n" in output
+        assert "fallback" not in output
+
+    @pytest.mark.parametrize(
+        "configs",
+        [
+            [_PlainToken, _SensitiveToken],
+            [_SensitiveToken, _PlainToken],
+        ],
+        ids=["plain-first", "sensitive-first"],
+    )
+    def test_sensitivity_tightens_into_one_masked_entry(
+        self, configs: list[type[DotEnvConfig]]
+    ) -> None:
+        output = generate_env_example(configs, line_ending="\n")
+
+        assert _generated_value(output, "SHARED_TOKEN") == "your_secret_here"
+        assert "plain-default" not in output
+        assert "secret-default" not in output
+        assert "# Type: str | Constraints: sensitive" in output
+
+    def test_sensitivity_tightening_masks_literal_members_and_choices(self) -> None:
+        class Plain(DotEnvConfig):
+            mode: Literal["dev", "prod"] = Field(alias="SHARED_MODE", default="dev")
+            level: str = Field(alias="SHARED_LEVEL", default="debug", choices=["debug", "info"])
+            color: Color = Field(alias="SHARED_COLOR", default=Color.RED)
+
+        class Sensitive(DotEnvConfig):
+            mode: Literal["dev", "prod"] = Field(
+                alias="SHARED_MODE", default="prod", sensitive=True
+            )
+            level: str = Field(
+                alias="SHARED_LEVEL",
+                default="info",
+                choices=["debug", "info"],
+                sensitive=True,
+            )
+            color: Color = Field(alias="SHARED_COLOR", default=Color.GREEN, sensitive=True)
+
+        output = generate_env_example([Sensitive, Plain], line_ending="\n")
+
+        assert "# Type: Literal[<secret>, <secret>] | Constraints: sensitive" in output
+        assert "choices=[<secret>, <secret>], sensitive" in output
+        assert "# Type: Color (<secret>, <secret>)" in output
+        assert "choices: <secret>, <secret>" in output
+        for member in ("dev", "prod", "debug", "info", "red", "green"):
+            assert member not in output
+        assert _generated_value(output, "SHARED_MODE") == "your_secret_here"
+        assert _generated_value(output, "SHARED_LEVEL") == "your_secret_here"
+        assert _generated_value(output, "SHARED_COLOR") == "your_secret_here"
+
+    def test_differing_sensitive_defaults_never_conflict(self) -> None:
+        class First(DotEnvConfig):
+            token: str = Field(alias="SHARED_TOKEN", default="first-secret", sensitive=True)
+
+        class Second(DotEnvConfig):
+            token: str = Field(alias="SHARED_TOKEN", default="second-secret", sensitive=True)
+
+        output = generate_env_example([First, Second], line_ending="\n")
+
+        assert _generated_value(output, "SHARED_TOKEN") == "your_secret_here"
+        assert "first-secret" not in output
+        assert "second-secret" not in output
+
+    def test_type_sensitive_defaults_are_never_compared(self) -> None:
+        class Primary(DotEnvConfig):
+            dsn: PostgresDsn = Field(
+                alias="SHARED_DSN", default=PostgresDsn("postgresql://u:p@primary/db")
+            )
+
+        class Replica(DotEnvConfig):
+            dsn: PostgresDsn = Field(
+                alias="SHARED_DSN", default=PostgresDsn("postgresql://u:p@replica/db")
+            )
+
+        output = generate_env_example([Primary, Replica], line_ending="\n")
+
+        assert _generated_value(output, "SHARED_DSN") == '"postgresql://u:***@primary/db"'
+        assert "u:p@primary" not in output
+        assert "u:p@replica" not in output
+
+    def test_a_primary_variable_that_is_another_entrys_fallback_alias_keeps_both(self) -> None:
+        class PrimaryDb(DotEnvConfig):
+            url: str = Field(alias=["DB_URL", "DATABASE_URL"], default="postgresql://localhost/a")
+
+        class AliasDb(DotEnvConfig):
+            url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/a")
+
+        output = generate_env_example([PrimaryDb, AliasDb], line_ending="\n")
+
+        assert _generated_value(output, "DB_URL") == '"postgresql://localhost/a"'
+        assert _generated_value(output, "DATABASE_URL") == '"postgresql://localhost/a"'
+        assert "# Fallback alias for DB_URL in PrimaryDb" in output
+
+    def test_incompatible_types_fail_closed_with_names_only(self) -> None:
+        class Counter(DotEnvConfig):
+            limit: int = Field(alias="SHARED_LIMIT", default=1)
+
+        class Label(DotEnvConfig):
+            limit: str = Field(alias="SHARED_LIMIT", default="1")
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([Counter, Label])
+
+        message = str(exc_info.value)
+        assert "SHARED_LIMIT" in message
+        assert "Counter" in message
+        assert "Label" in message
+        assert "differ in type" in message
+        assert "SHARED_LIMIT" in message
+        assert "=1" not in message
+
+    def test_incompatible_defaults_fail_closed_without_values(self) -> None:
+        class First(DotEnvConfig):
+            host: str = Field(alias="SHARED_HOST", default="alpha")
+
+        class Second(DotEnvConfig):
+            host: str = Field(alias="SHARED_HOST", default="beta")
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([First, Second])
+
+        message = str(exc_info.value)
+        assert "SHARED_HOST" in message
+        assert "First" in message
+        assert "Second" in message
+        assert "differ in default" in message
+        assert "alpha" not in message
+        assert "beta" not in message
+
+    def test_incompatible_constraints_fail_closed(self) -> None:
+        class Narrow(DotEnvConfig):
+            port: int = Field(alias="SHARED_PORT", default=80, ge=1)
+
+        class Wide(DotEnvConfig):
+            port: int = Field(alias="SHARED_PORT", default=80, le=1)
+
+        with pytest.raises(ValueError, match=r"SHARED_PORT.*differ in constraints"):
+            generate_env_example([Narrow, Wide])
+
+    def test_incompatible_separators_fail_closed(self) -> None:
+        class Comma(DotEnvConfig):
+            tags: list[str] = Field(alias="SHARED_TAGS", default_factory=list)
+
+        class Semicolon(DotEnvConfig):
+            tags: list[str] = Field(alias="SHARED_TAGS", default_factory=list, separator=";")
+
+        with pytest.raises(ValueError, match=r"SHARED_TAGS.*differ in .*separator"):
+            generate_env_example([Comma, Semicolon])
+
+    def test_incompatible_fallback_aliases_fail_closed(self) -> None:
+        class Older(DotEnvConfig):
+            link: str = Field(alias=["SHARED_LINK", "SHARED_LINK_OLD"], default="x")
+
+        class Newer(DotEnvConfig):
+            link: str = Field(alias=["SHARED_LINK", "SHARED_LINK_NEW"], default="x")
+
+        with pytest.raises(ValueError, match=r"SHARED_LINK.*differ in .*fallback_aliases"):
+            generate_env_example([Older, Newer])
+
+    def test_an_intra_class_conflict_names_the_competing_fields(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            first: int = Field(default=1)
+            second: str = Field(default="x", alias="APP_FIRST")
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example(Config)
+
+        message = str(exc_info.value)
+        assert "APP_FIRST" in message
+        assert "Config.first" in message
+        assert "Config.second" in message
+        assert "type" in message
+
+    def test_classes_sharing_a_qualified_name_still_report_the_variable(self) -> None:
+        def config_with(default: str) -> type[DotEnvConfig]:
+            class Shared(DotEnvConfig):
+                url: str = Field(alias="SHARED_URL", default=default)
+
+            return Shared
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([config_with("alpha"), config_with("beta")])
+
+        message = str(exc_info.value)
+        assert "SHARED_URL" in message
+        assert "differ in default" in message
+        assert "alpha" not in message
+        assert "beta" not in message
+
+    def test_one_shared_section_under_differing_root_policies_fails_closed(self) -> None:
+        class Shared(DotEnvConfig):
+            env_prefix = "SH_"
+            url: str = Field(default="literal")
+
+        class NonInterpolating(DotEnvConfig):
+            interpolate_values = False
+            shared: Shared = Field(default_factory=Shared)
+
+        class Interpolating(DotEnvConfig):
+            shared: Shared = Field(default_factory=Shared)
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([NonInterpolating, Interpolating])
+
+        message = str(exc_info.value)
+        assert "NonInterpolating.shared.url" in message
+        assert "Interpolating.shared.url" in message
+        assert "constraints" in message
+
+    def test_distinct_classes_sharing_a_name_are_told_apart(self) -> None:
+        def api_config() -> type[DotEnvConfig]:
+            class Shared(DotEnvConfig):
+                url: int = Field(alias="SHARED_URL", default=1)
+
+            return Shared
+
+        def worker_config() -> type[DotEnvConfig]:
+            class Shared(DotEnvConfig):
+                url: str = Field(alias="SHARED_URL", default="1")
+
+            return Shared
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([api_config(), worker_config()])
+
+        message = str(exc_info.value)
+        assert "api_config.<locals>.Shared" in message
+        assert "worker_config.<locals>.Shared" in message
+
+    def test_shared_section_conflict_disambiguates_same_named_roots(self) -> None:
+        class Shared(DotEnvConfig):
+            url: str = Field(alias="SHARED_URL", default="literal")
+
+        def non_interpolating_root() -> type[DotEnvConfig]:
+            class Root(DotEnvConfig):
+                interpolate_values = False
+                shared: Shared = Field(default_factory=Shared)
+
+            return Root
+
+        def interpolating_root() -> type[DotEnvConfig]:
+            class Root(DotEnvConfig):
+                shared: Shared = Field(default_factory=Shared)
+
+            return Root
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([non_interpolating_root(), interpolating_root()])
+
+        message = str(exc_info.value)
+        assert "non_interpolating_root.<locals>.Root.shared.url" in message
+        assert "interpolating_root.<locals>.Root.shared.url" in message
+        assert "differ in constraints" in message
+
+    def test_invalid_later_root_prevents_extraction_and_file_write(self, tmp_path: Path) -> None:
+        calls: list[str] = []
+
+        def factory() -> str:
+            calls.append("called")
+            return "value"
+
+        class Valid(DotEnvConfig):
+            value: str = Field(default_factory=factory)
+
+        output = tmp_path / ".env.example"
+        output.write_bytes(b"existing template")
+
+        with pytest.raises(TypeError, match="DotEnvConfig subclasses"):
+            generate_env_example([Valid, object], output=output)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert calls == []
+        assert output.read_bytes() == b"existing template"
+
+    def test_primary_variable_names_are_case_sensitive(self) -> None:
+        class Upper(DotEnvConfig):
+            value: str = Field(alias="SHARED_NAME", default="upper")
+
+        class Lower(DotEnvConfig):
+            value: str = Field(alias="shared_name", default="lower")
+
+        output = generate_env_example([Upper, Lower], line_ending="\n")
+
+        assert '# SHARED_NAME="upper"' in output
+        assert '# shared_name="lower"' in output
+        assert "Also used by" not in output
+
+    def test_a_conflict_leaves_an_existing_output_file_untouched(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+        output.write_text("existing template", encoding="utf-8")
+
+        class First(DotEnvConfig):
+            host: str = Field(alias="SHARED_HOST", default="alpha")
+
+        class Second(DotEnvConfig):
+            host: str = Field(alias="SHARED_HOST", default="beta")
+
+        with pytest.raises(ValueError, match="SHARED_HOST"):
+            generate_env_example([First, Second], output=output)
+
+        assert output.read_text(encoding="utf-8") == "existing template"
+
+    def test_notes_stay_with_their_field_under_section_grouping(self) -> None:
+        output = generate_env_example(
+            [_ApiSectionRoot, _WorkerSectionRoot, _DatabaseSectionRoot],
+            line_ending="\n",
+            group_by_section=True,
+        )
+
+        lines = output.splitlines()
+        token_line = lines.index('# SHARED_TOKEN="t"')
+        assert lines[token_line - 1] == "# Fallback alias for DB_URL in _DatabaseSection"
+        assert lines[token_line - 2] == "# Also used by: _WorkerSection"
+        assert "# Section: api" in lines
+        assert "# Section: worker" not in lines
+        assert "# Section: db" in lines
+        assert _generated_value(output, "DB_URL") == '"postgresql://localhost/db"'
+
+    def test_a_promoted_entry_stays_in_the_first_occurrence_section(self) -> None:
+        class ApiSection(DotEnvConfig):
+            env_prefix = "API_"
+            region: str = Field(default="us")
+            token: str = Field(alias="SHARED_TOKEN", default="t")
+
+        class WorkerSection(DotEnvConfig):
+            env_prefix = "WORKER_"
+            token: str = Field(alias="SHARED_TOKEN")
+
+        class ApiRoot(DotEnvConfig):
+            api: ApiSection = Field(default_factory=ApiSection)
+
+        class WorkerRoot(DotEnvConfig):
+            worker: WorkerSection = Field(default_factory=WorkerSection)
+
+        output = generate_env_example(
+            [ApiRoot, WorkerRoot], line_ending="\n", group_by_section=True
+        )
+
+        lines = output.splitlines()
+        assert lines.count("# Section: worker") == 0
+        token_line = lines.index("SHARED_TOKEN=")
+        assert lines[token_line - 1] == "# Also used by: WorkerSection (required)"
+        assert lines.index("# Section: api") < token_line
+        assert _generated_value(output, "API_REGION") == '"us"'
+
+    def test_notes_survive_suppressed_descriptions_and_examples(self) -> None:
+        output = generate_env_example(
+            [_ApiSectionRoot, _WorkerSectionRoot],
+            line_ending="\n",
+            include_descriptions=False,
+            include_examples=False,
+        )
+
+        lines = output.splitlines()
+        token_line = lines.index('# SHARED_TOKEN="t"')
+        assert lines[token_line - 1] == "# Also used by: _WorkerSection"
+        assert "# Example:" not in output
+        assert "# Type: str" in lines
+
+    def test_generated_template_reads_without_duplicate_key_warnings(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        class ServiceA(DotEnvConfig):
+            db_url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+            port: int = Field(default=8000)
+
+        class ServiceB(DotEnvConfig):
+            db_url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+            workers: int = Field(default=4)
+
+        example = generate_env_example([ServiceA, ServiceB], line_ending="\n")
+        assert _generated_value(example, "DATABASE_URL") == '"postgresql://localhost/app"'
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            values = _write_generated_env_file(tmp_path, example)
+
+        assert [
+            record.message for record in caplog.records if "Duplicate key" in record.message
+        ] == []
+        assert values["DATABASE_URL"] == "postgresql://localhost/app"
+        assert values["PORT"] == "8000"
+        assert values["WORKERS"] == "4"

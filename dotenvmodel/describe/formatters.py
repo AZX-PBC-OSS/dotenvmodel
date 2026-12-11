@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections.abc
+import copy
 import inspect
 import io
 import json
@@ -22,7 +23,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel._schema import leaf_fields, resolve_nested_section
+from dotenvmodel._schema import FieldSpec, leaf_fields, resolve_nested_section
 from dotenvmodel._typing import (
     _is_runtime_json,
     is_optional_type,
@@ -436,17 +437,47 @@ def format_constraints(
     keeps a generated document or ``.env.example`` free of internal hook names
     while every other constraint still renders.
     """
+    constraints = _format_constraint_entries(
+        field_info,
+        truncate,
+        field_type,
+        class_strip_strings,
+        required_section_activation=required_section_activation,
+        include_validators=include_validators,
+        mask_sensitive=field_info.sensitive,
+    )
+    return ", ".join(constraints) if constraints else "-"
+
+
+def _format_constraint_entries(
+    field_info: FieldInfo,
+    truncate: bool,
+    field_type: TypeForm[Any] | None,
+    class_strip_strings: bool,
+    *,
+    required_section_activation: collections.abc.Sequence[str],
+    include_validators: bool,
+    mask_sensitive: bool,
+) -> list[str]:
+    """Render the field's constraint entries, one per listed rule.
+
+    ``mask_sensitive`` is the sensitivity the field is being *displayed* under,
+    which a reconciler may tighten beyond the declaration's own flag. The
+    ``.env.example`` reconciliation compares two declarations' rendered
+    constraints with it switched off, so masking cannot make two differing
+    declarations look alike or append a ``sensitive`` marker only one declares.
+    """
     if field_type is not None:
         field_type = resolve_type_aliases(field_type)
     constraints: list[str] = []
 
     enum_type = _extract_enum_from_type(field_type) if field_type is not None else None
-    effective_sensitive = is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
+    effective_sensitive = is_field_sensitive(sensitive=mask_sensitive, field_type=field_type)
     if enum_type is not None:
         values = [
             _format_enum_member_value(
                 member.value,
-                mask=field_info.sensitive,
+                mask=mask_sensitive,
                 mask_plain_strings=effective_sensitive,
             )
             for member in enum_type
@@ -504,7 +535,7 @@ def format_constraints(
 
     if field_info.choices is not None:
         choices_str = ", ".join(
-            _format_choice_value(choice, field_type, mask=field_info.sensitive)
+            _format_choice_value(choice, field_type, mask=mask_sensitive)
             for choice in field_info.choices
         )
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
@@ -560,13 +591,13 @@ def format_constraints(
     if field_info.validator is not None and include_validators:
         constraints.append(f"validator={_validator_name(field_info.validator)}")
 
-    if field_info.sensitive:
+    if mask_sensitive:
         constraints.append("sensitive")
 
     for section_path in required_section_activation:
         constraints.append(f"activates required section '{section_path}'")
 
-    return ", ".join(constraints) if constraints else "-"
+    return constraints
 
 
 def _union_members(field_type: TypeForm[Any] | types.UnionType) -> list[Any]:
@@ -1152,6 +1183,54 @@ def _render_default_value(
     return repr_str
 
 
+# Returned by ``_invoke_default_factory`` when the factory raised. Rendering
+# maps it to ``SET_PER_ENVIRONMENT``; the exception message never travels
+# further because it can embed secret values.
+_FACTORY_FAILED = object()
+
+
+def _invoke_default_factory(factory: collections.abc.Callable[[], Any]) -> object:
+    """Invoke a field's ``default_factory`` once, logging a failure by type only."""
+    try:
+        return factory()
+    except Exception as exc:
+        logger.warning(
+            "default_factory %s raised while rendering an example value "
+            "(%s); rendering the '%s' placeholder instead",
+            _validator_name(factory),
+            type(exc).__name__,
+            SET_PER_ENVIRONMENT,
+        )
+        return _FACTORY_FAILED
+
+
+def _render_default(
+    value: object,
+    field_info: FieldInfo,
+    field_type: TypeForm[Any],
+    truncate: bool,
+    *,
+    dotenv: bool,
+) -> str:
+    """Render an already-resolved default value, never crashing generation."""
+    try:
+        return _render_default_value(value, field_info, field_type, truncate, dotenv=dotenv)
+    except _ShadowedLiteralDefault:
+        # The documented placeholder for a default that cannot be written as a
+        # loadable line; not a rendering failure, so it does not warn.
+        return SET_PER_ENVIRONMENT
+    except Exception as exc:
+        # The rendering pipeline must never crash generation (a broken
+        # repr, an unserializable Json default, an exotic __str__). Log
+        # the exception type only: messages can embed secret values.
+        logger.warning(
+            "rendering a default value failed (%s); rendering the '%s' placeholder instead",
+            type(exc).__name__,
+            SET_PER_ENVIRONMENT,
+        )
+        return SET_PER_ENVIRONMENT
+
+
 def format_default(
     field_info: FieldInfo,
     field_type: TypeForm[Any],
@@ -1192,40 +1271,153 @@ def format_default(
     effective_truncate = (not dotenv) if truncate is None else truncate
 
     if field_info.default_factory is not None:
-        factory = field_info.default_factory
-        try:
-            value = factory()
-        except Exception as exc:
-            # Log the exception type only: messages can embed secret values.
-            logger.warning(
-                "default_factory %s raised while rendering an example value "
-                "(%s); rendering the '%s' placeholder instead",
-                _validator_name(factory),
-                type(exc).__name__,
-                SET_PER_ENVIRONMENT,
-            )
+        value = _invoke_default_factory(field_info.default_factory)
+        if value is _FACTORY_FAILED:
             return SET_PER_ENVIRONMENT
     else:
         value = field_info.default
 
-    try:
-        return _render_default_value(
-            value, field_info, field_type, effective_truncate, dotenv=dotenv
-        )
-    except _ShadowedLiteralDefault:
-        # The documented placeholder for a default that cannot be written as a
-        # loadable line; not a rendering failure, so it does not warn.
+    return _render_default(value, field_info, field_type, effective_truncate, dotenv=dotenv)
+
+
+def _format_leaf_default(
+    spec: FieldSpec,
+    field_info: FieldInfo,
+    *,
+    truncate: bool,
+    dotenv: bool,
+    factory_cache: collections.abc.MutableMapping[tuple[type, str], object],
+) -> str:
+    """Render one leaf's default, invoking a shared ``default_factory`` at most once.
+
+    *field_info* may carry a reconciled sensitivity override; *spec* keeps the
+    declaration identity the cache is keyed by. Two config roots that nest the
+    same section therefore share one factory result instead of running a
+    nondeterministic factory twice and conflicting over the two values.
+    """
+    factory = field_info.default_factory
+    if factory is None:
+        return format_default(field_info, spec.field_type, truncate=truncate, dotenv=dotenv)
+
+    cache_key = (spec.section_cls, spec.field_name)
+    if cache_key not in factory_cache:
+        factory_cache[cache_key] = _invoke_default_factory(factory)
+    value = factory_cache[cache_key]
+    if value is _FACTORY_FAILED:
         return SET_PER_ENVIRONMENT
-    except Exception as exc:
-        # The rendering pipeline must never crash generation (a broken
-        # repr, an unserializable Json default, an exotic __str__). Log
-        # the exception type only: messages can embed secret values.
-        logger.warning(
-            "rendering a default value failed (%s); rendering the '%s' placeholder instead",
-            type(exc).__name__,
-            SET_PER_ENVIRONMENT,
+
+    # Render the cached value as an ordinary default so every masking,
+    # quoting, and round-trip rule applies exactly as it does to a literal.
+    resolved = copy.copy(field_info)
+    resolved.default = value
+    resolved.default_factory = None
+    return format_default(resolved, spec.field_type, truncate=truncate, dotenv=dotenv)
+
+
+@dataclass(frozen=True, slots=True)
+class _DescribedLeaf:
+    """One rendered field together with the declaration it was rendered from.
+
+    ``FieldDescription`` stays the public display shape. Reconciling shared
+    environment variables needs the structured declaration too — the expanded
+    type, ordered fallback aliases, effective sensitivity, and owning class —
+    so `.env.example` generation keeps both ends together.
+    """
+
+    spec: FieldSpec
+    description: FieldDescription
+
+
+def _describe_leaf(
+    spec: FieldSpec,
+    *,
+    truncate: bool,
+    dotenv: bool,
+    include_validators: bool,
+    factory_cache: collections.abc.MutableMapping[tuple[type, str], object],
+    sensitive: bool | None = None,
+    required: bool | None = None,
+) -> FieldDescription:
+    """Render one leaf, optionally under reconciled sensitivity and requiredness.
+
+    ``sensitive`` masks the default, choices, ``Enum`` members, and ``Literal``
+    values from birth, so a plain declaration tightened by a sensitive sibling
+    never renders its secret material first. ``required`` promotes a field to
+    required without inheriting an optional declaration's default.
+    """
+    field_info = spec.field_info
+    if sensitive is not None and sensitive != field_info.sensitive:
+        field_info = copy.copy(field_info)
+        field_info.sensitive = sensitive
+
+    effective_sensitive = is_field_sensitive(
+        sensitive=field_info.sensitive, field_type=spec.field_type
+    )
+    description = field_info.description or "-"
+    if truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
+        description = description[: TRUNCATE_THRESHOLD_LONG - 3] + "..."
+
+    return FieldDescription(
+        env_var=spec.env_var,
+        field_name=spec.dotted_name,
+        type_name=format_type_name(
+            spec.field_type,
+            mask_sensitive_values=field_info.sensitive,
+            mask_plain_values=effective_sensitive,
+        ),
+        required=spec.required if required is None else required,
+        default=_format_leaf_default(
+            spec, field_info, truncate=truncate, dotenv=dotenv, factory_cache=factory_cache
+        ),
+        description=description,
+        constraints=format_constraints(
+            field_info,
+            truncate=truncate,
+            field_type=spec.field_type,
+            class_strip_strings=spec.strip_strings,
+            required_section_activation=spec.required_section_activation,
+            include_validators=include_validators,
+        ),
+        separator=field_info.separator,
+        example=field_info.example,
+    )
+
+
+def _describe_class_leaves(
+    config_cls: type[DotEnvConfig],
+    truncate: bool | None = None,
+    *,
+    recursive: bool = True,
+    dotenv: bool = False,
+    include_validators: bool = True,
+    factory_cache: collections.abc.MutableMapping[tuple[type, str], object] | None = None,
+) -> tuple[str, str, list[_DescribedLeaf]]:
+    """Extract every rendered leaf of *config_cls* with its declaration.
+
+    The single schema extraction behind every renderer, so describe output and
+    `.env.example` generation cannot disagree about a field. ``factory_cache``
+    is shared across the calls of one ``generate_env_example()`` run, so a
+    `default_factory` reached through two config roots is invoked once. When it
+    is omitted, each occurrence is evaluated independently for ``describe()``.
+
+    Returns:
+        Tuple of (class_name, env_prefix, list of `_DescribedLeaf`)
+    """
+    effective_truncate = (not dotenv) if truncate is None else truncate
+    leaves = [
+        _DescribedLeaf(
+            spec=spec,
+            description=_describe_leaf(
+                spec,
+                truncate=effective_truncate,
+                dotenv=dotenv,
+                include_validators=include_validators,
+                factory_cache={} if factory_cache is None else factory_cache,
+            ),
         )
-        return SET_PER_ENVIRONMENT
+        for spec in leaf_fields(config_cls, recursive=recursive, include_nested_sections=True)
+    ]
+    return config_cls.__name__, getattr(config_cls, "env_prefix", ""), leaves
 
 
 def describe_class(
@@ -1237,6 +1429,9 @@ def describe_class(
     include_validators: bool = True,
 ) -> tuple[str, str, list[FieldDescription]]:
     """Extract field descriptions from a config class.
+
+    The public display shape of `_describe_class_leaves()`, which also keeps
+    each leaf's structured declaration for `.env.example` reconciliation.
 
     Args:
         config_cls: The class to describe.
@@ -1262,54 +1457,11 @@ def describe_class(
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)
     """
-    effective_truncate = (not dotenv) if truncate is None else truncate
-    class_name = config_cls.__name__
-    prefix = getattr(config_cls, "env_prefix", "")
-    fields: list[FieldDescription] = []
-
-    for leaf in leaf_fields(config_cls, recursive=recursive, include_nested_sections=True):
-        # The walk resolves the tri-state options against the owning section's
-        # policies — the ones the loader resolves for the same class — so
-        # defaults and constraints reflect the effective values even for
-        # nested config sections.
-        field_info = leaf.field_info
-        default_str = format_default(
-            field_info,
-            leaf.field_type,
-            truncate=effective_truncate,
-            dotenv=dotenv,
-        )
-        constraints_str = format_constraints(
-            field_info,
-            truncate=effective_truncate,
-            field_type=leaf.field_type,
-            class_strip_strings=leaf.strip_strings,
-            required_section_activation=leaf.required_section_activation,
-            include_validators=include_validators,
-        )
-        description = field_info.description or "-"
-
-        if effective_truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
-            description = description[: TRUNCATE_THRESHOLD_LONG - 3] + "..."
-
-        fields.append(
-            FieldDescription(
-                env_var=leaf.env_var,
-                field_name=leaf.dotted_name,
-                type_name=format_type_name(
-                    leaf.field_type,
-                    mask_sensitive_values=field_info.sensitive,
-                    mask_plain_values=is_field_sensitive(
-                        sensitive=field_info.sensitive, field_type=leaf.field_type
-                    ),
-                ),
-                required=leaf.required,
-                default=default_str,
-                description=description,
-                constraints=constraints_str,
-                separator=field_info.separator,
-                example=field_info.example,
-            )
-        )
-
-    return class_name, prefix, fields
+    class_name, prefix, leaves = _describe_class_leaves(
+        config_cls,
+        truncate,
+        recursive=recursive,
+        dotenv=dotenv,
+        include_validators=include_validators,
+    )
+    return class_name, prefix, [leaf.description for leaf in leaves]

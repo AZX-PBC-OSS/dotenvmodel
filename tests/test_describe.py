@@ -3168,6 +3168,24 @@ class TestDescribeFormattingEdgeCases:
 
         assert output == first + "\n\n" + second
 
+    def test_dotenv_format_stays_lossless_for_a_shared_primary_variable(self) -> None:
+        """Documenting classes lists every declaration; only templates merge them."""
+
+        class ServiceA(DotEnvConfig):
+            db_url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+
+        class ServiceB(DotEnvConfig):
+            db_url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+
+        output = describe_configs([ServiceA, ServiceB], output_format="dotenv", line_ending="\n")
+
+        assert output.count("# DATABASE_URL=") == 2
+        assert output == (
+            ServiceA.describe(output_format="dotenv", line_ending="\n")
+            + "\n\n"
+            + ServiceB.describe(output_format="dotenv", line_ending="\n")
+        )
+
     def test_describe_str_type_example_in_dotenv(self) -> None:
         """Test that str type gets example in dotenv format."""
 

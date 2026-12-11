@@ -14,8 +14,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from dotenvmodel.describe.env_example import render_env_example
 from dotenvmodel.describe.formatters import FieldDescription as FieldDescription
-from dotenvmodel.describe.formatters import describe_class
+from dotenvmodel.describe.formatters import _describe_class_leaves, describe_class
 from dotenvmodel.describe.renderers import (
     build_json_data,
     render_dotenv,
@@ -324,10 +325,25 @@ def generate_env_example(
 ) -> str:
     """Generate a .env.example file for one or more configuration classes.
 
-    A single class renders exactly like ``describe(output_format="dotenv")``
-    with the same defaults, so the two entry points cannot drift. A sequence
-    renders each class's block in order, separated by one blank line, which
-    lets an application with several config roots ship one template.
+    A single class renders like ``describe(output_format="dotenv")`` with the
+    same defaults, so the two entry points cannot drift. The one deliberate
+    difference is reconciliation: a class that declares the same primary env
+    var more than once is merged here, while ``describe()`` documents every
+    declaration. A sequence renders each class's block in order, separated by
+    one blank line, which lets an application with several config roots ship one
+    template.
+
+    A primary environment variable that several declarations share is written
+    once, wherever it first appears: the same nested section reused by two
+    roots, two services that both declare `DATABASE_URL`, or two fields of one
+    flattened config that resolve to the same name. Compatible declarations
+    reconcile into one entry — the safest of their sensitivities and
+    requirednesses wins, and the entry names the other declaring classes in an
+    `# Also used by:` comment — so copying the template to `.env` produces no
+    duplicate keys. A variable that is another entry's fallback alias stays a
+    separate primary entry and is annotated as that alias. Declarations that
+    disagree on type, constraints, separator, fallback aliases, or a
+    comparable default fail closed instead.
 
     Args:
         config_cls: One `DotEnvConfig` subclass, or a sequence of them.
@@ -358,6 +374,10 @@ def generate_env_example(
     Raises:
         TypeError: If `config_cls` is not a `DotEnvConfig` subclass or a
             sequence of them, or an entry is not a concrete subclass
+        ValueError: If two compatible-looking declarations of one env var
+            disagree on a dimension that cannot be reconciled. Raised before
+            `output` is written, and the message names only the variable, the
+            declaring classes or fields, and the differing dimensions.
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
@@ -371,24 +391,17 @@ def generate_env_example(
     config_classes = _resolve_config_classes(config_cls)
     resolved_line_ending = line_ending if line_ending is not None else os.linesep
 
-    sections = [
-        _render_dotenv_block(
-            cls,
-            line_ending=resolved_line_ending,
-            truncate=False,
-            recursive=recursive,
-            comment_required=comment_required,
-            include_header=include_header,
-            include_descriptions=include_descriptions,
-            include_examples=include_examples,
-            include_validators=include_validators,
-            group_by_section=group_by_section,
-        )
-        for cls in config_classes
-    ]
-    # A config with no fields renders nothing once the header is suppressed;
-    # filtering those blocks keeps the file free of stray blank lines.
-    result = resolved_line_ending.join(section for section in sections if section)
+    result = render_env_example(
+        config_classes,
+        line_ending=resolved_line_ending,
+        recursive=recursive,
+        comment_required=comment_required,
+        include_header=include_header,
+        include_descriptions=include_descriptions,
+        include_examples=include_examples,
+        include_validators=include_validators,
+        group_by_section=group_by_section,
+    )
 
     if output:
         Path(output).write_text(result, encoding="utf-8", newline="")
@@ -412,13 +425,13 @@ def _render_dotenv_block(
     """Describe one class and render its `.env.example` dotenv block.
 
     The single extraction-plus-rendering primitive behind
-    ``describe(output_format="dotenv")`` and ``generate_env_example()``, so
-    the two entry points cannot drift. ``comment_required``,
-    ``include_header``, ``include_descriptions``, and ``include_examples``
-    keep ``render_dotenv()``'s defaults for the describe path, which never
-    changes them.
+    ``describe(output_format="dotenv")``, so the describe path renders each
+    class through the same extraction `.env.example` generation uses.
+    ``comment_required``, ``include_header``, ``include_descriptions``, and
+    ``include_examples`` keep ``render_dotenv()``'s defaults for the describe
+    path, which never changes them.
     """
-    class_name, prefix, fields = describe_class(
+    class_name, prefix, leaves = _describe_class_leaves(
         config_cls,
         truncate=truncate,
         recursive=recursive,
@@ -428,7 +441,7 @@ def _render_dotenv_block(
     return render_dotenv(
         class_name,
         prefix,
-        fields,
+        [leaf.description for leaf in leaves],
         line_ending,
         include_descriptions=include_descriptions,
         include_examples=include_examples,

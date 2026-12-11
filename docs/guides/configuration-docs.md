@@ -346,7 +346,7 @@ If `line_ending` is `None` (default), the platform default (`os.linesep`) is use
 
 ## Generating `.env.example` Files
 
-The `generate_env_example()` method is a convenience wrapper that calls `describe()` with `output_format="dotenv"`. It produces a template file with type information, constraints, examples, and helpful comments.
+The `generate_env_example()` method renders the dotenv format as a template file with type information, constraints, examples, and helpful comments. Unlike `describe(output_format="dotenv")`, it also reconciles duplicate primary variables as described below.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, SecretStr
@@ -496,7 +496,48 @@ generate_env_example(
 )
 ```
 
-Each class keeps its own `# Configuration for ...` header and prefix scope. An empty sequence returns `""`. The same call through `AppConfig.generate_env_example()` remains the single-class form and is identical to `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. A non-class entry, a bare `DotEnvConfig`, a string, or a mapping raises `TypeError` naming only the offending type.
+Each class keeps its own `# Configuration for ...` header and prefix scope. An empty sequence returns `""`. The same call through `AppConfig.generate_env_example()` remains the single-class form and matches `AppConfig.describe(output_format="dotenv")` whenever that class declares each primary variable once; a class that declares one twice is merged by the template while `describe()` documents both. Shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. A non-class entry, a bare `DotEnvConfig`, a string, or a mapping raises `TypeError` naming only the offending type.
+
+### Shared Variables Across Configurations
+
+An application often declares the same primary environment variable in more than one place: two roots that nest the same section, two services that both declare `DATABASE_URL`, or two fields of one flattened config whose names collide. `generate_env_example()` writes each primary env var exactly once, at its first occurrence, so copying the template to `.env` produces no duplicate keys, and a shared `default_factory` runs once instead of once per occurrence.
+
+Compatible declarations merge into one entry:
+
+- **Sensitivity tightens.** If any declaration is `Field(sensitive=True)`, the retained entry renders as sensitive whichever class came first: its default, `Enum` and `Literal` members, and `choices` are masked, and the constraints name `sensitive`.
+- **Requiredness promotes.** If any declaration is required, the entry is a required `VAR=` line (`# VAR=` with `comment_required=True`) presented from the first required declaration's type and constraints, so an optional sibling's default is discarded rather than documented as the value.
+- **Ownership is named.** The retained entry keeps the first occurrence's position, description, and example, and lists any other declaring class in an `# Also used by: ...` comment, marking a later class that required the variable as `Other (required)`.
+
+```python
+from dotenvmodel import DotEnvConfig, Field, PostgresDsn
+
+
+class ServiceConfig(DotEnvConfig):
+    env_prefix = "SVC_"
+    database_url: PostgresDsn = Field(alias="DATABASE_URL", description="Primary database")
+
+
+class HealthConfig(DotEnvConfig):
+    env_prefix = "HEALTH_"
+    database_url: PostgresDsn | None = Field(alias="DATABASE_URL", default=None)
+
+
+generate_env_example([ServiceConfig, HealthConfig], output=".env.example")
+```
+
+```bash
+# Configuration for ServiceConfig
+# Top-level env_prefix: SVC_
+
+# Primary database
+# Type: PostgresDsn
+# Also used by: HealthConfig
+DATABASE_URL=
+```
+
+A name that is another entry's fallback alias stays a separate primary entry, so both variables are documented and each has exactly one assignment; the alias entry names the primary it belongs to (`# Fallback alias for DB_URL in ApiConfig`). Declarations that genuinely disagree — different types, constraints, separators, fallback aliases, or comparable non-secret defaults — fail closed with a `ValueError` naming the variable, the declaring classes (or fields), and the differing dimensions, before `output` is written. That message never includes values, defaults, or examples.
+
+`describe()` and `describe_configs()` stay lossless: they document every declaration of every class, including a variable two classes share.
 
 ### How default values are rendered
 

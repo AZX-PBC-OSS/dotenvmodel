@@ -4591,6 +4591,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         - Example values
         - Required vs optional fields
 
+        A primary environment variable that several declarations share — a
+        nested section and a root, two fields of one flattened config, or the
+        same section reused twice — is written once. Compatible declarations
+        reconcile into one entry with the safest sensitivity and requiredness,
+        so copying the template to `.env` produces no duplicate keys;
+        incompatible ones raise `ValueError` before anything is written.
+
         Args:
             output: Optional file path to save the .env.example to (e.g., ".env.example")
             recursive: Whether to descend into nested `DotEnvConfig` fields
@@ -4615,6 +4622,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             .env.example file content
 
         Raises:
+            ValueError: If two declarations of one env var cannot be reconciled
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded
 

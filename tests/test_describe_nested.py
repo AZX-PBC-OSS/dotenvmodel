@@ -118,6 +118,25 @@ class TestRecursiveDescribe:
             "right.label",
         ]
 
+    def test_sibling_reuse_preserves_independent_factory_evaluation(self) -> None:
+        calls: list[int] = []
+
+        def next_value() -> str:
+            calls.append(len(calls) + 1)
+            return f"value-{len(calls)}"
+
+        class Shared(DotEnvConfig):
+            value: str = Field(default_factory=next_value)
+
+        class Siblings(DotEnvConfig):
+            left: Shared = Field(default_factory=Shared)
+            right: Shared = Field(default_factory=Shared)
+
+        _, _, fields = describe_class(Siblings)
+
+        assert calls == [1, 2]
+        assert [field.default for field in fields] == ['"value-1"', '"value-2"']
+
     def test_recursive_false_preserves_the_shallow_section_row(self) -> None:
         _, _, fields = describe_class(Outer, recursive=False)
 

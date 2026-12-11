@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -342,6 +343,7 @@ def render_dotenv(
     comment_required: bool = False,
     include_header: bool = True,
     group_by_section: bool = False,
+    field_notes: Mapping[str, Sequence[str]] | None = None,
 ) -> str:
     """Render fields as a .env.example file.
 
@@ -359,6 +361,13 @@ def render_dotenv(
     ``include_header=False`` omits the ``# Configuration for ...`` banner.
     ``group_by_section`` emits a ``# Section: <dotted>`` banner before each
     nested section, derived from the already-flattened ``field_name`` paths.
+    ``field_notes`` attaches extra comment lines to named fields, keyed by the
+    fully resolved env var name. `.env.example` generation uses it to record
+    which other config classes share a reconciled variable and which primary
+    variable a name is a fallback alias for. Notes render after the type and
+    example comments and before the value line, so they stay attached to their
+    field through section grouping and are independent of
+    ``include_descriptions``/``include_examples``.
     """
     lines: list[str] = []
 
@@ -383,6 +392,7 @@ def render_dotenv(
                 include_descriptions=include_descriptions,
                 include_examples=include_examples,
                 comment_required=comment_required,
+                notes=field_notes.get(field.env_var, ()) if field_notes else (),
             )
 
     return line_ending.join(lines)
@@ -405,6 +415,7 @@ def _append_dotenv_field_lines(
     include_descriptions: bool,
     include_examples: bool,
     comment_required: bool,
+    notes: Sequence[str] = (),
 ) -> None:
     """Append one field's comment block and value line to *lines*."""
     if include_descriptions and field.description and field.description != "-":
@@ -437,6 +448,9 @@ def _append_dotenv_field_lines(
             _append_comment_lines(lines, f"Example: {field.env_var}=true")
         elif field.type_name == "str":
             _append_comment_lines(lines, f"Example: {field.env_var}=your_value_here")
+
+    for note in notes:
+        _append_comment_lines(lines, note)
 
     if field.required:
         if comment_required:
