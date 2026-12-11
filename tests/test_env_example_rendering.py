@@ -29,8 +29,8 @@ import pytest
 
 from dotenvmodel import DotEnvConfig, Field
 from dotenvmodel.coercion import coerce_value
-from dotenvmodel.describe.formatters import format_default
-from dotenvmodel.describe.renderers import escape_markdown
+from dotenvmodel.describe.formatters import describe_class, format_default
+from dotenvmodel.describe.renderers import escape_markdown, render_dotenv
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json, PostgresDsn, SecretStr
 
@@ -1965,3 +1965,104 @@ class TestAssembledTypeFeaturesRoundTrip:
 
         assert config.service is None
         assert config.metrics.launch == date(2026, 3, 1)
+
+
+class TestAuthorDeclaredExampleRendering:
+    """`Field(example=...)` drives the public placeholder in .env.example."""
+
+    def test_required_field_example_is_a_comment_and_never_prefills_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            api_url: str = Field(example="https://api.example.com")
+
+        example = Config.generate_env_example()
+
+        assert "# Example: API_URL=https://api.example.com" in example
+        assert "\nAPI_URL=\n" in example
+        assert "\nAPI_URL=https://api.example.com" not in example
+
+    def test_required_field_example_replaces_the_type_based_hint(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(example="9000")
+
+        example = Config.generate_env_example()
+
+        assert "# Example: PORT=9000" in example
+        assert "# Example: PORT=8000" not in example
+        assert "\nPORT=\n" in example
+
+    def test_defaulted_field_shows_the_example_above_its_commented_default(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, example="9000")
+
+        example = Config.generate_env_example()
+        lines = example.splitlines()
+
+        assert lines.index("# Example: PORT=9000") < lines.index("# PORT=8000")
+
+    def test_declared_example_replaces_the_masked_secret_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field(default=SecretStr("real-secret"), example="sk-placeholder")
+
+        example = Config.generate_env_example()
+
+        assert "# API_KEY=sk-placeholder" in example
+        assert "real-secret" not in example
+        assert "your_secret_here" not in example
+        assert "# Example: API_KEY" not in example
+
+    def test_flagged_sensitive_field_uses_the_declared_example(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(default="real-secret", sensitive=True, example="placeholder")
+
+        example = Config.generate_env_example()
+
+        assert "# TOKEN=placeholder" in example
+        assert "real-secret" not in example
+
+    def test_omitting_the_example_keeps_the_existing_masking(self) -> None:
+        class Config(DotEnvConfig):
+            declared: SecretStr = Field(default=SecretStr("d"), example="placeholder")
+            undeclared: SecretStr = Field(default=SecretStr("u"))
+
+        example = Config.generate_env_example()
+
+        assert "# DECLARED=placeholder" in example
+        assert "# UNDECLARED=your_secret_here" in example
+
+    def test_empty_example_renders_an_empty_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            blank: str = Field(default="", example="")
+            secret: SecretStr = Field(default=SecretStr("real-secret"), example="")
+
+        lines = Config.generate_env_example().splitlines()
+
+        assert "# Example: BLANK=" in lines
+        assert '# BLANK=""' in lines
+        assert "# SECRET=" in lines
+        assert not any("your_secret_here" in line for line in lines)
+
+    def test_example_text_stays_on_its_comment_line(self) -> None:
+        class Config(DotEnvConfig):
+            note: str = Field(default="x", example="a b=c # not a comment")
+
+        lines = Config.generate_env_example().splitlines()
+
+        assert "# Example: NOTE=a b=c # not a comment" in lines
+        assert not any(line.startswith("NOTE=") for line in lines)
+
+    def test_include_examples_false_suppresses_the_declared_hint_line(self) -> None:
+        class Config(DotEnvConfig):
+            api_url: str = Field(example="https://api.example.com")
+
+        _, _, fields = describe_class(Config, dotenv=True)
+        rendered = render_dotenv("Config", "", fields, "\n", include_examples=False)
+
+        assert "# Example: API_URL" not in rendered
+        assert "\nAPI_URL=\n" in rendered
+
+    def test_generate_env_example_matches_the_dotenv_describe_format(self) -> None:
+        class Config(DotEnvConfig):
+            api_url: str = Field(example="https://api.example.com")
+            token: SecretStr = Field(default=SecretStr("s"), example="placeholder")
+
+        assert Config.generate_env_example() == Config.describe(output_format="dotenv")

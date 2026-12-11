@@ -100,6 +100,8 @@ print(AppConfig.describe())
     }
     ```
 
+    A field entry gains an `"example"` key only when the field declares `Field(example=...)`; the eight-key shape above is otherwise unchanged.
+
 === "HTML"
 
     Styled HTML table — for web documentation and internal wikis.
@@ -120,6 +122,58 @@ print(AppConfig.describe())
     dotenv_docs = AppConfig.describe(output_format="dotenv")
     print(dotenv_docs)
     ```
+
+## Examples and Placeholders
+
+`Field(example=...)` declares a public placeholder for a field: a realistic URL shape, key format, or token template. It is documentation, never a runtime value or a secret default, and it flows through every output format.
+
+```python
+from dotenvmodel import DotEnvConfig, Field, SecretStr
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+
+    api_url: str = Field(
+        description="API URL", example="https://api.example.com/v1"
+    )
+    api_key: SecretStr = Field(
+        default=SecretStr("change_me_in_production"),
+        description="API key",
+        example="sk-your-key-here",
+    )
+    region: str = Field(
+        default="us-east-1", description="Region", example="eu-west-1"
+    )
+```
+
+**Table, Markdown, and HTML** add a seventh `Example` column when at least one rendered field declares an example. Fields that declare none show `-`, and an explicitly empty example renders as `""` so it stays distinguishable from no example. When no field declares one, these formats omit the column and render exactly as before.
+
+**JSON** adds an `"example"` key only on field objects that declare one, keeping the eight-key field schema untouched everywhere else.
+
+**`.env.example`** writes the example on a comment line, so it never pre-fills a required variable's active `VAR=` line:
+
+```bash
+# API URL
+# Type: str
+# Example: APP_API_URL=https://api.example.com/v1
+APP_API_URL=
+
+# API key
+# Type: SecretStr
+# APP_API_KEY=sk-your-key-here
+
+# Region
+# Type: str
+# Example: APP_REGION=eu-west-1
+# APP_REGION="us-east-1"
+```
+
+On a sensitive field whose default is masked, the declared example replaces the generic `your_secret_here` placeholder on the commented value line. Omitting `example` keeps `your_secret_here` exactly as before.
+
+An example must be a `str` or `None`; the empty string is valid. Control characters, DEL, the C1 block, and the Unicode line/paragraph separators are rejected with a `ValueError` that never echoes the rejected text, so an example cannot forge a second line in the generated file.
+
+See [Field Definitions](fields.md#example-placeholders) for the declaration options.
 
 ## Nested Configurations
 
@@ -314,7 +368,7 @@ The `.env.example` file includes:
 - **Type information** — Shows the expected Python type
 - **Parsing hints** — Explains how to format complex types (e.g., comma-separated values for lists)
 - **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.)
-- **Examples** — Shows example values for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
+- **Examples** — Shows an author-declared `Field(example=...)` for any field, and generic type-based examples for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
 - **Commented defaults** — Optional fields are commented out with their default values
 - **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; on a `Field(sensitive=True)` field the default, declared `Enum`/`Literal` member values, and `choices` render `<secret>`, and the field is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
 

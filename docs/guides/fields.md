@@ -33,6 +33,7 @@ class Config(DotEnvConfig):
 | `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
 | `alias` | `str \| Sequence[str] \| None` | Alternative environment variable name, or an ordered list of fallback names. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
+| `example` | `str \| None` | Author-declared public placeholder shown in the `Example` column of table, markdown, and HTML output and in generated `.env.example` files. The empty string is valid. Control characters and Unicode line separators are rejected. Never read from a runtime value or a secret default. |
 | `metadata` | `Mapping[str, Any] \| None` | Read-only, user-defined tags (for example ownership or classification). Keys must be `str`. Never rendered in `describe()`, `.env.example`, or any `repr()`. |
 | `ge` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than-or-equal (`>=`) constraint. The bound's value family must match the field type. |
 | `le` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than-or-equal (`<=`) constraint. The bound's value family must match the field type. |
@@ -254,6 +255,28 @@ class Config(DotEnvConfig):
 ```
 
 See the [Configuration Documentation guide](configuration-docs.md) for examples of how descriptions appear in generated output.
+
+---
+
+## Example Placeholders
+
+`example` declares a public placeholder for a field — a realistic URL shape, key format, or token template — without supplying a default. It flows into generated `.env.example` files and into the `Example` column of the table, markdown, and HTML documentation formats, and into the JSON output as an `"example"` key.
+
+```python
+class Config(DotEnvConfig):
+    api_url: str = Field(example="https://api.example.com/v1")
+    api_key: SecretStr = Field(
+        default=SecretStr("change_me_in_production"),
+        example="sk-your-key-here",
+    )
+    region: str = Field(default="us-east-1", example="eu-west-1")
+```
+
+An example is always documentation, never data: it is written on a comment line, so it cannot pre-fill a required variable's active `VAR=` line. On a sensitive field whose default is masked, the declared example replaces the generic `your_secret_here` placeholder. Omitting `example` keeps the previous output exactly, and a config where no field declares one renders without an `Example` column at all.
+
+An example is validated when the field is declared: it must be a `str` or `None` (a `TypeError` otherwise), the empty string is allowed, and control characters, DEL, the C1 block, and the Unicode line/paragraph separators are rejected with a `ValueError` that does not echo the rejected text. That keeps an example from splitting the generated line it is written to.
+
+See [Configuration Documentation](configuration-docs.md#examples-and-placeholders) for how each output format renders an example.
 
 ---
 

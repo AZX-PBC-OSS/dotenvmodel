@@ -977,3 +977,60 @@ class TestAssembledTypeFeaturesDescribe:
                 "constraints",
                 "separator",
             }
+
+
+class TestNestedExampleRendering:
+    """A nested leaf's declared example reaches its flattened row."""
+
+    @staticmethod
+    def _outer_with_documented_leaf() -> type[DotEnvConfig]:
+        class DocumentedSection(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            api_url: str = Field(default="https://localhost", example="https://api.example.com")
+
+        class DocumentedOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            name: str = Field(default="outer")
+            section: DocumentedSection = Field(default_factory=DocumentedSection)
+
+        return DocumentedOuter
+
+    def test_nested_example_renders_in_the_leaves_json_entry(self) -> None:
+        outer = self._outer_with_documented_leaf()
+
+        fields = {
+            field["field_name"]: field
+            for field in json.loads(outer.describe(output_format="json"))["fields"]
+        }
+
+        assert fields["section.api_url"]["env_var"] == "APP_SECTION_API_URL"
+        assert fields["section.api_url"]["example"] == "https://api.example.com"
+        assert "example" not in fields["name"]
+
+    def test_nested_example_drives_the_display_column_and_row(self) -> None:
+        outer = self._outer_with_documented_leaf()
+
+        output = outer.describe(output_format="table")
+        rows: dict[str, list[str]] = {}
+        for line in output.splitlines():
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if cells and cells[0] in ("APP_NAME", "APP_SECTION_API_URL"):
+                rows[cells[0]] = cells
+
+        assert "| Example" in output
+        assert rows["APP_SECTION_API_URL"][-1] == "https://api.example.com"
+        assert rows["APP_NAME"][-1] == "-"
+
+    @pytest.mark.parametrize(
+        ("output_format", "header"),
+        [("markdown", "| Example |"), ("html", "<th>Example</th>")],
+    )
+    def test_nested_example_adds_the_column_header(
+        self, output_format: Literal["markdown", "html"], header: str
+    ) -> None:
+        outer = self._outer_with_documented_leaf()
+
+        assert header in outer.describe(output_format=output_format)
+
+    def test_no_column_when_neither_level_declares_an_example(self) -> None:
+        assert "Example" not in Outer.describe(output_format="table")

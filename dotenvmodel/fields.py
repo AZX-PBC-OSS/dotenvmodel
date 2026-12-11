@@ -526,6 +526,43 @@ def _bounds_conflict(lower: BoundValue, upper: BoundValue, *, inclusive: bool) -
     return inclusive and operator.eq(lower, upper)
 
 
+# Characters that would let a declared example break out of the comment or
+# value line it is written to: ASCII C0 controls, DEL, the C1 block (which
+# includes NEL, U+0085), and the Unicode line/paragraph separators. `.env`
+# readers treat several of these as line breaks.
+_FORBIDDEN_EXAMPLE_CHARACTERS: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _validate_example(example: str | None) -> str | None:
+    """Validate an author-declared example placeholder and return it.
+
+    Returning the value lets callers assign the validated result directly.
+    The rejection messages deliberately never include the offending text:
+    the characters being rejected are exactly the ones capable of forging a
+    log or `.env` line through an error message.
+
+    Args:
+        example: The declared placeholder, or `None` when none is declared.
+            The empty string is a valid example.
+
+    Returns:
+        The validated example, unchanged.
+
+    Raises:
+        TypeError: If *example* is neither a `str` nor `None`.
+        ValueError: If *example* contains a control character or a Unicode
+            line separator, which could split the generated line it is
+            written to.
+    """
+    if example is None:
+        return None
+    if not isinstance(example, str):
+        raise TypeError(f"example must be str or None, got {type(example).__name__}")
+    if _FORBIDDEN_EXAMPLE_CHARACTERS.search(example):
+        raise ValueError("example must not contain control characters or line separators")
+    return example
+
+
 class FieldInfo:
     """Information about a configuration field.
 
@@ -546,6 +583,9 @@ class FieldInfo:
             tuple. Empty when no alias is declared (including the legacy
             `alias=""`); `alias` is always `aliases[0]` when aliases exist.
         description: Human-readable description for documentation
+        example: Author-declared public placeholder shown in the `Example`
+            column of `describe()` output and in generated `.env.example`
+            files. Never read from a runtime value or a secret default.
         metadata: Read-only, user-defined mapping (for example ownership or
             classification tags). Never rendered by `describe()`,
             `generate_env_example()`, or any `repr()`
@@ -602,6 +642,7 @@ class FieldInfo:
     alias: str | None
     aliases: tuple[str, ...]
     description: str | None
+    example: str | None
     metadata: Mapping[str, Any]
     ge: BoundValue | None
     le: BoundValue | None
@@ -641,6 +682,7 @@ class FieldInfo:
         default_factory: Callable[[], Any] | None = None,
         alias: str | Sequence[str] | None = None,
         description: str | None = None,
+        example: str | None = None,
         # User-defined metadata
         metadata: Mapping[str, Any] | None = None,
         # Bound validation
@@ -824,6 +866,10 @@ class FieldInfo:
                     f"{second_idx} have the same casefolded spelling"
                 )
 
+        # Validate the author-declared example once, here, so no renderer ever
+        # has to defend against a line-breaking value.
+        normalized_example = _validate_example(example)
+
         # Validate user metadata. A shallow snapshot isolates the stored mapping
         # from later mutation of the caller's dict, and the read-only proxy makes
         # the exposed value immutable without copying it on every access.
@@ -870,6 +916,7 @@ class FieldInfo:
             alias if isinstance(alias, str) else (self.aliases[0] if self.aliases else None)
         )
         self.description = description
+        self.example = normalized_example
         self.metadata = normalized_metadata
 
         # Bound constraints
@@ -1052,6 +1099,7 @@ class FieldInfo:
             and self.alias == other.alias
             and self.aliases == other.aliases
             and self.description == other.description
+            and self.example == other.example
             and self.metadata == other.metadata
             and self.ge == other.ge
             and self.le == other.le
@@ -1122,6 +1170,8 @@ class FieldInfo:
             parts.append(f"fallback_aliases={self.fallback_aliases!r}")
         if self.description:
             parts.append(f"description={self.description!r}")
+        if self.example is not None:
+            parts.append(f"example={self.example!r}")
 
         # Add constraints
         if self.ge is not None:
@@ -1180,6 +1230,7 @@ def Field(
     default_factory: Callable[[], Any] | None = None,
     alias: str | Sequence[str] | None = None,
     description: str | None = None,
+    example: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     ge: BoundValue | None = None,
     le: BoundValue | None = None,
@@ -1253,6 +1304,13 @@ def Field(
             `NEW_KEY` first and falls back to `OLD_KEY`.
         description: Human-readable description shown in `describe()` output and
             `generate_env_example()` files. Useful for team documentation.
+        example: Author-declared public placeholder shown in the `Example` column
+            of `describe()` output and in generated `.env.example` files. Must be
+            a `str` or `None`; the empty string is valid. Control characters and
+            Unicode line separators are rejected so an example can never forge a
+            second line. Never reads a runtime value or a secret default, so it
+            is safe to declare on a sensitive field. Example:
+            `example="sk-your-key-here"`
         metadata: Read-only, user-defined mapping attached to the field, for
             example ownership or classification tags, discoverable through
             `FieldInfo.metadata` and `FieldSpec.metadata`. Keys must be
@@ -1380,7 +1438,8 @@ def Field(
             is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
             or repeated name, if `finite=False` is combined with any bound,
             if `case_sensitive=False` names `choices` entries that collide
-            under `str.casefold()`, or if `strip` is an empty string
+            under `str.casefold()`, if `strip` is an empty string, or if
+            `example` contains a control character or a Unicode line separator
         TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
             Decimal, timedelta, datetime, or date (bool is rejected), if
             `starts_with`/`ends_with` are not str,
@@ -1389,7 +1448,7 @@ def Field(
             ordered sequence of str, or None (bytes, bytearray, and sets are
             rejected), if `url_unquote` / `interpolate` / `finite`
             are neither a bool nor None, if `case_sensitive` or `sensitive` is
-            not a bool, or if
+            not a bool, if `example` is neither a `str` nor `None`, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
@@ -1415,6 +1474,10 @@ def Field(
 
             # With ordered fallback aliases (rename without downtime)
             api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+            # Author-declared public placeholder for generated docs
+            # `# Example: SERVICE_URL=https://api.example.com`
+            service_url: str = Field(example="https://api.example.com")
 
             # Mutable default with default_factory
             hosts: list[str] = Field(default_factory=list)
@@ -1465,6 +1528,7 @@ def Field(
         default_factory=default_factory,
         alias=alias,
         description=description,
+        example=example,
         metadata=metadata,
         ge=ge,
         le=le,

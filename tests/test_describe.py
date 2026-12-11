@@ -19,6 +19,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.describe import FieldDescription, describe_class
 from dotenvmodel.describe.formatters import (
+    MAX_WIDTHS,
     TRUNCATE_THRESHOLD_MEDIUM,
     format_constraints,
     format_default,
@@ -34,6 +35,11 @@ from dotenvmodel.fields import FieldInfo
 
 type _AliasedPortList = list[int]
 type _AliasedPort = int
+
+
+def _table_cells(line: str) -> list[str]:
+    """Split one rendered ASCII table row into its stripped cell values."""
+    return [cell.strip() for cell in line.strip().strip("|").split("|")]
 
 
 class TestFormatTypeName:
@@ -803,6 +809,162 @@ class TestDescribeFormats:
 
         with pytest.raises(ValueError, match="Unknown output_format"):
             Config.describe(output_format="xml")  # type: ignore
+
+
+class TestExampleColumn:
+    """A declared `example` adds a conditional Example column to display formats."""
+
+    def test_table_adds_the_column_only_when_a_field_declares_one(self) -> None:
+        class Plain(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        class Documented(DotEnvConfig):
+            port: int = Field(default=8000, example="8080")
+
+        plain_table = Plain.describe(output_format="table")
+        documented_table = Documented.describe(output_format="table")
+
+        assert "| Example" not in plain_table
+        assert "| Example" in documented_table
+        assert "8080" in documented_table
+
+    def test_table_marks_undeclared_examples_with_the_absent_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            documented: str = Field(example="placeholder")
+            undocumented: str = Field(default="x")
+
+        output = Config.describe(output_format="table")
+        undocumented_row = next(
+            _table_cells(line) for line in output.splitlines() if "UNDOCUMENTED" in line
+        )
+
+        assert "| Example" in output
+        assert len(undocumented_row) == 7
+        assert undocumented_row[0] == "UNDOCUMENTED"
+        assert undocumented_row[-1] == "-"
+
+    def test_table_distinguishes_an_empty_example_from_no_example(self) -> None:
+        class Config(DotEnvConfig):
+            blank: str = Field(default="", example="")
+            absent: str = Field(default="x")
+
+        rows: dict[str, str] = {}
+        for line in Config.describe(output_format="table").splitlines():
+            cells = _table_cells(line)
+            if cells and cells[0] in ("BLANK", "ABSENT"):
+                rows[cells[0]] = cells[-1]
+
+        assert rows == {"BLANK": '""', "ABSENT": "-"}
+
+    def test_table_truncates_a_long_example_to_the_column_cap(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(example="x" * 60)
+
+        output = Config.describe(output_format="table")
+
+        assert "x" * (MAX_WIDTHS[6] - 3) + "..." in output
+
+    def test_markdown_adds_an_escaped_example_column(self) -> None:
+        class Config(DotEnvConfig):
+            url: str = Field(example="https://api.example.com/a_b|c")
+
+        markdown = Config.describe(output_format="markdown")
+
+        assert "| Example |" in markdown
+        assert "`https://api\\.example\\.com/a\\_b\\|c`" in markdown
+
+    def test_markdown_omits_the_column_when_no_field_declares_one(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        assert "| Example |" not in Config.describe(output_format="markdown")
+
+    @pytest.mark.parametrize(
+        ("output_format", "empty_cell"),
+        [("markdown", '`""`'), ("html", "<span class='example'>\"\"</span>")],
+    )
+    def test_empty_example_is_visible_in_markdown_and_html(
+        self, output_format: Literal["markdown", "html"], empty_cell: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            blank: str = Field(example="")
+
+        assert empty_cell in Config.describe(output_format=output_format)
+
+    def test_html_adds_an_escaped_example_column(self) -> None:
+        class Config(DotEnvConfig):
+            note: str = Field(example="<b>bold</b> & more")
+
+        html = Config.describe(output_format="html")
+
+        assert "<th>Example</th>" in html
+        assert "&lt;b&gt;bold&lt;/b&gt; &amp; more" in html
+
+    def test_html_omits_example_styling_when_no_field_declares_one(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        html = Config.describe(output_format="html")
+
+        assert ".example" not in html
+        assert "<th>Example</th>" not in html
+
+    def test_json_omits_the_key_when_no_field_declares_one(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        field = json.loads(Config.describe(output_format="json"))["fields"][0]
+
+        assert set(field) == {
+            "env_var",
+            "field_name",
+            "type_name",
+            "required",
+            "default",
+            "description",
+            "constraints",
+            "separator",
+        }
+
+    def test_json_includes_the_key_only_on_declaring_fields(self) -> None:
+        class Config(DotEnvConfig):
+            documented: str = Field(example="placeholder")
+            undocumented: str = Field(default="x")
+
+        fields = {
+            field["field_name"]: field
+            for field in json.loads(Config.describe(output_format="json"))["fields"]
+        }
+
+        assert fields["documented"]["example"] == "placeholder"
+        assert "example" not in fields["undocumented"]
+
+    def test_json_keeps_an_empty_example_distinct_from_an_absent_one(self) -> None:
+        class Config(DotEnvConfig):
+            blank: str = Field(default="", example="")
+            absent: str = Field(default="x")
+
+        fields = {
+            field["field_name"]: field
+            for field in json.loads(Config.describe(output_format="json"))["fields"]
+        }
+
+        assert fields["blank"]["example"] == ""
+        assert "example" not in fields["absent"]
+
+    def test_describe_configs_adds_the_column_per_configuration(self) -> None:
+        class Documented(DotEnvConfig):
+            port: int = Field(default=8000, example="8080")
+
+        class Plain(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        output = describe_configs([Documented, Plain], output_format="table")
+        headers = [line for line in output.splitlines() if "ENV Variable" in line]
+
+        assert len(headers) == 2
+        assert headers[0].count("|") == 8  # seven columns
+        assert headers[1].count("|") == 7  # six columns
 
 
 class TestDescribeConfigs:

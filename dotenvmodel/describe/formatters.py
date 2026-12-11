@@ -65,6 +65,7 @@ MAX_WIDTHS = {
     3: 25,  # Default
     4: 40,  # Description
     5: 40,  # Constraints
+    6: 25,  # Example
 }
 
 # Truncation thresholds for different value types
@@ -109,6 +110,9 @@ class FieldDescription:
         description: Field description or "-" if none
         constraints: Formatted constraints string (e.g., "ge=1, le=65535")
         separator: Delimiter the field uses for collection values (default ",")
+        example: Author-declared public placeholder, or `None` when the field
+            declares none. Rendered verbatim; each format escapes it for its
+            own syntax.
     """
 
     env_var: str
@@ -119,6 +123,7 @@ class FieldDescription:
     description: str
     constraints: str
     separator: str = ","
+    example: str | None = None
 
 
 def _extract_enum_from_type(field_type: TypeForm[Any]) -> type[Enum] | None:
@@ -1292,6 +1297,7 @@ def describe_class(
                 description=description,
                 constraints=constraints_str,
                 separator=field_info.separator,
+                example=field_info.example,
             )
         )
 

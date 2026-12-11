@@ -597,6 +597,22 @@ class TestSensitiveDescribe:
         assert field["constraints"] == "sensitive"
         assert "sensitive" not in field  # no new FieldDescription key
 
+    def test_declared_example_never_leaks_the_masked_default(self) -> None:
+        """An author-declared placeholder is public by design, unlike the default."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(default="hunter2", sensitive=True, example="SKPLACEHOLDER")
+
+        documents = [
+            Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        ]
+        documents.append(Config.generate_env_example())
+
+        for document in documents:
+            assert "SKPLACEHOLDER" in document
+            assert "hunter2" not in document
+
     def test_sensitive_choices_never_render_as_constraints_or_repr(self) -> None:
         """Choice values receive the same masking as the sensitive default."""
 

@@ -4,24 +4,51 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from typing import TYPE_CHECKING
+from typing import Any
 
 from dotenvmodel.describe.formatters import (
     MAX_WIDTHS,
     FieldDescription,
 )
 
-if TYPE_CHECKING:
-    pass
+
+def build_json_data(class_name: str, prefix: str, fields: list[FieldDescription]) -> dict[str, Any]:
+    """Build JSON data structure for a config class.
+
+    The ``example`` key is emitted only on fields that declare one, so a
+    schema with no declared examples keeps its historical eight-key field
+    shape byte for byte.
+    """
+    field_entries: list[dict[str, Any]] = []
+    for field in fields:
+        entry = asdict(field)
+        if field.example is None:
+            del entry["example"]
+        field_entries.append(entry)
+
+    return {"class_name": class_name, "env_prefix": prefix, "fields": field_entries}
 
 
-def build_json_data(class_name: str, prefix: str, fields: list[FieldDescription]) -> dict:
-    """Build JSON data structure for a config class."""
-    return {
-        "class_name": class_name,
-        "env_prefix": prefix,
-        "fields": [asdict(f) for f in fields],
-    }
+def _shows_example_column(fields: list[FieldDescription]) -> bool:
+    """Whether any rendered field declares an example.
+
+    The display renderers add one conditional ``Example`` column only when
+    this is true, keeping their output byte-identical to 1.x when no field
+    declares `Field(example=...)`.
+    """
+    return any(field.example is not None for field in fields)
+
+
+def _display_example(example: str | None) -> str:
+    """Render a declared example for a display table cell.
+
+    ``None`` renders as the shared "not declared" placeholder. An explicitly
+    empty example renders as ``""`` so it stays distinguishable from no
+    example at all.
+    """
+    if example is None:
+        return "-"
+    return '""' if example == "" else example
 
 
 def _sanitize_for_table(value: str) -> str:
@@ -55,6 +82,9 @@ def render_table(
         return f"{class_name}{line_ending}{'=' * len(class_name)}{line_ending}{line_ending}No fields defined.{line_ending}"
 
     headers = ["ENV Variable", "Type", "Required", "Default", "Description", "Constraints"]
+    show_example = _shows_example_column(fields)
+    if show_example:
+        headers.append("Example")
 
     widths = [len(h) for h in headers]
     for f in fields:
@@ -64,6 +94,8 @@ def render_table(
         widths[3] = max(widths[3], len(f.default))
         widths[4] = max(widths[4], len(f.description))
         widths[5] = max(widths[5], len(f.constraints))
+        if show_example:
+            widths[6] = max(widths[6], len(_display_example(f.example)))
 
     if truncate:
         for i, max_width in MAX_WIDTHS.items():
@@ -104,6 +136,9 @@ def render_table(
         row += f" {default:<{widths[3]}} |"
         row += f" {description:<{widths[4]}} |"
         row += f" {constraints:<{widths[5]}} |"
+        if show_example:
+            example = _truncate(_sanitize_for_table(_display_example(f.example)), widths[6])
+            row += f" {example:<{widths[6]}} |"
         lines.append(row)
 
     lines.append(sep)
@@ -136,8 +171,14 @@ def render_markdown(
     lines.append(f"## {title}")
     lines.append("")
 
-    lines.append("| ENV Variable | Type | Required | Default | Description | Constraints |")
-    lines.append("|--------------|------|----------|---------|-------------|-------------|")
+    header = "| ENV Variable | Type | Required | Default | Description | Constraints |"
+    divider = "|--------------|------|----------|---------|-------------|-------------|"
+    show_example = _shows_example_column(fields)
+    if show_example:
+        header += " Example |"
+        divider += "---------|"
+    lines.append(header)
+    lines.append(divider)
 
     for f in fields:
         required_str = "Yes" if f.required else "No"
@@ -154,9 +195,16 @@ def render_markdown(
             else "-"
         )
 
-        lines.append(
-            f"| {env_var} | {type_name} | {required_str} | {default} | {description} | {constraints} |"
-        )
+        row = f"| {env_var} | {type_name} | {required_str} | {default} | {description} | {constraints} |"
+        if show_example:
+            example_cell = _display_example(f.example)
+            example = (
+                f"`{escape_markdown(_sanitize_for_table(example_cell))}`"
+                if example_cell != "-"
+                else "-"
+            )
+            row += f" {example} |"
+        lines.append(row)
 
     return line_ending.join(lines)
 
@@ -183,7 +231,17 @@ def render_dotenv(
     include_descriptions: bool = True,
     include_examples: bool = True,
 ) -> str:
-    """Render fields as a .env.example file."""
+    """Render fields as a .env.example file.
+
+    An author-declared `Field(example=...)` is public documentation, never a
+    runtime or default secret value, so it is always written on a comment
+    line: ``# Example: VAR=<example>`` for a required or defaulted non-secret
+    field, and ``# VAR=<example>`` in place of ``your_secret_here`` for a
+    sensitive field whose default is masked. A required field's active
+    ``VAR=`` line is never pre-filled. ``include_examples=False`` suppresses
+    the generic and declared ``# Example:`` hint lines, but not the masked
+    sensitive placeholder value line.
+    """
     lines: list[str] = []
 
     lines.append(f"# Configuration for {class_name}")
@@ -206,11 +264,16 @@ def render_dotenv(
         # Type-based Example lines cover only the cases where the value line
         # below shows nothing useful: required fields (default "-") and empty
         # defaults (""). Any other default is already shown on the value
-        # line, so an Example line would be a byte-identical duplicate.
-        # Unknowable defaults (a raising factory renders
-        # SET_PER_ENVIRONMENT), secrets, and None defaults get no Example
-        # line either.
-        if include_examples and field.default in ("", "-"):
+        # line, so an Example line would be a duplicate. An author-declared
+        # example replaces the type-based hint and is written for every
+        # non-sensitive-placeholder field. Unknowable defaults (a raising
+        # factory renders SET_PER_ENVIRONMENT), secrets, and None defaults get
+        # no type-based Example line.
+        secret_default = not field.required and field.default == "<secret>"
+        if field.example is not None:
+            if include_examples and not secret_default:
+                lines.append(f"# Example: {field.env_var}={field.example}")
+        elif include_examples and field.default in ("", "-"):
             if field.type_name.startswith("list["):
                 sep = field.separator
                 lines.append(f"# Example: {field.env_var}=value1{sep}value2{sep}value3")
@@ -223,17 +286,19 @@ def render_dotenv(
 
         if field.required:
             lines.append(f"{field.env_var}=")
+        elif secret_default:
+            # A masked default never reaches the file; the public placeholder
+            # (author-declared or generic) stands in for it.
+            placeholder = "your_secret_here" if field.example is None else field.example
+            lines.append(f"# {field.env_var}={placeholder}")
+        elif field.default and field.default not in ("-", "None"):
+            lines.append(f"# {field.env_var}={field.default}")
         else:
-            if field.default == "<secret>":
-                lines.append(f"# {field.env_var}=your_secret_here")
-            elif field.default and field.default not in ("-", "None"):
-                lines.append(f"# {field.env_var}={field.default}")
-            else:
-                # A "None" default lands here on purpose: "KEY=None" fails
-                # coercion for non-str fields when uncommented, and env
-                # files cannot express None — the empty value (which
-                # Optional fields map back to None) is the honest render.
-                lines.append(f"# {field.env_var}=")
+            # A "None" default lands here on purpose: "KEY=None" fails
+            # coercion for non-str fields when uncommented, and env
+            # files cannot express None — the empty value (which
+            # Optional fields map back to None) is the honest render.
+            lines.append(f"# {field.env_var}=")
 
         lines.append("")
 
@@ -252,6 +317,7 @@ def render_html(
     line_ending: str,
 ) -> str:
     """Render fields as an HTML table with styling."""
+    show_example = _shows_example_column(fields)
     lines: list[str] = []
 
     lines.append("<!DOCTYPE html>")
@@ -276,6 +342,8 @@ def render_html(
         "  .type { font-family: 'Monaco', 'Courier New', monospace; background: #f6f8fa; padding: 2px 6px; border-radius: 3px; }"
     )
     lines.append("  .default { font-family: 'Monaco', 'Courier New', monospace; }")
+    if show_example:
+        lines.append("  .example { font-family: 'Monaco', 'Courier New', monospace; }")
     lines.append("  .secret { color: #cf222e; font-style: italic; }")
     lines.append("  .constraints { font-size: 0.9em; color: #666; }")
     lines.append("</style>")
@@ -293,7 +361,10 @@ def render_html(
         lines.append("<table>")
         lines.append("  <thead>")
         lines.append("    <tr>")
-        for header in ["ENV Variable", "Type", "Required", "Default", "Description", "Constraints"]:
+        headers = ["ENV Variable", "Type", "Required", "Default", "Description", "Constraints"]
+        if show_example:
+            headers.append("Example")
+        for header in headers:
             lines.append(f"      <th>{header}</th>")
         lines.append("    </tr>")
         lines.append("  </thead>")
@@ -320,6 +391,9 @@ def render_html(
             lines.append(f"      <td><span class='{default_class}'>{default}</span></td>")
             lines.append(f"      <td>{description}</td>")
             lines.append(f"      <td><span class='constraints'>{constraints}</span></td>")
+            if show_example:
+                example = _escape_html(_display_example(field.example))
+                lines.append(f"      <td><span class='example'>{example}</span></td>")
             lines.append("    </tr>")
 
         lines.append("  </tbody>")

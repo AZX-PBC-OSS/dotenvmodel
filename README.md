@@ -428,6 +428,18 @@ class Config(DotEnvConfig):
     timeout: float = Field(default=30.0, description="Request timeout in seconds")
 ```
 
+### Field Examples
+
+Declare a public placeholder for a field. It appears in the `Example` column of the table, markdown, and HTML formats, as an `"example"` key in JSON, and as a comment line in `.env.example`:
+
+```python
+class Config(DotEnvConfig):
+    api_url: str = Field(example="https://api.example.com/v1")
+    api_key: SecretStr = Field(default=SecretStr("change_me"), example="sk-your-key-here")
+```
+
+An example is documentation, never a runtime value: it never pre-fills a required variable's active `VAR=` line, and on a sensitive field with a masked default it replaces the generic `your_secret_here` placeholder. Output is unchanged when no field declares one. See [Examples and Placeholders](docs/guides/configuration-docs.md#examples-and-placeholders) for how each format renders it.
+
 ### String Stripping
 
 Raw environment values often come with stray whitespace or wrapping quotes. Use `strip` to clean string-like values (`str`, `SecretStr`, their `Optional` forms, `str` subclasses like `HttpUrl`, and `Literal["a", "b"]` fields whose every member is `str`) **before** coercion and validation:
@@ -1157,7 +1169,7 @@ The `.env.example` file includes:
 - **Type information** - Shows the expected Python type
 - **Parsing hints** - Explains how to format complex types (e.g., "comma-separated values" for lists)
 - **Constraints** - Documents validation rules (min/max length, numeric ranges, etc.)
-- **Examples** - Shows example values for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
+- **Examples** - Shows an author-declared `Field(example=...)` for any field, and generic type-based examples for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
 - **Commented defaults** - Optional fields are commented out with their default values
 - **Secret handling** - SecretStr fields are masked appropriately
 
