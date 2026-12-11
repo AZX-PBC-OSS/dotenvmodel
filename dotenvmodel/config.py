@@ -24,6 +24,7 @@ from dotenvmodel._schema import (
     leaf_fields,
     resolve_section_policies,
 )
+from dotenvmodel._sensitive_values import iter_secret_strings
 from dotenvmodel._typing import (
     is_optional_type,
     resolve_type_aliases,
@@ -2558,6 +2559,78 @@ class DotEnvConfig(metaclass=ConfigMeta):
         if not recursive:
             return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
         return frozenset(env_schema(cls).prefixes)
+
+    def iter_sensitive_values(self, *, recursive: bool = True) -> Iterator[str]:
+        """Yield the plaintext secret values this instance currently holds.
+
+        Walks the schema `iter_fields()` reports and extracts the actual secret
+        material of each leaf, so a caller can seed a log scrubber or a
+        redaction filter without hand-rolling a recursive walk. `SecretStr`
+        values yield their plaintext, a DSN yields its password (and, when the
+        field is `sensitive=True`, the whole URL), a `sensitive=True` string or
+        collection yields its strings, and `Enum` members and typed containers
+        are descended into. Non-string scalars are skipped rather than passed
+        through `str()`, and mapping keys are ignored unless their declared or
+        runtime type is itself secret — a sensitive `dict[str, str]` yields its
+        values without leaking ordinary key names.
+
+        Each value is yielded once, in first-seen traversal order. Empty strings
+        are skipped; a whitespace-only secret is real secret material and is
+        kept. The walk is pure — it logs nothing, performs no I/O, and coerces
+        no values — and it is safe on a bare or partially populated instance:
+        unset fields and absent nested sections are skipped. Only declared
+        fields are inspected, never `post_load()`-computed attributes.
+
+        !!! warning "The yielded values are plaintext"
+            Feed them straight into your scrubber and never log, persist, or
+            embed them in error messages. Scrubber ordering and length policy
+            are yours: this method applies no length bound and does not sort by
+            length, so a scrubber that replaces longer secrets first must sort
+            these itself.
+
+        Args:
+            recursive: Whether to descend into nested `DotEnvConfig` sections
+                (default `True`). With `False`, only this class's own leaf
+                values are inspected.
+
+        Yields:
+            Each distinct non-empty plaintext secret string, in first-seen
+            traversal order.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            config = AppConfig.load()
+            secrets = list(config.iter_sensitive_values())
+            # Hand `secrets` to your scrubber; never log the list itself.
+            ```
+
+        See Also:
+            - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]: The
+              schema this walk is driven by.
+        """
+        seen: set[str] = set()
+        for spec in type(self).iter_fields(recursive=recursive):
+            # A bare instance, or a partially populated one, has no attribute
+            # for a field (or for an intermediate section): `getattr` defaults
+            # to None and the `None` check below skips that leaf.
+            value: object = self
+            for attribute in spec.field_path:
+                value = getattr(value, attribute, None)
+            if value is None:
+                continue
+            for secret in iter_secret_strings(
+                value,
+                spec.field_type,
+                in_sensitive_field=spec.field_info.sensitive,
+            ):
+                if secret not in seen:
+                    seen.add(secret)
+                    yield secret
 
     @classmethod
     def describe(

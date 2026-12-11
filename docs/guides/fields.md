@@ -93,6 +93,8 @@ A field is also sensitive by declaration when its type is `SecretStr`, a DSN typ
 
 One declared type is deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets.
 
+To feed a log scrubber or redaction filter, `config.iter_sensitive_values()` yields the plaintext secrets a loaded instance actually holds — `SecretStr` values, DSN passwords (and whole URLs for `sensitive=True` DSNs), and the strings of `sensitive=True` fields, including inside typed containers — see [Extracting Secret Values for Log Scrubbing](configuration-docs.md#extracting-secret-values-for-log-scrubbing).
+
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
 

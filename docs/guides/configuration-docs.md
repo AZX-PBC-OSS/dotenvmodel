@@ -175,6 +175,36 @@ Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`
 
 Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` therefore stays one-to-one with `iter_fields()` and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
 
+## Extracting Secret Values for Log Scrubbing
+
+`iter_sensitive_values()` returns the plaintext secrets a loaded instance actually holds, so a log scrubber or redaction filter can be seeded from the schema instead of a hand-rolled attribute walk:
+
+```python
+from dotenvmodel import DotEnvConfig, Field, PostgresDsn, SecretStr
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    api_key: SecretStr = Field()
+    signing_key: str = Field(sensitive=True)
+    dsn: PostgresDsn = Field()
+    retries: int = Field(default=3)
+
+
+config = AppConfig.load()
+list(config.iter_sensitive_values())
+# ['sk-live-...', 'signing-...', 'p%40ss', 'p@ss']
+```
+
+Each value is yielded once, in first-seen order. A `SecretStr` field yields its plaintext, a DSN yields its password both percent-encoded and decoded (and, with `sensitive=True`, its whole URL first), a `sensitive=True` string or collection yields its strings, and `Enum` members and typed containers are descended into. Empty strings are skipped while whitespace-only secrets are kept, non-string scalars are never converted with `str()`, and mapping keys are ignored unless their declared or runtime type is itself secret — a `sensitive=True` `dict[str, str]` yields its values, never its ordinary key names.
+
+The walk is schema-driven and pure: it reads only declared fields (never `post_load()`-computed attributes), logs nothing, coerces nothing, and is safe on a bare or partially populated instance. Pass `recursive=False` to stay at this class's own fields.
+
+!!! warning "Handle the result like the secret it is"
+    The yielded strings are plaintext. Feed them straight into your scrubber and never log, persist, or embed them in an error message. Scrubber ordering and length policy are yours: values are not sorted by length, so sort them yourself if your scrubber replaces longer secrets first.
+
+`Json[...]` payloads stay outside type-based detection, exactly as they are for masking — declare `Field(sensitive=True)` on any JSON field that may hold secrets.
+
 ## Truncating Values
 
 Long values, descriptions, and constraints are truncated in the `table` and `markdown` formats by default; `json`, `dotenv`, and `html` render them in full. The `truncate` keyword overrides this per call:

@@ -2,16 +2,31 @@
 
 `FieldSpec` and the `iter_fields()` / `env_var_names()` / `env_prefixes()`
 classmethods expose the exact leaves `load()` reads without reaching into
-private schema internals.
+private schema internals, and `iter_sensitive_values()` yields the plaintext
+secrets those leaves hold.
 """
 
+import logging
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
-from typing import Literal
+from datetime import UTC, datetime
+from enum import Enum, StrEnum
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, FieldSpec, SecretStr
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    FieldSpec,
+    HttpUrl,
+    Json,
+    PostgresDsn,
+    RedisDsn,
+    SecretStr,
+)
 from dotenvmodel.fields import FieldInfo
 
 
@@ -22,6 +37,7 @@ class _Section(DotEnvConfig):
 
 
 type _SectionAlias = _Section
+type _SecretTupleAlias = tuple[str, list[SecretStr]]
 
 
 class _Outer(DotEnvConfig):
@@ -290,3 +306,371 @@ class TestEnvPrefixes:
     def test_non_recursive_reports_only_the_class_own_prefix(self) -> None:
         assert _Outer.env_prefixes(recursive=False) == frozenset({"APP_"})
         assert _Outer.env_prefixes() == frozenset({"APP_", "APP_SECTION_"})
+
+
+def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
+    """Build a config class whose single `payload` field holds *default*.
+
+    A dynamically built class keeps the annotation under test exact — a
+    parametrized element type cannot be written in a class body. Each case
+    supplies its own payload, so the tests do not share mutable state.
+    """
+    return type(
+        "Config",
+        (DotEnvConfig,),
+        {
+            "__annotations__": {"payload": annotation},
+            "payload": Field(default_factory=lambda: default),
+        },
+    )
+
+
+class TestSensitiveValues:
+    """`iter_sensitive_values()` yields the plaintext secrets a config holds."""
+
+    def test_secretstr_and_sensitive_string_are_yielded(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field()
+            signing_key: str = Field(sensitive=True)
+            public_name: str = Field(default="visible")
+            retries: int = Field(default=3, sensitive=True)
+
+        config = Config.load_from_dict({"API_KEY": "secret-token", "SIGNING_KEY": "signing-token"})
+
+        assert list(config.iter_sensitive_values()) == ["secret-token", "signing-token"]
+
+    def test_string_subclass_cannot_substitute_a_masked_rendering(self) -> None:
+        class MaskedString(str):
+            def __str__(self) -> str:
+                return "**********"
+
+        class Config(DotEnvConfig):
+            token: str = Field(
+                default_factory=lambda: MaskedString("actual-secret"), sensitive=True
+            )
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == ["actual-secret"]
+
+    def test_empty_secret_is_skipped_and_whitespace_is_preserved(self) -> None:
+        class Config(DotEnvConfig):
+            empty: SecretStr = Field(default=SecretStr(""))
+            blank: SecretStr = Field(default=SecretStr("   "))
+            empty_plain: str = Field(default="", sensitive=True)
+            blank_plain: str = Field(default="\t", sensitive=True)
+            optional: str | None = Field(default=None, sensitive=True)
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == ["   ", "\t"]
+
+    def test_values_are_deduplicated_in_first_seen_order(self) -> None:
+        class Config(DotEnvConfig):
+            primary: SecretStr = Field()
+            replica: SecretStr = Field()
+
+        config = Config.load_from_dict({"PRIMARY": "same-secret", "REPLICA": "same-secret"})
+
+        assert list(config.iter_sensitive_values()) == ["same-secret"]
+
+    def test_case_different_values_are_kept_apart(self) -> None:
+        class Config(DotEnvConfig):
+            lower: SecretStr = Field(default=SecretStr("secret"))
+            upper: SecretStr = Field(default=SecretStr("SECRET"))
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == ["secret", "SECRET"]
+
+    def test_enum_member_values_are_unwrapped(self) -> None:
+        class Credential(Enum):
+            PROD = SecretStr("enum-secret")
+
+        class Environment(StrEnum):
+            PROD = "environment-secret"
+
+        class Config(DotEnvConfig):
+            credential: Credential = Field(default=Credential.PROD)
+            environment: Environment = Field(default=Environment.PROD, sensitive=True)
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == [
+            "enum-secret",
+            "environment-secret",
+        ]
+
+    @pytest.mark.parametrize(
+        ("annotation", "default", "expected"),
+        [
+            pytest.param(list[SecretStr], ["list-secret"], ["list-secret"], id="list"),
+            pytest.param(set[SecretStr], {"set-secret"}, ["set-secret"], id="set"),
+            pytest.param(
+                frozenset[SecretStr],
+                frozenset({"frozen-secret"}),
+                ["frozen-secret"],
+                id="frozenset",
+            ),
+            pytest.param(
+                tuple[SecretStr, ...],
+                ("tuple-secret", "second-secret"),
+                ["tuple-secret", "second-secret"],
+                id="variadic-tuple",
+            ),
+            pytest.param(
+                tuple[str, SecretStr],
+                ("visible", "positional-secret"),
+                ["positional-secret"],
+                id="fixed-tuple",
+            ),
+            pytest.param(
+                list[list[SecretStr]], [["nested-secret"]], ["nested-secret"], id="nested-list"
+            ),
+            pytest.param(
+                list[SecretStr] | None,
+                ["optional-secret"],
+                ["optional-secret"],
+                id="optional-list",
+            ),
+            pytest.param(
+                Annotated[list[SecretStr], "metadata"],
+                ["annotated-secret"],
+                ["annotated-secret"],
+                id="annotated-list",
+            ),
+            pytest.param(
+                _SecretTupleAlias,
+                ("visible", ["aliased-secret"]),
+                ["aliased-secret"],
+                id="pep695-aliased-container",
+            ),
+            pytest.param(
+                dict[str, SecretStr],
+                {"visible_key": "dict-value-secret"},
+                ["dict-value-secret"],
+                id="mapping-values",
+            ),
+            pytest.param(
+                dict[SecretStr, str],
+                {SecretStr("dict-key-secret"): "visible"},
+                ["dict-key-secret"],
+                id="mapping-secret-keys",
+            ),
+            pytest.param(list[str], ["not-a-secret"], [], id="plain-list-ignored"),
+            pytest.param(dict[str, str], {"key": "not-a-secret"}, [], id="plain-dict-ignored"),
+        ],
+    )
+    def test_typed_collections_are_walked_by_their_element_types(
+        self, annotation: Any, default: Any, expected: list[str]
+    ) -> None:
+        config = _config_with_payload(annotation, default).load_from_dict({})
+
+        assert list(config.iter_sensitive_values()) == expected
+
+    def test_secret_key_annotation_covers_a_plain_runtime_string(self) -> None:
+        config = _config_with_payload(
+            dict[SecretStr, str], {"plain-runtime-key": "visible"}
+        ).load_from_dict({})
+
+        assert list(config.iter_sensitive_values()) == ["plain-runtime-key"]
+
+    def test_runtime_secret_mapping_keys_do_not_depend_on_key_annotation(self) -> None:
+        dsn_key = HttpUrl("https://user:p%40ss@example.com/path")
+        config = _config_with_payload(
+            dict[object, object],
+            {SecretStr("runtime-key-secret"): "visible", dsn_key: "also-visible"},
+        ).load_from_dict({})
+
+        assert list(config.iter_sensitive_values()) == [
+            "runtime-key-secret",
+            "p%40ss",
+            "p@ss",
+        ]
+
+    def test_sensitive_collections_yield_their_strings_without_key_names(self) -> None:
+        class Config(DotEnvConfig):
+            names: list[str] = Field(default_factory=lambda: ["first", "second"], sensitive=True)
+            tagged: dict[str, str] = Field(
+                default_factory=lambda: {"ordinary_key": "value-secret"}, sensitive=True
+            )
+            optional: list[str | None] = Field(
+                default_factory=lambda: ["present-secret", None], sensitive=True
+            )
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == [
+            "first",
+            "second",
+            "value-secret",
+            "present-secret",
+        ]
+
+    def test_json_payload_needs_the_sensitive_flag_and_never_yields_key_names(self) -> None:
+        class Sensitive(DotEnvConfig):
+            payload: Json[dict[str, str]] = Field(sensitive=True)
+
+        class Plain(DotEnvConfig):
+            payload: Json[dict[str, str]] = Field()
+
+        values = {"PAYLOAD": '{"host": "db.internal", "token": "json-secret"}'}
+
+        assert list(Sensitive.load_from_dict(values).iter_sensitive_values()) == [
+            "db.internal",
+            "json-secret",
+        ]
+        assert list(Plain.load_from_dict(values).iter_sensitive_values()) == []
+
+    def test_non_string_scalars_are_skipped_even_when_sensitive(self) -> None:
+        class Config(DotEnvConfig):
+            retries: int = Field(default=3, sensitive=True)
+            ratio: float = Field(default=1.5, sensitive=True)
+            enabled: bool = Field(default=True, sensitive=True)
+            raw: bytes = Field(default=b"raw-secret", sensitive=True)
+            path: Path = Field(default=Path("/tmp/secret-path"), sensitive=True)
+            identifier: UUID = Field(
+                default=UUID("12345678-1234-5678-1234-567812345678"), sensitive=True
+            )
+            timestamp: datetime = Field(default=datetime(2026, 1, 1, tzinfo=UTC), sensitive=True)
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == []
+
+    def test_non_string_scalar_is_never_stringified(self) -> None:
+        class NoStringConversion:
+            def __str__(self) -> str:
+                raise AssertionError("a non-string scalar must not be stringified")
+
+        class Config(DotEnvConfig):
+            opaque: object = Field(default_factory=NoStringConversion, sensitive=True)
+
+        assert list(Config.load_from_dict({}).iter_sensitive_values()) == []
+
+    def test_dsn_yields_raw_and_decoded_password_but_never_the_url(self) -> None:
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field()
+
+        config = Config.load_from_dict({"DSN": "postgresql://user:p%40ss@localhost:5432/app"})
+
+        assert list(config.iter_sensitive_values()) == ["p%40ss", "p@ss"]
+
+    def test_sensitive_dsn_yields_the_whole_url_before_its_passwords(self) -> None:
+        class Config(DotEnvConfig):
+            webhook: HttpUrl = Field(sensitive=True)
+
+        config = Config.load_from_dict({"WEBHOOK": "https://user:p%40ss@example.com/path"})
+
+        assert list(config.iter_sensitive_values()) == [
+            "https://user:p%40ss@example.com/path",
+            "p%40ss",
+            "p@ss",
+        ]
+
+    def test_sensitive_dsn_without_userinfo_still_yields_the_whole_url(self) -> None:
+        class Config(DotEnvConfig):
+            webhook: HttpUrl = Field(sensitive=True)
+
+        config = Config.load_from_dict(
+            {"WEBHOOK": "https://hooks.example.com/services/T00/B00/token"}
+        )
+
+        assert list(config.iter_sensitive_values()) == [
+            "https://hooks.example.com/services/T00/B00/token"
+        ]
+
+    def test_dsn_without_a_password_yields_nothing(self) -> None:
+        class Config(DotEnvConfig):
+            dsn: RedisDsn = Field()
+
+        assert (
+            list(Config.load_from_dict({"DSN": "redis://cache:6379/0"}).iter_sensitive_values())
+            == []
+        )
+
+    def test_nested_section_values_follow_the_recursive_flag(self) -> None:
+        class Section(DotEnvConfig):
+            token: SecretStr = Field(default=SecretStr("section-secret"))
+
+        class Config(DotEnvConfig):
+            own: SecretStr = Field(default=SecretStr("own-secret"))
+            section: Section = Field(default_factory=Section)
+
+        config = Config.load_from_dict({})
+
+        assert list(config.iter_sensitive_values()) == ["own-secret", "section-secret"]
+        assert list(config.iter_sensitive_values(recursive=False)) == ["own-secret"]
+
+    def test_only_declared_fields_are_inspected(self) -> None:
+        class Config(DotEnvConfig):
+            token: SecretStr = Field(default=SecretStr("declared-secret"))
+
+        config = Config.load_from_dict({})
+        # A non-field attribute, as `post_load()` may compute: the walk is
+        # schema-driven, so it never guesses at extra instance state.
+        extra: Any = config
+        extra.derived_token = SecretStr("extra-secret")
+
+        assert list(config.iter_sensitive_values()) == ["declared-secret"]
+
+    def test_bare_and_partially_populated_instances_are_safe(self) -> None:
+        class Section(DotEnvConfig):
+            token: SecretStr = Field(default=SecretStr("section-secret"))
+
+        class Config(DotEnvConfig):
+            first: SecretStr = Field(default=SecretStr("first-secret"))
+            second: SecretStr = Field(default=SecretStr("second-secret"))
+            section: Section = Field(default_factory=Section)
+
+        assert list(Config().iter_sensitive_values()) == []
+
+        config = Config.load_from_dict({})
+        config.section = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # A section that load() never populated.
+        del config.first
+
+        assert list(config.iter_sensitive_values()) == ["second-secret"]
+
+    def test_self_referential_containers_terminate(self) -> None:
+        class Config(DotEnvConfig):
+            values: list[str] = Field(default_factory=list, sensitive=True)
+            payload: dict[str, str] = Field(default_factory=dict, sensitive=True)
+
+        config = Config.load_from_dict({})
+        # Deliberately self-referential containers, built through `Any` so the
+        # deliberate cycle is not a type error in the test itself.
+        values: Any = config.values
+        values.extend(["list-secret", values])
+        payload: Any = config.payload
+        payload["key"] = "dict-secret"
+        payload["self"] = payload
+
+        assert list(config.iter_sensitive_values()) == ["list-secret", "dict-secret"]
+
+    def test_shared_container_is_inspected_under_each_annotation(self) -> None:
+        shared = ["shared-secret"]
+
+        class Config(DotEnvConfig):
+            # One list reached twice in a single value: the first annotation
+            # cannot see a secret, the second can. The cycle guard must forget
+            # the container once the first branch is done with it.
+            pair: tuple[list[str], list[SecretStr]] = Field(
+                default_factory=lambda: (shared, shared)
+            )
+
+        config = Config.load_from_dict({})
+
+        assert config.pair[0] is config.pair[1]
+        assert list(config.iter_sensitive_values()) == ["shared-secret"]
+
+    def test_cyclic_config_schema_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class NodeA(DotEnvConfig):
+            pass
+
+        class NodeB(DotEnvConfig):
+            pass
+
+        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
+        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
+
+        with pytest.raises(ValueError, match=r"cyclic nested configuration"):
+            list(NodeA().iter_sensitive_values())
+
+    def test_extraction_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
+        class Config(DotEnvConfig):
+            token: SecretStr = Field(default=SecretStr("never-logged-secret"))
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            secrets = list(Config.load_from_dict({}).iter_sensitive_values())
+
+        assert secrets == ["never-logged-secret"]
+        assert caplog.records == []
+        assert "never-logged-secret" not in caplog.text
