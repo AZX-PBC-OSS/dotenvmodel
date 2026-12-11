@@ -1,6 +1,7 @@
 """Tests for choices validation on sensitive (secret-typed) fields."""
 
 import json
+from enum import Enum
 from pathlib import Path
 
 import pytest
@@ -343,3 +344,42 @@ class TestSensitiveChoicesDescribeRedaction:
             assert "<secret>" in output
 
         assert valid_examples == ["<secret>"]
+
+    def test_sensitive_plain_choices_stay_masked_in_constraint_examples(self) -> None:
+        """A sensitive field's plain-string choices mask in constraint examples."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(default="hunter2", choices=["hunter2"], sensitive=True)
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["hunter2"]
+        _, field_info = Config.get_fields()["token"]
+
+        examples = generate_constraint_examples(str, field_info)
+
+        assert examples["valid"] == ["<secret>"]
+        assert all("hunter2" not in item for item in [*examples["valid"], *examples["invalid"]])
+
+    def test_mixed_secret_enum_choices_stay_masked_in_constraint_examples(self) -> None:
+        """A secret-bearing enum's plain member masks in constraint examples too."""
+
+        class Credential(Enum):
+            PRIMARY = SecretStr("wrapped-secret")
+            FALLBACK = "plain-fallback-secret"
+
+        class Config(DotEnvConfig):
+            credential: Credential = Field(
+                default=Credential.FALLBACK, choices=[Credential.FALLBACK]
+            )
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["plain-fallback-secret"]
+        _, field_info = Config.get_fields()["credential"]
+
+        examples = generate_constraint_examples(Credential, field_info)
+
+        assert examples["valid"] == ["<secret>"]
+        assert all(
+            "plain-fallback-secret" not in item and "wrapped-secret" not in item
+            for item in [*examples["valid"], *examples["invalid"]]
+        )

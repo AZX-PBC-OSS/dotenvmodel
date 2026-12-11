@@ -2698,6 +2698,54 @@ class TestEnumSensitiveMemberValues:
         assert "***" in example
         assert '# DSN="postgresql://deploy:***@localhost:5432/prod"' in example
 
+    def test_sensitive_plain_string_enum_values_never_render(self) -> None:
+        """A sensitive enum's values stay out of type and constraint displays."""
+        from enum import Enum
+
+        class Deployment(Enum):
+            PROD = "hunter2"
+
+        class Config(DotEnvConfig):
+            deployment: Deployment = Field(default=Deployment.PROD, sensitive=True)
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["hunter2"]
+
+        documents = {
+            f"describe {output_format}": Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents["env example"] = Config.generate_env_example()
+
+        for surface, text in documents.items():
+            assert "hunter2" not in text, surface
+
+    def test_mixed_secret_enum_does_not_expose_plain_member_values(self) -> None:
+        """A plain member of a secret-bearing enum stays out of displays too."""
+        from enum import Enum
+
+        class Credential(Enum):
+            PRIMARY = SecretStr("wrapped-secret")
+            FALLBACK = "plain-fallback-secret"
+
+        class Config(DotEnvConfig):
+            credential: Credential = Field(
+                default=Credential.FALLBACK, choices=[Credential.FALLBACK]
+            )
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["plain-fallback-secret"]
+
+        documents = {
+            f"describe {output_format}": Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents["env example"] = Config.generate_env_example()
+
+        for surface, text in documents.items():
+            assert "plain-fallback-secret" not in text, surface
+            assert "wrapped-secret" not in text, surface
+
     def test_format_default_enum_sensitive_member_shapes(self) -> None:
         """format_default renders <secret> / quoted-redacted for sensitive members."""
         from enum import Enum

@@ -8,6 +8,11 @@ recognition, allowlists, mixed prefixed/unprefixed scope, canonical source
 attribution, deterministic typo suggestions, fail-fast validation before any
 dotfile I/O, the per-root prefix-scope requirement for the unbounded ambient
 environment, and values-free reporting.
+
+The module also owns the assembled cross-slice journey
+(``TestAssembledMultiConfigJourney``): every introspection, secret-extraction,
+and diagnostics surface running together over real files and the real
+environment, proving the surfaces agree and stay secret-safe.
 """
 
 import logging
@@ -17,7 +22,16 @@ from pathlib import Path
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, UnknownEnvVar, find_unknown_env_vars
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    FieldSpec,
+    HttpUrl,
+    PostgresDsn,
+    SecretStr,
+    UnknownEnvVar,
+    find_unknown_env_vars,
+)
 from dotenvmodel.exceptions import UnknownFieldError
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import DotenvLayer
@@ -802,3 +816,256 @@ class TestParityWithExtraPolicy:
             StrictConfig.load(env_dir=tmp_path, read_environ=False)
 
         assert _names(scan) == [exc_info.value.env_var_name] == ["APP_PROT"]
+
+
+# --- The assembled multi-config journey -------------------------------------
+#
+# Two sibling configs sharing one real `.env` cascade and the process
+# environment, exercising every cross-slice surface together: nested
+# sections, `Field(metadata=...)`, `SecretStr`, a percent-encoded DSN
+# password, `Field(sensitive=True)` URL & mapping fields,
+# `extra_ignored_prefixes`, and `extra_policy="forbid"`.
+
+_APP_TOKEN = "assembled-token-hunter2"
+_DB_URL = "postgresql://svc:p%40ssw0rd@db.internal:5432/app"
+_OTLP_URL = "https://svc:p%40ss@otel.internal/v1/traces"
+
+# `iter_sensitive_values()` on a loaded `_ServiceAppConfig`, in first-seen
+# order: the DSN's raw and decoded passwords, the token, the sensitive URL
+# plus its passwords, and the sensitive mapping's values (never key names).
+_APP_SECRETS = (
+    "p%40ssw0rd",
+    "p@ssw0rd",
+    _APP_TOKEN,
+    _OTLP_URL,
+    "p%40ss",
+    "p@ss",
+    "scrubber-only",
+)
+
+# Every `Field(metadata=...)` value declared on the journey's configs. These
+# must never reach any display surface.
+_METADATA_VALUES = ("data-team", "platform", "observability", "quarterly")
+
+
+class _TelemetrySection(DotEnvConfig):
+    """Nested credentials section with its own prefix and metadata."""
+
+    env_prefix = "APP_TELEMETRY_"
+    otlp_url: HttpUrl = Field(sensitive=True, metadata={"owner": "platform"})
+    labels: dict[str, str] = Field(
+        default_factory=dict, sensitive=True, metadata={"team": "observability"}
+    )
+
+
+class _ServiceAppConfig(DotEnvConfig):
+    """The journey's app root: selector, strict extras, and secrets."""
+
+    env_prefix = "APP_"
+    env_selector_var = "APP_ENVIRONMENT"
+    extra_policy = "forbid"
+    extra_ignored_prefixes = frozenset({"APP_LEGACY_"})
+    database_url: PostgresDsn = Field(metadata={"owner": "data-team"})
+    api_token: SecretStr = Field(metadata={"rotation": "quarterly"})
+    telemetry: _TelemetrySection = Field(default_factory=_TelemetrySection)
+
+
+class _ServiceWorkerConfig(DotEnvConfig):
+    """The journey's sibling worker, sharing the same cascade and selector."""
+
+    env_prefix = "WORKER_"
+    env_selector_var = "APP_ENVIRONMENT"
+    extra_policy = "forbid"
+    extra_ignored_vars = frozenset({"WORKER_LEGACY_FLAG"})
+    queue_url: str = Field(default="redis://localhost:6379/0")
+    concurrency: int = Field(default=4)
+
+
+def _write_service_cascade(tmp_path: Path, *, extra_prod: str = "") -> None:
+    """Write the journey's real `.env` / `.env.prod` cascade into *tmp_path*."""
+    (tmp_path / ".env").write_text(
+        "APP_ENVIRONMENT=prod\n"
+        f"APP_DATABASE_URL={_DB_URL}\n"
+        f"APP_API_TOKEN={_APP_TOKEN}\n"
+        f"APP_TELEMETRY_OTLP_URL={_OTLP_URL}\n"
+        "APP_TELEMETRY_LABELS=team=scrubber-only\n"
+        "APP_LEGACY_TRACE=1\n"
+        "WORKER_QUEUE_URL=redis://queue.internal:6379/0\n"
+        "WORKER_LEGACY_FLAG=1\n"
+    )
+    (tmp_path / ".env.prod").write_text(extra_prod)
+
+
+class TestAssembledMultiConfigJourney:
+    """Every new surface running together over real files and `os.environ`.
+
+    The unit modules own the per-feature matrices; this journey proves the
+    assembled system: that the introspection surface, secret extraction, the
+    strict `extra_policy` load, and the multi-config pre-flight scan all agree
+    about one real application, and that no secret or metadata reaches a
+    display surface.
+    """
+
+    def test_loaded_configs_match_the_introspected_schema(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A real cascade load reads exactly the names the schema reports."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        # The process environment beats the dotfile for this one field.
+        monkeypatch.setenv("WORKER_CONCURRENCY", "8")
+        _write_service_cascade(tmp_path)
+
+        app = _ServiceAppConfig.load(env_dir=tmp_path)
+        worker = _ServiceWorkerConfig.load(env_dir=tmp_path)
+
+        assert app.database_url.parsed.password == "p%40ssw0rd"
+        assert app.database_url.password == "p@ssw0rd"
+        assert app.api_token.get_secret_value() == _APP_TOKEN
+        assert str(app.telemetry.otlp_url) == _OTLP_URL
+        assert app.telemetry.labels == {"team": "scrubber-only"}
+        assert worker.queue_url == "redis://queue.internal:6379/0"
+        assert worker.concurrency == 8
+
+        app_env_vars = _ServiceAppConfig.env_var_names()
+        assert app_env_vars == {
+            "APP_DATABASE_URL",
+            "APP_API_TOKEN",
+            "APP_TELEMETRY_OTLP_URL",
+            "APP_TELEMETRY_LABELS",
+        }
+        # Parity between the two schema views: one env var per leaf, and the
+        # selector is never reported as one of them.
+        assert app_env_vars == {spec.env_var for spec in _ServiceAppConfig.iter_fields()}
+        assert "APP_ENVIRONMENT" not in app_env_vars
+        assert _ServiceWorkerConfig.env_var_names() == {"WORKER_QUEUE_URL", "WORKER_CONCURRENCY"}
+
+    def test_introspection_exposes_metadata_sensitivity_and_prefixes(self) -> None:
+        """Specs carry metadata and sensitivity; exemptions stay out of prefixes."""
+        app_specs: dict[str, FieldSpec] = {
+            spec.dotted_name: spec for spec in _ServiceAppConfig.iter_fields()
+        }
+
+        assert app_specs["database_url"].metadata == {"owner": "data-team"}
+        assert app_specs["api_token"].metadata == {"rotation": "quarterly"}
+        assert app_specs["telemetry.otlp_url"].metadata == {"owner": "platform"}
+        assert app_specs["telemetry.labels"].metadata == {"team": "observability"}
+
+        # Sensitive by type, by flag, and by both.
+        assert app_specs["database_url"].sensitive is True
+        assert app_specs["api_token"].sensitive is True
+        assert app_specs["telemetry.otlp_url"].sensitive is True
+        assert app_specs["telemetry.labels"].sensitive is True
+
+        # Every declared prefix joins the scope, including the nested one;
+        # the `extra_ignored_prefixes` exemption never does.
+        assert _ServiceAppConfig.env_prefixes() == {"APP_", "APP_TELEMETRY_"}
+        assert _ServiceWorkerConfig.env_prefixes() == {"WORKER_"}
+
+    def test_preflight_scan_agrees_with_strict_extra_policy_loads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The scan reports exactly what each sibling's strict load rejects."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        _write_service_cascade(tmp_path, extra_prod="APP_PROT=9090\nWORKER_QUEU=7\n")
+
+        scan = find_unknown_env_vars([_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path)
+
+        # The typos are reported with their dotfile source; the allowlisted
+        # `APP_LEGACY_TRACE` / `WORKER_LEGACY_FLAG`, the sibling fields, and
+        # the root selector `APP_ENVIRONMENT` in the same layer are not.
+        assert [(report.name, report.sources) for report in scan] == [
+            ("APP_PROT", ("dotenv",)),
+            ("WORKER_QUEU", ("dotenv",)),
+        ]
+
+        with pytest.raises(UnknownFieldError) as app_exc:
+            _ServiceAppConfig.load(env_dir=tmp_path)
+        with pytest.raises(UnknownFieldError) as worker_exc:
+            _ServiceWorkerConfig.load(env_dir=tmp_path)
+
+        assert app_exc.value.env_var_name == "APP_PROT"
+        assert worker_exc.value.env_var_name == "WORKER_QUEU"
+
+    def test_preflight_scan_suggests_only_declared_names_and_selectors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Suggestions come from declared env vars and the root selector only."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        _write_service_cascade(
+            tmp_path,
+            extra_prod="APP_PROT=1\nAPP_ENVIRONMNT=prod\nWORKER_QUEU=1\n",
+        )
+
+        scan = find_unknown_env_vars([_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path)
+
+        declared = (
+            _ServiceAppConfig.env_var_names()
+            | _ServiceWorkerConfig.env_var_names()
+            | {"APP_ENVIRONMENT"}
+        )
+        suggestions = {suggestion for report in scan for suggestion in report.suggestions}
+
+        assert suggestions  # the typos above are close enough to suggest
+        assert suggestions <= declared
+        by_name = {report.name: report for report in scan}
+        assert by_name["APP_ENVIRONMNT"].suggestions[0] == "APP_ENVIRONMENT"
+
+    def test_no_secret_or_metadata_reaches_any_display_surface(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Loaded plaintext secrets and metadata values never appear on display."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        _write_service_cascade(tmp_path)
+        app = _ServiceAppConfig.load(env_dir=tmp_path)
+        worker = _ServiceWorkerConfig.load(env_dir=tmp_path)
+
+        secrets = set(app.iter_sensitive_values()) | set(worker.iter_sensitive_values())
+        assert secrets == set(_APP_SECRETS)
+
+        specs = (*_ServiceAppConfig.iter_fields(), *_ServiceWorkerConfig.iter_fields())
+        surfaces = {
+            "describe table": app.describe("table"),
+            "describe markdown": app.describe("markdown"),
+            "describe json": app.describe("json"),
+            "describe html": app.describe("html"),
+            "describe dotenv": app.describe("dotenv"),
+            "app env example": app.generate_env_example(),
+            "worker describe": worker.describe(),
+            "worker env example": worker.generate_env_example(),
+            **{f"repr({spec.dotted_name})": repr(spec) for spec in specs},
+            **{f"repr(field_info {spec.dotted_name})": repr(spec.field_info) for spec in specs},
+        }
+
+        for surface_name, text in surfaces.items():
+            for secret in secrets:
+                assert secret not in text, f"{surface_name} leaked a secret"
+            for metadata_value in _METADATA_VALUES:
+                assert metadata_value not in text, f"{surface_name} leaked metadata"
+
+    def test_unknown_field_error_is_values_free(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A rejected unknown key reports its name, never the value it held."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        _write_service_cascade(tmp_path, extra_prod=f"APP_PROT={_APP_TOKEN}\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            _ServiceAppConfig.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "APP_PROT"
+        assert exc_info.value.value is None
+        assert _APP_TOKEN not in str(exc_info.value)
+
+    def test_scan_never_expands_or_exposes_a_referenced_secret(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A `${SECRET}` reference is reported by name, never resolved."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        monkeypatch.setenv("SESSION_SECRET", "referenced-hunter2")
+        _write_service_cascade(tmp_path, extra_prod="APP_TOKEN_REF=${SESSION_SECRET}\n")
+
+        reports = find_unknown_env_vars([_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path)
+
+        assert _names(reports) == ["APP_TOKEN_REF"]
+        assert "referenced-hunter2" not in repr(reports)
+        assert all("referenced-hunter2" not in report.name for report in reports)

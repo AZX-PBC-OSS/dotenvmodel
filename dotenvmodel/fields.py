@@ -816,7 +816,11 @@ class FieldInfo:
         if self.strip is not None:
             parts.append(f"strip={self.strip!r}")
         if self.choices is not None:
-            parts.append(f"choices={self.choices!r}")
+            parts.append(
+                "choices=<secret>"
+                if self.sensitive and self.choices
+                else f"choices={self.choices!r}"
+            )
         if self.validator is not None:
             parts.append(f"validator={_validator_name(self.validator)}")
         if self.min_items is not None:
