@@ -30,7 +30,7 @@ class TestStripThroughLoad:
         """A strip=False field keeps its padding even with class strip_strings=True."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
             name: str = Field(strip=False)
 
@@ -106,7 +106,7 @@ class TestStripOnQuotedDotenvValue:
         """strip_strings=True strips a quoted padded .env value."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
             name: str = Field()
 
@@ -138,7 +138,7 @@ class TestStripOnQuotedDotenvValue:
             mode: Literal["   ", "fast"] = Field(default="fast")
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         monkeypatch.delenv("INNER_MODE", raising=False)

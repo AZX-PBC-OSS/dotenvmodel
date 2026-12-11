@@ -345,7 +345,7 @@ class TestEnumDefaultAndOptional:
             EU = "eu"
 
         class Config(DotEnvConfig):
-            strip_strings: bool = strip_default
+            strip_strings = strip_default
             region: Region = Field(default=Region.US)
 
         assert Config.load_from_dict({"REGION": raw}).region is Region.US

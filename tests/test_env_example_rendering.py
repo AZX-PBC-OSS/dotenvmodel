@@ -1136,7 +1136,7 @@ class TestValueFidelityExampleRendering:
 
     def test_interpolation_opt_out_is_labelled(self) -> None:
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             signing_key: str = Field(default="${BASE}/x")
 
         example = Config.generate_env_example()

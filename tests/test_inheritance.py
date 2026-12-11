@@ -1,10 +1,18 @@
 """Tests for configuration inheritance."""
 
-from typing import ClassVar
+from collections.abc import Callable
+from pathlib import Path
+from typing import ClassVar, Literal
 
 import pytest
 
-from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    SecretStr,
+    UnknownFieldError,
+)
 
 
 class TestInheritance:
@@ -232,3 +240,145 @@ class TestClassVarInheritance:
 
         assert set(AppConfig.get_fields()) == {"host", "port"}
         assert AppConfig.region == "eu-west-1"
+
+
+# The value each class-level knob is overridden with below. A knob added to
+# `DotEnvConfig` joins this table and both builders that apply it.
+_KNOB_OVERRIDES: dict[str, object] = {
+    "env_prefix": "APP_",
+    "strip_strings": True,
+    "url_unquote_secrets": False,
+    "interpolate_values": False,
+    "allow_non_finite": False,
+    "env_selector_var": "APP_ENV",
+    "extra_policy": "forbid",
+    "extra_ignored_vars": frozenset({"APP_LEGACY_FLAG"}),
+    "extra_ignored_prefixes": frozenset({"APP_OTEL_"}),
+}
+
+
+class _KnobSampleFields(DotEnvConfig):
+    """The fields the knob-override builders share, so every spelling loads alike."""
+
+    name: str = Field(default="")
+    template: str = Field(default="")
+    secret: SecretStr = Field(default=SecretStr(""))
+    ratio: float = Field(default=1.0)
+
+
+def _config_with_unannotated_knobs() -> type[_KnobSampleFields]:
+    """Every knob overridden with the plain, annotation-free spelling."""
+
+    class UnannotatedKnobs(_KnobSampleFields):
+        env_prefix = "APP_"
+        strip_strings = True
+        url_unquote_secrets = False
+        interpolate_values = False
+        allow_non_finite = False
+        env_selector_var = "APP_ENV"
+        extra_policy = "forbid"
+        extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+        extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+
+    return UnannotatedKnobs
+
+
+def _config_with_classvar_knobs() -> type[_KnobSampleFields]:
+    """Every knob overridden with its declared `ClassVar[...]` type."""
+
+    class ClassVarKnobs(_KnobSampleFields):
+        env_prefix: ClassVar[str] = "APP_"
+        strip_strings: ClassVar[bool] = True
+        url_unquote_secrets: ClassVar[bool] = False
+        interpolate_values: ClassVar[bool] = False
+        allow_non_finite: ClassVar[bool] = False
+        env_selector_var: ClassVar[str | None] = "APP_ENV"
+        extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "forbid"
+        extra_ignored_vars: ClassVar[frozenset[str]] = frozenset({"APP_LEGACY_FLAG"})
+        extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset({"APP_OTEL_"})
+
+    return ClassVarKnobs
+
+
+_KNOB_OVERRIDE_BUILDERS = [
+    pytest.param(_config_with_unannotated_knobs, id="unannotated"),
+    pytest.param(_config_with_classvar_knobs, id="classvar"),
+]
+
+
+class TestClassLevelKnobOverrides:
+    """Subclasses override `DotEnvConfig`'s class-level knobs as class state."""
+
+    @pytest.mark.parametrize("build_config", _KNOB_OVERRIDE_BUILDERS)
+    def test_override_spellings_are_class_state_not_fields(
+        self, build_config: Callable[[], type[_KnobSampleFields]]
+    ) -> None:
+        config_cls = build_config()
+
+        for knob, expected in _KNOB_OVERRIDES.items():
+            assert getattr(config_cls, knob) == expected, knob
+        assert set(_KNOB_OVERRIDES).isdisjoint(config_cls.get_fields())
+
+    @pytest.mark.parametrize("build_config", _KNOB_OVERRIDE_BUILDERS)
+    def test_every_overridden_policy_takes_effect_on_load(
+        self, build_config: Callable[[], type[_KnobSampleFields]]
+    ) -> None:
+        config_cls = build_config()
+
+        loaded = config_cls.load_from_dict(
+            {
+                "APP_NAME": "  padded  ",
+                "APP_TEMPLATE": "${APP_BASE}/v1",
+                "APP_SECRET": "p%40ss",
+                "APP_RATIO": "1.5",
+                "APP_LEGACY_FLAG": "on",
+                "APP_OTEL_TRACE": "1",
+            }
+        )
+
+        assert loaded.name == "padded"
+        assert loaded.template == "${APP_BASE}/v1"
+        assert loaded.secret.get_secret_value() == "p%40ss"
+        assert loaded.ratio == 1.5
+
+        with pytest.raises(UnknownFieldError):
+            config_cls.load_from_dict({"APP_UNMODELLED": "1"})
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"APP_RATIO": "nan"})
+        assert exc_info.value.constraint == "finite"
+
+    @pytest.mark.parametrize("build_config", _KNOB_OVERRIDE_BUILDERS)
+    def test_load_uses_selector_and_interpolation_overrides(
+        self,
+        build_config: Callable[[], type[_KnobSampleFields]],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config_cls = build_config()
+        for environment in ("dev", "prod"):
+            (tmp_path / f".env.{environment}").write_text(
+                f"APP_NAME={environment}\nAPP_TEMPLATE=${{APP_NAME}}/v1\n"
+            )
+        monkeypatch.setenv("APP_ENV", "prod")
+
+        loaded = config_cls.load(env_dir=tmp_path, read_environ=False)
+
+        assert loaded.name == "prod"
+        assert loaded.template == "${APP_NAME}/v1"
+        assert loaded.loaded_with().env == "prod"
+
+    def test_legacy_instance_annotated_override_still_applies(self) -> None:
+        """The earlier instance-annotated spelling still loads at runtime.
+
+        It is no longer type-checked, so new code should use one of the two
+        spellings above; existing configurations keep working.
+        """
+
+        class LegacyConfig(_KnobSampleFields):
+            # Static checkers reject an instance-variable override of the
+            # `ClassVar` declaration. The metaclass still reads the value, so
+            # configurations written against the earlier spelling keep loading.
+            strip_strings: bool = True  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+
+        assert LegacyConfig.load_from_dict({"NAME": "  padded  "}).name == "padded"

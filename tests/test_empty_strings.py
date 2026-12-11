@@ -226,7 +226,7 @@ class TestWhitespaceOnlyExternalValue:
         strip_default = strip_strings
 
         class Config(DotEnvConfig):
-            strip_strings: bool = strip_default
+            strip_strings = strip_default
 
             flag: bool = Field(default=True)
             port: int = Field(default=7)

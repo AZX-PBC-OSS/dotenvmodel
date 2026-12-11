@@ -1286,11 +1286,11 @@ class TestIgnoredVarsAllowlist:
 
         assert exc_info.value.env_var_name == "APP_LEGACY_FLAG"
 
-    def test_annotated_declaration_is_not_discovered_as_a_field(self) -> None:
+    def test_declaration_is_not_discovered_as_a_field(self) -> None:
         class Config(DotEnvConfig):
             env_prefix = "APP_"
             extra_policy = "forbid"
-            extra_ignored_vars: frozenset[str] = frozenset({"APP_LEGACY_FLAG"})
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
             port: int = Field(default=1)
 
         assert Config.load_from_dict({"APP_LEGACY_FLAG": "on"}).port == 1
@@ -1820,11 +1820,11 @@ class TestIgnoredPrefixesDeclaration:
             class Config(DotEnvConfig):
                 extra_ignored_prefixes = frozenset({entry})
 
-    def test_annotated_declaration_is_not_discovered_as_a_field(self) -> None:
+    def test_declaration_is_not_discovered_as_a_field(self) -> None:
         class Config(DotEnvConfig):
             env_prefix = "APP_"
             extra_policy = "forbid"
-            extra_ignored_prefixes: frozenset[str] = frozenset({"APP_OTEL_"})
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
             port: int = Field(default=1)
 
         assert Config.load_from_dict({"APP_OTEL_TRACE": "on"}).port == 1

@@ -67,7 +67,7 @@ class TestStripClassLevelDefault:
         """strip_strings=True strips fields that don't set strip."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
             name: str = Field()
 
@@ -78,7 +78,7 @@ class TestStripClassLevelDefault:
         """strip_strings=False (the default) leaves values untouched."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = False
+            strip_strings = False
 
             name: str = Field()
 
@@ -89,7 +89,7 @@ class TestStripClassLevelDefault:
         """Field(strip=False) wins over strip_strings=True."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
             name: str = Field(strip=False)
             other: str = Field()
@@ -113,7 +113,7 @@ class TestStripClassLevelDefault:
         """strip_strings propagates through normal class inheritance."""
 
         class Base(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
         class Child(Base):
             name: str = Field()
@@ -125,7 +125,7 @@ class TestStripClassLevelDefault:
         """The metaclass must not treat strip_strings as a config field."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
             name: str = Field()
 
@@ -150,7 +150,7 @@ class TestStripNestedSections:
             name: str = Field()
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "x"
@@ -160,11 +160,11 @@ class TestStripNestedSections:
 
         class Inner(DotEnvConfig):
             env_prefix = "INNER_"
-            strip_strings: bool = False
+            strip_strings = False
             name: str = Field()
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "  x  "
@@ -174,7 +174,7 @@ class TestStripNestedSections:
 
         class Inner(DotEnvConfig):
             env_prefix = "INNER_"
-            strip_strings: bool = True
+            strip_strings = True
             name: str = Field()
 
         class Outer(DotEnvConfig):
@@ -194,7 +194,7 @@ class TestStripNestedSections:
             leaf: Leaf = Field()
 
         class Root(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             middle: Middle = Field()
 
         config = Root.load_from_dict({"LEAF_NAME": "  x  "})
@@ -210,11 +210,11 @@ class TestStripNestedSections:
 
         class Middle(DotEnvConfig):
             env_prefix = "MID_"
-            strip_strings: bool = False
+            strip_strings = False
             leaf: Leaf = Field()
 
         class Root(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             middle: Middle = Field()
 
         config = Root.load_from_dict({"LEAF_NAME": "  x  "})
@@ -230,7 +230,7 @@ class TestStripNestedSections:
             pinned: str = Field(strip=False)
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         config = Outer.load_from_dict({"INNER_STRIPPED": "  x  ", "INNER_PINNED": "  x  "})
@@ -247,11 +247,11 @@ class TestStripNestedSections:
 
         class Overriding(DotEnvConfig):
             env_prefix = "OVR_"
-            strip_strings: bool = False
+            strip_strings = False
             name: str = Field()
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inheriting: Inheriting = Field()
             overriding: Overriding = Field()
 
@@ -268,7 +268,7 @@ class TestStripNestedSections:
             mode: Literal["   ", "fast"] = Field(default="fast")
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         assert Outer.load_from_dict({"INNER_MODE": "   "}).inner.mode == "   "
@@ -277,14 +277,14 @@ class TestStripNestedSections:
         """A mixin shared by a section counts as that section's own declaration."""
 
         class NoStrippingMixin:
-            strip_strings: bool = False
+            strip_strings = False
 
         class Inner(NoStrippingMixin, DotEnvConfig):
             env_prefix = "INNER_"
             name: str = Field()
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         assert Outer.load_from_dict({"INNER_NAME": "  x  "}).inner.name == "  x  "
@@ -296,7 +296,7 @@ class TestStripNestedSections:
             name: str = Field()
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field(default_factory=Inner)
 
         assert Inner.load_from_dict({"NAME": "  x  "}).name == "  x  "
@@ -418,7 +418,7 @@ class TestStripOnStringLikeTypes:
         """strip_strings=True does not break non-string fields."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
             port: int = Field()
             hosts: list[str] = Field()
@@ -526,10 +526,10 @@ class TestStripCheapPins:
         """Base True -> Mid False -> Leaf preserves padding; sibling Leaf2(Base) strips."""
 
         class Base(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
 
         class Mid(Base):
-            strip_strings: bool = False
+            strip_strings = False
 
         class Leaf(Mid):
             name: str = Field()
@@ -657,7 +657,7 @@ class TestStripStringsClassLevelValidation:
         """A proper bool True is accepted (regression guard)."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             name: str = Field()
 
         config = Config.load_from_dict({"NAME": "  hello  "})
@@ -667,7 +667,7 @@ class TestStripStringsClassLevelValidation:
         """A proper bool False is accepted (regression guard)."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = False
+            strip_strings = False
             name: str = Field()
 
         config = Config.load_from_dict({"NAME": "  hello  "})
@@ -681,7 +681,7 @@ class TestStripOnLiteralAllStr:
         """Literal['dev','prod'] with strip_strings=True strips '  dev  ' -> 'dev'."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             env: Literal["dev", "prod"] = Field(default="dev")
 
         config = Config.load_from_dict({"ENV": "  dev  "})
@@ -702,7 +702,7 @@ class TestStripOnLiteralAllStr:
         """Literal['dev', 1] is not string-like (not all args are str)."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             env: Literal["dev", 1] = Field(default="dev")  # type: ignore[valid-type]
 
         # Strip should NOT be applied; '  dev  ' fails Literal coercion
@@ -719,7 +719,7 @@ class TestStripYieldsToDeclaredMembers:
         """Literal['   ', 'fast'] resolves its whitespace member under strip_strings=True."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             mode: Literal["   ", "fast"] = Field(default="fast")
 
         assert Config.load_from_dict({"MODE": "   "}).mode == "   "
@@ -736,7 +736,7 @@ class TestStripYieldsToDeclaredMembers:
         """A required Literal resolves its whitespace member instead of rejecting it."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             mode: Literal["   ", "fast"] = Field()
 
         assert Config.load_from_dict({"MODE": "   "}).mode == "   "
@@ -749,7 +749,7 @@ class TestStripYieldsToDeclaredMembers:
             WORD = "word"
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             spacing: Spacing = Field(default=Spacing.WORD)
 
         assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED
@@ -762,7 +762,7 @@ class TestStripYieldsToDeclaredMembers:
             WORD = "word"
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             spacing: Literal[Spacing.PADDED, Spacing.WORD] = Field(default=Spacing.WORD)
 
         assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED
@@ -784,7 +784,7 @@ class TestStripOnDateFields:
 
     def test_class_strip_strings_strips_padded_date(self) -> None:
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             released: date = Field()
 
         assert Config.load_from_dict({"RELEASED": "\t2025-01-15\n"}).released == date(2025, 1, 15)
@@ -793,7 +793,7 @@ class TestStripOnDateFields:
         from dotenvmodel import TypeCoercionError
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             released: date = Field(strip=False)
 
         with pytest.raises(TypeCoercionError, match="Invalid date format"):
@@ -806,7 +806,7 @@ class TestStripOnDateFields:
         from dotenvmodel import TypeCoercionError
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             created: datetime = Field()
 
         with pytest.raises(TypeCoercionError):

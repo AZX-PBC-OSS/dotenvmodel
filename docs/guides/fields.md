@@ -329,7 +329,7 @@ Set the `strip_strings` class attribute to strip every string-like or `date` fie
 
 ```python
 class Config(DotEnvConfig):
-    strip_strings: bool = True
+    strip_strings = True
 
     name: str = Field()  # stripped (inherits class setting)
     literal: str = Field(strip=False)  # per-field override wins
@@ -363,7 +363,7 @@ Two options disable dotenvmodel's transformations for opaque secrets. Both are t
 ```python
 class Config(DotEnvConfig):
     # Class-wide: secrets are opaque, so do not URL-decode them
-    url_unquote_secrets: bool = False
+    url_unquote_secrets = False
 
     # "p%40ss" stays percent-encoded
     api_key: SecretStr = Field()
@@ -501,6 +501,23 @@ A `ClassVar` declaration behaves as ordinary Python class state:
 - Cannot be targeted by `@field_validator` (the metaclass rejects it as an unknown field).
 - Removes an inherited config field when a subclass redeclares that name as `ClassVar`.
 - Never evaluates its inner type argument at runtime, so `ClassVar[TypeCheckingOnly]` succeeds even when `TypeCheckingOnly` is only imported under `if TYPE_CHECKING:`.
+
+### Overriding the Built-in Class-Level Knobs
+
+`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_ignored_vars`, and `extra_ignored_prefixes` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
+
+```python
+from typing import ClassVar, Literal
+
+from dotenvmodel import DotEnvConfig
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "forbid"
+```
+
+The instance-attribute spelling (`env_prefix: str = "APP_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. Use one of the two forms above so the override stays type-checked.
 
 ### Forward-Reference Annotation Resolution
 

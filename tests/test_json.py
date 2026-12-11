@@ -590,7 +590,7 @@ class TestJsonWhitespaceOnlyValue:
         strip_default = strip_strings
 
         class Config(DotEnvConfig):
-            strip_strings: bool = strip_default
+            strip_strings = strip_default
 
             retries: Json[int] = Field(default=3)
             settings: Json[Any] = Field(default={"fallback": True})

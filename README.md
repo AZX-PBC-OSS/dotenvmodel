@@ -463,7 +463,7 @@ Set `strip_strings = True` on the class to strip every string-like field by defa
 
 ```python
 class Config(DotEnvConfig):
-    strip_strings: bool = True
+    strip_strings = True
 
     name: str = Field()  # stripped (inherits class setting)
     literal: str = Field(strip=False)  # per-field override wins
@@ -481,8 +481,8 @@ Two tri-state options disable dotenvmodel's secret-altering transformations, eac
 
 ```python
 class Config(DotEnvConfig):
-    url_unquote_secrets: bool = False  # keep SecretStr values percent-encoded
-    interpolate_values: bool = True  # default: resolve ${VAR} references
+    url_unquote_secrets = False  # keep SecretStr values percent-encoded
+    interpolate_values = True  # default: resolve ${VAR} references
 
     api_key: SecretStr = Field()  # "p%40ss" stays encoded
     encoded_key: SecretStr = Field(url_unquote=True)  # this one is URL-encoded
@@ -1332,6 +1332,8 @@ config = DatabaseConfig.load_from_dict(
 )
 ```
 
+`DotEnvConfig`'s class-level settings — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_ignored_vars`, and `extra_ignored_prefixes` — are declared as `ClassVar[...]`. Override one with an unannotated assignment (as above) or a matching `ClassVar[...]` annotation. The instance-attribute spelling (`env_prefix: str = "DB_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. See [Overriding the Built-in Class-Level Knobs](docs/guides/fields.md#overriding-the-built-in-class-level-knobs).
+
 ### Prefix Behavior
 
 - **Automatic Uppercasing**: Field names are automatically uppercased and prefixed
@@ -1786,9 +1788,9 @@ class LegacyNestedSection(DotEnvConfig):
     env_prefix = "LEGACY_"
 
     # Restore standalone defaults for the whole nested section:
-    strip_strings: bool = False
-    url_unquote_secrets: bool = True
-    interpolate_values: bool = True
+    strip_strings = False
+    url_unquote_secrets = True
+    interpolate_values = True
 
     token: SecretStr = Field()
     raw_value: str = Field()

@@ -1435,11 +1435,18 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `extra_ignored_vars`: a `frozenset` of non-empty, non-whitespace
             strings, checked at class-definition time.
 
+        Every knob above is a class variable (`ClassVar[...]`), not a field
+        and not an instance attribute. Override one in a subclass with an
+        unannotated assignment (`strip_strings = True`) or a matching
+        `ClassVar[...]` annotation. The instance-attribute spelling
+        (`strip_strings: bool = True`) still loads at runtime, but static type
+        checkers now reject it as an incompatible override.
+
     Example:
         ```python
         class AppConfig(DotEnvConfig):
-            env_prefix: str = "APP_"
-            strip_strings: bool = True
+            env_prefix = "APP_"
+            strip_strings = True
 
             # Required fields
             database_url: str = Field()
@@ -1500,33 +1507,37 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # annotation alone gives type checkers the declaration without a runtime
     # entry; per-subclass entries are set by the caching module.
     _cached_instance: ClassVar["DotEnvConfig | None"]
-    env_prefix: str = ""  # Class-level prefix for environment variables (default: no prefix)
-    strip_strings: bool = False  # Class-level default for stripping string values
+    # Class-level knobs: class state, never environment-backed fields. A
+    # subclass overrides one with an unannotated assignment or a matching
+    # `ClassVar[...]`; the metaclass's `_CLASS_SETTINGS` keeps both spellings
+    # out of the field map.
+    env_prefix: ClassVar[str] = ""
+    strip_strings: ClassVar[bool] = False
     # Class-level defaults for the per-field value-fidelity options; resolved
     # per section at load time, with nested sections inheriting from their
     # enclosing section unless overridden on the nested class or an
     # intermediate base/mixin.
-    url_unquote_secrets: bool = True
-    interpolate_values: bool = True
+    url_unquote_secrets: ClassVar[bool] = True
+    interpolate_values: ClassVar[bool] = True
     # Whether unbounded float/Decimal fields may hold NaN and signed
     # infinities. Inherited by nested sections like the other processing
     # policies; per-field Field(finite=...) wins.
-    allow_non_finite: bool = True
+    allow_non_finite: ClassVar[bool] = True
     # Absolute name of the variable that selects the environment (no prefix);
     # consulted only when load() receives no explicit env.
-    env_selector_var: str | None = None
+    env_selector_var: ClassVar[str | None] = None
     # Unknown-key policy for this class's load; the root class's value governs
     # its whole nested tree.
-    extra_policy: Literal["ignore", "warn", "forbid"] = "ignore"
+    extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "ignore"
     # Exact env var names exempted from the extra_policy scan. Used as written
     # (full, exact, case-sensitive) and accumulated across the nested tree;
     # the metaclass validates the declaration at class-definition time.
-    extra_ignored_vars: frozenset[str] = frozenset()
+    extra_ignored_vars: ClassVar[frozenset[str]] = frozenset()
     # Env var name prefixes exempted from the extra_policy scan. Matching is a
     # literal, case-sensitive `startswith` accumulated across the nested tree;
     # an exemption only — it never supplies prefix scope and never advertises
     # a namespace through env_prefixes()/describe().
-    extra_ignored_prefixes: frozenset[str] = frozenset()
+    extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset()
 
     def _process_field(
         self,

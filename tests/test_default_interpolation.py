@@ -814,7 +814,7 @@ class TestInterpolationOptOut:
         (tmp_path / ".env").write_text("BASE=http://base.internal\nOPAQUE=${BASE}/v1\n")
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
 
             opaque: str = Field()
 
@@ -827,7 +827,7 @@ class TestInterpolationOptOut:
         (tmp_path / ".env").write_text("BASE=http://base.internal\nPINNED=${BASE}/v1\n")
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
 
             pinned: str = Field(interpolate=True)
 
@@ -840,7 +840,7 @@ class TestInterpolationOptOut:
         (tmp_path / ".env").write_text("BASE=http://base.internal\nOPAQUE=${BASE}/v1\n")
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = True
+            interpolate_values = True
 
             opaque: str = Field(interpolate=False)
 
@@ -871,7 +871,7 @@ class TestInterpolationOptOut:
         monkeypatch.setenv("BASE", "http://from-env")
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
 
             opaque: str = Field()
             from_default: str = Field(default="${BASE}/v1")
@@ -916,12 +916,12 @@ class TestInterpolationOptOut:
         (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
 
         class Base(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
 
             opaque: str = Field()
 
         class Child(Base):
-            interpolate_values: bool = True
+            interpolate_values = True
 
         # Load Base before Child so resolving Base's False default against the
         # shared FieldInfo would corrupt Child if with_class_defaults() mutated in place.
@@ -942,7 +942,7 @@ class TestInterpolationOptOut:
             opaque: str = Field()
 
         class Outer(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             own: str = Field()
             inner: Inner = Field()
 
@@ -962,7 +962,7 @@ class TestInterpolationOptOut:
             from_default: str = Field(default="${BASE}/v1")
 
         class Outer(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             inner: Inner = Field()
 
         assert Outer.load(env_dir=tmp_path).inner.from_default == "${BASE}/v1"
@@ -981,11 +981,11 @@ class TestInterpolationOptOut:
 
         class Overriding(DotEnvConfig):
             env_prefix = "OVERRIDING_"
-            interpolate_values: bool = True
+            interpolate_values = True
             opaque: str = Field()
 
         class Root(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             inheriting: Inheriting = Field()
             overriding: Overriding = Field()
 
@@ -1001,11 +1001,11 @@ class TestInterpolationOptOut:
         )
 
         class Inner(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             opaque: str = Field()
 
         class Outer(DotEnvConfig):
-            interpolate_values: bool = True
+            interpolate_values = True
             own: str = Field()
             inner: Inner = Field()
 
@@ -1027,7 +1027,7 @@ class TestInterpolationOptOut:
             leaf: Leaf = Field()
 
         class Root(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             middle: Middle = Field()
 
         assert Root.load(env_dir=tmp_path).middle.leaf.opaque == "${BASE}/v1"
@@ -1043,7 +1043,7 @@ class TestInterpolationOptOut:
             pinned: str = Field(interpolate=True)
 
         class Outer(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             inner: Inner = Field()
 
         config = Outer.load(env_dir=tmp_path)
@@ -1055,7 +1055,7 @@ class TestInterpolationOptOut:
         """The metaclass must not turn the class setting into an env-var field."""
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
 
             opaque: str = Field()
 
@@ -1097,7 +1097,7 @@ class TestInterpolationOptOut:
         (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
 
             opaque: str = Field()
 
