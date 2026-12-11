@@ -1380,32 +1380,39 @@ class TestTypedAdoption:
         assert_secret_absent_from_chain(exc_info.value, "plaintext-token", "first")
 
     def test_unsupported_declared_type_is_rejected(self) -> None:
-        class Dates(DotEnvConfig):
+        class Unsupported(DotEnvConfig):
             env_prefix = "OVR_UNSUPPORTED_"
-            day: date = Field(default=date(2024, 1, 1))
+            value: complex = Field(default=complex(1, 0))
 
-        config = Dates.load_from_dict({})
+        config = Unsupported.load_from_dict({})
 
         with pytest.raises(TypeCoercionError, match="Unsupported type"):
-            config.with_overrides(day=date(2024, 2, 2))
+            config.with_overrides(value=complex(2, 3))
 
     def test_typed_scalar_kinds_are_accepted_and_mismatches_rejected(self) -> None:
         class Scalars(DotEnvConfig):
             env_prefix = "OVR_SCALARS_"
             identifier: UUID = Field(default=UUID(int=0))
             started: datetime = Field(default=datetime(2024, 1, 1, tzinfo=UTC))
+            day: date = Field(default=date(2024, 1, 1))
             window: timedelta = Field(default=timedelta(minutes=1))
             where: Path = Field(default=Path("/tmp"), resolve_path=False)
 
         config = Scalars.load_from_dict({})
         identifier = UUID("12345678-1234-5678-1234-567812345678")
         started = datetime(2025, 5, 5, tzinfo=UTC)
+        day = date(2025, 5, 5)
         window = timedelta(seconds=30)
 
-        copy = config.with_overrides(identifier=identifier, started=started, window=window)
+        copy = config.with_overrides(identifier=identifier, started=started, day=day, window=window)
 
-        assert (copy.identifier, copy.started, copy.window) == (identifier, started, window)
-        for field_name in ("identifier", "started", "window", "where"):
+        assert (copy.identifier, copy.started, copy.day, copy.window) == (
+            identifier,
+            started,
+            day,
+            window,
+        )
+        for field_name in ("identifier", "started", "day", "window", "where"):
             with pytest.raises(TypeCoercionError, match="does not match"):
                 config.with_overrides({field_name: 5})
 
@@ -2325,3 +2332,312 @@ class TestAssembledLifecycle:
         # The first copy kept its own record and still refuses pickling.
         with pytest.raises(TypeError, match="recorded overrides"):
             pickle.dumps(config)
+
+
+class TestOptionalNestedSectionOverrides:
+    """`Optional[NestedConfig]` activation, deactivation, cloning, and provenance
+    across `load(..., overrides=...)` and `with_overrides()`."""
+
+    def test_load_overrides_activates_and_deactivates_optional_section(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "OVR_OPT_CACHE_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=6379)
+
+        class ReqDb(DotEnvConfig):
+            env_prefix = "OVR_REQ_DB_"
+            host: str = Field(default="db.local")
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_OPT_APP_"
+            name: str = Field(default="svc")
+            db: ReqDb = Field(default_factory=ReqDb)
+            cache: OptCache | None = Field(default=None)
+
+        # Mapping override activates the optional section even when zero env vars are set.
+        activated = App.load(read_dotfiles=False, overrides={"cache": {"host": "override-host"}})
+        assert activated.cache is not None
+        assert activated.cache.is_loaded is True
+        assert activated.cache.host == "override-host"
+        assert activated.cache.port == 6379
+        assert dict(activated.cache.field_sources) == {"host": "override", "port": "default"}
+        assert "cache" not in activated.field_sources
+
+        # Partial mapping override merges cleanly with env/dotenv siblings.
+        (tmp_path / ".env").write_text("OVR_OPT_CACHE_PORT=6381\n")
+        merged = App.load(
+            env_dir=tmp_path, load_local=False, overrides={"cache": {"host": "override-host"}}
+        )
+        assert merged.cache is not None
+        assert merged.cache.host == "override-host"
+        assert merged.cache.port == 6381
+        assert dict(merged.cache.field_sources) == {"host": "override", "port": "dotenv"}
+
+        # Empty mapping override activates the optional section with defaults/cascade.
+        empty_activated = App.load(read_dotfiles=False, overrides={"cache": {}})
+        assert empty_activated.cache is not None
+        assert empty_activated.cache.is_loaded is True
+        assert empty_activated.cache.host == "localhost"
+
+        # Explicit None deactivates the optional section even when env vars are set.
+        monkeypatch.setenv("OVR_OPT_CACHE_HOST", "env-host")
+        deactivated = App.load(env_dir=tmp_path, load_local=False, overrides={"cache": None})
+        assert deactivated.cache is None
+        assert "cache" not in deactivated.field_sources
+        assert "cache" not in deactivated.fields_set
+
+        # None on a non-optional nested section still fails fast with TypeError before I/O.
+        with pytest.raises(TypeError, match="must be a mapping of field names"):
+            App.load(env_dir=tmp_path / "missing-dir", overrides={"db": None})
+
+        # Invalid non-mapping value for an optional section fails fast with TypeError.
+        with pytest.raises(TypeError, match="must be a mapping of field names or None"):
+            App.load(env_dir=tmp_path / "missing-dir", overrides={"cache": "bad"})
+        with pytest.raises(TypeError, match="must be a mapping of field names or None"):
+            App.load(env_dir=tmp_path / "missing-dir", overrides={"cache": OptCache()})
+
+    def test_with_overrides_transitions_optional_section_immutably_with_policies_and_hooks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hook_order: list[str] = []
+
+        class OptMetrics(DotEnvConfig):
+            env_prefix = "OVR_WO_METRICS_"
+            host: str = Field(default="metrics.local")
+            port: int = Field(default=9090)
+            ratio: float = Field(default=1.0)
+
+            def post_load(self) -> None:
+                hook_order.append(f"metrics:{self.host}")
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_WO_APP_"
+            strip_strings = True
+            allow_non_finite = False
+            name: str = Field(default="app")
+            metrics: OptMetrics | None = Field(default=None)
+
+            def post_load(self) -> None:
+                hook_order.append(f"root:{'none' if self.metrics is None else self.metrics.host}")
+
+        # 1. Start inactive (metrics is None): cloning for an unrelated leaf override is safe.
+        base = App.load(read_dotfiles=False)
+        assert base.metrics is None
+        renamed = base.with_overrides(name="  renamed  ")
+        assert renamed.name == "renamed"
+        assert renamed.metrics is None
+
+        # 2. Activating from None materializes a fresh loaded section with inherited policies
+        #    and runs post_load() on the newly activated section then root, without mutating base.
+        hook_order.clear()
+        activated = base.with_overrides({"metrics": {"host": "  otel.prod  "}})
+        assert base.metrics is None
+        assert activated.metrics is not None
+        assert activated.metrics.is_loaded is True
+        assert activated.metrics.host == "otel.prod"
+        assert activated.metrics.port == 9090
+        assert dict(activated.metrics.field_sources) == {
+            "host": "override",
+            "port": "default",
+            "ratio": "default",
+        }
+        assert hook_order == ["metrics:otel.prod", "root:otel.prod"]
+
+        # Inherited allow_non_finite=False is enforced when activating from None.
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            base.with_overrides({"metrics": {"ratio": float("nan")}})
+        assert exc_info.value.constraint == "finite"
+        assert base.metrics is None
+
+        # 3. Partial override on an already-active optional section deep-clones without mutation.
+        hook_order.clear()
+        updated = activated.with_overrides({"metrics": {"port": 9191}})
+        assert activated.metrics.port == 9090
+        assert updated.metrics is not None
+        assert updated.metrics is not activated.metrics
+        assert updated.metrics.host == "otel.prod"
+        assert updated.metrics.port == 9191
+        assert dict(updated.metrics.field_sources) == {
+            "host": "override",
+            "port": "override",
+            "ratio": "default",
+        }
+        assert hook_order == ["metrics:otel.prod", "root:otel.prod"]
+
+        # 4. Deactivating an active optional section to None leaves the source untouched
+        #    and records the deactivation for reload().
+        hook_order.clear()
+        deactivated = updated.with_overrides({"metrics": None})
+        assert deactivated.metrics is None
+        assert updated.metrics is not None
+        assert updated.metrics.host == "otel.prod"
+        assert hook_order == ["root:none"]
+
+        monkeypatch.setenv("OVR_WO_METRICS_HOST", "env-metrics")
+        deactivated.reload()
+        assert deactivated.metrics is None
+        deactivated.reload(overrides={})
+        assert deactivated.metrics is not None
+        assert deactivated.metrics.host == "env-metrics"
+
+
+class TestTypedDateTemporalFiniteAndCaseInsensitiveOverrides:
+    """Typed overrides enforce `date` vs `datetime`, temporal bounds, finiteness,
+    and `case_sensitive=False` canonicalization consistently with `load()`."""
+
+    def test_date_override_accepts_date_and_rejects_datetime_scalar_and_collection(self) -> None:
+        class Schedule(DotEnvConfig):
+            env_prefix = "OVR_DATE_"
+            day: date = Field(default=date(2025, 1, 1))
+            optional_day: date | None = Field(default=None)
+            started: datetime = Field(default=datetime(2025, 1, 1, tzinfo=UTC))
+            holidays: list[date] = Field(default_factory=list)
+            window: tuple[date, datetime] = Field(
+                default=(date(2025, 1, 1), datetime(2025, 1, 2, tzinfo=UTC))
+            )
+
+        cfg = Schedule.load_from_dict({})
+        target_day = date(2025, 6, 15)
+        target_dt = datetime(2025, 6, 15, 12, 0, tzinfo=UTC)
+
+        copy = cfg.with_overrides(
+            day=target_day,
+            optional_day=target_day,
+            started=target_dt,
+            holidays=[target_day],
+            window=(target_day, target_dt),
+        )
+        assert copy.day == target_day
+        assert copy.optional_day == target_day
+        assert copy.started == target_dt
+        assert copy.holidays == [target_day]
+        assert copy.window == (target_day, target_dt)
+        assert copy.with_overrides(optional_day=None).optional_day is None
+
+        # datetime is a subclass of date in Python — must be rejected on date fields.
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            cfg.with_overrides(day=target_dt)
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            cfg.with_overrides(optional_day=target_dt)
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            cfg.with_overrides(holidays=[target_dt])
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            cfg.with_overrides(window=(target_dt, target_dt))
+
+        # Bare date must be rejected on datetime fields.
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            cfg.with_overrides(started=target_day)
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            cfg.with_overrides(window=(target_day, target_day))
+
+    def test_temporal_bounds_and_naive_aware_mismatch_on_typed_overrides(self) -> None:
+        class BoundedTemporal(DotEnvConfig):
+            env_prefix = "OVR_TEMP_"
+            day: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2025, 1, 1),
+                le=date(2025, 12, 31),
+            )
+            at: datetime = Field(
+                default=datetime(2025, 6, 1, tzinfo=UTC),
+                ge=datetime(2025, 1, 1, tzinfo=UTC),
+            )
+            timeout: timedelta = Field(
+                default=timedelta(seconds=30),
+                gt=timedelta(seconds=5),
+                lt=timedelta(minutes=5),
+            )
+
+        cfg = BoundedTemporal.load_from_dict({})
+
+        with pytest.raises(ConstraintViolationError) as day_err:
+            cfg.with_overrides(day=date(2024, 12, 31))
+        assert day_err.value.constraint == "ge=2025-01-01"
+
+        # Naive datetime against aware bound raises ConstraintViolationError, never TypeError.
+        with pytest.raises(ConstraintViolationError):
+            cfg.with_overrides(
+                at=datetime(2025, 6, 1, 12, 0)  # noqa: DTZ001 — intentionally naive to test mismatch
+            )
+
+        with pytest.raises(ConstraintViolationError) as td_err:
+            cfg.with_overrides(timeout=timedelta(seconds=5))
+        assert td_err.value.constraint.startswith("gt=")
+
+        # validate=False bypasses built-in temporal bounds cleanly.
+        unvalidated = cfg.with_overrides(
+            day=date(2024, 12, 31), timeout=timedelta(seconds=1), validate=False
+        )
+        assert unvalidated.day == date(2024, 12, 31)
+        assert unvalidated.timeout == timedelta(seconds=1)
+
+    def test_finiteness_policy_and_field_finite_reject_typed_non_finite_overrides(self) -> None:
+        class StrictChild(DotEnvConfig):
+            env_prefix = "OVR_FIN_CHILD_"
+            weight: float = Field(default=1.0)
+
+        class StrictNumbers(DotEnvConfig):
+            env_prefix = "OVR_FIN_"
+            allow_non_finite = False
+            rate: float = Field(default=0.5)
+            amount: Decimal = Field(default=Decimal("1.0"))
+            child: StrictChild = Field(default_factory=StrictChild)
+
+        class FieldFiniteOnly(DotEnvConfig):
+            env_prefix = "OVR_FIN_FIELD_"
+            ratio: float = Field(default=1.0, finite=True)
+
+        cfg = StrictNumbers.load_from_dict({})
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                cfg.with_overrides(rate=bad_val)
+            assert exc_info.value.constraint == "finite"
+
+        for bad_dec in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")):
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                cfg.with_overrides(amount=bad_dec)
+            assert exc_info.value.constraint == "finite"
+
+        # Inherited allow_non_finite=False reaches nested section overrides too.
+        with pytest.raises(ConstraintViolationError) as nested_err:
+            cfg.with_overrides({"child": {"weight": float("nan")}})
+        assert nested_err.value.constraint == "finite"
+
+        # Layered load(overrides=...) and Field(finite=True) enforce the same rule.
+        with pytest.raises(ConstraintViolationError) as load_err:
+            StrictNumbers.load(read_dotfiles=False, overrides={"rate": float("inf")})
+        assert load_err.value.constraint == "finite"
+
+        field_cfg = FieldFiniteOnly.load_from_dict({})
+        with pytest.raises(ConstraintViolationError) as field_err:
+            field_cfg.with_overrides(ratio=float("nan"))
+        assert field_err.value.constraint == "finite"
+
+        # validate=False skips the built-in finiteness constraint.
+        relaxed = cfg.with_overrides(rate=float("inf"), validate=False)
+        assert relaxed.rate == float("inf")
+
+    def test_case_insensitive_canonicalization_in_overrides(self) -> None:
+        class Modes(DotEnvConfig):
+            env_prefix = "OVR_CASE_"
+            mode: Literal["PROD", "DEV"] = Field(default="DEV", case_sensitive=False)
+            tier: str = Field(default="FREE", choices=["FREE", "PRO"], case_sensitive=False)
+
+        cfg = Modes.load_from_dict({})
+        updated = cfg.with_overrides(mode="prod", tier="pro")
+        assert updated.mode == "PROD"
+        assert updated.tier == "PRO"
+        assert dict(updated.field_sources) == {"mode": "override", "tier": "override"}
+
+        # validate=False still canonicalizes matching spellings consistently.
+        unvalidated = cfg.with_overrides(mode="prod", tier="pro", validate=False)
+        assert unvalidated.mode == "PROD"
+        assert unvalidated.tier == "PRO"
+
+        # Layered load(overrides=...) canonicalizes and records "override".
+        loaded = Modes.load(read_dotfiles=False, overrides={"mode": "prod", "tier": "pro"})
+        assert loaded.mode == "PROD"
+        assert loaded.tier == "PRO"
+        assert dict(loaded.field_sources) == {"mode": "override", "tier": "override"}

@@ -10,7 +10,7 @@ variable name, or a nested section container fails before any dotfile I/O.
 import logging
 from functools import reduce
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
@@ -858,3 +858,96 @@ class TestAssembledLeafParity:
         assert StackRoot.load_field("db.port", env_dir=tmp_path) == 5432
         assert StackRoot.load_field("service_name", env_dir=tmp_path) == "stack"
         assert _stack_post_load_calls == []
+
+
+class TestLoadFieldMultiAliasOptionalAndPolicies:
+    """`load_field()` honours multi-alias fallback, optional nested sections,
+    inherited finiteness policies, and case-insensitive canonicalization."""
+
+    def test_multi_alias_fallback_honours_layer_precedence_and_reports_matched_alias(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        observed: list[str] = []
+
+        def record_ctx(value: int, ctx: ValidatorContext) -> int:
+            observed.append(ctx.env_var_name)
+            return value
+
+        class AliasConfig(DotEnvConfig):
+            required_other: str = Field()
+            port: int = Field(
+                alias=["LFD_NEW_PORT", "LFD_OLD_PORT"],
+                ge=1,
+                validator=record_ctx,
+            )
+
+        (tmp_path / ".env").write_text("LFD_NEW_PORT=8080\n")
+        monkeypatch.setenv("LFD_OLD_PORT", "9090")
+
+        # Source-layer-first: os.environ fallback beats .env primary when override=False.
+        assert AliasConfig.load_field("port", env_dir=tmp_path, load_local=False) == 9090
+        assert observed[-1] == "LFD_OLD_PORT"
+
+        # override=True flips layer priority: .env fallback beats os.environ primary.
+        monkeypatch.delenv("LFD_OLD_PORT")
+        monkeypatch.setenv("LFD_NEW_PORT", "7070")
+        (tmp_path / ".env").write_text("LFD_OLD_PORT=6060\n")
+        assert (
+            AliasConfig.load_field("port", env_dir=tmp_path, override=True, load_local=False)
+            == 6060
+        )
+        assert observed[-1] == "LFD_OLD_PORT"
+
+        # Validation error reports the actual matched fallback alias.
+        (tmp_path / ".env").write_text("LFD_OLD_PORT=0\n")
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            AliasConfig.load_field("port", env_dir=tmp_path, override=True, load_local=False)
+        assert exc_info.value.env_var_name == "LFD_OLD_PORT"
+
+        # Passing a fallback alias as field_name fails fast with an actionable ValueError.
+        with pytest.raises(ValueError, match=r"LFD_OLD_PORT.*port"):
+            AliasConfig.load_field("LFD_OLD_PORT", env_dir=tmp_path / "does-not-exist")
+
+    def test_optional_nested_section_leaf_loads_and_section_container_fails_before_io(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class OptBackend(DotEnvConfig):
+            env_prefix = "LFD_OPT_"
+            host: str = Field()
+            secret_token: str = Field()  # required sibling left unset
+            ratio: float = Field(default=1.0)
+
+        class OptApp(DotEnvConfig):
+            env_prefix = "LFD_APP_"
+            strip_strings = True
+            allow_non_finite = False
+            root_required: str = Field()  # required root leaf left unset
+            backend: OptBackend | None = Field(default=None)
+
+        monkeypatch.setenv("LFD_OPT_HOST", "  db.internal  ")
+        assert OptApp.load_field("backend.host", read_dotfiles=False) == "db.internal"
+
+        # Inherited allow_non_finite=False applies to the optional section's leaf.
+        monkeypatch.setenv("LFD_OPT_RATIO", "nan")
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            OptApp.load_field("backend.ratio", read_dotfiles=False)
+        assert exc_info.value.constraint == "finite"
+
+        # Passing the optional section container name fails fast before dotfile I/O.
+        with pytest.raises(ValueError, match=r"nested config section.*backend\.host"):
+            OptApp.load_field("backend", env_dir=tmp_path / "missing-dir")
+
+    def test_case_insensitive_canonicalization_in_load_field(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class ModeConfig(DotEnvConfig):
+            env_prefix = "LFD_CASE_"
+            mode: Literal["PROD", "DEV"] = Field(default="DEV", case_sensitive=False)
+            tier: str = Field(default="FREE", choices=["FREE", "PRO"], case_sensitive=False)
+
+        monkeypatch.setenv("LFD_CASE_MODE", "prod")
+        monkeypatch.setenv("LFD_CASE_TIER", "pro")
+
+        assert ModeConfig.load_field("mode", read_dotfiles=False) == "PROD"
+        assert ModeConfig.load_field("tier", read_dotfiles=False) == "PRO"
+        assert ModeConfig.load_field("tier", read_dotfiles=False, validate=False) == "PRO"

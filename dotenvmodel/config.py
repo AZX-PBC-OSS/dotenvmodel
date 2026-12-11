@@ -1649,6 +1649,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     f"cyclic nested configuration: {chain}; a DotEnvConfig class "
                     "cannot contain itself directly or indirectly"
                 )
+
             def _load_section(
                 *, empty: bool = False, instance: "DotEnvConfig | None" = None
             ) -> _ProcessedField:

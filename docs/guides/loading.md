@@ -77,7 +77,7 @@ class AppConfig(DotEnvConfig):
 config = AppConfig.load(overrides={"debug": True, "db": {"port": 5433}})
 ```
 
-Precedence becomes `overrides > process environment / .env cascade > field default`, whatever `override` and `read_environ` resolve to. Keys are **Python field names** — never environment variable names, and never dotted paths. A nested section takes a nested mapping, and only the fields it names are overridden, so its siblings keep resolving from the cascade with their own provenance:
+Precedence becomes `overrides > process environment / .env cascade > field default`, whatever `override` and `read_environ` resolve to. Keys are **Python field names** — never environment variable names, and never dotted paths. A nested section takes a nested mapping, and only the fields it names are overridden, so its siblings keep resolving from the cascade with their own provenance; an optional nested section (`Nested | None`) is activated by a mapping override even when no environment variables are set, or explicitly deactivated to `None` with `{"section": None}` (whereas `None` on a non-optional section raises `TypeError`):
 
 ```python
 class Database(DotEnvConfig):

@@ -174,9 +174,11 @@ def _validate_override_tree(cls: type[DotEnvConfig], overrides: Mapping[str, obj
         if section is None:  # pragma: no cover - invariant guaranteed by partitioning
             continue
         child_cls, optional = section
-        if child_overrides is None:
-            has_overrides = True
-        elif _validate_override_tree(child_cls, child_overrides) or optional:
+        if (
+            child_overrides is None
+            or _validate_override_tree(child_cls, child_overrides)
+            or optional
+        ):
             has_overrides = True
     return has_overrides
 

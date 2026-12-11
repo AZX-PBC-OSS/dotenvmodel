@@ -1634,3 +1634,67 @@ class TestReloadOptionalSectionPolicies:
         config.reload()
         assert config.ratios is not None
         assert config.ratios.ratio == math.inf
+
+
+class TestReloadOptionalSectionOverrides:
+    """`reload()` replays both activation and `None` deactivation overrides on
+    `Optional[NestedConfig]` sections, and `reload(overrides={})` restores
+    environment-driven activation."""
+
+    def test_reload_replays_activation_and_deactivation_overrides_and_clears_them(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "RLD_OPT_CACHE_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=6379)
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_OPT_APP_"
+            cache: OptCache | None = Field(default=None)
+
+        # 1. Activation override survives bare reload() and picks up new sibling env values.
+        cfg = App.load(env_dir=tmp_path, load_local=False, overrides={"cache": {"host": "ovr"}})
+        assert cfg.cache is not None
+        assert cfg.cache.host == "ovr"
+        assert cfg.cache.port == 6379
+
+        (tmp_path / ".env").write_text("RLD_OPT_CACHE_PORT=6380\n")
+        cfg.reload()
+        assert cfg.cache is not None
+        assert cfg.cache.host == "ovr"
+        assert cfg.cache.port == 6380
+        assert dict(cfg.cache.field_sources) == {"host": "override", "port": "dotenv"}
+
+        # Clearing overrides lets the environment govern activation again.
+        (tmp_path / ".env").write_text("")
+        cfg.reload(overrides={})
+        assert cfg.cache is None
+
+        # 2. Deactivation override (None) suppresses env activation across bare reload().
+        monkeypatch.setenv("RLD_OPT_CACHE_HOST", "env-redis")
+        cfg.reload(overrides={"cache": None})
+        assert cfg.cache is None
+
+        cfg.reload()
+        assert cfg.cache is None
+
+        # Clearing the None override restores env-driven activation.
+        cfg.reload(overrides={})
+        assert cfg.cache is not None
+        assert cfg.cache.host == "env-redis"
+        assert cfg.cache.field_sources["host"] == "environ"
+
+        # 3. Activation via with_overrides() from None replays on bare reload().
+        monkeypatch.delenv("RLD_OPT_CACHE_HOST")
+        inactive = App.load(read_dotfiles=False)
+        assert inactive.cache is None
+        activated = inactive.with_overrides({"cache": {"host": "from-with-overrides"}})
+        assert activated.cache is not None
+        assert activated.cache.host == "from-with-overrides"
+
+        activated.reload()
+        assert activated.cache is not None
+        assert activated.cache.host == "from-with-overrides"
+        assert activated.cache.field_sources["host"] == "override"
+        assert inactive.cache is None
