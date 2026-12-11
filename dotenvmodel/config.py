@@ -6,7 +6,7 @@ import logging
 import os
 import sys
 from collections import ChainMap
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import MemberDescriptorType
@@ -17,11 +17,16 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._schema import (
     ConfigEnvSchema,
+    FieldSpec,
     SectionPolicies,
     env_schema,
+    filter_unknown_env_vars,
     is_nested_config_type,
+    leaf_fields,
     resolve_section_policies,
+    validate_strict_policy_scope,
 )
+from dotenvmodel._sensitive_values import iter_secret_strings
 from dotenvmodel._typing import (
     is_optional_type,
     resolve_type_aliases,
@@ -69,7 +74,7 @@ from dotenvmodel.metaclass import ConfigMeta
 from dotenvmodel.types import (
     BaseDsn,
     SecretStr,
-    contains_sensitive_type,
+    is_field_sensitive,
     is_sensitive_type,
     is_sensitive_value,
 )
@@ -98,12 +103,10 @@ def _masked_report_value(value: Any, field_type: TypeForm[Any]) -> Any:
 def _is_sensitive_field(field_info: FieldInfo, field_type: TypeForm[Any]) -> bool:
     """True when a field's value must be masked on error/display paths.
 
-    Combines the declared-type rule — ``SecretStr``, ``BaseDsn``, or a
-    collection/nested generic holding one of them — with the per-field
-    ``sensitive=True`` opt-in, so every masking site makes the same decision
-    from one predicate.
+    Delegates to the canonical ``dotenvmodel.types.is_field_sensitive``
+    predicate so every masking site makes the same decision.
     """
-    return field_info.sensitive or contains_sensitive_type(field_type)
+    return is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
 
 
 def _is_dsn_field(field_type: TypeForm[Any]) -> bool:
@@ -682,9 +685,13 @@ def _unknown_env_var_names(
 ) -> list[str]:
     """Candidate keys in scope that no field in the tree recognises, sorted.
 
-    A dict load's candidates are exactly its keys, before prefix-scope
-    filtering. An environment load inspects both value layers —
-    `os.environ` (only when `read_environ`) and
+    Gathers this load's candidate keys, then hands them to the shared
+    `filter_unknown_env_vars()` engine, so `extra_policy` applies exactly the
+    scope, recognition, and exemption rules every other namespace inspection
+    uses. A dict load's candidates are exactly its keys, before prefix-scope
+    filtering; each leaf's Python name is also recognised there, matching
+    `load_from_dict()`'s documented field-name fallback. An environment load
+    inspects both value layers — `os.environ` (only when `read_environ`) and
     the merged dotfile values — even though `override` picks only one as the
     value source: a key that would be ignored today is still a typo worth
     reporting.
@@ -693,28 +700,15 @@ def _unknown_env_var_names(
     candidate is in scope. In production that is reachable for the
     application's own dotfiles with `read_environ=False` and for validating
     dict loads (whose candidates the caller's dict bounds); loads that read
-    the process environment are gated by `_check_strict_policy_scope`, which
-    requires a non-empty root `env_prefix`, or an empty-prefix root container
-    with at least one prefixed nested section where every leaf sits under a
-    prefixed section or declares a non-empty `alias`.
-
-    A key named in any class's `extra_ignored_vars` is recognised even though
-    no field reads it, so applications sharing a prefix can exempt their own
-    known variables without disabling the policy. Matching is exact, full,
-    and case-sensitive: entries are not prefixed, globbed, or case-folded.
+    the process environment are gated by `_check_strict_policy_scope`.
     """
     if env_source is not None:
-        candidates: set[str] = set(env_source)
+        candidates = set(env_source) - schema.dict_field_names
     else:
         candidates = set(os.environ) if read_environ else set()
         if dotenv_layer is not None:
             candidates.update(dotenv_layer.values)
-    if schema.prefixes:
-        candidates = {name for name in candidates if name.startswith(schema.prefixes)}
-    recognized = schema.env_names | schema.ignored_vars
-    if env_source is not None:
-        recognized = recognized | schema.dict_field_names
-    return sorted(candidates - recognized)
+    return filter_unknown_env_vars(candidates, schema)
 
 
 def _check_unknown_env_vars(
@@ -733,9 +727,9 @@ def _check_unknown_env_vars(
     nested loads never run it again — no duplicate warnings or errors.
     `warn` logs one names-only warning listing every unknown key, sorted;
     `forbid` appends one `UnknownFieldError` per key to *errors* so they
-    aggregate with field errors like any other validation failure. Names
-    allowlisted through any class's `extra_ignored_vars` are recognised and
-    never reported.
+    aggregate with field errors like any other validation failure. Names and
+    prefixes allowlisted through any class's `extra_ignored_vars` /
+    `extra_ignored_prefixes` are recognised and never reported.
 
     Args:
         cls: The root config class whose policy governs this load.
@@ -773,7 +767,8 @@ def _check_unknown_env_vars(
         logger.warning(
             f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
             f"scope: {', '.join(unknown)}. Remove them, add matching fields, list them "
-            "in extra_ignored_vars, or set extra_policy='forbid' to raise instead."
+            "in extra_ignored_vars or extra_ignored_prefixes, or set "
+            "extra_policy='forbid' to raise instead."
         )
         return
     errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
@@ -790,12 +785,6 @@ def _check_strict_policy_scope(
     unknown. A dotfile-only load is config-owned and needs no prefix, and a
     dict load's candidates are bounded by the caller's dict.
 
-    The scope may come from the root class's own `env_prefix`, or from the
-    nested sections that hold its leaves: an empty-prefix container is valid
-    when at least one nested section declares an `env_prefix` and no leaf
-    anywhere in the tree would read an unprefixed variable (every leaf sits
-    under a prefixed section or declares a non-empty alias).
-
     Args:
         cls: The root config class being loaded.
         read_environ: Whether this load reads the process environment.
@@ -803,16 +792,15 @@ def _check_strict_policy_scope(
     Returns:
         The tree's `ConfigEnvSchema` when strict validation ran and passed, so
         the caller can reuse it for unknown-key scanning without a second tree
-        walk. `None` when no validation ran — an ignored policy, a
-        `read_environ=False` load, or a non-empty root `env_prefix`.
+        walk. `None` when no validation ran — an ignored policy or a
+        `read_environ=False` load.
 
     Raises:
         ValueError: If *cls* sets `extra_policy` to `warn`/`forbid`, the load
-            reads the process environment, the root class has no `env_prefix`,
-            and the tree declares either no `env_prefix` at all or an
-            unprefixed, unaliased leaf field.
+            reads the process environment, and the tree has no prefix scope
+            covering every leaf (see `validate_strict_policy_scope`).
     """
-    if cls.extra_policy == "ignore" or not read_environ or cls.env_prefix:
+    if cls.extra_policy == "ignore" or not read_environ:
         return None
     # Cyclic configs raise their existing ValueError from this walk, before
     # any dotfile I/O — the same fail-fast point as the scope check itself.
@@ -822,24 +810,7 @@ def _check_strict_policy_scope(
         # _load_fields() reports the bad annotation through _process_field(),
         # preserving the public TypeCoercionError and redacted field value.
         return None
-    if not schema.prefixes:
-        raise ValueError(
-            f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
-            "Strict unknown-key handling requires a non-empty env_prefix somewhere in "
-            f"the config tree whenever read_environ=True: set it on {cls.__name__} "
-            "itself (for example env_prefix='APP_') or on the nested config sections "
-            "that hold its fields, or set extra_policy='ignore'."
-        )
-    if schema.unprefixed_field_names:
-        unprefixed = ", ".join(schema.unprefixed_field_names)
-        raise ValueError(
-            f"{cls.__name__} sets extra_policy={cls.extra_policy!r} with an empty "
-            "env_prefix and read_environ=True, but these fields would read unprefixed "
-            f"environment variables, so the load has no prefix scope for them: "
-            f"{unprefixed}. Give each one an explicit alias, move them into a nested "
-            "config section with its own env_prefix, set a root env_prefix, or set "
-            "extra_policy='ignore'."
-        )
+    validate_strict_policy_scope(cls, schema, subject=f"sets extra_policy={cls.extra_policy!r}")
     return schema
 
 
@@ -1000,6 +971,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
             never becomes a field and never appears in `describe()` output;
             a non-`frozenset` container, a non-`str` entry, or an
             empty/whitespace-only entry fails at class-definition time.
+        extra_ignored_prefixes: Environment variable name prefixes to exempt
+            from the `extra_policy` scan (default `frozenset()`, no
+            exemptions), for variables an application shares its namespace
+            with but does not model — a runtime toggle namespace such as
+            `APP_FEATURE_` or an observability SDK's `APP_OTEL_`. A candidate
+            is exempt when it starts with any entry, compared literally and
+            case-sensitively: no globbing, case folding, or composition with
+            `env_prefix`, and a nested section's entries accumulate into the
+            root scan. Because a prefix exemption is not a namespace
+            declaration, it never appears in `env_prefixes()`, `describe()`, or
+            `generate_env_example()`, and it never supplies the prefix scope a
+            strict `extra_policy` requires. Validation matches
+            `extra_ignored_vars`: a `frozenset` of non-empty, non-whitespace
+            strings, checked at class-definition time.
 
     Example:
         ```python
@@ -1069,6 +1054,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # (full, exact, case-sensitive) and accumulated across the nested tree;
     # the metaclass validates the declaration at class-definition time.
     extra_ignored_vars: frozenset[str] = frozenset()
+    # Env var name prefixes exempted from the extra_policy scan. Matching is a
+    # literal, case-sensitive `startswith` accumulated across the nested tree;
+    # an exemption only — it never supplies prefix scope and never advertises
+    # a namespace through env_prefixes()/describe().
+    extra_ignored_prefixes: frozenset[str] = frozenset()
 
     def _process_field(
         self,
@@ -1353,7 +1343,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # "**********" and that is the stronger guarantee, so the
             # template substitution defers to it rather than replacing it.
             if template is None or is_sensitive:
-                validate_field(field_name, value, field_info, env_var_name, sensitive=is_sensitive)
+                validate_field(
+                    field_name,
+                    value,
+                    field_info,
+                    env_var_name,
+                    sensitive=is_sensitive,
+                    field_type=field_type,
+                )
             else:
                 # A str field skips the coercion route above, so the
                 # constraint path needs the same template substitution
@@ -1365,7 +1362,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 constraint_failure: tuple[str, str] | None = None
                 try:
                     validate_field(
-                        field_name, value, field_info, env_var_name, sensitive=is_sensitive
+                        field_name,
+                        value,
+                        field_info,
+                        env_var_name,
+                        sensitive=is_sensitive,
+                        field_type=field_type,
                     )
                 except ConstraintViolationError as err:
                     constraint_failure = (err.constraint, err.error_msg)
@@ -2454,6 +2456,183 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata class.
         """
         return cls._fields.copy()
+
+    @classmethod
+    def iter_fields(cls, *, recursive: bool = True) -> Iterator[FieldSpec]:
+        """Iterate the env-var-bearing leaves of this configuration schema.
+
+        Each `FieldSpec` describes one leaf field `load()` would read: its env
+        var name (including the owning section's `env_prefix` or an absolute
+        `alias`), its dotted Python path, its declared type, its `FieldInfo`,
+        and its owning section. The root class's `env_selector_var` is not a
+        field and is never yielded.
+
+        Args:
+            recursive: Whether to descend into nested `DotEnvConfig` sections
+                (default `True`). With `False`, nested fields are omitted
+                entirely — unlike `describe(recursive=False)`, no opaque
+                section row is fabricated, because a section class is not an
+                environment variable `load()` ever reads.
+
+        Yields:
+            One `FieldSpec` per leaf, in declaration order.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            for spec in AppConfig.iter_fields():
+                print(spec.env_var, spec.dotted_name, spec.required)
+            ```
+        """
+        return leaf_fields(cls, recursive=recursive, include_nested_sections=False)
+
+    @classmethod
+    def env_var_names(cls, *, recursive: bool = True) -> frozenset[str]:
+        """Return every environment variable name this schema's leaves read.
+
+        One-to-one with `iter_fields()`, so a nested section's leaves
+        contribute their own prefixed names and an absolute `alias` appears
+        unprefixed. The root class's `env_selector_var` is excluded: it
+        selects an environment and is not a value field.
+
+        Args:
+            recursive: Whether to include leaves of nested `DotEnvConfig`
+                sections (default `True`). With `False`, nested sections are
+                omitted, so no phantom section variable appears.
+
+        Returns:
+            The distinct env var names, as a frozenset.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            AppConfig.env_var_names()  # frozenset({'APP_PORT', 'APP_DEBUG'})
+            ```
+        """
+        return frozenset(spec.env_var for spec in cls.iter_fields(recursive=recursive))
+
+    @classmethod
+    def env_prefixes(cls, *, recursive: bool = True) -> frozenset[str]:
+        """Return the non-empty `env_prefix` values declared in this schema.
+
+        With *recursive* true, every visited section contributes its own
+        declared prefix, including a fieldless nested section — its prefix is
+        still part of the tree's scope. The empty default prefix is never
+        included, and this class's `env_selector_var` is not a prefix.
+
+        Args:
+            recursive: Whether to include prefixes declared by nested
+                `DotEnvConfig` sections (default `True`). With `False`, only
+                this class's own `env_prefix` is reported.
+
+        Returns:
+            The distinct non-empty prefixes, as a frozenset.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            class Section(DotEnvConfig):
+                env_prefix = "APP_SECTION_"
+
+
+            class AppConfig(DotEnvConfig):
+                env_prefix = "APP_"
+                section: Section = Field(default_factory=Section)
+
+
+            AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_SECTION_'})
+            ```
+        """
+        if not recursive:
+            return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
+        return frozenset(env_schema(cls).prefixes)
+
+    def iter_sensitive_values(self, *, recursive: bool = True) -> Iterator[str]:
+        """Yield the plaintext secret values this instance currently holds.
+
+        Walks the schema `iter_fields()` reports and extracts the actual secret
+        material of each leaf, so a caller can seed a log scrubber or a
+        redaction filter without hand-rolling a recursive walk. `SecretStr`
+        values yield their plaintext, a DSN yields its userinfo password and
+        any sensitive `;`-params, query, or fragment credentials (and, when the
+        field is `sensitive=True`, the whole URL), a `sensitive=True` string or
+        collection yields its strings, and `Enum` members and typed containers
+        are descended into. Non-string scalars are skipped rather than passed
+        through `str()`, and mapping keys are ignored unless their declared or
+        runtime type is itself secret — a sensitive `dict[str, str]` yields its
+        values without leaking ordinary key names.
+
+        Each value is yielded once, in first-seen traversal order (for `set`
+        and `frozenset` fields, element order follows Python iteration order).
+        Empty strings are skipped; a whitespace-only secret is real secret
+        material and is kept. The walk is pure — it logs nothing, performs no
+        I/O, and coerces no values — and it is safe on a bare or partially
+        populated instance: unset fields and absent nested sections are
+        skipped. Only declared fields are inspected, never `post_load()`-computed
+        attributes.
+
+        !!! warning "The yielded values are plaintext"
+            Feed them straight into your scrubber and never log, persist, or
+            embed them in error messages. Scrubber ordering and length policy
+            are yours: this method applies no length bound and does not sort by
+            length, so a scrubber that replaces longer secrets first must sort
+            these itself.
+
+        Args:
+            recursive: Whether to descend into nested `DotEnvConfig` sections
+                (default `True`). With `False`, only this class's own leaf
+                values are inspected.
+
+        Yields:
+            Each distinct non-empty plaintext secret string, in first-seen
+            traversal order.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            config = AppConfig.load()
+            secrets = list(config.iter_sensitive_values())
+            # Hand `secrets` to your scrubber; never log the list itself.
+            ```
+
+        See Also:
+            - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]: The
+              schema this walk is driven by.
+        """
+        seen: set[str] = set()
+        for spec in type(self).iter_fields(recursive=recursive):
+            # A bare instance, or a partially populated one, has no attribute
+            # for a field (or for an intermediate section): `getattr` defaults
+            # to None and the `None` check below skips that leaf.
+            value: object = self
+            for attribute in spec.field_path:
+                value = getattr(value, attribute, None)
+            if value is None:
+                continue
+            for secret in iter_secret_strings(
+                value,
+                spec.field_type,
+                in_sensitive_field=spec.field_info.sensitive,
+            ):
+                if secret not in seen:
+                    seen.add(secret)
+                    yield secret
 
     @classmethod
     def describe(

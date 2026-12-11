@@ -108,7 +108,7 @@ class TestSensitiveConstraintErrors:
                 str,
                 {"choices": ["alpha", "beta"]},
                 "hunter2-choice",
-                "choices=['alpha', 'beta']",
+                "choices=['<secret>', '<secret>']",
                 id="choices",
             ),
             pytest.param(
@@ -255,6 +255,22 @@ class TestSensitiveCoercionErrors:
         assert config.secret_path == Path(secret)
         assert secret not in caplog.text
         assert "**********" in caplog.text
+
+    def test_sensitive_literal_values_never_render_in_coercion_errors(self) -> None:
+        """A rejected Literal value stays out of the exception's rendered type."""
+
+        class Config(DotEnvConfig):
+            token: Literal["hunter2"] = Field(sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"TOKEN": "wrong-value"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert "wrong-value" not in str(err)
+        assert "hunter2" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
 
 
 class TestSensitiveDsnCarveOut:
@@ -565,6 +581,47 @@ class TestSensitiveDescribe:
         assert field["default"] == "<secret>"
         assert field["constraints"] == "sensitive"
         assert "sensitive" not in field  # no new FieldDescription key
+
+    def test_sensitive_choices_never_render_as_constraints_or_repr(self) -> None:
+        """Choice values receive the same masking as the sensitive default."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(default="hunter2", choices=["hunter2"], sensitive=True)
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["hunter2"]
+        (spec,) = Config.iter_fields()
+        documents = {
+            f"describe {output_format}": Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents.update(
+            {
+                "env example": Config.generate_env_example(),
+                "spec repr": repr(spec),
+                "field info repr": repr(spec.field_info),
+            }
+        )
+
+        for surface, text in documents.items():
+            assert "hunter2" not in text, surface
+
+    def test_sensitive_literal_values_never_render_as_type_information(self) -> None:
+        """Literal values receive the same masking as other sensitive defaults."""
+
+        class Config(DotEnvConfig):
+            token: Literal["hunter2"] = Field(default="hunter2", sensitive=True)
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["hunter2"]
+        documents = {
+            f"describe {output_format}": Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents["env example"] = Config.generate_env_example()
+
+        for surface, text in documents.items():
+            assert "hunter2" not in text, surface
 
     def test_required_field_keeps_plain_key_line(self) -> None:
         """A required sensitive field still renders the uncommented ``KEY=`` form."""

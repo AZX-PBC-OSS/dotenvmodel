@@ -2,4 +2,9 @@
 
 The `DotEnvConfig` class is the base class for all configuration definitions. Subclass it to define your configuration schema using type annotations and `Field()` descriptors.
 
+Besides rendering with `describe()` and `generate_env_example()`, the class exposes
+its schema as data through the `iter_fields()`, `env_var_names()`, and
+`env_prefixes()` classmethods, and an instance exposes the plaintext secrets it
+holds through `iter_sensitive_values()`.
+
 ::: dotenvmodel.config

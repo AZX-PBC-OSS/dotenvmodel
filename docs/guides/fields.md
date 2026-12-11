@@ -33,6 +33,7 @@ class Config(DotEnvConfig):
 | `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
 | `alias` | `str \| None` | Alternative environment variable name. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
+| `metadata` | `Mapping[str, Any] \| None` | Read-only, user-defined tags (for example ownership or classification). Keys must be `str`. Never rendered in `describe()`, `.env.example`, or any `repr()`. |
 | `ge` | `int \| float \| Decimal \| None` | Greater-than-or-equal (`>=`) constraint. |
 | `le` | `int \| float \| Decimal \| None` | Less-than-or-equal (`<=`) constraint. |
 | `gt` | `int \| float \| Decimal \| None` | Greater-than (`>`) constraint. |
@@ -81,8 +82,8 @@ The flag covers:
 - Constraint and coercion errors, including `MultipleValidationErrors`: the error's `value` and message show `**********`, and no plaintext survives in the exception chain.
 - `validator` hook failures: they use the generic `validator=<name> rejected the value` diagnostic with no exception chaining, exactly like `SecretStr`/DSN fields — unless the hook raises an exact `ValidationError`/`ConstraintViolationError` with `safe_message=True` and `value=None` to surface a secret-free curated `error_msg`.
 - `repr(config)` — a present, non-`None` value renders as `field_name='**********'` (a plain mask string, never a `SecretStr`).
-- `repr(FieldInfo)` — a literal default renders as `default=<secret>` plus `sensitive=True`.
-- `describe()` and `generate_env_example()` — a non-`None` default carrying secret material renders as `<secret>`, an optional field emits `# KEY=your_secret_here`, a required field keeps the normal `KEY=` line, and the constraints column lists `sensitive`. An exactly empty default carries no secret material and renders unmasked: an empty string or `SecretStr` renders as `""` / `# KEY=""`, while an empty `list`/`set`/`tuple`/`dict` renders as an empty value / `# KEY=`. Whitespace-only defaults (`"   "`) still count as secret material and stay masked.
+- `repr(FieldInfo)` — a literal default renders as `default=<secret>`, a non-empty `choices` renders as `choices=<secret>`, plus `sensitive=True`.
+- `describe()` and `generate_env_example()` — a non-`None` default carrying secret material renders as `<secret>`, declared `Enum`/`Literal` member values and `choices` entries render as `<secret>` in the type and constraints columns, an optional field emits `# KEY=your_secret_here`, a required field keeps the normal `KEY=` line, and the constraints column lists `sensitive`. An exactly empty default carries no secret material and renders unmasked: an empty string or `SecretStr` renders as `""` / `# KEY=""`, while an empty `list`/`set`/`tuple`/`dict` renders as an empty value / `# KEY=`. Whitespace-only defaults (`"   "`) still count as secret material and stay masked.
 
 DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` forms) are the exception on the runtime and error surfaces: `sensitive=True` adds no full-value masking to `repr(config)` or load-time error `value`/message. What applies there is the DSN type's own URL redaction — userinfo, invalid-port-position, query-string, and fragment credentials render as `***` — plus masked `value` (`SecretStr('**********')`) with the scheme/host diagnostic on a coercion error. That redaction does not cover a credential in the URL *path* (a webhook token such as `https://hooks.example.com/services/T00/B00/XXXXXXXX`) or a value that is not URL-shaped at all. Declare those as `SecretStr` (or a plain `str` with `sensitive=True`) instead. `describe()`, `generate_env_example()`, and `repr(FieldInfo)` do fully mask a `sensitive=True` DSN default (`<secret>`, `# KEY=your_secret_here`, `default=<secret>`), except that an exactly empty default (`""` — no credentials to hide) renders unmasked like any other empty default.
 
@@ -91,6 +92,8 @@ DSN types (`HttpUrl`, `PostgresDsn`, `RedisDsn`, including their `Optional` form
 A field is also sensitive by declaration when its type is `SecretStr`, a DSN type, an `Enum` or `Literal` whose members wrap `SecretStr` or DSN values, or any collection/nested generic holding one of them (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, `list[SecretStr] | None`, `list[CredEnum]`, …) — no `sensitive=True` needed. Those fields get the same masking on constraint, coercion, and hook errors and in `repr(config)`; a collection value is masked wholesale (`'**********'`) rather than element by element.
 
 One declared type is deliberately outside automatic type-based masking: `Json[...]` inner types (for example, `Json[list[SecretStr]]`) are not inspected automatically, so declare `Field(sensitive=True)` on any JSON field that may hold secrets.
+
+To feed a log scrubber or redaction filter, `config.iter_sensitive_values()` yields the plaintext secrets a loaded instance actually holds — `SecretStr` values, DSN passwords (and whole URLs for `sensitive=True` DSNs), and the strings of `sensitive=True` fields, including inside typed containers — see [Extracting Secret Values for Log Scrubbing](configuration-docs.md#extracting-secret-values-for-log-scrubbing).
 
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
@@ -236,6 +239,32 @@ See the [Configuration Documentation guide](configuration-docs.md) for examples 
 
 ---
 
+## Field Metadata
+
+`metadata` attaches arbitrary, read-only tags to a field for programmatic consumers
+— ownership, classification, or the team that rotates a credential. It has no
+effect on loading or validation, and it is deliberately absent from every rendered
+surface (`describe()`, `.env.example`, `repr(FieldInfo)`, and `repr(FieldSpec)`), so
+metadata never leaks into generated docs or logs.
+
+```python
+class Config(DotEnvConfig):
+    database_password: SecretStr = Field(metadata={"owner": "platform", "classification": "secret"})
+
+
+field_type, field_info = Config.get_fields()["database_password"]
+field_info.metadata["owner"]  # "platform"
+```
+
+Keys must be `str` (a non-`str` key raises `TypeError`, as does a value that is not a
+`Mapping`). The mapping is snapshotted into an immutable `MappingProxyType` when the
+field is declared, so mutating the dict you passed later cannot change the field.
+Metadata follows normal field inheritance: an inherited field keeps it, while
+redeclaring the field with a fresh `Field(...)` replaces it (it is not merged with
+the base declaration).
+
+---
+
 ## String Stripping
 
 The `strip` parameter cleans raw string values **before** coercion and validation. It applies to string-like fields: `str`, `SecretStr`, their `Optional` forms, `str` subclasses (`HttpUrl`, `PostgresDsn`, `RedisDsn`), and `Literal["a", "b"]` fields whose every member is `str`.
@@ -378,4 +407,4 @@ If a real field's annotation refers to a `TYPE_CHECKING`-only or undefined name,
 - [Supported Types](types.md) — all types you can use with `Field()`
 - [Validation](validation.md) — detailed constraint reference
 - [Environment Prefixes](prefixes.md) — how `env_prefix` interacts with `alias`
-- [Fields API](../api-reference/fields.md) — auto-generated API reference
+- [Fields API](../api-reference/fields.md) — auto-generated API reference, including [`FieldSpec`][dotenvmodel._schema.FieldSpec]

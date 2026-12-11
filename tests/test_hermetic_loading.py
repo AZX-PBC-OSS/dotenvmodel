@@ -105,6 +105,26 @@ class TestEnvironIsolationFixture:
         assert os.environ["NAME"] == "ambient-hostname-value"
         assert os.environ["PORT"] == "8080"
 
+    def test_setup_pops_the_ambient_scanned_prefixes(self) -> None:
+        """Setup removes ambient variables under scanned test prefixes and restores them."""
+        from tests.conftest import _AMBIENT_SCANNED_PREFIXES, _snapshot_and_restore_environ
+
+        sample_vars = [f"{prefix}AMBIENT_SENTINEL" for prefix in _AMBIENT_SCANNED_PREFIXES]
+        for var in sample_vars:
+            os.environ[var] = "from-shell"
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+
+        for var in sample_vars:
+            assert var not in os.environ
+
+        with pytest.raises(StopIteration):
+            next(gen)  # teardown restores the pre-test snapshot
+
+        for var in sample_vars:
+            assert os.environ[var] == "from-shell"
+
     def test_teardown_restores_the_exact_snapshot(self) -> None:
         """Values added or removed during the test do not survive it."""
         from tests.conftest import _snapshot_and_restore_environ
@@ -681,7 +701,8 @@ class TestEnvVarTier:
             config = Config.load(env_dir=tmp_path)
 
         assert config.value == "from_env"  # default override=False held
-        assert any("DOTENV_OVERRIDE" in r.message and "banana" in r.message for r in caplog.records)
+        assert any("DOTENV_OVERRIDE" in r.message for r in caplog.records)
+        assert "banana" not in caplog.text
 
     def test_dotenv_read_dotfiles_false_skips_files(
         self, tmp_path: Path, monkeypatch, caplog
@@ -735,9 +756,8 @@ class TestEnvVarTier:
             config = Config.load(env_dir=tmp_path)
 
         assert config.value == "from_env"  # default read_environ=True held
-        assert any(
-            "DOTENV_READ_ENVIRON" in r.message and "banana" in r.message for r in caplog.records
-        )
+        assert any("DOTENV_READ_ENVIRON" in r.message for r in caplog.records)
+        assert "banana" not in caplog.text
 
 
 class TestLoadLocalRule:
@@ -816,9 +836,8 @@ class TestLoadLocalRule:
             config = Config.load(env="test", env_dir=tmp_path)
 
         assert config.x == "base"  # the env="test" auto rule held
-        assert any(
-            "DOTENV_LOAD_LOCAL" in r.message and "banana" in r.message for r in caplog.records
-        )
+        assert any("DOTENV_LOAD_LOCAL" in r.message for r in caplog.records)
+        assert "banana" not in caplog.text
 
 
 class TestLoadParamsRecording:
@@ -2959,9 +2978,8 @@ class TestResolveBool:
         with caplog.at_level("WARNING", logger="dotenvmodel"):
             assert resolve_bool(None, "DOTENV_TEST_FLAG", default=False) is False
 
-        assert any(
-            "DOTENV_TEST_FLAG" in r.message and "banana" in r.message for r in caplog.records
-        )
+        assert any("DOTENV_TEST_FLAG" in r.message for r in caplog.records)
+        assert "banana" not in caplog.text
 
     @pytest.mark.parametrize(
         ("raw", "expected"),

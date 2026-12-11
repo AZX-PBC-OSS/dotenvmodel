@@ -146,6 +146,65 @@ Pass `recursive=False` to `describe()` or `generate_env_example()` for the shall
 
 `Optional[NestedConfig]` / `NestedConfig | None` is a Union, not a nested section at runtime, so it renders as a single scalar row and does not expand into its fields.
 
+## Inspecting the Schema Programmatically
+
+`describe()` renders documentation; three classmethods expose the same schema as data for tooling. They read the metaclass-assembled field registry, so they agree with what `load()` reads.
+
+```python
+class OIDCSettings(DotEnvConfig):
+    env_prefix = "APP_OIDC_"
+    issuer: str = Field(default="")
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    debug: bool = Field(default=False)
+    oidc: OIDCSettings = Field(default_factory=OIDCSettings)
+
+
+for spec in AppConfig.iter_fields():
+    print(spec.dotted_name, spec.env_var, spec.required, spec.sensitive)
+# debug APP_DEBUG False False
+# oidc.issuer APP_OIDC_ISSUER False False
+
+AppConfig.env_var_names()  # frozenset({'APP_DEBUG', 'APP_OIDC_ISSUER'})
+AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_OIDC_'})
+```
+
+Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_var`, `field_path`, `field_type`, `field_info`, `section_cls`, and `strip_strings`, plus the derived `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
+
+Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` therefore stays one-to-one with `iter_fields()` and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
+
+## Extracting Secret Values for Log Scrubbing
+
+`iter_sensitive_values()` returns the plaintext secrets a loaded instance actually holds, so a log scrubber or redaction filter can be seeded from the schema instead of a hand-rolled attribute walk:
+
+```python
+from dotenvmodel import DotEnvConfig, Field, PostgresDsn, SecretStr
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    api_key: SecretStr = Field()
+    signing_key: str = Field(sensitive=True)
+    dsn: PostgresDsn = Field()
+    retries: int = Field(default=3)
+
+
+config = AppConfig.load()
+list(config.iter_sensitive_values())
+# ['sk-live-...', 'signing-...', 'p%40ss', 'p@ss']
+```
+
+Each value is yielded once, in first-seen order (element order for `set`/`frozenset` fields follows Python iteration order). A `SecretStr` field yields its plaintext, a DSN yields its userinfo password and any sensitive `;`-params, query, or fragment credentials both percent-encoded and decoded (and, with `sensitive=True`, its whole URL first), a `sensitive=True` string or collection yields its strings, and `Enum` members and typed containers are descended into. Empty strings are skipped while whitespace-only secrets are kept, non-string scalars are never converted with `str()`, and mapping keys are ignored unless their declared or runtime type is itself secret — a `sensitive=True` `dict[str, str]` yields its values, never its ordinary key names.
+
+The walk is schema-driven and pure: it reads only declared fields (never `post_load()`-computed attributes), logs nothing, coerces nothing, and is safe on a bare or partially populated instance. Pass `recursive=False` to stay at this class's own fields.
+
+!!! warning "Handle the result like the secret it is"
+    The yielded strings are plaintext. Feed them straight into your scrubber and never log, persist, or embed them in an error message. Scrubber ordering and length policy are yours: values are not sorted by length, so sort them yourself if your scrubber replaces longer secrets first.
+
+`Json[...]` payloads stay outside type-based detection, exactly as they are for masking — declare `Field(sensitive=True)` on any JSON field that may hold secrets.
+
 ## Truncating Values
 
 Long values, descriptions, and constraints are truncated in the `table` and `markdown` formats by default; `json`, `dotenv`, and `html` render them in full. The `truncate` keyword overrides this per call:
@@ -257,7 +316,7 @@ The `.env.example` file includes:
 - **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.)
 - **Examples** — Shows example values for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
 - **Commented defaults** — Optional fields are commented out with their default values
-- **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; a `Field(sensitive=True)` default renders `<secret>` and is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
+- **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; on a `Field(sensitive=True)` field the default, declared `Enum`/`Literal` member values, and `choices` render `<secret>`, and the field is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
 
 ### How default values are rendered
 
@@ -266,7 +325,7 @@ Defaults render in the format dotenvmodel itself parses, so uncommenting a defau
 - `list`, `set`, and `tuple` defaults are joined with the field's `separator` (e.g. `a,b` or `a;b`); `set` items are sorted so generated files are deterministic; an empty collection renders as an empty value, not `[]` (which would parse back as `["[]"]`)
 - `dict` defaults render as `key=value` pairs, e.g. `cpu=4,mem=2`; keys use the same item rendering as values in all formats (`table`, `markdown`, `html`, `json`, and `dotenv`), so `Enum` keys unwrap to their values and sensitive key instances (`SecretStr`, DSN) mask/redact rather than printing secrets
 - `Json[...]` fields with `list` or `dict` defaults render as JSON, e.g. `{"beta": true}`; non-JSON scalar defaults (such as `Json[Decimal]`) stay display-only (`repr`) and fail coercion loudly if uncommented rather than silently changing type on reload
-- `Enum` members render as their values, including members inside collections; members wrapping `SecretStr` or DSN values render masked/redacted like their scalar counterparts
+- `Enum` members render as their values, including members inside collections; members wrapping `SecretStr` or DSN values render masked/redacted like their scalar counterparts, and an enum with any secret-wrapping member masks its plain string members as `<secret>` too — the schema treats the whole enum as secret-bearing
 - A `Literal` `bytes` default renders its UTF-8 spelling in the `dotenv` format — the form member matching reads back — JSON-quoted top-level (`# MARKER="x"` for `Literal[b"x"]`) and bare inside a collection (`# MARKERS=x`); the display formats keep the `repr` (`b'x'`)
 - Round-tripping holds for untruncated output only: `dotenv` output is untruncated by default, but forcing `truncate=True` can cut a rendered value so it no longer parses. A `datetime` with a dynamic `tzinfo` (such as `ZoneInfo`) serializes as its UTC offset at generation time and loads back with a fixed offset — the instant is equal, but zone identity and `fold` do not survive
 - Statically typed sensitive collections (`list[SecretStr]`, `set[PostgresDsn]`, `dict[str, SecretStr]`, …) mask the whole default as `<secret>` (becoming `your_secret_here` in `.env.example`), while an empty collection still renders as an empty value; loosely typed collections (`list`, `list[object]`, `dict[object, str]`) holding `SecretStr` or DSN instances mask or redact those elements or keys individually

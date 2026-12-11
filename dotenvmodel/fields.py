@@ -4,10 +4,11 @@ import copy
 import inspect
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 from uuid import UUID
 
@@ -409,6 +410,9 @@ class FieldInfo:
         default_factory: Callable that returns a default value (for mutable defaults)
         alias: Alternative environment variable name (overrides prefix)
         description: Human-readable description for documentation
+        metadata: Read-only, user-defined mapping (for example ownership or
+            classification tags). Never rendered by `describe()`,
+            `generate_env_example()`, or any `repr()`
         ge: Greater-than-or-equal constraint (>=)
         le: Less-than-or-equal constraint (<=)
         gt: Greater-than constraint (>)
@@ -449,6 +453,7 @@ class FieldInfo:
     default_factory: Callable[[], Any] | None
     alias: str | None
     description: str | None
+    metadata: Mapping[str, Any]
     ge: int | float | Decimal | None
     le: int | float | Decimal | None
     gt: int | float | Decimal | None
@@ -484,6 +489,8 @@ class FieldInfo:
         default_factory: Callable[[], Any] | None = None,
         alias: str | None = None,
         description: str | None = None,
+        # User-defined metadata
+        metadata: Mapping[str, Any] | None = None,
         # Numeric validation
         ge: int | float | Decimal | None = None,
         le: int | float | Decimal | None = None,
@@ -597,6 +604,19 @@ class FieldInfo:
         if not isinstance(sensitive, bool):
             raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
 
+        # Validate user metadata. A shallow snapshot isolates the stored mapping
+        # from later mutation of the caller's dict, and the read-only proxy makes
+        # the exposed value immutable without copying it on every access.
+        if metadata is None:
+            normalized_metadata: Mapping[str, Any] = MappingProxyType({})
+        elif not isinstance(metadata, Mapping):
+            raise TypeError(f"metadata must be a Mapping or None, got {type(metadata).__name__}")
+        else:
+            for key in metadata:
+                if not isinstance(key, str):
+                    raise TypeError(f"metadata keys must be str, got {type(key).__name__}")
+            normalized_metadata = MappingProxyType(dict(metadata))
+
         # Validate contradictory constraints
         if ge is not None and le is not None and ge > le:
             raise ValueError(f"ge ({ge}) cannot be greater than le ({le})")
@@ -615,6 +635,7 @@ class FieldInfo:
         self.default_factory = default_factory
         self.alias = alias
         self.description = description
+        self.metadata = normalized_metadata
 
         # Numeric constraints
         self.ge = ge
@@ -705,7 +726,13 @@ class FieldInfo:
         self._interpolate = value
         self._interpolate_inherited = False
 
-    def with_class_defaults(self, *, url_unquote: bool, interpolate: bool) -> "FieldInfo":
+    def with_class_defaults(
+        self,
+        *,
+        url_unquote: bool,
+        interpolate: bool,
+        always_copy: bool = False,
+    ) -> "FieldInfo":
         """Resolve inherited field options against the section's effective settings.
 
         `url_unquote` and `interpolate` are tri-state at the `Field()` level:
@@ -719,22 +746,72 @@ class FieldInfo:
         Args:
             url_unquote: The section's effective `url_unquote_secrets` policy.
             interpolate: The section's effective `interpolate_values` policy.
+            always_copy: When True, always return an independent shallow
+                snapshot (with copied `choices` and validator-hook lists) so
+                public introspection callers cannot mutate the class's live
+                declaration.
 
         Returns:
-            This same object when every option already holds its effective
-            value (the common case — a shallow copy would buy nothing), else
-            a copy carrying the resolved values.
+            This same object when *always_copy* is False and every option
+            already holds its effective value (the common load-path case),
+            else a copy carrying the resolved values.
         """
         effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
         effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
-        if self.url_unquote == effective_url_unquote and self.interpolate == effective_interpolate:
+        if (
+            not always_copy
+            and self.url_unquote == effective_url_unquote
+            and self.interpolate == effective_interpolate
+        ):
             return self
         resolved = copy.copy(self)
         resolved._url_unquote = effective_url_unquote
         resolved._interpolate = effective_interpolate
         resolved._url_unquote_inherited = False
         resolved._interpolate_inherited = False
+        if always_copy:
+            if resolved.choices is not None:
+                resolved.choices = list(resolved.choices)
+            resolved.before_validators = list(resolved.before_validators)
+            resolved.after_validators = list(resolved.after_validators)
         return resolved
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FieldInfo) or type(self) is not type(other):
+            return NotImplemented
+        return (
+            (self.default is other.default or self.default == other.default)
+            and self.default_factory == other.default_factory
+            and self.alias == other.alias
+            and self.description == other.description
+            and self.metadata == other.metadata
+            and self.ge == other.ge
+            and self.le == other.le
+            and self.gt == other.gt
+            and self.lt == other.lt
+            and self.min_length == other.min_length
+            and self.max_length == other.max_length
+            and self.regex == other.regex
+            and self.starts_with == other.starts_with
+            and self.ends_with == other.ends_with
+            and self.strip == other.strip
+            and self.choices == other.choices
+            and self.validator == other.validator
+            and self.before_validators == other.before_validators
+            and self.after_validators == other.after_validators
+            and self.min_items == other.min_items
+            and self.max_items == other.max_items
+            and self.uuid_version == other.uuid_version
+            and self.separator == other.separator
+            and self._url_unquote == other._url_unquote
+            and self._url_unquote_inherited == other._url_unquote_inherited
+            and self._interpolate == other._interpolate
+            and self._interpolate_inherited == other._interpolate_inherited
+            and self.resolve_path == other.resolve_path
+            and self.require_exists == other.require_exists
+            and self.sensitive == other.sensitive
+            and self.required == other.required
+        )
 
     def get_default(self) -> Any:
         """Get the default value for this field.
@@ -795,7 +872,11 @@ class FieldInfo:
         if self.strip is not None:
             parts.append(f"strip={self.strip!r}")
         if self.choices is not None:
-            parts.append(f"choices={self.choices!r}")
+            parts.append(
+                "choices=<secret>"
+                if self.sensitive and self.choices
+                else f"choices={self.choices!r}"
+            )
         if self.validator is not None:
             parts.append(f"validator={_validator_name(self.validator)}")
         if self.min_items is not None:
@@ -822,6 +903,7 @@ def Field(
     default_factory: Callable[[], Any] | None = None,
     alias: str | None = None,
     description: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
     ge: int | float | Decimal | None = None,
     le: int | float | Decimal | None = None,
     gt: int | float | Decimal | None = None,
@@ -878,6 +960,14 @@ def Field(
             Example: `alias="DATABASE_URL"` reads from `DATABASE_URL` regardless of prefix.
         description: Human-readable description shown in `describe()` output and
             `generate_env_example()` files. Useful for team documentation.
+        metadata: Read-only, user-defined mapping attached to the field, for
+            example ownership or classification tags, discoverable through
+            `FieldInfo.metadata` and `FieldSpec.metadata`. Keys must be
+            `str`; the mapping is snapshotted into an immutable
+            `MappingProxyType`, so later mutation of the caller's dict does
+            not change it, and redeclaring the field replaces it. It is never
+            rendered by `describe()`, `generate_env_example()`, or any
+            `repr()`. Example: `metadata={"owner": "platform"}`
         ge: Greater than or equal to (>=). For int, float, and Decimal fields.
             Example: `ge=1` ensures value >= 1
         le: Less than or equal to (<=). For int, float, and Decimal fields.
@@ -969,7 +1059,8 @@ def Field(
             int, float, or Decimal, if `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
             a bytes pattern is also rejected), if `url_unquote` / `interpolate`
-            are neither a bool nor None, or if `sensitive` is not a bool
+            are neither a bool nor None, if `sensitive` is not a bool, or if
+            `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
         ```python
@@ -1033,6 +1124,7 @@ def Field(
         default_factory=default_factory,
         alias=alias,
         description=description,
+        metadata=metadata,
         ge=ge,
         le=le,
         gt=gt,

@@ -43,7 +43,9 @@ from dotenvmodel.types import (
     BaseDsn,
     SecretStr,
     _json_inner_type,
+    _redact_choice_value,
     contains_sensitive_type,
+    is_field_sensitive,
 )
 
 if TYPE_CHECKING:
@@ -126,11 +128,19 @@ def _extract_enum_from_type(field_type: TypeForm[Any]) -> type[Enum] | None:
     return None
 
 
-def format_type_name(field_type: TypeForm[Any]) -> str:
+def format_type_name(
+    field_type: TypeForm[Any],
+    *,
+    mask_sensitive_values: bool = False,
+    mask_plain_values: bool = False,
+) -> str:
     """Format a type annotation as a readable string.
 
     Type aliases are expanded first, so an aliased field is rendered as the
-    type it stands for.
+    type it stands for. *mask_sensitive_values* masks every enum member and
+    ``Literal`` value. *mask_plain_values* masks only plain strings, leaving
+    DSN values to their established password-redacted rendering. Both apply
+    recursively while type names stay visible.
 
     Examples:
         int -> "int"
@@ -138,10 +148,21 @@ def format_type_name(field_type: TypeForm[Any]) -> str:
         str | None -> "str | None"
         LogLevel -> "LogLevel (debug, info, warning, error)"
     """
-    return _format_type_name(field_type, expand_aliases=True)
+    return _format_type_name(
+        field_type,
+        expand_aliases=True,
+        mask_sensitive_values=mask_sensitive_values,
+        mask_plain_values=mask_plain_values,
+    )
 
 
-def _format_type_name(field_type: TypeForm[Any], *, expand_aliases: bool) -> str:
+def _format_type_name(
+    field_type: TypeForm[Any],
+    *,
+    expand_aliases: bool,
+    mask_sensitive_values: bool = False,
+    mask_plain_values: bool = False,
+) -> str:
     if expand_aliases:
         field_type = resolve_type_aliases(field_type)
     if field_type is type(None):
@@ -151,14 +172,29 @@ def _format_type_name(field_type: TypeForm[Any], *, expand_aliases: bool) -> str
         return "..."
 
     if inspect.isclass(field_type) and issubclass(field_type, Enum):
-        values = [_format_enum_member_value(m.value) for m in field_type]
+        values = [
+            _format_enum_member_value(
+                member.value,
+                mask=mask_sensitive_values,
+                mask_plain_strings=mask_plain_values,
+            )
+            for member in field_type
+        ]
         return f"{field_type.__name__} ({', '.join(values)})"
 
     origin = get_origin(field_type)
 
     if origin is types.UnionType or origin is Union:
         args = get_args(field_type)
-        formatted_args = [_format_type_name(arg, expand_aliases=expand_aliases) for arg in args]
+        formatted_args = [
+            _format_type_name(
+                arg,
+                expand_aliases=expand_aliases,
+                mask_sensitive_values=mask_sensitive_values,
+                mask_plain_values=mask_plain_values,
+            )
+            for arg in args
+        ]
         if type(None) in args:
             non_none = [a for a in formatted_args if a != "None"]
             if len(non_none) == 1:
@@ -171,19 +207,50 @@ def _format_type_name(field_type: TypeForm[Any], *, expand_aliases: bool) -> str
             param_types, return_type = args
             if isinstance(param_types, (list, tuple)):
                 params = ", ".join(
-                    _format_type_name(p, expand_aliases=expand_aliases) for p in param_types
+                    _format_type_name(
+                        param,
+                        expand_aliases=expand_aliases,
+                        mask_sensitive_values=mask_sensitive_values,
+                        mask_plain_values=mask_plain_values,
+                    )
+                    for param in param_types
                 )
             else:
                 params = "..."
-            ret = _format_type_name(return_type, expand_aliases=expand_aliases)
+            ret = _format_type_name(
+                return_type,
+                expand_aliases=expand_aliases,
+                mask_sensitive_values=mask_sensitive_values,
+                mask_plain_values=mask_plain_values,
+            )
             return f"Callable[[{params}], {ret}]"
         return "Callable"
+
+    if origin is Literal and (mask_sensitive_values or mask_plain_values):
+        values = [
+            (
+                "<secret>"
+                if mask_sensitive_values
+                or (mask_plain_values and isinstance(value, str) and not isinstance(value, BaseDsn))
+                else str(value)
+            )
+            for value in get_args(field_type)
+        ]
+        return f"Literal[{', '.join(values)}]"
 
     if origin is not None:
         args = get_args(field_type)
         origin_name = getattr(origin, "__name__", str(origin))
         if args:
-            arg_names = ", ".join(_format_type_name(a, expand_aliases=expand_aliases) for a in args)
+            arg_names = ", ".join(
+                _format_type_name(
+                    arg,
+                    expand_aliases=expand_aliases,
+                    mask_sensitive_values=mask_sensitive_values,
+                    mask_plain_values=mask_plain_values,
+                )
+                for arg in args
+            )
             return f"{origin_name}[{arg_names}]"
         return origin_name
 
@@ -200,8 +267,20 @@ def _format_type_name(field_type: TypeForm[Any], *, expand_aliases: bool) -> str
             except TypeAliasResolutionError as exc:
                 if not exc.is_cycle:
                     raise
-                return f"Json[{_format_type_name(raw_inner, expand_aliases=False)}]"
-            return f"Json[{_format_type_name(resolved_inner, expand_aliases=True)}]"
+                rendered_inner = _format_type_name(
+                    raw_inner,
+                    expand_aliases=False,
+                    mask_sensitive_values=mask_sensitive_values,
+                    mask_plain_values=mask_plain_values,
+                )
+                return f"Json[{rendered_inner}]"
+            rendered_inner = _format_type_name(
+                resolved_inner,
+                expand_aliases=True,
+                mask_sensitive_values=mask_sensitive_values,
+                mask_plain_values=mask_plain_values,
+            )
+            return f"Json[{rendered_inner}]"
 
     name = getattr(field_type, "__name__", None)
     if name is not None:
@@ -303,7 +382,11 @@ def generate_constraint_examples(
             invalid.append(f"{'x' * (max_len + 1)} (too long)")
 
     if field_info.choices is not None:
-        valid.extend(_format_choice_value(c, field_type) for c in field_info.choices[:3])
+        # Uses the same effective-sensitivity choice renderer as format_constraints().
+        valid.extend(
+            _format_choice_value(c, field_type, mask=field_info.sensitive)
+            for c in field_info.choices[:3]
+        )
         if len(field_info.choices) > 0:
             invalid.append("invalid_choice (not in allowed choices)")
 
@@ -340,8 +423,16 @@ def format_constraints(
     constraints: list[str] = []
 
     enum_type = _extract_enum_from_type(field_type) if field_type is not None else None
+    effective_sensitive = is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
     if enum_type is not None:
-        values = [_format_enum_member_value(m.value) for m in enum_type]
+        values = [
+            _format_enum_member_value(
+                member.value,
+                mask=field_info.sensitive,
+                mask_plain_strings=effective_sensitive,
+            )
+            for member in enum_type
+        ]
         choices_str = ", ".join(values)
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
             choices_str = choices_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
@@ -378,7 +469,10 @@ def format_constraints(
             constraints.append(f"ends_with={field_info.ends_with!r}")
 
     if field_info.choices is not None:
-        choices_str = ", ".join(_format_choice_value(c, field_type) for c in field_info.choices)
+        choices_str = ", ".join(
+            _format_choice_value(choice, field_type, mask=field_info.sensitive)
+            for choice in field_info.choices
+        )
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
             choices_str = choices_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
         constraints.append(f"choices=[{choices_str}]")
@@ -471,7 +565,9 @@ def _is_json_typed(field_type: TypeForm[Any] | types.UnionType) -> bool:
     return any(_json_inner_type(m) is not _NOT_JSON for m in _union_members(field_type))
 
 
-def _format_enum_member_value(value: object) -> str:
+def _format_enum_member_value(
+    value: object, *, mask: bool = False, mask_plain_strings: bool = False
+) -> str:
     """Render an Enum member's value for display, masking sensitive values.
 
     ``str(member.value)`` on a ``SecretStr`` shows asterisks (not the
@@ -479,30 +575,37 @@ def _format_enum_member_value(value: object) -> str:
     string with its password, so sensitive member values are handled here
     once, shared by the type-name, constraints, and default renderers.
     """
+    if mask:
+        return "<secret>"
     if isinstance(value, SecretStr):
         return "<secret>"
     if isinstance(value, BaseDsn):
         return redact_url_password(str.__str__(value))
+    if mask_plain_strings and isinstance(value, str):
+        return "<secret>"
     return str(value)
 
 
 def _format_choice_value(
-    choice: object, field_type: TypeForm[Any] | types.UnionType | None = None
+    choice: object,
+    field_type: TypeForm[Any] | None = None,
+    *,
+    mask: bool = False,
 ) -> str:
     """Render a ``choices`` entry for display or examples, masking sensitive values.
 
-    Unwraps ``Enum`` members, masks ``SecretStr`` instances, redacts ``BaseDsn``
-    instances, and redacts plain-string choices when ``field_type`` includes a
-    ``BaseDsn`` member so credentials embedded in choice URLs never leak.
+    Delegates redaction to ``dotenvmodel.types._redact_choice_value`` so
+    ``sensitive=True`` fields, non-DSN sensitive types (including ``SecretStr``
+    and sensitive collections/enums), and DSN URL passwords follow one unified
+    effective-sensitivity contract across display and example outputs.
     """
-    value = choice.value if isinstance(choice, Enum) else choice
-    if (
-        isinstance(value, str)
-        and not isinstance(value, BaseDsn)
-        and field_type is not None
-        and _is_type_in_union(field_type, BaseDsn)
-    ):
-        return redact_url_password(value)
+    redacted = _redact_choice_value(
+        choice,
+        sensitive=mask,
+        field_type=field_type,
+        mask_plain_type_sensitive=True,
+    )
+    value = redacted.value if isinstance(redacted, Enum) else redacted
     return _format_enum_member_value(value)
 
 
@@ -845,6 +948,11 @@ def _render_default_value(
             # Match the scalar DSN default render: password redacted, bounded
             # before surrounding quotes so forced truncation stays parseable.
             return f'"{_bounded(_format_enum_member_value(member_value), truncate)}"'
+        if isinstance(member_value, str) and contains_sensitive_type(field_type):
+            # A mixed enum's plain string members are sensitive too: the
+            # schema marks the enum secret-bearing, and extraction yields
+            # whichever plain member the instance holds.
+            return "<secret>"
         rendered = str(member_value)
         if dotenv and _member_default_needs_placeholder(field_type, rendered, value):
             return SET_PER_ENVIRONMENT
@@ -1128,28 +1236,25 @@ def describe_class(
     prefix = getattr(config_cls, "env_prefix", "")
     fields: list[FieldDescription] = []
 
-    for leaf in leaf_fields(config_cls, recursive=recursive):
-        # Resolve the tri-state options against the owning section's
+    for leaf in leaf_fields(config_cls, recursive=recursive, include_nested_sections=True):
+        # The walk resolves the tri-state options against the owning section's
         # policies — the ones the loader resolves for the same class — so
         # defaults and constraints reflect the effective values even for
         # nested config sections.
-        resolved_info = leaf.field_info.with_class_defaults(
-            url_unquote=leaf.policies.url_unquote_secrets,
-            interpolate=leaf.policies.interpolate_values,
-        )
+        field_info = leaf.field_info
         default_str = format_default(
-            resolved_info,
+            field_info,
             leaf.field_type,
             truncate=effective_truncate,
             dotenv=dotenv,
         )
         constraints_str = format_constraints(
-            resolved_info,
+            field_info,
             truncate=effective_truncate,
             field_type=leaf.field_type,
-            class_strip_strings=leaf.policies.strip_strings,
+            class_strip_strings=leaf.strip_strings,
         )
-        description = leaf.field_info.description or "-"
+        description = field_info.description or "-"
 
         if effective_truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
             description = description[: TRUNCATE_THRESHOLD_LONG - 3] + "..."
@@ -1157,13 +1262,19 @@ def describe_class(
         fields.append(
             FieldDescription(
                 env_var=leaf.env_var,
-                field_name=leaf.field_name,
-                type_name=format_type_name(leaf.field_type),
-                required=leaf.field_info.required,
+                field_name=leaf.dotted_name,
+                type_name=format_type_name(
+                    leaf.field_type,
+                    mask_sensitive_values=field_info.sensitive,
+                    mask_plain_values=is_field_sensitive(
+                        sensitive=field_info.sensitive, field_type=leaf.field_type
+                    ),
+                ),
+                required=field_info.required,
                 default=default_str,
                 description=description,
                 constraints=constraints_str,
-                separator=leaf.field_info.separator,
+                separator=field_info.separator,
             )
         )
 

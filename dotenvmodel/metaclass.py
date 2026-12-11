@@ -191,18 +191,29 @@ def _restore_shadowed_annotation(
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
 _BOOL_CLASS_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
 _CLASS_SETTINGS = frozenset(
-    ("env_prefix", "env_selector_var", "extra_policy", "extra_ignored_vars", *_BOOL_CLASS_SETTINGS)
+    (
+        "env_prefix",
+        "env_selector_var",
+        "extra_policy",
+        "extra_ignored_vars",
+        "extra_ignored_prefixes",
+        *_BOOL_CLASS_SETTINGS,
+    )
 )
+# The class-level allowlists the unknown-key scan consults. Both are validated
+# by the same rules, so the declaration contract has one implementation.
+_EXTRA_IGNORED_SETTINGS = ("extra_ignored_vars", "extra_ignored_prefixes")
 
 
-def _validate_extra_ignored_vars(raw: object) -> None:
-    """Validate an ``extra_ignored_vars`` declaration from a class body.
+def _validate_extra_ignored_entries(setting_name: str, raw: object) -> None:
+    """Validate an ``extra_ignored_vars``/``extra_ignored_prefixes`` declaration.
 
-    The allowlist feeds an exact-name lookup, so a coerced container or a
-    partially validated entry would either silently drop a name the author
-    meant to allowlist or allowlist a name no environment variable can ever
-    match. Both are rejected here, at class-definition time, regardless of
-    the ``extra_policy`` in force; valid entries are never rewritten.
+    Both allowlists feed exact, case-sensitive matching against environment
+    variable names, so a coerced container or a partially validated entry would
+    either silently drop an exemption the author meant to declare or exempt a
+    name no environment variable can ever match. Both are rejected here, at
+    class-definition time, regardless of the ``extra_policy`` in force; valid
+    entries are never rewritten.
 
     Raises:
         TypeError: If *raw* is not a ``frozenset`` or holds a non-``str``.
@@ -210,18 +221,15 @@ def _validate_extra_ignored_vars(raw: object) -> None:
     """
     if not isinstance(raw, frozenset):
         raise TypeError(
-            f"extra_ignored_vars must be a frozenset of str, got {type(raw).__name__}: {raw!r}"
+            f"{setting_name} must be a frozenset of str, got {type(raw).__name__}: {raw!r}"
         )
     for item in raw:
         if not isinstance(item, str):
             raise TypeError(
-                f"extra_ignored_vars entries must be str, got {type(item).__name__}: {item!r}"
+                f"{setting_name} entries must be str, got {type(item).__name__}: {item!r}"
             )
         if not item.strip():
-            raise ValueError(
-                f"extra_ignored_vars entries must be non-empty environment variable "
-                f"names, got {item!r}"
-            )
+            raise ValueError(f"{setting_name} entries must be non-empty strings, got {item!r}")
 
 
 def _get_annotations_from_namespace(
@@ -734,12 +742,13 @@ class ConfigMeta(type):
                 f"{namespace['extra_policy']!r}"
             )
 
-        # extra_ignored_vars is the exact-name allowlist for extra_policy.
-        # Validate it even under the default "ignore" policy: the declaration
-        # is a class contract, so a malformed one must never sit dormant until
-        # someone flips the policy on.
-        if "extra_ignored_vars" in namespace:
-            _validate_extra_ignored_vars(namespace["extra_ignored_vars"])
+        # extra_ignored_vars / extra_ignored_prefixes are the exemptions for
+        # extra_policy's scan. Validate them even under the default "ignore"
+        # policy: each declaration is a class contract, so a malformed one must
+        # never sit dormant until someone flips the policy on.
+        for setting in _EXTRA_IGNORED_SETTINGS:
+            if setting in namespace:
+                _validate_extra_ignored_entries(setting, namespace[setting])
 
         module_globals = _module_globals(namespace)
         localns = _defining_frame_locals(namespace)

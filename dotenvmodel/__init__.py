@@ -31,10 +31,11 @@ Public API:
     - `DotEnvConfig.is_cached` / `DotEnvConfig.peek_cached`: Read-only cache
       probes that never trigger `load()`
     - `DotEnvConfig.env_prefix` / `DotEnvConfig.env_selector_var` /
-      `DotEnvConfig.extra_policy` / `DotEnvConfig.extra_ignored_vars`:
-      Class-level settings for env-var prefixing, choosing the cascade
-      environment, unknown-key handling, and the exact-name allowlist that
-      exempts known non-field variables from that scan
+      `DotEnvConfig.extra_policy` / `DotEnvConfig.extra_ignored_vars` /
+      `DotEnvConfig.extra_ignored_prefixes`: Class-level settings for env-var
+      prefixing, choosing the cascade environment, unknown-key handling, and
+      the exact-name and prefix exemptions that keep known non-field variables
+      out of that scan
     - `SecretStr`: String type that hides values in logs
     - `BaseDsn`, `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with
       validation and parsed components, including immutable query parameters
@@ -48,6 +49,11 @@ Public API:
       precedence rule to one variable without loading a config (interpolated
       or raw dotfile view)
     - `FieldInfo`: Field metadata, as returned by `DotEnvConfig.get_fields()`
+    - `FieldSpec`: One env-var-bearing leaf of a configuration schema, as
+      yielded by `DotEnvConfig.iter_fields()`
+    - `UnknownEnvVar` / `find_unknown_env_vars`: A variable no scanned config
+      class reads, and the multi-config scan that reports them with the source
+      each came from and typo suggestions
     - `get_env_var_name`: Compute a field's env var name, honouring its alias
       and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
@@ -74,8 +80,10 @@ __license__ = "MIT"
 __url__ = "https://github.com/AZX-PBC-OSS/dotenvmodel"
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._schema import FieldSpec
 from dotenvmodel.config import DotEnvConfig
 from dotenvmodel.describe import describe_configs, generate_env_example
+from dotenvmodel.diagnostics import UnknownEnvVar, find_unknown_env_vars
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     DotEnvModelError,
@@ -115,6 +123,7 @@ __all__ = [
     "DotenvLayer",
     "Field",
     "FieldInfo",
+    "FieldSpec",
     "HttpUrl",
     "Json",
     "LoadParams",
@@ -126,6 +135,7 @@ __all__ = [
     "SecretStr",
     "TypeAliasResolutionError",
     "TypeCoercionError",
+    "UnknownEnvVar",
     "UnknownFieldError",
     "ValidationError",
     "ValidatorContext",
@@ -134,6 +144,7 @@ __all__ = [
     "describe_configs",
     "disable_logging",
     "field_validator",
+    "find_unknown_env_vars",
     "generate_env_example",
     "get_env_var_name",
     "read_env_file",

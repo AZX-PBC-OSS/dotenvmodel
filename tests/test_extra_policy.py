@@ -11,9 +11,13 @@ root container — nested sections whose ``env_prefix`` values cover every leaf.
 A leaf may also scope itself with an explicit alias, so aliased leaves are
 fine on an empty-prefix root. A leaf with neither a prefix nor an alias is
 rejected before any dotfile I/O, naming the exact field.
+
+Known non-field variables are exempted from the scan by exact name
+(``extra_ignored_vars``) or by literal, case-sensitive name prefix
+(``extra_ignored_prefixes``). Both accumulate across the nested tree, and
+neither supplies the prefix scope a strict policy requires.
 """
 
-import os
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -28,25 +32,6 @@ from dotenvmodel import (
 )
 from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import FieldInfo
-
-# Every env-var prefix any test in this module scans through ``os.environ``.
-# Add a prefix here when a test starts scanning it.
-_SCANNED_PREFIXES = ("APP_", "DB_", "CACHE_", "EMPTY_")
-
-
-@pytest.fixture(autouse=True)
-def _isolate_prefixed_environ(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strip ambient variables under every prefix this module scans.
-
-    The strict-policy tests read ``os.environ`` through ``read_environ=True``,
-    so an ambient ``APP_PORT`` or ``DB_HOST`` would silently join the scan
-    (and, under ``forbid``, fail a load the test expects to succeed). Each
-    test sets exactly the keys it exercises; anything else under a scanned
-    prefix is removed and restored by ``monkeypatch`` after the test.
-    """
-    for name in list(os.environ):
-        if name.startswith(_SCANNED_PREFIXES):
-            monkeypatch.delenv(name)
 
 
 def _simple_config(
@@ -71,6 +56,18 @@ def _allowlisted_config(policy: Literal["ignore", "warn", "forbid"]) -> type[Any
         env_prefix = "APP_"
         extra_policy = policy
         extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+        port: int = Field(default=1)
+
+    return Config
+
+
+def _prefix_exempt_config(policy: Literal["ignore", "warn", "forbid"]) -> type[Any]:
+    """A prefixed config exempting two shared runtime namespaces from the scan."""
+
+    class Config(DotEnvConfig):
+        env_prefix = "APP_"
+        extra_policy = policy
+        extra_ignored_prefixes = frozenset({"APP_OTEL_", "APP_FEATURE_"})
         port: int = Field(default=1)
 
     return Config
@@ -1387,3 +1384,343 @@ class TestIgnoredVarsDeclaration:
 
     def test_base_default_is_empty(self) -> None:
         assert DotEnvConfig.extra_ignored_vars == frozenset()
+
+
+class TestIgnoredPrefixesAllowlist:
+    """The class-level ``extra_ignored_prefixes`` exemption from the unknown-key scan."""
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_exempted_prefix_is_not_reported_from_the_environment(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _prefix_exempt_config(policy)
+
+        monkeypatch.setenv("APP_OTEL_SERVICE_NAME", "checkout")
+        monkeypatch.setenv("APP_FEATURE_NEW_CHECKOUT", "on")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load(read_dotfiles=False)
+
+        assert config.port == 1
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_exempted_prefix_is_not_reported_from_a_dict(
+        self, policy: Literal["warn", "forbid"], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _prefix_exempt_config(policy)
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load_from_dict(
+                {"APP_PORT": "2", "APP_OTEL_SERVICE_NAME": "checkout"}
+            )
+
+        assert config.port == 2
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_exempted_prefix_is_not_reported_from_a_dotfile(
+        self,
+        policy: Literal["warn", "forbid"],
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _prefix_exempt_config(policy)
+        (tmp_path / ".env").write_text("APP_PORT=2\nAPP_OTEL_SERVICE_NAME=checkout\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.port == 2
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_exempted_prefix_survives_a_reload(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _prefix_exempt_config(policy)
+        config = config_cls.load(read_dotfiles=False)
+
+        monkeypatch.setenv("APP_FEATURE_NEW_CHECKOUT", "on")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            reloaded = config.reload()
+
+        assert reloaded.port == 1
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_exempted_prefix_applies_to_a_cached_load(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _prefix_exempt_config(policy)
+        monkeypatch.setenv("APP_OTEL_SERVICE_NAME", "checkout")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.cached(read_dotfiles=False)
+
+        assert config.port == 1
+        assert caplog.records == []
+
+    def test_a_prefix_equal_to_env_prefix_exempts_the_whole_namespace(self) -> None:
+        """Matching is literal, so an entry that *is* the namespace exempts all of it."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_"})
+            port: int = Field(default=1)
+
+        assert Config.load_from_dict({"APP_PORT": "2", "APP_TYPO": "1"}).port == 2
+
+    @pytest.mark.parametrize(
+        "candidate",
+        [
+            "APP_OTEL",
+            "APP_OTELX_SERVICE_NAME",
+            "APP_otel_SERVICE_NAME",
+            "APP_OTELF_SERVICE_NAME",
+        ],
+        ids=["prefix-minus-separator", "extended-prefix", "case-mismatch", "one-char-off"],
+    )
+    def test_candidates_outside_the_literal_prefix_are_still_reported(self, candidate: str) -> None:
+        """Exemption is a literal prefix match — no globbing, padding, or case folding."""
+        config_cls = _prefix_exempt_config("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({candidate: "on"})
+
+        assert exc_info.value.env_var_name == candidate
+
+    @pytest.mark.parametrize(
+        "entry",
+        ["APP_OTEL*", " APP_OTEL_", "app_otel_"],
+        ids=["glob", "surrounding-whitespace", "lowercase"],
+    )
+    def test_entries_are_not_normalized(self, entry: str) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({entry})
+            port: int = Field(default=1)
+
+        assert Config.extra_ignored_prefixes == frozenset({entry})
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_OTEL_SERVICE_NAME": "on"})
+
+        assert exc_info.value.env_var_name == "APP_OTEL_SERVICE_NAME"
+
+    def test_nested_section_prefixes_join_the_root_scan(self) -> None:
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_DB_"
+            extra_ignored_prefixes = frozenset({"APP_DB_OTEL_"})
+            host: str = Field(default="localhost")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_RUNTIME_"})
+            db: Nested = Field(default_factory=Nested)
+
+        config = Root.load_from_dict(
+            {
+                "APP_RUNTIME_FLAG": "on",
+                "APP_DB_OTEL_TRACE": "on",
+                "APP_DB_HOST": "db.internal",
+            }
+        )
+
+        assert config.db.host == "db.internal"
+
+    def test_a_nested_class_loaded_directly_uses_its_own_prefixes(self) -> None:
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_DB_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_DB_OTEL_"})
+            host: str = Field(default="localhost")
+
+        assert Nested.load_from_dict({"APP_DB_OTEL_TRACE": "on"}).host == "localhost"
+
+    def test_optional_nested_prefixes_are_not_collected(self) -> None:
+        """Mirrors the walk: `Optional[Nested]` is a leaf, so its prefixes are inert."""
+
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_NESTED_"
+            extra_ignored_prefixes = frozenset({"APP_NESTED_OTEL_"})
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            nested: Nested | None = Field(default=None)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load_from_dict({"APP_NESTED_OTEL_TRACE": "on"})
+
+        assert exc_info.value.env_var_name == "APP_NESTED_OTEL_TRACE"
+
+    def test_prefixes_do_not_supply_prefix_scope(self) -> None:
+        """An exemption narrows the scan; it never declares a namespace to scan."""
+
+        class Strict(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+            port: int = Field(default=1)
+
+        with pytest.raises(ValueError, match="no env_prefix"):
+            Strict.load(read_dotfiles=False)
+
+    def test_declaration_is_not_a_field_or_a_documented_surface(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+            port: int = Field(default=1)
+
+        assert "extra_ignored_prefixes" not in Config.get_fields()
+        assert [spec.env_var for spec in Config.iter_fields()] == ["APP_PORT"]
+        assert Config.env_var_names() == frozenset({"APP_PORT"})
+        assert Config.env_prefixes() == frozenset({"APP_"})
+        for output in (
+            Config.describe(output_format="table"),
+            Config.describe(output_format="markdown"),
+            Config.describe(output_format="json"),
+            Config.describe(output_format="html"),
+            Config.describe(output_format="dotenv"),
+            Config.generate_env_example(),
+        ):
+            assert "extra_ignored_prefixes" not in output
+            assert "APP_OTEL_" not in output
+
+    def test_forbid_error_mentions_both_allowlists_without_values(self) -> None:
+        config_cls = _prefix_exempt_config("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"APP_PROT": "hunter2"})
+
+        message = str(exc_info.value)
+        assert "extra_ignored_vars or extra_ignored_prefixes" in message
+        assert "hunter2" not in message
+
+    def test_warn_message_mentions_both_allowlists_without_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _prefix_exempt_config("warn")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load_from_dict({"APP_PROT": "hunter2"})
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert "extra_ignored_vars or extra_ignored_prefixes" in message
+        assert "hunter2" not in message
+
+
+class TestIgnoredPrefixesInheritance:
+    def test_inherited_when_omitted(self) -> None:
+        class Base(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+
+        class Child(Base):
+            port: int = Field(default=1)
+
+        assert Child.load_from_dict({"APP_OTEL_TRACE": "on"}).port == 1
+
+    def test_cleared_by_redeclaring_an_empty_frozenset(self) -> None:
+        class Base(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+
+        class Child(Base):
+            extra_ignored_prefixes = frozenset()
+            port: int = Field(default=1)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Child.load_from_dict({"APP_OTEL_TRACE": "on"})
+
+        assert exc_info.value.env_var_name == "APP_OTEL_TRACE"
+
+    def test_extended_by_union_with_the_base_prefixes(self) -> None:
+        class Base(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+
+        class Child(Base):
+            extra_ignored_prefixes = Base.extra_ignored_prefixes | frozenset({"APP_FEATURE_"})
+            port: int = Field(default=1)
+
+        config = Child.load_from_dict({"APP_OTEL_TRACE": "on", "APP_FEATURE_FLAG": "on"})
+
+        assert config.port == 1
+
+
+class TestIgnoredPrefixesDeclaration:
+    @pytest.mark.parametrize(
+        "declared",
+        [
+            "APP_OTEL_",
+            b"APP_OTEL_",
+            bytearray(b"APP_OTEL_"),
+            {"APP_OTEL_"},
+            ["APP_OTEL_"],
+            ("APP_OTEL_",),
+            {"APP_OTEL_": True},
+            None,
+        ],
+        ids=["str", "bytes", "bytearray", "set", "list", "tuple", "dict", "none"],
+    )
+    def test_non_frozenset_container_is_rejected_at_class_definition(
+        self, declared: object
+    ) -> None:
+        """The default policy is ``"ignore"``, so validation is policy-independent."""
+        with pytest.raises(TypeError, match="extra_ignored_prefixes"):
+            # Deliberately invalid values: exercise the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_prefixes = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    def test_generator_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match="extra_ignored_prefixes"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_prefixes = (name for name in ["APP_OTEL_"])  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    def test_non_str_entry_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match="entries must be str"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_prefixes = frozenset({1})  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+
+    @pytest.mark.parametrize(
+        "entry",
+        ["", "   ", "\t\n"],
+        ids=["empty", "spaces", "tabs-newlines"],
+    )
+    def test_blank_entry_is_rejected_at_class_definition(self, entry: str) -> None:
+        with pytest.raises(ValueError, match="non-empty"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_ignored_prefixes = frozenset({entry})
+
+    def test_annotated_declaration_is_not_discovered_as_a_field(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes: frozenset[str] = frozenset({"APP_OTEL_"})
+            port: int = Field(default=1)
+
+        assert Config.load_from_dict({"APP_OTEL_TRACE": "on"}).port == 1
+        assert "extra_ignored_prefixes" not in Config.get_fields()
+
+    def test_base_default_is_empty(self) -> None:
+        assert DotEnvConfig.extra_ignored_prefixes == frozenset()

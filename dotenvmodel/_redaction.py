@@ -17,9 +17,10 @@ Known, documented non-goals (use ``SecretStr`` for these):
 """
 
 import re
-from urllib.parse import unquote_plus, urlparse, uses_netloc
+from collections.abc import Iterator
+from urllib.parse import ParseResult, unquote, unquote_plus, urlparse, uses_netloc
 
-__all__ = ["redact_url_password"]
+__all__ = ["iter_url_component_secrets", "redact_url_password"]
 
 _MASK = "***"
 
@@ -211,6 +212,47 @@ def _redact_pairs(component: str) -> tuple[str, bool]:
                 parts[i] = ";".join(subs)
                 changed = True
     return ("&".join(parts), changed) if changed else (component, False)
+
+
+def _iter_sensitive_pair_values(component: str, *, primary_sep: str = "&") -> Iterator[str]:
+    """Yield raw sensitive values from a key=value URL component.
+
+    Uses ``primary_sep`` (``";"`` for URL ``;``-params, ``"&"`` for query and
+    fragment components) and falls back to splitting legacy ``;`` sub-pairs
+    inside non-sensitive ``&`` entries, reusing :func:`_is_sensitive_key`.
+    """
+    for part in component.split(primary_sep):
+        key, sep, value = part.partition("=")
+        if sep and value and _is_sensitive_key(key):
+            yield value
+            continue
+        if primary_sep != ";" and ";" in part:
+            for sub in part.split(";"):
+                skey, ssep, svalue = sub.partition("=")
+                if ssep and svalue and _is_sensitive_key(skey):
+                    yield svalue
+
+
+def iter_url_component_secrets(parsed: ParseResult) -> Iterator[str]:
+    """Yield sensitive credential values from ``;``-params, query, and fragment.
+
+    Reuses the exact sensitive-key classifier behind :func:`redact_url_password`.
+    Each matched value is yielded raw and, when percent-encoded, URL-decoded
+    via :func:`urllib.parse.unquote` (matching ``BaseDsn.password``) so
+    scrubbers match both wire and decoded forms.
+    """
+    for component, primary_sep in (
+        (parsed.params, ";"),
+        (parsed.query, "&"),
+        (parsed.fragment, "&"),
+    ):
+        if not component:
+            continue
+        for raw in _iter_sensitive_pair_values(component, primary_sep=primary_sep):
+            yield raw
+            decoded = unquote(raw)
+            if decoded != raw:
+                yield decoded
 
 
 def _is_valid_port(text: str) -> bool:

@@ -21,7 +21,7 @@ DotEnvModelError (base)
 - **`MissingFieldError`** — A required field is not set
 - **`TypeCoercionError`** — A value cannot be converted to the target type
 - **`ConstraintViolationError`** — A value fails a validation constraint
-- **`UnknownFieldError`** — `extra_policy="forbid"` found an env var neither a field nor `extra_ignored_vars` recognises
+- **`UnknownFieldError`** — `extra_policy="forbid"` found an env var neither a field nor `extra_ignored_vars` / `extra_ignored_prefixes` recognises
 - **`MultipleValidationErrors`** — Multiple fields failed validation simultaneously
 
 ## MissingFieldError
@@ -174,7 +174,7 @@ The curated `error_msg` is surfaced on a freshly constructed `ConstraintViolatio
 
 ## UnknownFieldError
 
-Raised when a class with `extra_policy = "forbid"` finds an environment variable in its prefix scope that no field in the config tree reads and no `extra_ignored_vars` entry exempts. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
+Raised when a class with `extra_policy = "forbid"` finds an environment variable in its prefix scope that no field in the config tree reads and no `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix exempts. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, UnknownFieldError
@@ -198,7 +198,7 @@ except UnknownFieldError as e:
     UnknownFieldError: Unknown environment variable 'APP_PROT'.
 
     Environment variable: APP_PROT
-    Hint: Remove it, add a matching field, list it in extra_ignored_vars, or set extra_policy='ignore' to allow variables that no field reads
+    Hint: Remove it, add a matching field, list it in extra_ignored_vars or extra_ignored_prefixes, or set extra_policy='ignore' to allow variables that no field reads
     ```
 
 One error is raised per unknown key; several aggregate into `MultipleValidationErrors` together with any field errors.
@@ -214,7 +214,20 @@ class AppConfig(DotEnvConfig):
     port: int = Field(default=8000)
 ```
 
-Matching is exact and case-sensitive, so genuine typos still raise. See [Exempting Known Variables](prefixes.md#exempting-known-variables) for the inheritance, nested-section, and validation rules.
+When an entire namespace belongs to something else — an SDK's `APP_OTEL_*` or a feature-flag service's `APP_FEATURE_*` — exempt the prefix instead of enumerating every variable:
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    extra_ignored_prefixes = frozenset({"APP_OTEL_", "APP_FEATURE_"})
+
+    port: int = Field(default=8000)
+```
+
+Both allowlists match literally and case-sensitively, so genuine typos still raise. A prefix exemption narrows the scan only: it never supplies the prefix scope a strict policy requires. See [Exempting Known Variables](prefixes.md#exempting-known-variables) and [Exempting a Whole Namespace](prefixes.md#exempting-a-whole-namespace) for the matching, inheritance, nested-section, and validation rules.
+
+In an application composed of several config classes with overlapping prefix scopes, loading one class with `forbid` can report a sibling's variables as unknown. Run [`find_unknown_env_vars()`](../api-reference/diagnostics.md) across the whole set first and report the names it returns — it uses the same rules, returns `UnknownEnvVar` reports instead of raising, and attributes each name to the source it came from. Prefer it over catching `UnknownFieldError` for a multi-config pre-flight check.
 
 ### Useful Attributes
 
@@ -376,5 +389,6 @@ except MultipleValidationErrors as e:
 ## See Also
 
 - [Exceptions API Reference](../api-reference/exceptions.md) — Full exception class hierarchy and attributes
+- [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` reports the same unknown keys without raising, across several config classes
 - [Validation](validation.md) — Defining constraints that trigger `ConstraintViolationError`
 - [Field Definitions](fields.md) — `Field()` parameters for required fields and constraints
