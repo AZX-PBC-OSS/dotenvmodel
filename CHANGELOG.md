@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.6.0...v1.7.0) (2026-12-11)
+
+
+### Features
+
+* add SQLAlchemy PostgresDsn drivers, query_params, read_env_files/export_to_environ, and safe sensitive diagnostics ([#157](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/157)) ([e2e65da](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/e2e65da05be4dfd11afa98bb13f7bc7cec2cfa21))
+* support PEP 695 type aliases, non-string Literals, and nested section policy inheritance ([#156](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/156)) ([fcdf6ed](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/fcdf6ed0d13309bc809353aa53d89f85da4d7bf5))
+
+
+### Bug Fixes
+
+* recursive sensitive-collection redaction, atomic reload(), and ClassVar/typing/hint fixes ([#155](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/155)) ([dc92902](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/dc9290283d0ddf49b41ea5937d398ecb5f17e02f))
+
+
+### Build System
+
+* **deps:** bump astral-sh/setup-uv from 10.4.0 to 10.4.2 ([#153](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/153)) ([8e4c74f](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/8e4c74fc8a524a5b417375043d8a8305c37ff0bb))
+
 ## [1.6.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.5.0...v1.6.0) (2026-12-10)
 
 
