@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from typing_extensions import TypeIs
 
 from dotenvmodel._typing import resolve_type_aliases
+from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import get_env_var_name
 from dotenvmodel.types import is_field_sensitive
@@ -493,15 +494,24 @@ def is_nested_config_type(field_type: object) -> TypeIs[type[DotEnvConfig]]:
     """Return whether *field_type* is a plain nested `DotEnvConfig` section.
 
     The single nested-section predicate shared by the schema walk (describe /
-    `.env.example` rendering) and runtime loading (`_process_field`). A Union
-    such as `Optional[Nested]` is not a `type`, so it is not a section —
-    callers treat it as a scalar leaf / coerced value instead.
+    `.env.example` rendering), runtime loading (`_process_field`), and the
+    override/clone walks. Type aliases are expanded first, so
+    `type DbAlias = Database` names a section exactly like `Database` — the
+    same expansion loading performs before it loads one. A Union such as
+    `Optional[Nested]` is not a `type`, so it is not a section — callers treat
+    it as a scalar leaf / coerced value instead. An annotation whose aliases
+    cannot be expanded is reported as not-a-section here; that field's own load
+    raises the alias error.
     """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
     # Function-local import: config.py imports this module at module scope,
     # so a module-level config import here would be circular.
     from dotenvmodel.config import DotEnvConfig
 
-    return isinstance(field_type, type) and issubclass(field_type, DotEnvConfig)
+    return isinstance(resolved, type) and issubclass(resolved, DotEnvConfig)
 
 
 def _walk(

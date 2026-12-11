@@ -571,7 +571,7 @@ Longer logic, several hooks per field, or normalization of the raw string before
 
 ### Cross-Field Validation with `post_load`
 
-Per-field constraints and `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly**, on every load path — `load()`, `load_from_dict()`, `reload()`, and nested config loading — and always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
+Per-field constraints and `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly** on `load()`, `load_from_dict()`, `reload()`, and nested config loading; `with_overrides()` runs it on changed nested sections and then on the root copy. It always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, ValidationError

@@ -48,7 +48,7 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
 
 Every instance exposes read-only load state, so callers — and `post_load()` hooks — can tell what was loaded without re-deriving precedence:
 
-- `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, or a successful `reload()`. A loaded nested section reports its own `True`.
+- `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, a successful `reload()`, or `with_overrides()`. A loaded nested section reports its own `True`.
 - `field_sources` — a read-only `Mapping[str, FieldSource]` from each direct leaf field to the layer that supplied its value: `"environ"` (the process environment), `"dotenv"` (the merged `.env` cascade), `"dict"` (`load_from_dict()`), `"override"` (an explicit override), or `"default"` (the field's own default or `default_factory` produced the value, including a blank external value that fell back to it).
 - `fields_set` — a `frozenset` of the leaf fields an external source supplied: exactly the fields in `field_sources` whose source is not `"default"`.
 
@@ -730,7 +730,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 - [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
 - [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
-- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`
 - [Validation](validation.md) — Constraint validation

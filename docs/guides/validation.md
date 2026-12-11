@@ -332,7 +332,12 @@ With `LOG_LEVEL= info` the before hook uppercases to ` INFO`, the built-in strip
 A `before` hook may return a non-string: a value that is already an instance of the field's declared type (Optional-unwrapped — a `list` counts for `list[str]`, its elements pass through untouched), or a declared member of a `Literal` matched by exact type, is used as-is, skipping strip and coercion, so constraints and later hooks see it directly. A `str` return always re-enters the normal strip/coercion path. Any other non-string return (e.g. `5` for a `str` field, or `True` for `Literal[1]`) raises `TypeCoercionError` naming the returned and declared types.
 
 !!! note "Before hooks never see defaults"
-    `mode="before"` hooks run only on values sourced from the environment or a `load_from_dict()` dict. Defaults are author-controlled values that already have their final form — normalizing external input never applies to them — so they skip before hooks. After hooks, like the inline `validator=`, still run on defaults.
+    `mode="before"` hooks run only on external values sourced from the environment, a `load_from_dict()` dict, or an exact-`str` `with_overrides()` value. Defaults are author-controlled values that already have their final form — normalizing external input never applies to them — so they skip before hooks. After hooks, like the inline `validator=`, still run on defaults.
+
+!!! note "Overrides split on the value's runtime type"
+    `with_overrides()` routes each override the same way. An **exact `str`** value is external input: it takes the full pipeline above, including `mode="before"` hooks, strip, URL unquoting, coercion, and the blank-value default fallback. Any other value is already typed, so it skips `mode="before"` hooks and strip entirely and is adopted only if it already matches the declared type (`SecretStr`/DSN values stay wrapped, a `bool` never satisfies an `int`/`float`/`Decimal` field, `None` needs an `Optional` field, and parameterized collections are checked element by element). A `str` subclass — `StrEnum`, a DSN — counts as typed, not as an exact `str`.
+
+    Both forms then run the built-in constraints (unless `validate=False`) and the inline/`after` hooks, so a `mode="before"` hook that normalizes raw text never fails on a value the caller already built.
 
 ### Supported callable forms
 
@@ -372,7 +377,7 @@ A hook returning `None` (valid only for `Optional` fields) ends the chain — la
 
 ## Cross-Field Validation with `post_load`
 
-Constraints and per-field `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly**, on every load path — `load()`, `load_from_dict()`, `reload()`, and nested config loading — and always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
+Constraints and per-field `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly** on `load()`, `load_from_dict()`, `reload()`, and nested config loading; `with_overrides()` runs it on changed nested sections and then on the root copy. It always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, ValidationError

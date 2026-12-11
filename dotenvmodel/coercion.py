@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Union, get_args, get_origin
 from uuid import UUID
 
 from typing_extensions import TypeForm
@@ -30,6 +30,7 @@ from dotenvmodel.exceptions import (
     _has_empty_exception_chain,
     _raise_without_context,
 )
+from dotenvmodel.fields import smart_deepcopy
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
@@ -39,6 +40,9 @@ from dotenvmodel.types import (
     SecretStr,
     _json_inner_type,
     contains_sensitive_type,
+    is_field_sensitive,
+    is_sensitive_type,
+    is_sensitive_value,
 )
 
 if TYPE_CHECKING:
@@ -252,6 +256,503 @@ def _empty_json_value(field_type: TypeForm[Any]) -> Any:
     return None
 
 
+def _masked_report_value(value: Any, field_type: TypeForm[Any]) -> Any:
+    """Return a value whose ``repr`` masks the secret, for use in errors.
+
+    A self-masking ``SecretStr``/``BaseDsn`` is returned as-is. A declared
+    sensitive scalar type that has not been wrapped yet gets a ``SecretStr``
+    mask so redaction matches the field's declared type. Any other sensitive
+    field — an opt-in plain type, or a collection whose elements are
+    ``SecretStr``/DSN values — reports the shared plain mask instead, never
+    claiming a ``SecretStr`` type the field does not have.
+    """
+    if is_sensitive_value(value):
+        return value
+    if not is_sensitive_type(field_type):
+        return SENSITIVE_MASK
+    return SecretStr(SENSITIVE_MASK)
+
+
+def _is_sensitive_field(field_info: "FieldInfo", field_type: TypeForm[Any]) -> bool:
+    """True when a field's value must be masked on error/display paths.
+
+    Delegates to the canonical ``dotenvmodel.types.is_field_sensitive``
+    predicate so every masking site makes the same decision.
+    """
+    return is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
+
+
+def _declared_type_name(field_type: TypeForm[Any]) -> str:
+    """Render a declared type for a diagnostic, keeping its parameters.
+
+    ``str()`` keeps parameterized names (``list[str]``) readable in the
+    message; ``GenericAlias.__name__`` degrades them to the bare origin
+    (``list``).
+    """
+    origin = get_origin(field_type)
+    return (
+        str(field_type) if origin is not None else getattr(field_type, "__name__", str(field_type))
+    )
+
+
+def _finalize_path(
+    field_name: str,
+    path: Path,
+    field_type: TypeForm[Any],
+    field_info: "FieldInfo | None",
+    env_var_name: str,
+) -> Path:
+    """Apply a ``Path`` field's ``resolve_path`` and ``require_exists`` options.
+
+    Shared by string coercion and typed override adoption so both surfaces
+    treat a ``Path`` value identically. A sensitive field never renders its
+    path in the resolution warning or the error message, and its failure
+    reports the shared mask in place of the path.
+
+    Args:
+        field_name: Name of the field (for the diagnostic)
+        path: The path value to finalize
+        field_type: The field's declared type, for the sensitivity decision
+        field_info: Field metadata carrying the two options, or None
+        env_var_name: Environment variable name for error messages
+
+    Returns:
+        The resolved and/or verified path
+
+    Raises:
+        TypeCoercionError: If ``require_exists`` is set and the path is absent.
+    """
+    sensitive = field_info is not None and is_field_sensitive(
+        sensitive=field_info.sensitive, field_type=field_type
+    )
+    if field_info is not None and field_info.resolve_path:
+        try:
+            path = path.expanduser().resolve()
+        except (OSError, RuntimeError) as e:
+            # Resolution is best-effort: an unresolvable path still loads as
+            # written, and a sensitive field logs neither the path nor the
+            # exception text.
+            logger.warning(
+                "Failed to resolve path for field '%s' (value=%s): %s. Using raw path.",
+                field_name,
+                SENSITIVE_MASK if sensitive else path,
+                type(e).__name__ if sensitive else e,
+            )
+    if field_info is not None and field_info.require_exists and not path.exists():
+        raise TypeCoercionError(
+            field_name=field_name,
+            value=SENSITIVE_MASK if sensitive else path,
+            error_msg="Path does not exist" if sensitive else f"Path does not exist: {path}",
+            field_type=field_type,
+            env_var_name=env_var_name,
+        )
+    return path
+
+
+def _override_type_error(
+    field_name: str,
+    value: Any,
+    field_type: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+    error_msg: str,
+) -> NoReturn:
+    """Raise a typed-override rejection for one field.
+
+    A sensitive field reports the shared mask in place of the rejected value
+    and raises with both exception-chain links detached, because the value
+    itself may be the secret. A non-sensitive field reports the value the
+    caller passed. Messages constructed by this module never embed the value,
+    so the mask is the only place a secret could have leaked from.
+    """
+    sensitive = _is_sensitive_field(field_info, field_type)
+    error = TypeCoercionError(
+        field_name=field_name,
+        value=_masked_report_value(value, field_type) if sensitive else value,
+        error_msg=error_msg,
+        field_type=field_type,
+        env_var_name=env_var_name,
+    )
+    if sensitive:
+        _raise_without_context(error)
+    raise error
+
+
+def _override_mismatch_message(value: Any, declared: TypeForm[Any]) -> str:
+    """Explain a typed override the field's declared type cannot accept."""
+    return (
+        f"override value of type {type(value).__name__} does not match the field "
+        f"declared {_declared_type_name(declared)}; pass the raw string to have it "
+        "coerced, or a value of the declared type"
+    )
+
+
+def _adopt_container_element(
+    field_name: str,
+    item: Any,
+    element_type: TypeForm[Any],
+    locator: str,
+    container: Any,
+    declared: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Adopt one element of a collection override, locating any failure.
+
+    The inner diagnostic names no value, so re-reporting its message with the
+    element's position keeps that guarantee while telling the caller exactly
+    which element was rejected.
+    """
+    try:
+        return _adopt_override_value(field_name, item, element_type, field_info, env_var_name)
+    except TypeCoercionError as exc:
+        _override_type_error(
+            field_name,
+            container,
+            declared,
+            field_info,
+            env_var_name,
+            f"Failed to adopt {locator}: {exc.error_msg}",
+        )
+
+
+def _adopt_override_value(
+    field_name: str,
+    value: Any,
+    field_type: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Adopt an already-typed override value for one field.
+
+    This is the strict counterpart of `coerce_value()`: the caller built the
+    value, so it must already match the declared type rather than be parsed
+    or unwrapped. A ``SecretStr``/``BaseDsn`` stays wrapped, a ``bool`` never
+    satisfies a numeric field, ``None`` is only valid for an ``Optional``
+    field, and ``Path`` values run the shared `_finalize_path()` options.
+    Parameterized collections are adopted element by element into fresh
+    containers, so ``list[SecretStr]`` rejects unwrapped plaintext and the
+    config never shares mutable state with the caller.
+
+    Exact ``str`` values reach this function only as collection elements or
+    mapping keys, where they must match the declared element type (a ``str``
+    element is valid for ``list[str]``, never for ``list[SecretStr]``). A
+    top-level override value is routed by `with_overrides()` first: an exact
+    ``str`` takes the raw-string pipeline in `_process_field()` instead.
+
+    Args:
+        field_name: Name of the field being overridden (for error messages)
+        value: The caller's typed value
+        field_type: The field's declared type annotation
+        field_info: Field metadata, with the section's policies already resolved
+        env_var_name: Environment variable name for error messages
+
+    Returns:
+        The value to store on the config, independent of the caller's containers.
+
+    Raises:
+        TypeCoercionError: If the value does not match the declared type.
+    """
+    # Override adoption reads the class's declared field map directly, so expand
+    # aliases here just as `_process_field()` does before inspecting the type.
+    field_type = resolve_type_aliases(field_type)
+
+    if value is None:
+        if is_optional_type(field_type):
+            return None
+        _override_type_error(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            "None is only a valid override for an Optional[...] field; declare the "
+            "field Optional to clear it",
+        )
+
+    declared = unwrap_optional(field_type)
+    json_inner = _json_inner_type(declared)
+    if json_inner is not _NOT_JSON:
+        return _adopt_json_override(
+            field_name, value, declared, json_inner, field_info, env_var_name
+        )
+    origin = get_origin(declared)
+    if origin is Literal:
+        return _adopt_literal_override(field_name, value, declared, field_info, env_var_name)
+    # A bare `list`/`dict` annotation has no origin; the class itself names the
+    # container its override must already be.
+    container = origin if origin is not None else declared
+    if container in (list, set, frozenset, tuple):
+        return _adopt_sequence_override(
+            field_name, value, declared, container, field_info, env_var_name
+        )
+    if container is dict:
+        return _adopt_mapping_override(field_name, value, declared, field_info, env_var_name)
+    return _adopt_declared_scalar(field_name, value, declared, field_type, field_info, env_var_name)
+
+
+def _adopt_json_override(
+    field_name: str,
+    value: Any,
+    declared: TypeForm[Any],
+    json_inner: Any,
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Adopt an already-parsed value for a ``Json[...]`` field.
+
+    The declared payload shape decides which container is acceptable — a
+    ``Json[dict]`` field requires a dict and a ``Json[list]`` field a list,
+    matching the shape check a JSON string gets. Element types stay unchecked,
+    as they do for a parsed payload, and the value is copied so the config
+    never shares mutable state with the caller.
+    """
+    shape = (get_origin(json_inner) or json_inner) if json_inner is not None else None
+    expected: str | None = None
+    if shape is dict and not isinstance(value, dict):
+        expected = "object (dict)"
+    elif shape is list and not isinstance(value, list):
+        expected = "array (list)"
+    if expected is not None:
+        _override_type_error(
+            field_name,
+            value,
+            declared,
+            field_info,
+            env_var_name,
+            f"Expected JSON {expected}, got {type(value).__name__}",
+        )
+    return smart_deepcopy(value)
+
+
+def _adopt_literal_override(
+    field_name: str,
+    value: Any,
+    declared: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Adopt a ``Literal`` member matched by its exact runtime type.
+
+    Exact type keeps ``True`` distinct from ``1`` and an ``IntEnum`` member
+    distinct from the plain ``int`` it compares equal to, so the choice is the
+    one the declaration names. A sensitive ``Literal`` never renders its
+    member values in the diagnostic.
+    """
+    allowed = get_args(declared)
+    matches = [member for member in allowed if type(member) is type(value) and member == value]
+    if len(matches) == 1:
+        return matches[0]
+    if _is_sensitive_field(field_info, declared):
+        error_msg = "Value must be one of the allowed sensitive values"
+    else:
+        error_msg = f"Value must be one of: {', '.join(repr(member) for member in allowed)}"
+    _override_type_error(field_name, value, declared, field_info, env_var_name, error_msg)
+
+
+def _adopt_sequence_override(
+    field_name: str,
+    value: Any,
+    declared: TypeForm[Any],
+    container: type,
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Recursively adopt a sequence override into a fresh container.
+
+    ``list[int]`` rejects a ``bool`` or a plain ``str`` element instead of
+    coercing it, ``list[SecretStr]`` never accepts unwrapped plaintext, and a
+    fixed-length ``tuple[int, str]`` adopts one declared type per position.
+    Every element lands in a new container, so a caller mutating the input
+    afterwards cannot change the config.
+    """
+    if not isinstance(value, container):
+        _override_type_error(
+            field_name,
+            value,
+            declared,
+            field_info,
+            env_var_name,
+            _override_mismatch_message(value, declared),
+        )
+    args = get_args(declared)
+    if (
+        container is tuple
+        and get_origin(declared) is tuple
+        and (not args or args[-1] is not Ellipsis)
+    ):
+        # `tuple[()]` also has no args, but its origin distinguishes it from a
+        # bare tuple: it declares exactly zero elements.
+        if len(value) != len(args):
+            _override_type_error(
+                field_name,
+                value,
+                declared,
+                field_info,
+                env_var_name,
+                f"a fixed-length tuple declared with {len(args)} element(s) received {len(value)}",
+            )
+        element_types = args
+    elif not args:
+        return smart_deepcopy(value)
+    else:
+        element_types = (args[0],) * len(value)
+    adopted = [
+        _adopt_container_element(
+            field_name,
+            item,
+            element_type,
+            f"{container.__name__} element at index {index}",
+            value,
+            declared,
+            field_info,
+            env_var_name,
+        )
+        for index, (item, element_type) in enumerate(zip(value, element_types, strict=True))
+    ]
+    if container is tuple:
+        return tuple(adopted)
+    return container(adopted)
+
+
+def _adopt_mapping_override(
+    field_name: str,
+    value: Any,
+    declared: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Recursively adopt a ``dict[K, V]`` override into a fresh dict.
+
+    Keys and values are adopted against their declared types, so
+    ``dict[str, int]`` rejects a ``"1"`` value rather than coercing it and
+    ``dict[str, SecretStr]`` rejects unwrapped plaintext.
+    """
+    if not isinstance(value, dict):
+        _override_type_error(
+            field_name,
+            value,
+            declared,
+            field_info,
+            env_var_name,
+            _override_mismatch_message(value, declared),
+        )
+    args = get_args(declared)
+    if len(args) != 2:
+        return smart_deepcopy(value)
+    key_type, value_type = args
+    adopted: dict[Any, Any] = {}
+    for index, (key, item) in enumerate(value.items()):
+        adopted_key = _adopt_container_element(
+            field_name,
+            key,
+            key_type,
+            f"dict key at entry {index}",
+            value,
+            declared,
+            field_info,
+            env_var_name,
+        )
+        adopted_value = _adopt_container_element(
+            field_name,
+            item,
+            value_type,
+            f"dict value at entry {index}",
+            value,
+            declared,
+            field_info,
+            env_var_name,
+        )
+        adopted[adopted_key] = adopted_value
+    return adopted
+
+
+def _adopt_declared_scalar(
+    field_name: str,
+    value: Any,
+    declared: TypeForm[Any],
+    field_type: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Adopt a non-container value that must already match its declared type.
+
+    Numbers keep their exact runtime kind: a ``bool`` never satisfies an
+    ``int``/``float``/``Decimal`` field (``True == 1`` would otherwise load
+    silently), and an ``int`` widens to ``float``/``Decimal`` when that is the
+    declared type. Nothing is parsed from a string here. ``Path`` values run
+    the shared `_finalize_path()` so an override honours the same
+    ``resolve_path``/``require_exists`` options a loaded value does.
+    """
+
+    def reject(error_msg: str) -> NoReturn:
+        _override_type_error(field_name, value, declared, field_info, env_var_name, error_msg)
+
+    declared_name = _declared_type_name(declared)
+    if type(value) is bool and declared in (int, float, Decimal):
+        reject(
+            f"a bool is not a valid override for the field declared {declared_name}; "
+            f"pass {declared_name}(value) to convert it explicitly"
+        )
+    if declared is bool:
+        if type(value) is bool:
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if declared is int:
+        if type(value) is int:
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if declared is float:
+        if type(value) is float:
+            return value
+        if type(value) is int:
+            try:
+                return float(value)
+            except OverflowError:
+                reject("integer override cannot be represented as float")
+        reject(_override_mismatch_message(value, declared))
+    if declared is Decimal:
+        if type(value) is Decimal:
+            return value
+        if type(value) is int:
+            return Decimal(value)
+        reject(_override_mismatch_message(value, declared))
+    if declared is Path:
+        if isinstance(value, Path):
+            return _finalize_path(field_name, value, field_type, field_info, env_var_name)
+        reject(_override_mismatch_message(value, declared))
+    if declared is str:
+        if isinstance(value, str):
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if declared is SecretStr:
+        if isinstance(value, SecretStr):
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if declared is UUID:
+        if isinstance(value, UUID):
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if declared is datetime:
+        if isinstance(value, datetime):
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if declared is timedelta:
+        if isinstance(value, timedelta):
+            return value
+        reject(_override_mismatch_message(value, declared))
+    if inspect.isclass(declared):
+        if issubclass(declared, Enum):
+            if isinstance(value, declared):
+                return value
+            reject(_override_mismatch_message(value, declared))
+        if issubclass(declared, BaseDsn):
+            if isinstance(value, declared):
+                return value
+            reject(_override_mismatch_message(value, declared))
+    reject(f"Unsupported type: {declared_name}")
+
+
 def coerce_value(
     field_name: str,
     value: str | None,
@@ -426,27 +927,7 @@ def coerce_value(
                 ) from e
 
         case type() if field_type is Path:
-            path = Path(value)
-            if field_info and field_info.resolve_path:
-                try:
-                    path = path.expanduser().resolve()
-                except (OSError, RuntimeError) as e:
-                    sensitive = field_info is not None and field_info.sensitive
-                    logger.warning(
-                        "Failed to resolve path for field '%s' (value=%s): %s. Using raw path.",
-                        field_name,
-                        SENSITIVE_MASK if sensitive else value,
-                        type(e).__name__ if sensitive else e,
-                    )
-            if field_info and field_info.require_exists and not path.exists():
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=value,
-                    error_msg=f"Path does not exist: {path}",
-                    field_type=Path,
-                    env_var_name=env_var_name,
-                )
-            return path
+            return _finalize_path(field_name, Path(value), field_type, field_info, env_var_name)
 
         case type() if field_type is UUID:
             return dotenv_types.coerce_uuid(value, field_name, env_var_name)

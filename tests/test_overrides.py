@@ -1,0 +1,1269 @@
+"""Behavioural tests for immutable `with_overrides()` copies.
+
+Covers the override contract end to end: the accepted argument forms and
+field-name-only key rule, independent cloning of the instance and every nested
+section, selective validation and bottom-up `post_load()` ordering, exact-`str`
+versus already-typed adoption (including collections, paths, secrets, and DSNs),
+leaf-local provenance updates, and sensitive-value masking.
+"""
+
+import gc
+import logging
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from enum import Enum, StrEnum
+from pathlib import Path
+from typing import Any, Literal, cast
+from uuid import UUID
+
+import pytest
+
+from dotenvmodel import (
+    LOGGER_NAME,
+    DotEnvConfig,
+    Field,
+    HttpUrl,
+    Json,
+    PostgresDsn,
+    SecretStr,
+    ValidatorContext,
+    field_validator,
+)
+from dotenvmodel.exceptions import ConstraintViolationError, TypeCoercionError, ValidationError
+from tests.conftest import assert_secret_absent_from_chain
+
+
+class Section(DotEnvConfig):
+    env_prefix = "OVR_SECTION_"
+    port: int = Field(default=10)
+    host: str = Field(default="localhost")
+
+
+class Root(DotEnvConfig):
+    env_prefix = "OVR_"
+    name: str = Field(default="root")
+    section: Section = Field(default_factory=Section)
+
+
+class Numbers(DotEnvConfig):
+    """One field per numeric kind the strict adoption rules distinguish."""
+
+    env_prefix = "OVR_NUMBERS_"
+    integer: int = Field(default=0)
+    real: float = Field(default=0.0)
+    decimal: Decimal = Field(default=Decimal(0))
+    flag: bool = Field(default=False)
+
+
+class AliasedSection(DotEnvConfig):
+    env_prefix = "OVR_ALIAS_SECTION_"
+    port: int = Field(default=10)
+
+
+type SectionAlias = AliasedSection
+
+
+class AliasedRoot(DotEnvConfig):
+    env_prefix = "OVR_ALIAS_"
+    section: SectionAlias = Field(default_factory=AliasedSection)
+
+
+def _loaded_root() -> Root:
+    return Root.load_from_dict({"OVR_NAME": "base", "OVR_SECTION_PORT": "11"})
+
+
+class TestArgumentForms:
+    def test_positional_mapping_applies_the_override(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides({"name": "positional"})
+
+        assert copy.name == "positional"
+        assert copy.field_sources["name"] == "override"
+
+    def test_keyword_updates_apply_the_override(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides(name="keyword")
+
+        assert copy.name == "keyword"
+        assert copy.field_sources["name"] == "override"
+
+    def test_positional_and_keyword_updates_combine_when_disjoint(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides({"name": "positional"}, section={"port": 5433})
+
+        assert copy.name == "positional"
+        assert copy.section.port == 5433
+
+    def test_duplicate_key_across_positional_and_keyword_raises_type_error(self) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(TypeError, match="name"):
+            config.with_overrides({"name": "positional"}, name="keyword")
+
+        assert config.name == "base"
+
+    def test_non_mapping_positional_argument_raises_type_error(self) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(TypeError, match="list"):
+            config.with_overrides(cast(Any, [("name", "positional")]))
+
+    def test_fields_named_validate_and_overrides_are_reachable_positionally(self) -> None:
+        class Clashing(DotEnvConfig):
+            env_prefix = "OVR_CLASH_"
+            validate: int = Field(default=1)
+            overrides: str = Field(default="base")
+
+        config = Clashing.load_from_dict({})
+
+        copy = config.with_overrides({"validate": 2, "overrides": "changed"})
+
+        assert copy.validate == 2
+        assert copy.overrides == "changed"
+
+    def test_validate_flag_does_not_collide_with_a_field_named_validate(self) -> None:
+        class Clashing(DotEnvConfig):
+            env_prefix = "OVR_CLASH_FLAG_"
+            validate: int = Field(default=1, ge=1)
+
+        config = Clashing.load_from_dict({})
+
+        # The keyword binds to the method's own flag, so an out-of-range field
+        # value is accepted and the field itself is untouched.
+        copy = config.with_overrides({"validate": 0}, validate=False)
+
+        assert copy.validate == 0
+
+    def test_overrides_keyword_reaches_the_field_named_overrides(self) -> None:
+        class Clashing(DotEnvConfig):
+            env_prefix = "OVR_CLASH_KW_"
+            overrides: str = Field(default="base")
+
+        config = Clashing.load_from_dict({})
+
+        copy = config.with_overrides(overrides="changed")
+
+        assert copy.overrides == "changed"
+
+    def test_type_aliased_nested_section_uses_the_mapping_contract(self) -> None:
+        config = AliasedRoot.load_from_dict({"OVR_ALIAS_SECTION_PORT": "11"})
+
+        copy = config.with_overrides({"section": {"port": 6000}})
+
+        assert copy.section.port == 6000
+        assert config.section.port == 11
+        assert copy.section is not config.section
+        assert copy.section.field_sources["port"] == "override"
+
+    def test_no_overrides_returns_an_independent_copy(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides()
+
+        assert copy is not config
+        assert copy.name == config.name
+        assert dict(copy.field_sources) == dict(config.field_sources)
+        assert copy.section is not config.section
+
+
+class TestLoadedInstanceRequired:
+    def test_bare_instance_cannot_be_overridden(self) -> None:
+        with pytest.raises(RuntimeError, match="not loaded"):
+            Root().with_overrides(name="x")
+
+
+class TestFieldNameContract:
+    def test_unknown_field_name_raises_value_error(self) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(ValueError, match="missing"):
+            config.with_overrides({"missing": 1})
+
+        assert config.name == "base"
+
+    def test_dotted_path_is_rejected_with_a_nesting_hint(self) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(ValueError, match="dotted path") as exc_info:
+            config.with_overrides({"section.port": 1})
+
+        assert "section" in str(exc_info.value)
+
+    def test_environment_variable_name_is_rejected_as_an_unknown_field(self) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(ValueError, match="OVR_NAME") as exc_info:
+            config.with_overrides({"OVR_NAME": "x"})
+
+        assert "name" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("nested", id="str"),
+            pytest.param(3, id="int"),
+            pytest.param(Section(), id="section-instance"),
+        ],
+    )
+    def test_non_mapping_nested_section_override_raises_type_error(self, value: object) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(TypeError, match="section"):
+            config.with_overrides(section=value)
+
+        assert config.section.port == 11
+
+
+class TestImmutability:
+    def test_source_values_and_provenance_are_unchanged_after_success(self) -> None:
+        config = _loaded_root()
+        before_sources = dict(config.field_sources)
+        before_section_sources = dict(config.section.field_sources)
+
+        config.with_overrides({"name": "copy", "section": {"port": 5433}})
+
+        assert config.name == "base"
+        assert config.section.port == 11
+        assert dict(config.field_sources) == before_sources
+        assert dict(config.section.field_sources) == before_section_sources
+
+    def test_copy_owns_every_nested_section(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides(name="copy")
+
+        assert copy.section is not config.section
+        copy.section.port = 1
+        copy.section.host = "changed"
+        assert config.section.port == 11
+        assert config.section.host == "localhost"
+
+    def test_root_post_load_mutating_a_section_leaves_the_source_untouched(self) -> None:
+        class Mutating(DotEnvConfig):
+            env_prefix = "OVR_MUT_"
+            apply: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.apply:
+                    self.section.port = 999
+                    self.section.host = "from-hook"
+
+        config = Mutating.load_from_dict({"OVR_SECTION_PORT": "11"})
+
+        copy = config.with_overrides(apply=True)
+
+        assert config.section.port == 11
+        assert config.section.host == "localhost"
+        assert copy.section.port == 999
+        assert copy.section.host == "from-hook"
+
+    def test_post_load_mutating_a_field_container_leaves_the_source_untouched(self) -> None:
+        class Mutating(DotEnvConfig):
+            env_prefix = "OVR_MUT_CONTAINER_"
+            apply: bool = Field(default=False)
+            tags: list[str] = Field(default_factory=list)
+
+            def post_load(self) -> None:
+                if self.apply:
+                    self.tags.append("from-copy")
+
+        config = Mutating.load_from_dict({})
+
+        copy = config.with_overrides(apply=True)
+
+        assert copy.tags == ["from-copy"]
+        assert config.tags == []
+
+    def test_failed_validation_leaves_the_source_untouched(self) -> None:
+        class GuardedSection(DotEnvConfig):
+            env_prefix = "OVR_GUARDED_S_"
+            port: int = Field(default=10, ge=1)
+
+        class GuardedRoot(DotEnvConfig):
+            env_prefix = "OVR_GUARDED_"
+            name: str = Field(default="base")
+            section: GuardedSection = Field(default_factory=GuardedSection)
+
+        config = GuardedRoot.load_from_dict({"OVR_GUARDED_S_PORT": "11"})
+        before_sources = dict(config.field_sources)
+
+        with pytest.raises(ConstraintViolationError):
+            config.with_overrides({"name": "copy", "section": {"port": 0}})
+
+        assert config.name == "base"
+        assert config.section.port == 11
+        assert dict(config.field_sources) == before_sources
+
+    def test_input_containers_are_copied_not_shared(self) -> None:
+        class Collections(DotEnvConfig):
+            env_prefix = "OVR_COPY_"
+            tags: list[str] = Field(default_factory=list)
+            limits: dict[str, int] = Field(default_factory=dict)
+
+        config = Collections.load_from_dict({})
+        tags = ["a"]
+        limits = {"x": 1}
+
+        copy = config.with_overrides(tags=tags, limits=limits)
+
+        tags.append("b")
+        limits["y"] = 2
+        assert copy.tags == ["a"]
+        assert copy.limits == {"x": 1}
+
+    def test_failed_hook_cleans_a_clone_after_removing_its_section_attribute(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class ResourceSection(DotEnvConfig):
+            env_prefix = "OVR_REMOVED_S_"
+
+            def __init__(self) -> None:
+                self._resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        class ResourceRoot(DotEnvConfig):
+            env_prefix = "OVR_REMOVED_"
+            fail: bool = Field(default=False)
+            section: ResourceSection = Field(default_factory=ResourceSection)
+
+            def post_load(self) -> None:
+                if self.fail:
+                    del self.section
+                    raise RuntimeError("discard this copy")
+
+        config = ResourceRoot.load_from_dict({})
+        resource = Resource()
+        config.section._resource = resource
+
+        with pytest.raises(RuntimeError, match="discard this copy"):
+            config.with_overrides(fail=True)
+        gc.collect()
+
+        assert resource.closed is False
+
+        del config
+        gc.collect()
+        assert resource.closed is True
+
+    def test_failed_override_does_not_release_resources_borrowed_from_a_section(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class ResourceSection(DotEnvConfig):
+            env_prefix = "OVR_CLEANUP_S_"
+            port: int = Field(default=10, ge=1)
+
+            def __init__(self) -> None:
+                self._resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        class ResourceRoot(DotEnvConfig):
+            env_prefix = "OVR_CLEANUP_"
+            section: ResourceSection = Field(default_factory=ResourceSection)
+
+        config = ResourceRoot.load_from_dict({})
+        resource = Resource()
+        config.section._resource = resource
+
+        with pytest.raises(ConstraintViolationError):
+            config.with_overrides({"section": {"port": 0}})
+        gc.collect()
+
+        # The discarded copy cloned the section, so the clone must have dropped
+        # the resource it borrowed rather than closing the caller's instance's.
+        assert resource.closed is False
+
+        del config
+        gc.collect()
+        assert resource.closed is True
+
+
+class TestExactStringPipeline:
+    def test_overrides_do_not_read_dotfiles_or_ambient_field_values(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = _loaded_root()
+        monkeypatch.setenv("OVR_NAME", "ambient")
+
+        def fail_read(*args: object, **kwargs: object) -> None:
+            raise AssertionError("with_overrides() must not read dotfiles")
+
+        monkeypatch.setattr("dotenvmodel.config.read_env_files", fail_read)
+
+        copy = config.with_overrides({"section": {"port": 5433}})
+
+        assert copy.name == "base"
+        assert copy.section.host == "localhost"
+        assert copy.section.port == 5433
+
+    def test_exact_string_is_coerced_and_records_the_override_source(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides({"section": {"port": " 5433 "}})
+
+        assert copy.section.port == 5433
+        assert copy.section.field_sources["port"] == "override"
+
+    @pytest.mark.parametrize("field_name", ["number", "tags"], ids=["scalar", "collection"])
+    def test_typed_value_skips_the_string_only_before_hook(self, field_name: str) -> None:
+        class Hooked(DotEnvConfig):
+            env_prefix = "OVR_BEFORE_"
+            number: int = Field(default=1)
+            tags: list[int] = Field(default_factory=list)
+
+            @field_validator("number", mode="before")
+            @field_validator("tags", mode="before")
+            def reject_non_strings(self, value: str, ctx: ValidatorContext) -> str:
+                # Fails with AttributeError if a typed override reaches it.
+                return value.strip()
+
+        config = Hooked.load_from_dict({})
+        typed = {"number": 7, "tags": [1, 2]}[field_name]
+
+        copy = config.with_overrides({field_name: typed})
+
+        assert getattr(copy, field_name) == typed
+        assert copy.field_sources[field_name] == "override"
+
+    def test_exact_string_runs_the_before_hook_even_with_validation_off(self) -> None:
+        seen: list[str] = []
+
+        class Hooked(DotEnvConfig):
+            env_prefix = "OVR_BEFORE_FLAG_"
+            text: str = Field(default="default")
+
+            @field_validator("text", mode="before")
+            def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                seen.append(value)
+                return value.upper()
+
+        config = Hooked.load_from_dict({})
+
+        copy = config.with_overrides({"text": "lower"}, validate=False)
+
+        assert copy.text == "LOWER"
+        assert seen == ["lower"]
+
+    def test_hooks_are_bound_to_the_copy_not_the_source(self) -> None:
+        class Hooked(DotEnvConfig):
+            env_prefix = "OVR_RECEIVER_"
+            text: str = Field(default="default")
+
+            @field_validator("text", mode="before")
+            def mark_instance(self, value: str, ctx: ValidatorContext) -> str:
+                self.seen_binding = True
+                return value
+
+        config = Hooked.load_from_dict({})
+
+        copy = config.with_overrides({"text": "overridden"})
+
+        assert copy.text == "overridden"
+        assert copy.seen_binding is True
+        assert getattr(config, "seen_binding", None) is None
+
+    def test_str_enum_is_typed_and_skips_the_string_only_before_hook(self) -> None:
+        calls: list[str] = []
+
+        class Mode(StrEnum):
+            ACTIVE = "active"
+            IDLE = "idle"
+
+        class Hooked(DotEnvConfig):
+            env_prefix = "OVR_STR_ENUM_"
+            mode: Mode = Field(default=Mode.ACTIVE)
+
+            @field_validator("mode", mode="before")
+            def normalize(self, value: str, ctx: ValidatorContext) -> str:
+                calls.append(value)
+                return value.strip()
+
+        config = Hooked.load_from_dict({})
+
+        copy = config.with_overrides(mode=Mode.IDLE)
+
+        assert copy.mode is Mode.IDLE
+        assert copy.field_sources["mode"] == "override"
+        assert calls == []
+
+    def test_nested_section_inherits_the_root_strip_policy(self) -> None:
+        class PaddedSection(DotEnvConfig):
+            env_prefix = "OVR_PAD_S_"
+            name: str = Field(default="section-default")
+
+        class PaddedRoot(DotEnvConfig):
+            env_prefix = "OVR_PAD_"
+            strip_strings = True
+            section: PaddedSection = Field(default_factory=PaddedSection)
+
+        config = PaddedRoot.load_from_dict({})
+
+        via_mapping = config.with_overrides({"section": {"name": "  padded  "}})
+        directly = config.section.with_overrides({"name": "  padded  "})
+
+        assert via_mapping.section.name == "padded"
+        assert directly.name == "padded"
+
+    def test_direct_nested_override_preserves_environment_isolated_default_resolution(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Nested(DotEnvConfig):
+            env_prefix = "OVR_DEFAULT_NESTED_"
+            number: int = Field(default="${OVR_DEFAULT_NUMBER:-7}")
+
+        class Wrapper(DotEnvConfig):
+            env_prefix = "OVR_DEFAULT_ROOT_"
+            section: Nested = Field(default_factory=Nested)
+
+        config = Wrapper.load(read_dotfiles=False, read_environ=False)
+        monkeypatch.setenv("OVR_DEFAULT_NUMBER", "99")
+
+        via_root = config.with_overrides({"section": {"number": ""}})
+        directly = config.section.with_overrides(number="")
+
+        assert config.section.number == 7
+        assert via_root.section.number == 7
+        assert directly.number == 7
+
+    def test_nested_section_inherits_the_root_url_unquote_policy(self) -> None:
+        class SecretSection(DotEnvConfig):
+            env_prefix = "OVR_QUOTE_S_"
+            token: SecretStr = Field(default=SecretStr("token"))
+
+        class QuotedRoot(DotEnvConfig):
+            env_prefix = "OVR_QUOTE_"
+            url_unquote_secrets = False
+            section: SecretSection = Field(default_factory=SecretSection)
+
+        config = QuotedRoot.load_from_dict({})
+
+        copy = config.with_overrides({"section": {"token": "a%2Fb"}})
+
+        assert copy.section.token.get_secret_value() == "a%2Fb"
+
+    def test_blank_scalar_override_falls_back_to_the_field_default(self) -> None:
+        class Numbers(DotEnvConfig):
+            env_prefix = "OVR_BLANK_"
+            number: int = Field(default=5)
+
+        config = Numbers.load_from_dict({})
+
+        copy = config.with_overrides({"number": ""})
+
+        assert copy.number == 5
+        assert copy.field_sources["number"] == "default"
+        assert copy.fields_set == frozenset()
+
+    @pytest.mark.parametrize("field_name", ["choice", "mode"], ids=["literal", "enum"])
+    def test_blank_declared_member_override_falls_back_to_the_default(
+        self, field_name: str
+    ) -> None:
+        class Mode(Enum):
+            ACTIVE = "active"
+
+        class Choices(DotEnvConfig):
+            env_prefix = "OVR_BLANK_MEMBERS_"
+            choice: Literal["one", "two"] = Field(default="one")
+            mode: Mode = Field(default=Mode.ACTIVE)
+
+        config = Choices.load_from_dict({})
+
+        copy = config.with_overrides({field_name: "   "})
+
+        assert getattr(copy, field_name) == getattr(config, field_name)
+        assert copy.field_sources[field_name] == "default"
+        assert field_name not in copy.fields_set
+
+    def test_blank_optional_override_resolves_to_none_as_an_override(self) -> None:
+        class Numbers(DotEnvConfig):
+            env_prefix = "OVR_BLANK_OPT_"
+            number: int | None = Field(default=5)
+
+        config = Numbers.load_from_dict({})
+
+        copy = config.with_overrides({"number": ""})
+
+        assert copy.number is None
+        assert copy.field_sources["number"] == "override"
+        assert copy.fields_set == frozenset({"number"})
+
+
+class TestTypedAdoption:
+    def test_optional_field_accepts_none_as_an_override(self) -> None:
+        class Numbers(DotEnvConfig):
+            env_prefix = "OVR_NONE_"
+            number: int | None = Field(default=5)
+
+        config = Numbers.load_from_dict({})
+
+        copy = config.with_overrides(number=None)
+
+        assert copy.number is None
+        assert copy.field_sources["number"] == "override"
+
+    def test_non_optional_field_rejects_none(self) -> None:
+        class Numbers(DotEnvConfig):
+            env_prefix = "OVR_NONE_REQUIRED_"
+            number: int = Field(default=5)
+
+        config = Numbers.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="Optional"):
+            config.with_overrides(number=None)
+
+    @pytest.mark.parametrize(
+        ("field_name", "value", "expected", "expected_type"),
+        [
+            pytest.param("integer", 5, 5, int, id="accepts-int"),
+            pytest.param("real", 5.5, 5.5, float, id="accepts-float"),
+            pytest.param("real", 5, 5.0, float, id="widens-int-to-float"),
+            pytest.param("decimal", Decimal("1.5"), Decimal("1.5"), Decimal, id="accepts-decimal"),
+            pytest.param("decimal", 5, Decimal("5"), Decimal, id="widens-int-to-decimal"),
+            pytest.param("flag", True, True, bool, id="accepts-bool"),
+        ],
+    )
+    def test_numeric_values_adopt_when_their_kind_matches(
+        self, field_name: str, value: object, expected: object, expected_type: type
+    ) -> None:
+        config = Numbers.load_from_dict({})
+
+        copy = config.with_overrides({field_name: value})
+
+        assert getattr(copy, field_name) == expected
+        assert type(getattr(copy, field_name)) is expected_type
+
+    @pytest.mark.parametrize(
+        ("field_name", "value"),
+        [
+            pytest.param("integer", True, id="rejects-bool-for-int"),
+            pytest.param("integer", 5.0, id="rejects-float-for-int"),
+            pytest.param("real", True, id="rejects-bool-for-float"),
+            pytest.param("real", Decimal("1.5"), id="rejects-decimal-for-float"),
+            pytest.param("decimal", True, id="rejects-bool-for-decimal"),
+            pytest.param("decimal", 1.5, id="rejects-float-for-decimal"),
+            pytest.param("flag", 1, id="rejects-int-for-bool"),
+        ],
+    )
+    def test_numeric_values_of_the_wrong_kind_are_rejected(
+        self, field_name: str, value: object
+    ) -> None:
+        config = Numbers.load_from_dict({})
+        untouched = getattr(config, field_name)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config.with_overrides({field_name: value})
+
+        assert "does not match" in str(exc_info.value) or "bool is not" in str(exc_info.value)
+        assert getattr(config, field_name) == untouched
+
+    def test_int_too_large_for_float_reports_a_coercion_error(self) -> None:
+        config = Numbers.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="cannot be represented as float"):
+            config.with_overrides(real=10**400)
+
+        assert config.real == 0.0
+
+    def test_enum_member_instance_is_adopted_directly(self) -> None:
+        class Mode(Enum):
+            ACTIVE = "active"
+            IDLE = "idle"
+
+        class Modes(DotEnvConfig):
+            env_prefix = "OVR_ENUM_"
+            mode: Mode = Field(default=Mode.ACTIVE)
+
+        config = Modes.load_from_dict({})
+
+        copy = config.with_overrides(mode=Mode.IDLE)
+
+        assert copy.mode is Mode.IDLE
+
+        with pytest.raises(TypeCoercionError):
+            config.with_overrides(mode=1)
+
+    def test_literal_member_is_matched_by_exact_type(self) -> None:
+        class Levels(DotEnvConfig):
+            env_prefix = "OVR_LITERAL_"
+            level: Literal[1, 2] = Field(default=1)
+
+        config = Levels.load_from_dict({})
+
+        assert config.with_overrides(level=2).level == 2
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            config.with_overrides(level=3)
+
+    def test_typed_path_is_finalized_with_the_field_options(self) -> None:
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_PATH_"
+            resolved: Path = Field(default=Path("."))
+            raw: Path = Field(default=Path("."), resolve_path=False)
+
+        config = Paths.load_from_dict({})
+        relative = Path("some/relative/dir")
+
+        copy = config.with_overrides(resolved=relative, raw=relative)
+
+        assert copy.resolved == relative.resolve()
+        assert copy.raw == relative
+
+    def test_typed_path_honours_require_exists(self, tmp_path: Path) -> None:
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_PATH_EXISTS_"
+            cert: Path = Field(default=tmp_path, require_exists=True)
+
+        config = Paths.load_from_dict({})
+        target = tmp_path / "cert.pem"
+        target.touch()
+
+        assert config.with_overrides(cert=target).cert == target
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            config.with_overrides(cert=tmp_path / "missing.pem")
+
+    def test_secret_str_is_adopted_wrapped_and_unnormalized(self) -> None:
+        class Secrets(DotEnvConfig):
+            env_prefix = "OVR_SECRET_"
+            token: SecretStr = Field(default=SecretStr("default"))
+
+        config = Secrets.load_from_dict({})
+        provided = SecretStr("  a%2Fb  ")
+
+        copy = config.with_overrides(token=provided)
+
+        # A typed SecretStr is not unwrapped, stripped, or URL-unquoted: the
+        # caller already produced the value.
+        assert copy.token is provided
+        assert copy.token.get_secret_value() == "  a%2Fb  "
+
+    def test_dsn_is_adopted_wrapped_and_not_cross_coerced(self) -> None:
+        class Dsns(DotEnvConfig):
+            env_prefix = "OVR_DSN_"
+            url: PostgresDsn = Field(default=PostgresDsn("postgresql://localhost/db"))
+
+        config = Dsns.load_from_dict({})
+        provided = PostgresDsn("postgresql://db.internal/app")
+
+        copy = config.with_overrides(url=provided)
+
+        assert isinstance(copy.url, PostgresDsn)
+        assert copy.url == provided
+        with pytest.raises(TypeCoercionError):
+            config.with_overrides(url=HttpUrl("http://example.com"))
+
+    def test_json_field_requires_its_declared_container_shape(self) -> None:
+        class Payloads(DotEnvConfig):
+            env_prefix = "OVR_JSON_"
+            data: Json[dict] = Field(default_factory=dict)
+            items: Json[list] = Field(default_factory=list)
+
+        config = Payloads.load_from_dict({})
+        data = {"enabled": True, "nested": [1, 2]}
+
+        copy = config.with_overrides(data=data, items=[1, 2])
+
+        assert copy.data == data
+        data["nested"].append(3)
+        assert copy.data == {"enabled": True, "nested": [1, 2]}
+        with pytest.raises(TypeCoercionError, match="Expected JSON object"):
+            config.with_overrides(data=[1])
+        with pytest.raises(TypeCoercionError, match="Expected JSON array"):
+            config.with_overrides(items={"a": 1})
+
+    def test_sequence_overrides_are_copied_with_their_element_types_checked(self) -> None:
+        class Sequences(DotEnvConfig):
+            env_prefix = "OVR_SEQ_"
+            numbers: list[int] = Field(default_factory=list)
+            unique: set[str] = Field(default_factory=set)
+            frozen: frozenset[str] = Field(default_factory=frozenset)
+            variadic: tuple[int, ...] = Field(default=())
+            fixed: tuple[int, str] = Field(default=(0, ""))
+
+        config = Sequences.load_from_dict({})
+        numbers = [1, 2]
+
+        copy = config.with_overrides(
+            numbers=numbers,
+            unique={"a"},
+            frozen=frozenset({"b"}),
+            variadic=(1, 2),
+            fixed=(3, "three"),
+        )
+
+        numbers.append(3)
+        assert copy.numbers == [1, 2]
+        assert copy.unique == {"a"}
+        assert copy.frozen == frozenset({"b"})
+        assert copy.variadic == (1, 2)
+        assert copy.fixed == (3, "three")
+
+        with pytest.raises(TypeCoercionError, match="list element at index 1"):
+            config.with_overrides(numbers=[1, "2"])
+        with pytest.raises(TypeCoercionError, match="bool is not"):
+            config.with_overrides(numbers=[1, True])
+        with pytest.raises(TypeCoercionError, match="fixed-length tuple"):
+            config.with_overrides(fixed=(1, 2, 3))
+        with pytest.raises(TypeCoercionError, match="element at index 1"):
+            config.with_overrides(fixed=(1, 2))
+
+    def test_empty_tuple_annotation_accepts_only_an_empty_tuple(self) -> None:
+        class Sequences(DotEnvConfig):
+            env_prefix = "OVR_EMPTY_TUPLE_"
+            empty: tuple[()] = Field(default=())
+
+        config = Sequences.load_from_dict({})
+
+        assert config.with_overrides(empty=()).empty == ()
+        with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
+            config.with_overrides(empty=("not-empty",))
+
+    def test_mapping_override_adopts_keys_and_values(self) -> None:
+        class Mappings(DotEnvConfig):
+            env_prefix = "OVR_MAP_"
+            limits: dict[str, int] = Field(default_factory=dict)
+
+        config = Mappings.load_from_dict({})
+        limits = {"a": 1}
+
+        copy = config.with_overrides(limits=limits)
+
+        limits["b"] = 2
+        assert copy.limits == {"a": 1}
+        with pytest.raises(TypeCoercionError, match="dict value at entry 0"):
+            config.with_overrides(limits={"a": "1"})
+
+    def test_bare_containers_are_copied(self) -> None:
+        class Plain(DotEnvConfig):
+            env_prefix = "OVR_PLAIN_"
+            items: list = Field(default_factory=list)
+            mapping: dict = Field(default_factory=dict)
+
+        config = Plain.load_from_dict({})
+        items = [{"a": 1}]
+
+        copy = config.with_overrides(items=items, mapping={"b": 2})
+
+        items[0]["a"] = 99
+        assert copy.items == [{"a": 1}]
+        assert copy.mapping == {"b": 2}
+
+    def test_secret_collection_rejects_unwrapped_plaintext(self) -> None:
+        class Tokens(DotEnvConfig):
+            env_prefix = "OVR_TOKENS_"
+            tokens: list[SecretStr] = Field(default_factory=list)
+
+        config = Tokens.load_from_dict({})
+
+        copy = config.with_overrides(tokens=[SecretStr("first"), SecretStr("second")])
+        assert [token.get_secret_value() for token in copy.tokens] == ["first", "second"]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config.with_overrides(tokens=[SecretStr("first"), "plaintext-token"])
+        assert_secret_absent_from_chain(exc_info.value, "plaintext-token", "first")
+
+    def test_unsupported_declared_type_is_rejected(self) -> None:
+        class Dates(DotEnvConfig):
+            env_prefix = "OVR_UNSUPPORTED_"
+            day: date = Field(default=date(2024, 1, 1))
+
+        config = Dates.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="Unsupported type"):
+            config.with_overrides(day=date(2024, 2, 2))
+
+    def test_typed_scalar_kinds_are_accepted_and_mismatches_rejected(self) -> None:
+        class Scalars(DotEnvConfig):
+            env_prefix = "OVR_SCALARS_"
+            identifier: UUID = Field(default=UUID(int=0))
+            started: datetime = Field(default=datetime(2024, 1, 1, tzinfo=UTC))
+            window: timedelta = Field(default=timedelta(minutes=1))
+            where: Path = Field(default=Path("/tmp"), resolve_path=False)
+
+        config = Scalars.load_from_dict({})
+        identifier = UUID("12345678-1234-5678-1234-567812345678")
+        started = datetime(2025, 5, 5, tzinfo=UTC)
+        window = timedelta(seconds=30)
+
+        copy = config.with_overrides(identifier=identifier, started=started, window=window)
+
+        assert (copy.identifier, copy.started, copy.window) == (identifier, started, window)
+        for field_name in ("identifier", "started", "window", "where"):
+            with pytest.raises(TypeCoercionError, match="does not match"):
+                config.with_overrides({field_name: 5})
+
+    def test_container_type_mismatches_are_rejected(self) -> None:
+        class Collections(DotEnvConfig):
+            env_prefix = "OVR_CONTAINER_TYPE_"
+            numbers: list[int] = Field(default_factory=list)
+            limits: dict[str, int] = Field(default_factory=dict)
+
+        config = Collections.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            config.with_overrides({"numbers": (1, 2)})
+        with pytest.raises(TypeCoercionError, match="does not match"):
+            config.with_overrides({"limits": [("a", 1)]})
+
+
+class TestValidationAndHooks:
+    def test_built_in_constraints_apply_by_default(self) -> None:
+        class Ports(DotEnvConfig):
+            env_prefix = "OVR_CONSTRAINT_"
+            port: int = Field(default=8000, ge=1, le=65535)
+
+        config = Ports.load_from_dict({})
+
+        with pytest.raises(ConstraintViolationError):
+            config.with_overrides(port=99999)
+        with pytest.raises(ConstraintViolationError):
+            config.with_overrides({"port": "99999"})
+
+    def test_validate_false_skips_built_in_constraints_only(self) -> None:
+        calls: list[int] = []
+
+        class Ports(DotEnvConfig):
+            env_prefix = "OVR_CONSTRAINT_OFF_"
+            port: int = Field(default=8000, ge=1, le=65535)
+
+            @field_validator("port")
+            def record(self, value: int, ctx: ValidatorContext) -> int:
+                calls.append(value)
+                return value
+
+        config = Ports.load_from_dict({})
+        calls.clear()
+
+        copy = config.with_overrides({"port": 99999}, validate=False)
+
+        assert copy.port == 99999
+        assert calls == [99999]
+
+    def test_inline_validator_and_after_hooks_run_with_validation_off(self) -> None:
+        seen: list[int] = []
+
+        class Transformed(DotEnvConfig):
+            env_prefix = "OVR_HOOKS_OFF_"
+            number: int = Field(default=1, validator=lambda value, ctx: value * 2)
+
+            @field_validator("number")
+            def record(self, value: int, ctx: ValidatorContext) -> int:
+                seen.append(value)
+                return value + 1
+
+        config = Transformed.load_from_dict({})
+        seen.clear()
+
+        copy = config.with_overrides(number=5, validate=False)
+
+        assert copy.number == 11
+        assert seen == [10]
+
+    def test_after_hooks_are_not_run_for_a_none_override(self) -> None:
+        seen: list[object] = []
+
+        class Clearable(DotEnvConfig):
+            env_prefix = "OVR_HOOK_NONE_"
+            number: int | None = Field(default=5)
+
+            @field_validator("number")
+            def record(self, value: int, ctx: ValidatorContext) -> int:
+                seen.append(value)
+                return value
+
+        config = Clearable.load_from_dict({})
+        seen.clear()
+
+        copy = config.with_overrides(number=None)
+
+        assert copy.number is None
+        assert seen == []
+
+    def test_untouched_fields_do_not_rerun_their_after_hooks(self) -> None:
+        calls: list[int] = []
+
+        class Hooked(DotEnvConfig):
+            env_prefix = "OVR_UNTOUCHED_"
+            number: int = Field(default=1)
+            other: int = Field(default=2)
+
+            @field_validator("number")
+            def record(self, value: int, ctx: ValidatorContext) -> int:
+                calls.append(value)
+                return value
+
+        config = Hooked.load_from_dict({})
+        assert calls == [1]
+
+        config.with_overrides(other=5)
+        assert calls == [1]
+
+        config.with_overrides(number=10)
+        assert calls == [1, 10]
+
+    @pytest.mark.parametrize("value", ["short", SecretStr("short")], ids=["raw", "typed"])
+    def test_sensitive_constraint_failure_detaches_an_ambient_exception(
+        self, value: object
+    ) -> None:
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_AMBIENT_CONSTRAINT_"
+            token: SecretStr = Field(default=SecretStr("sufficiently-long"), min_length=12)
+
+        config = Guarded.load_from_dict({})
+
+        try:
+            raise ValueError("ambient failure containing short")
+        except ValueError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                config.with_overrides(token=value)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "short")
+
+    def test_sensitive_path_failure_detaches_an_ambient_exception(self) -> None:
+        secret_path = "/nonexistent/ovr-ambient-secret"
+
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_AMBIENT_PATH_"
+            cert: Path = Field(default=Path("/tmp"), require_exists=True, sensitive=True)
+
+        config = Guarded.load_from_dict({})
+
+        try:
+            raise ValueError(f"ambient failure containing {secret_path}")
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                config.with_overrides(cert=Path(secret_path))
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("/nonexistent/ovr-secret-location", id="raw"),
+            pytest.param(Path("/nonexistent/ovr-secret-location"), id="typed"),
+        ],
+    )
+    def test_sensitive_path_failure_masks_the_value_and_detaches_the_chain(
+        self, value: object
+    ) -> None:
+        secret_path = "/nonexistent/ovr-secret-location"
+
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_GUARD_"
+            cert: Path = Field(default=Path("/tmp"), require_exists=True, sensitive=True)
+
+        config = Guarded.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config.with_overrides(cert=value)
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("/nonexistent/ovr-warning-secret", id="raw"),
+            pytest.param(Path("/nonexistent/ovr-warning-secret"), id="typed"),
+        ],
+    )
+    def test_sensitive_path_resolution_warning_masks_the_path_and_error(
+        self,
+        value: object,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        secret_path = "/nonexistent/ovr-warning-secret"
+
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_WARNING_GUARD_"
+            cert: Path = Field(default=Path("/tmp"), sensitive=True)
+
+        config = Guarded.load_from_dict({})
+
+        def fail_resolve(_self: Path) -> Path:
+            raise OSError(f"could not resolve {secret_path}")
+
+        monkeypatch.setattr(Path, "resolve", fail_resolve)
+        caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+
+        copy = config.with_overrides(cert=value)
+
+        assert copy.cert == Path(secret_path)
+        assert secret_path not in caplog.text
+        assert "**********" in caplog.text
+        assert "OSError" in caplog.text
+
+    def test_non_sensitive_path_failure_names_the_path(self) -> None:
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_GUARD_PLAIN_"
+            cert: Path = Field(default=Path("/tmp"), require_exists=True)
+
+        config = Guarded.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match=r"missing\-cert\.pem"):
+            config.with_overrides(cert=Path("/nonexistent/missing-cert.pem"))
+
+    def test_sensitive_literal_rejection_hides_the_member_list(self) -> None:
+        class Choices(DotEnvConfig):
+            env_prefix = "OVR_LITERAL_SENSITIVE_"
+            level: Literal[1, 2] = Field(default=1, sensitive=True)
+
+        config = Choices.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="allowed sensitive values"):
+            config.with_overrides(level=3)
+
+    @pytest.mark.parametrize("value", ["weak-token", SecretStr("weak-token")], ids=["raw", "typed"])
+    def test_sensitive_hook_keeps_its_curated_message_and_masks_the_value(
+        self, value: object
+    ) -> None:
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_SAFE_MESSAGE_"
+            token: SecretStr = Field(default_factory=lambda: SecretStr("strong"))
+
+            @field_validator("token")
+            def reject_weak(self, value: SecretStr, ctx: ValidatorContext) -> SecretStr:
+                if value.get_secret_value() == "weak-token":
+                    raise ConstraintViolationError(
+                        field_name="token",
+                        value=None,
+                        constraint="strength",
+                        env_var_name="OVR_SAFE_MESSAGE_TOKEN",
+                        error_msg="token is too weak",
+                        safe_message=True,
+                    )
+                return value
+
+        config = Guarded.load_from_dict({})
+
+        with pytest.raises(ConstraintViolationError, match="token is too weak") as exc_info:
+            config.with_overrides(token=value)
+
+        assert_secret_absent_from_chain(exc_info.value, "weak-token")
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+
+class TestProvenanceAndPostLoad:
+    def test_overridden_fields_record_override_and_untouched_fields_keep_theirs(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides({"section": {"host": "db.internal"}})
+
+        assert dict(copy.field_sources) == {"name": "dict"}
+        assert copy.field_sources["name"] == "dict"
+        assert copy.section.field_sources["port"] == "dict"
+        assert copy.section.field_sources["host"] == "override"
+
+    def test_copy_reports_loaded_state_and_keeps_load_parameters(self, monkeypatch) -> None:
+        monkeypatch.setenv("OVR_NAME", "from-envorin")
+
+        config = Root.load(read_dotfiles=False)
+        copy = config.with_overrides(name="copy")
+
+        assert copy.is_loaded is True
+        assert copy.section.is_loaded is True
+        assert copy.loaded_with() == config.loaded_with()
+
+    def test_dict_loaded_copy_still_has_no_recorded_load_parameters(self) -> None:
+        config = _loaded_root()
+
+        copy = config.with_overrides(name="copy")
+
+        assert copy.is_loaded is True
+        with pytest.raises(RuntimeError, match="never loaded from the environment"):
+            copy.loaded_with()
+
+    def test_post_load_sees_the_committed_override_provenance(self) -> None:
+        class Observed(DotEnvConfig):
+            env_prefix = "OVR_OBS_"
+            value: str = Field(default="default")
+
+            def post_load(self) -> None:
+                self.seen = (self.is_loaded, dict(self.field_sources), set(self.fields_set))
+
+        config = Observed.load_from_dict({})
+
+        copy = config.with_overrides(value="overridden")
+
+        assert copy.seen == (True, {"value": "override"}, {"value"})
+
+    def test_post_load_runs_bottom_up_on_changed_sections_only(self) -> None:
+        order: list[str] = []
+
+        class Leaf(DotEnvConfig):
+            env_prefix = "OVR_LEAF_"
+            value: int = Field(default=1)
+
+            def post_load(self) -> None:
+                order.append(f"leaf:{self.value}")
+
+        class Middle(DotEnvConfig):
+            env_prefix = "OVR_MIDDLE_"
+            leaf: Leaf = Field(default_factory=Leaf)
+
+            def post_load(self) -> None:
+                order.append(f"middle:{self.leaf.value}")
+
+        class Top(DotEnvConfig):
+            env_prefix = "OVR_TOP_"
+            middle: Middle = Field(default_factory=Middle)
+            untouched: Middle = Field(default_factory=Middle)
+
+            def post_load(self) -> None:
+                order.append(f"top:{self.middle.leaf.value}")
+
+        config = Top.load_from_dict({})
+        order.clear()
+
+        copy = config.with_overrides({"middle": {"leaf": {"value": 7}}})
+
+        assert order == ["leaf:7", "middle:7", "top:7"]
+        assert copy.untouched.leaf.value == 1
+        assert config.middle.leaf.value == 1
+
+    def test_nested_post_load_failure_surfaces_and_leaves_the_source_untouched(self) -> None:
+        class Strict(DotEnvConfig):
+            env_prefix = "OVR_STRICT_"
+            port: int = Field(default=10)
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.port < 1:
+                    return [ValidationError(field_name="port", value=self.port, error_msg="bad")]
+                return None
+
+        class Wrapper(DotEnvConfig):
+            env_prefix = "OVR_WRAP_"
+            strict: Strict = Field(default_factory=Strict)
+
+        config = Wrapper.load_from_dict({"OVR_STRICT_PORT": "10"})
+
+        with pytest.raises(ValidationError, match="bad"):
+            config.with_overrides({"strict": {"port": 0}})
+
+        assert config.strict.port == 10

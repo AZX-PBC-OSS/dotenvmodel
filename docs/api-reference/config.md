@@ -13,4 +13,8 @@ boolean, its leaf-local `field_sources` mapping (each direct field's
 fields an external source supplied. The three are visible inside `post_load()`,
 are committed atomically by `reload()`, and are preserved by pickling.
 
+`with_overrides()` derives an independent copy of a loaded instance with only
+the named fields changed, keeping untouched values and provenance and running
+`post_load()` on the copy.
+
 ::: dotenvmodel.config
