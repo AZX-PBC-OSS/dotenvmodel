@@ -144,7 +144,7 @@ json.loads(AppConfig.describe(output_format="json"))["fields"]
 
 Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output. In that mode a nested section is rendered as one opaque, non-loadable placeholder row (e.g. `# APP_OIDC=OIDCSettings(issuer=None)` showing the section's repr) rather than as settable environment variables — only the recursive output's leaf env vars load back.
 
-`Optional[NestedConfig]` / `NestedConfig | None` is expanded the same way, one leaf row per real env var. Its leaves are never reported as required, because the section itself may legitimately be absent; `recursive=False` keeps it as one opaque placeholder row like any other nested section.
+`Optional[NestedConfig]` / `NestedConfig | None` is expanded the same way, one leaf row per real env var. When the section may legitimately be absent (`Field()` / `default=None`), its leaves are never reported as required. When the section is explicitly required (`Field(...)`, `Required`, or bare `...`) and has no absentable enclosing section, required leaves inside it are reported as required (and emitted uncommented in `.env.example`); if every leaf inside a required optional section has a default, each leaf stays non-required and carries an `activates required section '<path>'` constraint so both `describe()` and `.env.example` show that at least one variable in that section must be set. `recursive=False` keeps any nested section as one opaque placeholder row.
 
 ## Inspecting the Schema Programmatically
 
@@ -171,7 +171,7 @@ AppConfig.env_var_names()  # frozenset({'APP_DEBUG', 'APP_OIDC_ISSUER'})
 AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_OIDC_'})
 ```
 
-Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_vars`, `field_path`, `field_type`, `field_info`, `section_cls`, `strip_strings`, and `optional_sections` (the names of any `Nested | None` fields on the leaf's path, which keep `required` false), plus the derived `env_var` (the primary name), `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
+Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_vars`, `field_path`, `field_type`, `field_info`, `section_cls`, `strip_strings`, `optional_sections` (the names of any absentable `Nested | None` fields on the leaf's path, which keep `required` false), and `required_section_activation` (dotted paths of explicitly required optional sections on the leaf's path that have no individually required leaf and no absentable enclosing section), plus the derived `env_var` (the primary name), `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
 
 Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` is the union of every spec's `env_vars` — including every fallback alias — and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
 

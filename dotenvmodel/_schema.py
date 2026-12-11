@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
 from typing_extensions import TypeForm
@@ -159,9 +159,17 @@ class FieldSpec:
         strip_strings: The effective `strip_strings` policy of the owning
             section.
         optional_sections: The names of the fields on this leaf's path whose
-            section is declared optional (`Nested | None`), outermost first. A
-            leaf below such a field is never required: the enclosing section
-            may be absent entirely, which its own leaves decide at load time.
+            section is declared optional (`Nested | None`) and may legitimately
+            be absent (not explicitly required with `Field(...)` / `Required` /
+            `...`), outermost first. A leaf below such a field is never
+            unconditionally required: the enclosing section may stay inactive
+            at load time.
+        required_section_activation: Dotted paths of explicitly required
+            optional sections (`Nested | None = Field(...)`) on this leaf's
+            path that declare no individually required leaf and sit under no
+            absentable enclosing section, outermost first. Setting at least one
+            leaf carrying a given section path is required to activate that
+            section at load time.
     """
 
     env_vars: tuple[str, ...]
@@ -171,6 +179,7 @@ class FieldSpec:
     section_cls: type[DotEnvConfig]
     strip_strings: bool
     optional_sections: tuple[str, ...] = ()
+    required_section_activation: tuple[str, ...] = ()
 
     @property
     def env_var(self) -> str:
@@ -191,10 +200,12 @@ class FieldSpec:
     def required(self) -> bool:
         """Whether the leaf must always resolve a value.
 
-        True only when the field declares neither a default nor a default
-        factory *and* no optional section on its path may be absent: a leaf
-        inside `Nested | None` is never required, because the section itself
-        may legitimately stay inactive.
+        True when the field declares neither a default nor a default factory
+        *and* no enclosing optional section on its path may be absent. Leaves
+        inside an absentable `Nested | None` are never required because the
+        section itself may legitimately stay inactive; leaves inside an
+        explicitly required optional section (`Nested | None = Field(...)`)
+        follow their own requiredness unless an outer section may be absent.
         """
         return self.field_info.required and not self.optional_sections
 
@@ -631,9 +642,18 @@ def _walk(
                     f"cyclic nested configuration: {chain}; a DotEnvConfig class "
                     "cannot contain itself directly or indirectly"
                 )
-            yield from _walk(
+            section_path = (*path, field_name)
+            # Only optional sections that may legitimately stay absent suppress
+            # leaf requiredness. An explicitly required optional section
+            # (`Field(...)` / `Required` / `...`) must load, so its required
+            # leaves stay required (unless an outer section may be absent).
+            absentable = optional and not field_info.required
+            next_optional_sections = (
+                (*optional_sections, field_name) if absentable else optional_sections
+            )
+            sub_walk = _walk(
                 section_cls,
-                path=(*path, field_name),
+                path=section_path,
                 ancestors=(*ancestors, section_cls),
                 recursive=recursive,
                 include_nested_sections=include_nested_sections,
@@ -641,11 +661,28 @@ def _walk(
                 ignored_vars=ignored_vars,
                 ignored_prefixes=ignored_prefixes,
                 unprefixed_field_names=unprefixed_field_names,
-                optional_sections=(
-                    (*optional_sections, field_name) if optional else optional_sections
-                ),
+                optional_sections=next_optional_sections,
                 parent_policies=policies,
             )
+            if optional and field_info.required and not optional_sections:
+                sub_leaves = list(sub_walk)
+                # When every leaf in a required optional section has a default,
+                # no individual leaf is required yet at least one leaf must be
+                # set to activate the section; mark those leaves explicitly.
+                if sub_leaves and not any(leaf.required for leaf in sub_leaves):
+                    section_dotted = ".".join(section_path)
+                    for leaf in sub_leaves:
+                        yield replace(
+                            leaf,
+                            required_section_activation=(
+                                section_dotted,
+                                *leaf.required_section_activation,
+                            ),
+                        )
+                else:
+                    yield from sub_leaves
+            else:
+                yield from sub_walk
             continue
         if section is not None and not include_nested_sections:
             continue

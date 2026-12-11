@@ -420,6 +420,8 @@ def format_constraints(
     truncate: bool = True,
     field_type: TypeForm[Any] | None = None,
     class_strip_strings: bool = False,
+    *,
+    required_section_activation: collections.abc.Sequence[str] = (),
 ) -> str:
     """Format field constraints as a readable string."""
     if field_type is not None:
@@ -548,6 +550,9 @@ def format_constraints(
 
     if field_info.sensitive:
         constraints.append("sensitive")
+
+    for section_path in required_section_activation:
+        constraints.append(f"activates required section '{section_path}'")
 
     return ", ".join(constraints) if constraints else "-"
 
@@ -1264,6 +1269,7 @@ def describe_class(
             truncate=effective_truncate,
             field_type=leaf.field_type,
             class_strip_strings=leaf.strip_strings,
+            required_section_activation=leaf.required_section_activation,
         )
         description = field_info.description or "-"
 

@@ -726,7 +726,7 @@ class Config(DotEnvConfig):
 ```
 
 !!! note "Blank values and defaults"
-    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Enum` field raises `TypeCoercionError` instead, and an `Optional` one keeps the `Optional` blank contract (`LOG_LEVEL=` → `None`). A member whose value is `""` — or whitespace, for an `Enum` or `StrEnum` — still matches before blank handling and before [stripping](fields.md#string-stripping), so enums that deliberately declare a blank value remain loadable.
+    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** non-`Optional` `Enum` field raises `TypeCoercionError` instead. An `Optional` `Enum` maps `LOG_LEVEL=` to `None` when not explicitly required — an explicitly required `Optional` (`Field(...)`, `Required`, or bare `...`) raises `MissingFieldError` on `""`, and unmatched whitespace (`LOG_LEVEL="   "`) raises `TypeCoercionError` on any `Optional` `Enum`. A member whose value is `""` — or whitespace, for an `Enum` or `StrEnum` — still matches before blank handling and before [stripping](fields.md#string-stripping), so enums that deliberately declare a blank value remain loadable.
 
 ---
 
@@ -775,7 +775,7 @@ When a value matches members of more than one type — `Literal[1, True]` or `Li
 A value matching no member raises `TypeCoercionError` as well — including `""`, which is never reinterpreted as `False` for `Literal[True, False]` or as `None` for `Literal[None, ...]`.
 
 !!! tip "Blank values and defaults"
-    A **defaulted, non-`Optional`** `Literal` field treats a blank value (`MODE=` or `MODE="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Literal` field raises `TypeCoercionError`, and an `Optional` one keeps the `Optional` blank contract (`MODE=` → `None`).
+    A **defaulted, non-`Optional`** `Literal` field treats a blank value (`MODE=` or `MODE="   "`) as unset and resolves its default, which is then validated like any other value. A **required** non-`Optional` `Literal` field raises `TypeCoercionError`. An `Optional` `Literal` maps `MODE=` to `None` when not explicitly required — an explicitly required `Optional` (`Field(...)`, `Required`, or bare `...`) raises `MissingFieldError` on `""`, and unmatched whitespace (`MODE="   "`) raises `TypeCoercionError` on any `Optional` `Literal` (unless stripping reduces it to `""` or the whitespace string is a declared member).
 
 `Literal` works inside collections too — `list[Literal[2, 3]]` with `REPLICAS=2,3` → `[2, 3]`.
 

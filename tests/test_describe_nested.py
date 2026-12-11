@@ -859,6 +859,98 @@ class TestAssembledTypeFeaturesDescribe:
             "metrics.ratio": False,
         }
 
+    def test_required_optional_section_with_required_leaf_surfaces_requiredness(self) -> None:
+        class Sec(DotEnvConfig):
+            env_prefix = "REQ_SEC_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class AbsentableApp(DotEnvConfig):
+            section: Sec | None = Field()
+
+        class RequiredApp(DotEnvConfig):
+            section: Sec | None = Field(...)
+
+        # Absentable optional section: all leaves non-required and commented in .env.example.
+        absent_json = json.loads(AbsentableApp.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"]) for f in absent_json] == [
+            ("section.host", False),
+            ("section.port", False),
+        ]
+        absent_dotenv = AbsentableApp.generate_env_example()
+        assert "# REQ_SEC_HOST=" in absent_dotenv
+        assert "\nREQ_SEC_HOST=" not in absent_dotenv
+
+        # Explicitly required optional section: required leaf is required and uncommented;
+        # defaulted leaf stays non-required and commented.
+        specs = list(RequiredApp.iter_fields())
+        assert [(s.dotted_name, s.required, s.required_section_activation) for s in specs] == [
+            ("section.host", True, ()),
+            ("section.port", False, ()),
+        ]
+        req_json = json.loads(RequiredApp.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"], f["constraints"]) for f in req_json] == [
+            ("section.host", True, "-"),
+            ("section.port", False, "-"),
+        ]
+        req_dotenv = RequiredApp.generate_env_example()
+        assert "\nREQ_SEC_HOST=\n" in req_dotenv
+        assert "# REQ_SEC_PORT=5432" in req_dotenv
+
+    def test_required_optional_section_with_all_defaulted_leaves_surfaces_activation(self) -> None:
+        class AllDefaultSec(DotEnvConfig):
+            env_prefix = "ALL_DEF_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=5432)
+
+        class App(DotEnvConfig):
+            section: AllDefaultSec | None = Field(...)
+
+        specs = list(App.iter_fields())
+        assert [(s.dotted_name, s.required, s.required_section_activation) for s in specs] == [
+            ("section.host", False, ("section",)),
+            ("section.port", False, ("section",)),
+        ]
+        json_fields = json.loads(App.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"], f["constraints"]) for f in json_fields] == [
+            ("section.host", False, "activates required section 'section'"),
+            ("section.port", False, "activates required section 'section'"),
+        ]
+        dotenv_out = App.generate_env_example()
+        assert "activates required section 'section'" in dotenv_out
+        assert '# ALL_DEF_HOST="localhost"' in dotenv_out
+        assert "# ALL_DEF_PORT=5432" in dotenv_out
+
+    def test_required_inner_section_under_absentable_outer_stays_non_required(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NESTED_INNER_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class Outer(DotEnvConfig):
+            env_prefix = "NESTED_OUTER_"
+            inner: Inner | None = Field(...)
+
+        class App(DotEnvConfig):
+            outer: Outer | None = Field()
+
+        specs = list(App.iter_fields())
+        assert [
+            (s.dotted_name, s.required, s.optional_sections, s.required_section_activation)
+            for s in specs
+        ] == [
+            ("outer.inner.host", False, ("outer",), ()),
+            ("outer.inner.port", False, ("outer",), ()),
+        ]
+        json_fields = json.loads(App.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"], f["constraints"]) for f in json_fields] == [
+            ("outer.inner.host", False, "-"),
+            ("outer.inner.port", False, "-"),
+        ]
+        dotenv_out = App.generate_env_example()
+        assert "# NESTED_INNER_HOST=" in dotenv_out
+        assert "\nNESTED_INNER_HOST=" not in dotenv_out
+
     def test_shallow_describe_keeps_both_sections_opaque(self) -> None:
         _, _, fields = describe_class(FeatureApp, recursive=False)
 

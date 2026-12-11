@@ -251,7 +251,7 @@ class TestOptionalNestedConfigActivation:
         assert OuterOptional.load_from_dict({"APP_NESTED_PORT": raw}).nested is None
 
     @pytest.mark.parametrize("env_var", ["APP_BLANK_MODE", "APP_BLANK_LITERAL"])
-    def test_blank_optional_enum_and_literal_leaves_do_not_activate_the_section(
+    def test_empty_optional_enum_and_literal_leaves_do_not_activate_the_section(
         self, env_var: str
     ) -> None:
         class Mode(Enum):
@@ -265,7 +265,82 @@ class TestOptionalNestedConfigActivation:
         class Root(DotEnvConfig):
             section: BlankSection | None = Field(default=None)
 
+        assert Root.load_from_dict({env_var: ""}).section is None
+
+    @pytest.mark.parametrize("env_var", ["APP_DEF_BLANK_MODE", "APP_DEF_BLANK_LITERAL"])
+    def test_whitespace_defaulted_non_optional_enum_and_literal_leaves_stay_inactive(
+        self, env_var: str
+    ) -> None:
+        class Mode(Enum):
+            ACTIVE = "active"
+
+        class DefaultedSection(DotEnvConfig):
+            env_prefix = "APP_DEF_BLANK_"
+            mode: Mode = Field(default=Mode.ACTIVE)
+            literal: Literal["on", "off"] = Field(default="on")
+
+        class Root(DotEnvConfig):
+            section: DefaultedSection | None = Field(default=None)
+
         assert Root.load_from_dict({env_var: "   "}).section is None
+
+    @pytest.mark.parametrize("env_var", ["APP_WS_OPT_MODE", "APP_WS_OPT_LITERAL"])
+    def test_unmatched_whitespace_optional_enum_and_literal_leaves_activate_and_raise(
+        self, env_var: str
+    ) -> None:
+        class Mode(Enum):
+            LIVE = "live"
+            BATCH = "batch"
+
+        class OptSection(DotEnvConfig):
+            env_prefix = "APP_WS_OPT_"
+            mode: Mode | None = Field(default=None)
+            literal: Literal["live", "batch"] | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            section: OptSection | None = Field(default=None)
+
+        # Plain section and optional section both surface TypeCoercionError on unmatched whitespace.
+        with pytest.raises(TypeCoercionError):
+            OptSection.load_from_dict({env_var: "   "})
+
+        with pytest.raises(TypeCoercionError):
+            Root.load_from_dict({env_var: "   "})
+
+    @pytest.mark.parametrize("kind", ["enum", "literal"])
+    def test_unmatched_whitespace_required_enum_and_literal_leaves_activate_and_raise(
+        self, kind: str
+    ) -> None:
+        class Mode(Enum):
+            LIVE = "live"
+            BATCH = "batch"
+
+        class EnumSection(DotEnvConfig):
+            env_prefix = "APP_WS_REQ_"
+            value: Mode = Field()
+
+        class LiteralSection(DotEnvConfig):
+            env_prefix = "APP_WS_REQ_"
+            value: Literal["live", "batch"] = Field()
+
+        class EnumRoot(DotEnvConfig):
+            section: EnumSection | None = Field(default=None)
+
+        class LiteralRoot(DotEnvConfig):
+            section: LiteralSection | None = Field(default=None)
+
+        section_cls: type[DotEnvConfig]
+        root_cls: type[DotEnvConfig]
+        if kind == "enum":
+            section_cls, root_cls = EnumSection, EnumRoot
+        else:
+            section_cls, root_cls = LiteralSection, LiteralRoot
+
+        with pytest.raises(TypeCoercionError):
+            section_cls.load_from_dict({"APP_WS_REQ_VALUE": "   "})
+
+        with pytest.raises(TypeCoercionError):
+            root_cls.load_from_dict({"APP_WS_REQ_VALUE": "   "})
 
     def test_a_declared_whitespace_enum_member_activates_the_section(self) -> None:
         class Mode(Enum):

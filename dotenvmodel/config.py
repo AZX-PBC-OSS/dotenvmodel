@@ -240,11 +240,11 @@ def _optional_section_is_active(
     the load it gates can never disagree about which source won.
 
     A missing value, an explicit `""`, or a whitespace-only value for a type
-    where whitespace means unset (the non-string scalars, and a
-    `Literal`/`Enum` value that matches no declared member) leaves the section
-    off. That is what lets a CI/Helm template emitting `OPTIONAL_FOO=""` skip
-    validation errors, and lets `os.environ["DB_HOST"]=""` suppress a `.env`
-    value under `override=False`.
+    where the loader treats whitespace as unset (non-string scalars, and
+    defaulted non-`Optional` `Literal`/`Enum` leaves that match no declared
+    member) leaves the section off. That is what lets a CI/Helm template
+    emitting `OPTIONAL_FOO=""` skip validation errors, and lets
+    `os.environ["DB_HOST"]=""` suppress a `.env` value under `override=False`.
 
     Args:
         section_cls: The optional section's class.
@@ -274,27 +274,32 @@ def _optional_section_is_active(
                 read_environ=read_environ,
                 interpolate=leaf.field_info.interpolate,
             ).raw_value
-        if not _leaf_value_is_unset(raw_value, leaf.field_type):
+        if not _leaf_value_is_unset(raw_value, leaf.field_type, leaf.field_info):
             return True
     return False
 
 
-def _leaf_value_is_unset(raw_value: str | None, field_type: TypeForm[Any]) -> bool:
+def _leaf_value_is_unset(
+    raw_value: str | None, field_type: TypeForm[Any], field_info: FieldInfo
+) -> bool:
     """Whether a leaf's winning value leaves its optional section inactive.
 
-    `None` and `""` never activate a section. A whitespace-only value does not
-    activate one for the types where the loader treats whitespace as unset —
-    the non-string scalars, and a `Literal`/`Enum` value that matched no
-    declared member — unless the author declared that exact whitespace string
-    as a member, in which case it is a real value for that leaf.
+    `None` and `""` never activate a section. A whitespace-only value leaves
+    the section inactive for non-string scalars (where the loader normalizes
+    whitespace to unset) and for `Literal`/`Enum` leaves only when the loader's
+    own `_blank_value_is_unset()` classifies it as unset — i.e., a defaulted,
+    non-`Optional` `Literal`/`Enum` that matches no declared member (so a
+    `Literal`/`Enum` author who declared that exact whitespace string as a
+    member still activates the section, and required or `Optional`
+    `Literal`/`Enum` leaves activate it so `TypeCoercionError` surfaces).
     """
     if raw_value is None or raw_value == "":
         return True
     if not isinstance(raw_value, str) or raw_value.strip():
         return False
-    return (
-        is_non_string_scalar_type(field_type) or is_literal_or_enum_type(field_type)
-    ) and not matches_declared_member(field_type, raw_value)
+    return is_non_string_scalar_type(field_type) or _blank_value_is_unset(
+        raw_value, field_type, field_info
+    )
 
 
 def _is_unloaded_section_instance(value: object, section_cls: "type[DotEnvConfig]") -> bool:

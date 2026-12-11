@@ -471,6 +471,8 @@ class TestMultiAliasAndOptionalSectionProvenance:
             workers: int = Field(default=4, alias=["NEW_WORKERS", "OLD_WORKERS"])
 
         # Fallback alias in os.environ wins over primary alias in .env under override=False.
+        monkeypatch.delenv("NEW_API_KEY", raising=False)
+        monkeypatch.delenv("NEW_WORKERS", raising=False)
         (tmp_path / ".env").write_text("NEW_API_KEY=from-dotenv\nNEW_WORKERS=8\n")
         monkeypatch.setenv("OLD_API_KEY", "from-environ")
         monkeypatch.setenv("OLD_WORKERS", "")

@@ -348,6 +348,46 @@ class TestIterFields:
         # …while `has_default` still reports each leaf's own declaration.
         assert [spec.has_default for spec in specs] == [False, True]
 
+    def test_required_optional_section_leaves_reflect_requiredness_and_activation(self) -> None:
+        class MixedSection(DotEnvConfig):
+            env_prefix = "APP_MIXED_"
+            token: SecretStr = Field()
+            label: str = Field(default="x")
+
+        class AllDefaultSection(DotEnvConfig):
+            env_prefix = "APP_ALLDEF_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=5432)
+
+        class OuterWithRequiredInner(DotEnvConfig):
+            env_prefix = "APP_OUTER_"
+            inner: MixedSection | None = Field(...)
+
+        class Root(DotEnvConfig):
+            mixed: MixedSection | None = Field(...)
+            all_default: AllDefaultSection | None = Field(...)
+            absentable_outer: OuterWithRequiredInner | None = Field()
+
+        by_name = {spec.dotted_name: spec for spec in Root.iter_fields()}
+
+        # Required optional section with a required leaf: required leaf stays required.
+        assert by_name["mixed.token"].optional_sections == ()
+        assert by_name["mixed.token"].required is True
+        assert by_name["mixed.token"].required_section_activation == ()
+        assert by_name["mixed.label"].required is False
+        assert by_name["mixed.label"].required_section_activation == ()
+
+        # Required optional section with only defaulted leaves: activation is surfaced.
+        assert by_name["all_default.host"].optional_sections == ()
+        assert by_name["all_default.host"].required is False
+        assert by_name["all_default.host"].required_section_activation == ("all_default",)
+        assert by_name["all_default.port"].required_section_activation == ("all_default",)
+
+        # Required inner section beneath an absentable outer section stays non-required.
+        assert by_name["absentable_outer.inner.token"].optional_sections == ("absentable_outer",)
+        assert by_name["absentable_outer.inner.token"].required is False
+        assert by_name["absentable_outer.inner.token"].required_section_activation == ()
+
     def test_optional_self_cycle_raises_instead_of_recursing(self) -> None:
         with pytest.raises(
             ValueError, match="cyclic nested configuration: _SelfCycle -> _SelfCycle"
