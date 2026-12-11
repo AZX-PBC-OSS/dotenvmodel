@@ -506,7 +506,8 @@ Compatible declarations merge into one entry:
 
 - **Sensitivity tightens.** If any declaration is `Field(sensitive=True)`, the retained entry renders as sensitive whichever class came first: its default, `Enum` and `Literal` members, and `choices` are masked, and the constraints name `sensitive`.
 - **Requiredness promotes.** If any declaration is required, the entry is a required `VAR=` line (`# VAR=` with `comment_required=True`) presented from the first required declaration's type and constraints, so an optional sibling's default is discarded rather than documented as the value.
-- **Ownership is named.** The retained entry keeps the first occurrence's position, description, and example, and lists any other declaring class in an `# Also used by: ...` comment, marking a later class that required the variable as `Other (required)`.
+- **Ownership is named.** The retained entry keeps the first occurrence's position, description, and example, and an `# Also used by: ...` comment names every other class that declares it: the config root when that declaration sits in another root's block — including a root whose own block deduplication pruned entirely — or the nested section class when the other declaration lives in the same block. A later class that required the variable is marked as `Other (required)`.
+- **Activated sections are enumerated.** A merged entry whose declarations sit under explicitly required optional sections names every such section path (`activates required section 'db'`), because setting the retained variable activates each of them from its own root.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, PostgresDsn

@@ -1386,7 +1386,10 @@ class TestAssembledApplicationJourney:
         # ...while the app's block keeps it and names the shared ownership.
         app_block = template.split("# Configuration for WorkerConfig", 1)[0]
         assert "# Section: observability" in app_block
-        assert "# Also used by: WorkerConfig" in app_block
+        # Both the shared root-level variable and the shared section entry name
+        # the root that reaches them.
+        assert "# Also used by: WorkerConfig\n# RELEASE_CHANNEL=" in app_block
+        assert "# Also used by: WorkerConfig\n# OBS_LOG_LEVEL=" in app_block
         # The worker's own webhook stays a separate entry declaring the
         # fallback; the app's entry names that coupling.
         assert "fallback_aliases=APP_ALERT_WEBHOOK" in worker_block

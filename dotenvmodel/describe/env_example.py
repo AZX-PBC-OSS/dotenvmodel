@@ -18,6 +18,7 @@ carries the ownership and fallback-coupling notes a reader needs.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -210,6 +211,17 @@ def _reconcile(
             presentation_spec = replace(
                 source.spec, field_type=unwrap_optional(source.spec.field_type)
             )
+        # Setting the retained variable activates every explicitly required
+        # section any declaration sits under, so the merged entry names all of
+        # them rather than only the presented declaration's: one assignment has
+        # to be findable from each root that needs it.
+        activations = tuple(
+            dict.fromkeys(
+                path for _, leaf in group for path in leaf.spec.required_section_activation
+            )
+        )
+        if activations != presentation_spec.required_section_activation:
+            presentation_spec = replace(presentation_spec, required_section_activation=activations)
 
         # Reuse an unchanged first rendering. Besides avoiding duplicate work,
         # this preserves one warning for a default that fails to render.
@@ -237,7 +249,7 @@ def _reconcile(
         )
 
         notes: list[str] = []
-        ownership = _ownership_note(first, leaves, labels)
+        ownership = _ownership_note(first_block, first, group, labels)
         if ownership is not None:
             notes.append(ownership)
         first_block.fields.append(
@@ -316,14 +328,27 @@ def _constraint_signature(spec: FieldSpec) -> tuple[object, ...]:
     Masking is off so two declarations that differ only in sensitivity still
     compare equal (and are tightened instead of rejected), while two that
     genuinely constrain the value differently compare unequal. Display choices
-    never reach the comparison: validator names are excluded (identity is
-    compared in ``_reject_incompatible``), and required-section activation
-    compares by nesting depth only, so one section class mounted under
-    different attribute names still merges. Nothing here reaches the output;
-    the raised error names dimensions only.
+    never reach the comparison: inline validator identity is checked in
+    ``_reject_incompatible``, decorator hook chains and path options are
+    compared structurally here, and effective strip patterns include their flags.
+    Required-section activation compares by nesting depth only, so one section
+    class mounted under different attribute names still merges. Nothing here
+    reaches the output; the raised error names dimensions only.
     """
+    strip = spec.field_info.strip
+    effective_strip = spec.strip_strings if strip is None else strip
+    strip_signature = (
+        (effective_strip.pattern, effective_strip.flags)
+        if isinstance(effective_strip, re.Pattern)
+        else effective_strip
+    )
     return (
         len(spec.required_section_activation),
+        spec.field_info.resolve_path,
+        spec.field_info.require_exists,
+        tuple(spec.field_info.before_validators),
+        tuple(spec.field_info.after_validators),
+        strip_signature,
         *_format_constraint_entries(
             spec.field_info,
             False,
@@ -353,22 +378,31 @@ def _choices_are_equivalent(first: list[Any] | None, second: list[Any] | None) -
 
 
 def _ownership_note(
+    first_block: _EnvExampleBlock,
     first: _DescribedLeaf,
-    group: Sequence[_DescribedLeaf],
+    group: Sequence[tuple[_EnvExampleBlock, _DescribedLeaf]],
     labels: Mapping[type, str],
 ) -> str | None:
-    """Name the other config classes that declare the retained variable.
+    """Name the other classes that declare the retained variable.
 
-    A class that declared the variable only through a shared nested section is
-    the same declaring class as the first occurrence, so it adds nothing. A
-    later class that made the entry required is marked as such, because that is
-    why the retained entry has no commented default.
+    A later occurrence inside the retained entry's own block is named by the
+    section class that declares it. One reached through another config root is
+    named by that root instead, because the variable then appears nowhere in
+    the other root's block — the block may not list it at all, or may have been
+    pruned once every one of its fields was deduplicated away — so the note is
+    the reader's only trace of it. A later declaration of the variable through
+    a section the first occurrence already declared adds nothing. A later class
+    that made the entry required is marked as such, because that is why the
+    retained entry has no commented default.
     """
     others: list[str] = []
-    for leaf in group[1:]:
-        if leaf.spec.section_cls is first.spec.section_cls:
-            continue
-        label = labels[leaf.spec.section_cls]
+    for block, leaf in group[1:]:
+        if block is first_block:
+            if leaf.spec.section_cls is first.spec.section_cls:
+                continue
+            label = labels[leaf.spec.section_cls]
+        else:
+            label = labels[block.config_cls]
         if not first.spec.required and leaf.spec.required:
             label = f"{label} (required)"
         if label not in others:

@@ -338,9 +338,10 @@ def generate_env_example(
     roots, two services that both declare `DATABASE_URL`, or two fields of one
     flattened config that resolve to the same name. Compatible declarations
     reconcile into one entry — the safest of their sensitivities and
-    requirednesses wins, and the entry names the other declaring classes in an
-    `# Also used by:` comment — so copying the template to `.env` produces no
-    duplicate keys. A variable that is another entry's fallback alias stays a
+    requirednesses wins, and an `# Also used by:` comment names every other
+    class that declares it, a second config root included even when
+    deduplication pruned its block — so copying the template to `.env` produces
+    no duplicate keys. A variable that is another entry's fallback alias stays a
     separate primary entry and is annotated as that alias. Declarations that
     disagree on type, constraints, separator, fallback aliases, or a
     comparable default fail closed instead.
@@ -415,10 +416,6 @@ def _render_dotenv_block(
     line_ending: str,
     truncate: bool,
     recursive: bool,
-    comment_required: bool = False,
-    include_header: bool = True,
-    include_descriptions: bool = True,
-    include_examples: bool = True,
     include_validators: bool = True,
     group_by_section: bool = False,
 ) -> str:
@@ -426,10 +423,9 @@ def _render_dotenv_block(
 
     The single extraction-plus-rendering primitive behind
     ``describe(output_format="dotenv")``, so the describe path renders each
-    class through the same extraction `.env.example` generation uses.
-    ``comment_required``, ``include_header``, ``include_descriptions``, and
-    ``include_examples`` keep ``render_dotenv()``'s defaults for the describe
-    path, which never changes them.
+    class through the same extraction `.env.example` generation uses. The
+    describe path always keeps `render_dotenv()`'s defaults for the formatting
+    controls `.env.example` generation can change.
     """
     class_name, prefix, leaves = _describe_class_leaves(
         config_cls,
@@ -443,9 +439,5 @@ def _render_dotenv_block(
         prefix,
         [leaf.description for leaf in leaves],
         line_ending,
-        include_descriptions=include_descriptions,
-        include_examples=include_examples,
-        comment_required=comment_required,
-        include_header=include_header,
         group_by_section=group_by_section,
     )

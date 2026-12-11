@@ -27,7 +27,7 @@ from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, generate_env_example
+from dotenvmodel import DotEnvConfig, Field, field_validator, generate_env_example
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import format_default
 from dotenvmodel.loading import read_env_files
@@ -2597,14 +2597,17 @@ class TestSharedVariableReconciliation:
         assert "# Configuration for _WorkerRoot" in output
         assert _generated_value(output, "API_PORT") == "8000"
         assert _generated_value(output, "WORKER_CONCURRENCY") == "4"
-        # One declaring class: no ownership note is needed.
-        assert "# Also used by:" not in output
+        # The retained entry names the other root that reaches the shared
+        # section, which its own block does not show.
+        assert "# Also used by: _WorkerRoot" in output
 
     def test_a_root_and_the_section_it_nests_render_the_variable_once(self) -> None:
         output = generate_env_example([_ApiRoot, _SharedConnection], line_ending="\n")
 
         assert _generated_value(output, "DB_DSN") == '"postgresql://localhost/app"'
         assert "# Configuration for _SharedConnection" not in output
+        # The standalone section is a second declaration of the same variable.
+        assert "# Also used by: _SharedConnection" in output
 
     def test_shared_nested_section_invokes_a_default_factory_once(self) -> None:
         calls: list[str] = []
@@ -2652,9 +2655,36 @@ class TestSharedVariableReconciliation:
 
         assert _generated_value(output, "DB_DSN") == '"postgresql://localhost/app"'
         assert "# Configuration for _WorkerOnlySharedRoot" not in output
+        # The pruned root survives as the retained entry's ownership note, so a
+        # reader still learns which config uses the variable.
+        assert "# Also used by: _WorkerOnlySharedRoot" in output
         assert "\n\n\n" not in output
         assert output.endswith("\n")
         assert not output.endswith("\n\n")
+
+    def test_ownership_note_names_the_root_whose_block_was_pruned(self) -> None:
+        class ApiPool(DotEnvConfig):
+            env_prefix = "API_"
+            size: int = Field(alias="SHARED_POOL", default=5)
+
+        class WorkerPool(DotEnvConfig):
+            env_prefix = "WORKER_"
+            size: int = Field(alias="SHARED_POOL", default=5)
+
+        class Api(DotEnvConfig):
+            pool: ApiPool = Field(default_factory=ApiPool)
+
+        class Worker(DotEnvConfig):
+            pool: WorkerPool = Field(default_factory=WorkerPool)
+
+        output = generate_env_example([Api, Worker], line_ending="\n")
+
+        assert _generated_value(output, "SHARED_POOL") == "5"
+        assert "# Configuration for Worker" not in output
+        # The note names the pruned root rather than a section class the file
+        # itself never shows.
+        assert "# Also used by: Worker" in output
+        assert "WorkerPool" not in output
 
     @pytest.mark.parametrize(
         ("configs", "note"),
@@ -2803,6 +2833,90 @@ class TestSharedVariableReconciliation:
         with pytest.raises(ValueError, match=r"SHARED_PORT.*differ in constraints"):
             generate_env_example([First, Second], include_validators=False)
 
+    @pytest.mark.parametrize("mode", ["before", "after"])
+    def test_differing_decorator_validators_conflict_even_when_validator_names_are_hidden(
+        self, mode: Literal["before", "after"]
+    ) -> None:
+        class Plain(DotEnvConfig):
+            value: int = Field(alias="SHARED_VALUE", default=1)
+
+        class Hooked(DotEnvConfig):
+            value: int = Field(alias="SHARED_VALUE", default=1)
+
+            @field_validator("value", mode=mode)
+            def double(self, value: int, ctx: object) -> int:
+                return value * 2
+
+        with pytest.raises(ValueError, match=r"SHARED_VALUE.*differ in constraints"):
+            generate_env_example([Plain, Hooked], include_validators=False)
+
+    def test_shared_section_with_the_same_decorator_validator_merges(self) -> None:
+        class Shared(DotEnvConfig):
+            value: int = Field(alias="SHARED_VALUE", default=1)
+
+            @field_validator("value")
+            def double(self, value: int, ctx: object) -> int:
+                return value * 2
+
+        class First(DotEnvConfig):
+            shared: Shared = Field(default_factory=Shared)
+
+        class Second(DotEnvConfig):
+            shared: Shared = Field(default_factory=Shared)
+
+        output = generate_env_example([First, Second], line_ending="\n")
+
+        assert output.count("# SHARED_VALUE=1") == 1
+        assert "# Also used by: Second" in output
+
+    @pytest.mark.parametrize(
+        ("require_exists", "resolve_path"),
+        [(True, True), (False, False)],
+        ids=["require-exists", "do-not-resolve"],
+    )
+    def test_differing_path_loading_options_fail_closed(
+        self, require_exists: bool, resolve_path: bool
+    ) -> None:
+        class DefaultPath(DotEnvConfig):
+            path: Path = Field(alias="SHARED_PATH", default=Path("data"))
+
+        class DifferentPath(DotEnvConfig):
+            path: Path = Field(
+                alias="SHARED_PATH",
+                default=Path("data"),
+                require_exists=require_exists,
+                resolve_path=resolve_path,
+            )
+
+        with pytest.raises(ValueError, match=r"SHARED_PATH.*differ in constraints"):
+            generate_env_example([DefaultPath, DifferentPath])
+
+    def test_differing_strip_pattern_flags_fail_closed(self) -> None:
+        class CaseSensitiveStrip(DotEnvConfig):
+            value: str = Field(alias="SHARED_VALUE", default="x", strip=re.compile("x"))
+
+        class CaseInsensitiveStrip(DotEnvConfig):
+            value: str = Field(
+                alias="SHARED_VALUE", default="x", strip=re.compile("x", re.IGNORECASE)
+            )
+
+        with pytest.raises(ValueError, match=r"SHARED_VALUE.*differ in constraints"):
+            generate_env_example([CaseSensitiveStrip, CaseInsensitiveStrip])
+
+    @pytest.mark.parametrize("strip", [True, False], ids=["enabled", "disabled"])
+    def test_equivalent_explicit_and_inherited_strip_modes_merge(self, strip: bool) -> None:
+        class Explicit(DotEnvConfig):
+            value: str = Field(alias="SHARED_VALUE", default="x", strip=strip)
+
+        class Inherited(DotEnvConfig):
+            strip_strings = strip
+            value: str = Field(alias="SHARED_VALUE", default="x")
+
+        output = generate_env_example([Explicit, Inherited], line_ending="\n")
+
+        assert output.count("# SHARED_VALUE=") == 1
+        assert "# Also used by: Inherited" in output
+
     def test_shared_required_section_mounted_under_different_names_merges(self) -> None:
         class Telemetry(DotEnvConfig):
             env_prefix = "TEL_"
@@ -2817,7 +2931,11 @@ class TestSharedVariableReconciliation:
         output = generate_env_example([App, Worker], line_ending="\n")
 
         assert output.count("# TEL_ENDPOINT=") == 1
+        # Setting the retained variable activates the section under either
+        # root, so both mounting paths are named.
         assert "activates required section 'telemetry'" in output
+        assert "activates required section 'observability'" in output
+        assert "# Also used by: Worker" in output
 
     def test_type_sensitive_defaults_are_never_compared(self) -> None:
         class Primary(DotEnvConfig):
@@ -3087,7 +3205,7 @@ class TestSharedVariableReconciliation:
         lines = output.splitlines()
         token_line = lines.index('# SHARED_TOKEN="t"')
         assert lines[token_line - 1] == "# Fallback alias for DB_URL in _DatabaseSection"
-        assert lines[token_line - 2] == "# Also used by: _WorkerSection"
+        assert lines[token_line - 2] == "# Also used by: _WorkerSectionRoot"
         assert "# Section: api" in lines
         assert "# Section: worker" not in lines
         assert "# Section: db" in lines
@@ -3116,7 +3234,7 @@ class TestSharedVariableReconciliation:
         lines = output.splitlines()
         assert lines.count("# Section: worker") == 0
         token_line = lines.index("SHARED_TOKEN=")
-        assert lines[token_line - 1] == "# Also used by: WorkerSection (required)"
+        assert lines[token_line - 1] == "# Also used by: WorkerRoot (required)"
         assert lines.index("# Section: api") < token_line
         assert _generated_value(output, "API_REGION") == '"us"'
 
@@ -3130,7 +3248,7 @@ class TestSharedVariableReconciliation:
 
         lines = output.splitlines()
         token_line = lines.index('# SHARED_TOKEN="t"')
-        assert lines[token_line - 1] == "# Also used by: _WorkerSection"
+        assert lines[token_line - 1] == "# Also used by: _WorkerSectionRoot"
         assert "# Example:" not in output
         assert "# Type: str" in lines
 
