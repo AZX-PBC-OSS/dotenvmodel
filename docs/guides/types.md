@@ -648,7 +648,7 @@ assert config.raw_config == {"nested": {"value": 42}}
 
 ## Optional Types
 
-Optional types automatically default to `None` if no explicit default is provided. Both modern union syntax (`str | None`) and `Optional[str]` from `typing` work.
+Optional types automatically default to `None` when declared with `Field()` or a bare annotation (no explicit default). Both modern union syntax (`str | None`) and `Optional[str]` from `typing` work. To keep an `Optional` field required instead, mark it explicitly with `Field(...)`, `Required`, or bare `...`:
 
 ```python
 from typing import Optional
@@ -664,6 +664,10 @@ class Config(DotEnvConfig):
 
     # You can still provide explicit defaults
     optional_with_default: str | None = Field(default="custom")
+
+    # Explicit required markers keep an Optional field required
+    # (Field(...), Required, and bare ... behave identically)
+    # required_optional: str | None = Field(...)
 ```
 
 ```python

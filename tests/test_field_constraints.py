@@ -525,6 +525,7 @@ class TestFiniteDeclarationValidation:
             list[float],
             int | None,
             dict[str, float],
+            Json[float],
             date,
             datetime,
             timedelta,
@@ -536,6 +537,7 @@ class TestFiniteDeclarationValidation:
             "list-float",
             "optional-int",
             "dict",
+            "json-float",
             "date",
             "datetime",
             "timedelta",
@@ -545,14 +547,21 @@ class TestFiniteDeclarationValidation:
     def test_explicit_finite_on_an_incompatible_annotation_is_rejected(
         self, field_type: Any, finite: bool
     ) -> None:
-        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ) as exc_info:
             _config_class(field_type, Field(finite=finite))
+        assert "cannot hold a non-finite value" not in str(exc_info.value)
 
     def test_explicit_finite_on_a_nested_section_is_rejected(self) -> None:
         class Section(DotEnvConfig):
             pass
 
-        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
             _config_class(Section, Field(finite=True))
 
     @pytest.mark.parametrize(
@@ -577,14 +586,51 @@ class TestFiniteDeclarationValidation:
         assert exc_info.value.constraint == "finite"
 
     def test_finite_on_a_pep695_alias_of_int_is_rejected(self) -> None:
-        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
             _config_class(PortSetting, Field(finite=True))
 
     def test_forward_reference_annotation_is_checked_after_resolution(self) -> None:
-        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
 
             class Config(DotEnvConfig):
                 ratio: "int" = Field(finite=True)
+
+    def test_allow_non_finite_false_checks_json_scalar_root_but_not_nested_containers(self) -> None:
+        """Class-level allow_non_finite=False rejects non-finite JSON scalar roots, not container elements."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            scalar_json: Json[float] = Field(default=1.0)
+            list_json: Json[list[float]] = Field(default_factory=list)
+            dict_json: Json[dict[str, float]] = Field(default_factory=dict)
+
+        for raw in ("NaN", "Infinity", "-Infinity"):
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_from_dict({"SCALAR_JSON": raw})
+            assert exc_info.value.constraint == "finite"
+
+        loaded = Config.load_from_dict(
+            {
+                "SCALAR_JSON": "[NaN]",
+                "LIST_JSON": "[NaN]",
+                "DICT_JSON": '{"a": NaN}',
+            }
+        )
+        assert isinstance(loaded.scalar_json, list) and math.isnan(loaded.scalar_json[0])
+        assert math.isnan(loaded.list_json[0])
+        assert math.isnan(loaded.dict_json["a"])
+
+    def test_field_info_repr_renders_explicit_finite_false_and_true(self) -> None:
+        """Explicit finite=False is visible in FieldInfo repr, while unset finite=None stays omitted."""
+        assert "finite=False" in repr(FieldInfo(finite=False))
+        assert "finite=True" in repr(FieldInfo(finite=True))
+        assert "finite" not in repr(FieldInfo())
 
 
 class TestCaseSensitiveDeclaration:
@@ -596,12 +642,19 @@ class TestCaseSensitiveDeclaration:
             Field(case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
 
     def test_choices_that_collide_under_casefold_are_rejected(self) -> None:
-        """Two choices casefolding to one spelling make the canonical value ambiguous."""
+        """Two choices casefolding to one spelling report their positions without echoing values."""
         with pytest.raises(ValueError, match="same casefolded spelling") as exc_info:
             Field(choices=["Dev", "dev"], case_sensitive=False)
 
-        assert "'Dev'" in str(exc_info.value)
-        assert "'dev'" in str(exc_info.value)
+        message = str(exc_info.value)
+        assert "indices 0 and 1" in message
+        assert "Dev" not in message
+        assert "dev" not in message
+
+    def test_choices_collision_reports_original_sequence_indices_past_non_strings(self) -> None:
+        """Reported positions match the caller's choices list even with non-str entries before them."""
+        with pytest.raises(ValueError, match="indices 1 and 3"):
+            Field(choices=[1, "Dev", 2, "dev"], case_sensitive=False)
 
     def test_unicode_casefold_collision_is_rejected(self) -> None:
         """Collision detection uses ``str.casefold()``, not a simple lowercase."""
@@ -610,7 +663,7 @@ class TestCaseSensitiveDeclaration:
 
     def test_colliding_sensitive_choices_are_redacted(self) -> None:
         """A declaration-time collision error never leaks sensitive choices."""
-        with pytest.raises(ValueError) as exc_info:
+        with pytest.raises(ValueError, match="indices 0 and 1") as exc_info:
             Field(
                 choices=["Alpha-token", "alpha-token"],
                 case_sensitive=False,
@@ -619,11 +672,24 @@ class TestCaseSensitiveDeclaration:
 
         assert "Alpha-token" not in str(exc_info.value)
         assert "alpha-token" not in str(exc_info.value)
-        assert "<secret>" in str(exc_info.value)
+
+    def test_colliding_plain_choices_on_secretstr_never_leak_plaintext(self) -> None:
+        """Field() runs before the metaclass sees SecretStr, so choices must never be echoed."""
+        with pytest.raises(ValueError, match="indices 0 and 1") as exc_info:
+
+            class Config(DotEnvConfig):
+                api_key: SecretStr = Field(
+                    choices=["SecretToken-42", "secrettoken-42"],
+                    case_sensitive=False,
+                )
+
+        message = str(exc_info.value)
+        assert "secrettoken" not in message.lower()
+        assert "42" not in message
 
     def test_colliding_choices_redact_url_credentials(self) -> None:
-        """No annotation exists yet, so a DSN password is redacted defensively."""
-        with pytest.raises(ValueError) as exc_info:
+        """Value-free position reporting never leaks URL credentials or hosts."""
+        with pytest.raises(ValueError, match="indices 0 and 1") as exc_info:
             Field(
                 choices=[
                     "https://user:pw-secret@api.example.com",
@@ -634,7 +700,7 @@ class TestCaseSensitiveDeclaration:
 
         message = str(exc_info.value)
         assert "pw-secret" not in message.lower()
-        assert "https://user:***@api.example.com" in message
+        assert "api.example.com" not in message.lower()
 
     def test_distinct_casefolded_choices_are_accepted(self) -> None:
         field_info = Field(choices=["dev", "test"], case_sensitive=False)

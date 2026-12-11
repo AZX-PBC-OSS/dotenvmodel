@@ -29,7 +29,7 @@ class Config(DotEnvConfig):
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `default` | `Any` | Default value if the env var is not set. Use `...` (ellipsis) or omit for required fields. |
+| `default` | `Any` | Default value if the env var is not set. Omit for required non-`Optional` fields (`Optional[T]` defaults to `None`), or pass `...` (ellipsis) to mark any field — including `Optional[T]` — explicitly required. |
 | `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
 | `alias` | `str \| Sequence[str] \| None` | Alternative environment variable name, or an ordered list of fallback names. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
@@ -104,7 +104,7 @@ To feed a log scrubber or redaction filter, `config.iter_sensitive_values()` yie
 
 ## Required Fields
 
-There are three equivalent ways to mark a field as required. All produce identical runtime behavior and have no type checker issues.
+There are three ways to mark a field as required. All produce identical runtime behavior on non-`Optional` fields and have no type checker issues. On an `Optional[T]` (or `T | None`) annotation — including optional nested sections — `Field(...)`, `Required`, and bare `...` keep the field explicitly required, whereas `Field()` with no arguments defaults to `None`.
 
 === "`Field(...)` — Recommended"
 

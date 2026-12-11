@@ -798,3 +798,16 @@ class TestStripOnDateFields:
 
         with pytest.raises(TypeCoercionError, match="Invalid date format"):
             Config.load_from_dict({"RELEASED": " 2025-01-15 "})
+
+    def test_class_strip_strings_does_not_strip_padded_datetime(self) -> None:
+        """`datetime` subclasses `date`, but `strip_strings` must not strip timestamps."""
+        from datetime import datetime
+
+        from dotenvmodel import TypeCoercionError
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            created: datetime = Field()
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"CREATED": "  2025-01-15T10:30:00  "})

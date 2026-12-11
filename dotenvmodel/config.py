@@ -1700,19 +1700,43 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 return _load_section()
 
             if field_info.required:
-                # `Required` on an optional section means "this section must be
-                # populated": with no leaf value there is nothing to fall back
-                # to, so it fails like any other required field rather than
-                # resolving None. The section's own env var is never read, so
-                # the error names the leaves that could activate it.
-                leaf_env_vars = tuple(
-                    name for leaf in leaf_fields(section_cls) for name in leaf.env_vars
-                )
+                # `Field(...)` / `Required` / `...` on an optional section
+                # means "this section must be populated": with no leaf value
+                # there is nothing to fall back to, so it fails like any other
+                # required field rather than resolving None. The section's own
+                # env var is never read, and sibling leaves are NOT fallback
+                # aliases for one another, so craft a section-specific hint
+                # distinguishing required leaves from activation leaves.
+                leaves = tuple(leaf_fields(section_cls))
+                leaf_env_vars = tuple(name for leaf in leaves for name in leaf.env_vars)
+                required_leaf_vars = tuple(leaf.env_var for leaf in leaves if leaf.required)
+                if required_leaf_vars:
+                    primary_var = required_leaf_vars[0]
+                    required_list = ", ".join(required_leaf_vars)
+                    all_list = ", ".join(leaf_env_vars)
+                    section_hint = (
+                        f"Section '{field_name}' is required: set its required variable(s) "
+                        f"({required_list}) in your environment or .env file "
+                        f"(setting any section leaf activates it: {all_list})"
+                    )
+                elif leaf_env_vars:
+                    primary_var = leaf_env_vars[0]
+                    all_list = ", ".join(leaf_env_vars)
+                    section_hint = (
+                        f"Section '{field_name}' is required: set any leaf of '{field_name}' "
+                        f"({all_list}) in your environment or .env file to activate it"
+                    )
+                else:
+                    primary_var = env_var_name
+                    section_hint = (
+                        f"Section '{field_name}' is required but declares no leaf fields "
+                        "that can activate it"
+                    )
                 raise MissingFieldError(
                     field_name=field_name,
                     field_type=field_type,
-                    env_var_name=leaf_env_vars[0] if leaf_env_vars else env_var_name,
-                    fallback_env_var_names=leaf_env_vars[1:],
+                    env_var_name=primary_var,
+                    hint=section_hint,
                 )
 
             value, _template = _resolve_default_value(
@@ -3296,6 +3320,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         nested section, because the value is returned on its own rather than
         as part of a loaded instance.
 
+        Because resolution is strictly leaf-only, optional-section activation
+        (`Optional[NestedConfig]`) is NOT evaluated: resolving a leaf inside an
+        optional nested section resolves that leaf as if its enclosing section
+        were active — returning its default or raising `MissingFieldError`,
+        even when full `load()` would leave the section `None`.
+
         `validate` controls the built-in constraints (`ge`/`le`, `choices`,
         `min_length`, and so on) exactly as it does in `load()`: with
         `validate=False` they are skipped, while coercion, the section's strip
@@ -3322,6 +3352,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
               and returns them all
             - When cross-field `post_load()` invariants matter: they are
               deliberately not run here
+            - When optional-section activation (`Optional[NestedConfig]`)
+              matters: `load_field()` resolves the leaf directly without
+              evaluating whether its enclosing section is active
 
         Args:
             field_name: The leaf's Python field path — a top-level field name,
@@ -3347,9 +3380,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 transform the value rather than only reject it.
 
         Returns:
-            The coerced, validated value, exactly as `load()` resolves it for
-            that field — before any `post_load()` hook on the class or a
-            section rewrites it.
+            The coerced, validated value, as `load()` resolves it for that leaf
+            when its enclosing section is active — before any `post_load()`
+            hook on the class or a section rewrites it.
 
         Raises:
             ValueError: If `field_name` is not a leaf field path of this schema

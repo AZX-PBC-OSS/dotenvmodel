@@ -14,9 +14,8 @@ from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 from uuid import UUID
 
-from dotenvmodel._casefold import casefold_collision, plain_str_members
-from dotenvmodel._redaction import redact_url_password
-from dotenvmodel.types import BaseDsn, SecretStr, _format_timedelta_iso8601, _redact_choice_value
+from dotenvmodel._casefold import casefold_collision_indices
+from dotenvmodel.types import BaseDsn, SecretStr, _format_timedelta_iso8601
 
 # Type variable for generic field types
 T = TypeVar("T")
@@ -47,9 +46,11 @@ class _RequiredSentinel:
 Required: Any = _RequiredSentinel()
 """Sentinel value marking a field as required.
 
-Use this as a class attribute value instead of `Field()` when you want
+Use this as a class attribute value instead of `Field(...)` when you want
 to be explicit that a field is required. Functionally identical to
-`Field()` with no arguments.
+`Field(...)` (and to `Field()` on non-`Optional` fields; on `Optional[T]`
+annotations, `Required`, `Field(...)`, and bare `...` keep the field
+required, whereas `Field()` defaults to `None`).
 
 When to use:
     - When you prefer the explicit `Required` syntax over `Field()`
@@ -158,19 +159,6 @@ def normalize_aliases(alias: str | Sequence[str] | None) -> tuple[str, ...]:
             raise ValueError(f"alias names must be unique, got duplicate: {name!r}")
         seen.add(name)
     return names
-
-
-def _render_colliding_member(member: str, *, sensitive: bool) -> str:
-    """Render one member of a casefold-collision error without leaking a secret.
-
-    ``sensitive=True`` masks the member outright. Otherwise the canonical URL
-    redactor still runs on the plain string: ``Field()`` runs before any field
-    annotation is known, so a credential-bearing choice on a DSN-typed field
-    must not surface its password here before the class definition can reject
-    the type. The redactor returns credential-free text unchanged.
-    """
-    redacted = _redact_choice_value(member, sensitive=sensitive)
-    return redact_url_password(redacted) if isinstance(redacted, str) else repr(redacted)
 
 
 def _validator_name(fn: Callable[..., Any]) -> str:
@@ -644,6 +632,7 @@ class FieldInfo:
     require_exists: bool
     sensitive: bool
     required: bool
+    _explicit_required: bool
 
     def __init__(
         self,
@@ -696,7 +685,11 @@ class FieldInfo:
         if default is not _MISSING and default is not ... and default_factory is not None:
             raise ValueError("Cannot specify both 'default' and 'default_factory'")
 
-        # Treat ellipsis as _MISSING (Pydantic-style required indicator)
+        # Preserve explicit ellipsis (`Field(...)`) before normalizing it to
+        # `_MISSING` so `Optional[T] = Field(...)` stays required (matching
+        # `Required` and bare `...`), while `Optional[T] = Field()` still
+        # defaults to `None`.
+        explicit_required = default is ... and default_factory is None
         if default is ...:
             default = _MISSING
 
@@ -818,19 +811,17 @@ class FieldInfo:
         # A case-insensitive match normalizes a matching input to one declared
         # spelling, so two plain-str choices indistinguishable under casefold
         # would make that canonical spelling depend on declaration order.
-        # Reject the declaration here, redacting the colliding entries so a
-        # sensitive field can never leak a secret through a construction error.
+        # Report only the colliding positions (never the values): `Field()`
+        # runs before the metaclass sees the field annotation, so a SecretStr
+        # or other sensitive field can never leak a secret through this error.
         if not case_sensitive and choices is not None:
-            colliding_choices = casefold_collision(plain_str_members(choices))
-            if colliding_choices is not None:
-                first, second = (
-                    _render_colliding_member(choice, sensitive=sensitive)
-                    for choice in colliding_choices
-                )
+            colliding_indices = casefold_collision_indices(choices)
+            if colliding_indices is not None:
+                first_idx, second_idx = colliding_indices
                 raise ValueError(
                     "case_sensitive=False requires choices to be unique under "
-                    f"str.casefold(); {first!r} and {second!r} have the same "
-                    "casefolded spelling"
+                    f"str.casefold(); choices entries at indices {first_idx} and "
+                    f"{second_idx} have the same casefolded spelling"
                 )
 
         # Validate user metadata. A shallow snapshot isolates the stored mapping
@@ -950,6 +941,7 @@ class FieldInfo:
 
         # Mark if field is required
         self.required = default is _MISSING and default_factory is None
+        self._explicit_required = explicit_required
 
     @property
     def fallback_aliases(self) -> tuple[str, ...]:
@@ -1089,6 +1081,7 @@ class FieldInfo:
             and self.require_exists == other.require_exists
             and self.sensitive == other.sensitive
             and self.required == other.required
+            and self._explicit_required == other._explicit_required
         )
 
     def get_default(self) -> Any:
@@ -1173,8 +1166,8 @@ class FieldInfo:
             parts.append(f"url_unquote={self.url_unquote!r}")
         if self.interpolate is not True:
             parts.append(f"interpolate={self.interpolate!r}")
-        if self.finite:
-            parts.append("finite=True")
+        if self.finite is not None:
+            parts.append(f"finite={self.finite!r}")
         if self.sensitive:
             parts.append("sensitive=True")
 
@@ -1232,10 +1225,14 @@ def Field(
           the factory; a factory returning a shared object keeps it shared
 
     Args:
-        default: Default value if environment variable not set. Use `...` (ellipsis)
-            or omit for required fields. Use a value for optional fields. Literal
-            defaults must be deep-copyable (deep-copied per load); use
-            `default_factory` for values that are not (locks, sockets).
+        default: Default value if environment variable not set. Omit for
+            required non-`Optional` fields (`Optional[T]` defaults to `None`).
+            Pass `...` (ellipsis) to mark any field explicitly required,
+            including `Optional[T]` and `Optional[NestedConfig]` annotations
+            (equivalent to `Required` and bare `...`). Use a value for optional
+            fields with a default. Literal defaults must be deep-copyable
+            (deep-copied per load); use `default_factory` for values that are
+            not (locks, sockets).
         default_factory: Callable that returns a default value. Prefer this over a
             mutable `default` (e.g. a list or dict) to avoid the per-load deep-copy
             cost; the factory is invoked on every load and its result is handed

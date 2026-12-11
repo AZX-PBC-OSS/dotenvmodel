@@ -3043,6 +3043,18 @@ class TestDescribeInheritedStrip:
 
         assert fields[0].constraints == "strip"
 
+    def test_datetime_field_does_not_show_strip_constraint(self) -> None:
+        """`datetime` subclasses `date`, so `describe()` must not advertise `strip` for it."""
+        from datetime import datetime
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            created: datetime = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "-"
+
 
 class TestDescribeValueFidelityOptions:
     """Effective interpolation and URL-unquote opt-outs are rendered."""

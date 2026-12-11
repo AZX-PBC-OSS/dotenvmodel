@@ -333,7 +333,7 @@ assert config.feature_flags == {"new_ui": True, "beta_api": False}
 
 ### Optional Types
 
-Optional types automatically default to `None` if no explicit default is provided:
+Optional types automatically default to `None` when declared with `Field()` or a bare annotation (no explicit default). Pass `Field(...)`, `Required`, or bare `...` to keep an `Optional` field required instead:
 
 ```python
 from typing import Optional
@@ -349,6 +349,9 @@ class Config(DotEnvConfig):
 
     # You can still provide explicit defaults if needed
     optional_with_default: str | None = Field(default="custom")
+
+    # Explicitly required Optional field — raises MissingFieldError when absent
+    required_optional: str | None = Field(...)
 ```
 
 ### Type Aliases
@@ -385,7 +388,7 @@ class Config(DotEnvConfig):
     secret: str = Required
 ```
 
-All three methods work identically at runtime and have no type checker issues. We recommend **`Field(...)`** as it's consistent with Pydantic's API and makes it explicit that you're defining a field.
+All three methods work identically for non-`Optional` fields and have no type checker issues. On an `Optional[T]` (or `T | None`) annotation, `Field(...)`, `Required`, and bare `...` keep the field required, whereas `Field()` with no arguments defaults to `None`. We recommend **`Field(...)`** as it's consistent with Pydantic's API and makes requiredness explicit for every annotation.
 
 ### Optional Fields with Defaults
 

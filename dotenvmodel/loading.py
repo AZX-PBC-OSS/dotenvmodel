@@ -444,9 +444,10 @@ class _ResolvedEnvValue:
     still report the primary name). ``source`` names the winning layer —
     ``"environ"`` for the process environment, ``"dotenv"`` for the merged
     dotfile layer — and is `None` exactly when neither layer carries any alias
-    (so `raw_value` is `None` too). Field provenance records this name, which
-    is why the resolver reports it rather than flattening every win to a bare
-    string.
+    (so `raw_value` is `None` too). ``env_var_name`` is used transiently for
+    diagnostics and ``ValidatorContext`` attribution while ``field_sources``
+    records the winning layer, which is why the resolver returns both rather
+    than flattening every win to a bare string.
     """
 
     env_var_name: str
@@ -601,9 +602,11 @@ def resolve_env_value(
     for callers that need the same answer outside a load. Pure and
     side-effect-free: it reads `os.environ` (or the supplied mapping) and the
     already-merged layer, never the filesystem, and logs the winning source
-    only — never the value, which may be a secret. This is the one-name form
-    of `resolve_env_value_by_names`, which a multi-alias field uses to learn
-    which alias supplied the value.
+    only — never the value, which may be a secret. Both `resolve_env_value`
+    (one name) and `resolve_env_value_by_names` (ordered alias sequence) are
+    public wrappers around the same private `_resolve_env_value_with_source`
+    lookup engine that `DotEnvConfig` field loading calls directly to learn
+    both the matched alias and the winning layer.
 
     Precedence:
         - default (`override` false): process environment -> dotfile layer -> `None`

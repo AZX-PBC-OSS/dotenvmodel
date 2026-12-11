@@ -590,13 +590,84 @@ class TestOptionalNestedConfigInactiveDefaults:
         ) as exc_info:
             Root.load_from_dict({})
 
-        # The section's own env var is never read, so the error names the
-        # leaves that could activate it.
-        assert exc_info.value.env_var_name == "APP_NESTED_PORT"
-        assert exc_info.value.fallback_env_var_names == (
-            "APP_NESTED_NAME",
-            "APP_NESTED_ENABLED",
-        )
+        # The section's own env var is never read, and sibling leaves are NOT
+        # fallback aliases for one another: the error names the section leaves
+        # in a section-specific hint and keeps fallback_env_var_names empty.
+        error = exc_info.value
+        message = str(error)
+        assert error.env_var_name == "APP_NESTED_PORT"
+        assert error.fallback_env_var_names == ()
+        assert "fallback alias" not in message.lower()
+        assert "Field type: Nested | None" in message
+        assert "APP_NESTED_PORT" in message
+        assert "APP_NESTED_NAME" in message
+        assert "APP_NESTED_ENABLED" in message
+
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
+    def test_required_optional_section_markers_behave_identically(self, build_marker: Any) -> None:
+        """Field(...), Required, and bare ... keep Optional[Nested] required while Field() defaults to None."""
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            req_section: Nested | None = build_marker()
+            opt_section: Nested | None = Field()
+
+        assert Root.get_fields()["req_section"][1].required is True
+        assert Root.get_fields()["opt_section"][1].required is False
+
+        with pytest.raises(MissingFieldError, match="Required field 'req_section' is not set"):
+            Root.load_from_dict({})
+
+        loaded = Root.load_from_dict({"APP_NESTED_PORT": "25"})
+        assert loaded.req_section is not None
+        assert loaded.req_section.port == 25
+        assert loaded.opt_section is not None
+
+    def test_required_optional_section_with_required_leaf_gives_non_circular_hint(self) -> None:
+        """Both Optional[Sec] and Sec | None render Sec and direct the operator to required leaves."""
+        import typing
+
+        class Sec(DotEnvConfig):
+            port: int = Field(default=5432)
+            host: str = Field()
+
+        class PipeRoot(DotEnvConfig):
+            sec: Sec | None = Field(...)
+
+        class TypingOptionalRoot(DotEnvConfig):
+            sec: typing.Optional[Sec] = Field(...)  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+
+        for root_cls in (PipeRoot, TypingOptionalRoot):
+            with pytest.raises(MissingFieldError) as exc_info:
+                root_cls.load_from_dict({})
+
+            err = exc_info.value
+            message = str(err)
+            assert err.env_var_name == "HOST"
+            assert err.fallback_env_var_names == ()
+            assert "fallback alias" not in message.lower()
+            assert "Field type: Sec | None" in message
+            assert "Field type: Optional\n" not in message
+            assert "required variable(s) (HOST)" in message
+            assert "PORT, HOST" in message
+
+            # Following the hint (setting required HOST) succeeds on the first try.
+            loaded = root_cls.load_from_dict({"HOST": "db.internal"})
+            assert loaded.sec is not None
+            assert loaded.sec.host == "db.internal"
+            assert loaded.sec.port == 5432
+
+            # Setting only defaulted PORT activates the section and fails on HOST.
+            with pytest.raises(MissingFieldError) as leaf_exc:
+                root_cls.load_from_dict({"PORT": "5433"})
+            assert leaf_exc.value.env_var_name == "HOST"
 
     def test_required_optional_section_loads_when_active(self) -> None:
         class Root(DotEnvConfig):
@@ -608,12 +679,19 @@ class TestOptionalNestedConfigInactiveDefaults:
         assert config.nested is not None
         assert config.nested.port == 20
 
-    @pytest.mark.parametrize("marker", [Required, ...], ids=["sentinel", "ellipsis"])
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
     def test_explicitly_required_optional_section_survives_forward_reference_resolution(
-        self, marker: Any
+        self, build_marker: Any
     ) -> None:
         class Root(DotEnvConfig):
-            nested: "Nested | None" = marker
+            nested: "Nested | None" = build_marker()
 
         with pytest.raises(MissingFieldError):
             Root.load_from_dict({})
@@ -628,8 +706,12 @@ class TestOptionalNestedConfigInactiveDefaults:
 
         # Nothing can ever activate a section with no leaves, so the required
         # field fails immediately rather than resolving None.
-        with pytest.raises(MissingFieldError, match="Required field 'section' is not set"):
+        with pytest.raises(
+            MissingFieldError, match="Required field 'section' is not set"
+        ) as exc_info:
             Root.load_from_dict({})
+        assert "no leaf fields" in str(exc_info.value)
+        assert "fallback alias" not in str(exc_info.value).lower()
 
     def test_default_factory_section_is_hydrated_from_its_own_defaults(self) -> None:
         class Root(DotEnvConfig):

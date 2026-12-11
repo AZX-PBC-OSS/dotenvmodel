@@ -16,6 +16,8 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    MissingFieldError,
+    Required,
     ValidationError,
     ValidatorContext,
     field_validator,
@@ -70,6 +72,55 @@ class TestFutureAnnotations:
         config2 = Config.load_from_dict({"OPTIONAL_VALUE": "hello", "OPTIONAL_PORT": "8080"})
         assert config2.optional_value == "hello"
         assert config2.optional_port == 8080
+
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
+    def test_explicit_required_optional_fields_with_future_annotations(
+        self, build_marker: typing.Callable[[], typing.Any]
+    ) -> None:
+        """Explicit required markers survive PEP 563 forward-ref hint resolution."""
+
+        class SubSection(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        class OptSection(DotEnvConfig):
+            env_prefix = "OPT_"
+            host: str = Field(default="opt-host")
+
+        class Config(DotEnvConfig):
+            port: int | None = build_marker()
+            legacy_port: typing.Optional[int] = build_marker()  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+            section: SubSection | None = build_marker()
+            defaulted: int | None = Field()
+            defaulted_section: OptSection | None = Field()
+
+        fields = Config.get_fields()
+        assert fields["port"][1].required is True
+        assert fields["legacy_port"][1].required is True
+        assert fields["section"][1].required is True
+        assert fields["defaulted"][1].required is False
+        assert fields["defaulted_section"][1].required is False
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"LEGACY_PORT": "2", "HOST": "db"})
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"PORT": "1", "HOST": "db"})
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"PORT": "1", "LEGACY_PORT": "2"})
+
+        loaded = Config.load_from_dict({"PORT": "1", "LEGACY_PORT": "2", "HOST": "db"})
+        assert loaded.port == 1
+        assert loaded.legacy_port == 2
+        assert loaded.section is not None
+        assert loaded.section.host == "db"
+        assert loaded.defaulted is None
+        assert loaded.defaulted_section is None
 
     def test_collection_types_with_future_annotations(self) -> None:
         class Config(DotEnvConfig):

@@ -105,6 +105,26 @@ class TestErrorMessages:
         assert "Something went wrong" in error_msg
         assert "TEST_FIELD" in error_msg
 
+    def test_optional_field_type_rendering_preserves_inner_type_and_redacts_literal(self) -> None:
+        """typing.Optional[T] and T | None render T | None, never bare Optional or Literal values."""
+        import typing
+
+        legacy_optional = typing.Optional[int]  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+        pipe_optional = int | None
+        secret_literal = typing.Optional[typing.Literal["top-secret-token"]]  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+
+        for field_type in (legacy_optional, pipe_optional):
+            missing = MissingFieldError("port", field_type=field_type, env_var_name="PORT")
+            coercion = TypeCoercionError("port", "bad", "not an int", field_type=field_type)
+            validation = ValidationError("port", "bad", "invalid", field_type=field_type)
+            assert "Field type: int | None" in str(missing)
+            assert "to type int | None." in str(coercion)
+            assert "Expected type: int | None" in str(validation)
+
+        literal_err = TypeCoercionError("token", "**********", "invalid", field_type=secret_literal)
+        assert "to type Literal | None." in str(literal_err)
+        assert "top-secret-token" not in str(literal_err)
+
 
 class TestSafeMessageFlag:
     """The sensitive-field message opt-in is stored but off by default."""

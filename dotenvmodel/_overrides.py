@@ -316,10 +316,13 @@ def record_overrides(
     cls: type[DotEnvConfig],
     overrides: Mapping[str, object] | None,
 ) -> _RecordedOverrides | None:
-    """Build a `_RecordedOverrides` snapshot when *overrides* names at least one leaf.
+    """Build a `_RecordedOverrides` snapshot when *overrides* has any effective entry.
 
-    Returns ``None`` for absent or leaf-free mappings (including empty nested
-    subtrees), so sections with no effective overrides stay picklable.
+    Returns ``None`` for absent or no-op mappings (including empty nested
+    subtrees on non-optional sections), so override-free instances stay
+    picklable. Optional-section mappings (including ``{}``, which activates the
+    section with defaults) and ``None`` deactivations are recorded so a later
+    ``reload()`` replays them faithfully.
     """
     if not overrides or not _has_override_leaves(cls, overrides):
         return None

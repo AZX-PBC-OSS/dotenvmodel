@@ -45,7 +45,7 @@ class AppConfig(DotEnvConfig):
 - An inactive section resolves to `None`, or to the field's declared `default` / `default_factory`. A `default_factory` that only constructs the section is hydrated with the section's own defaults rather than left as an empty instance.
 - An active section is a full load: required leaves, constraints, validators, inherited policies, and `post_load()` all run, and `reload()` switches between `None` and a loaded section as the environment changes.
 
-`Required` on an optional section means “must be populated”: with no leaf value the load raises `MissingFieldError`. A union mixing a section with any other non-`None` type (for example `Metrics | dict`) is rejected with a `TypeError`.
+`Field(...)`, `Required`, or bare `...` on an optional section means “must be populated”: with no leaf value the load raises `MissingFieldError` (whereas `Field()` with no arguments defaults to `None`). A union mixing a section with any other non-`None` type (for example `Metrics | dict`) is rejected with a `TypeError`.
 
 !!! info "`load()` never mutates `os.environ`"
 
@@ -608,13 +608,14 @@ db_port = AppConfig.load_field("db.port")
 
 The argument is a **Python field path**, never an environment variable name: a top-level leaf is its own name (`"log_level"`), and a nested leaf is its exact dotted path from the class (`"db.port"`, `"cluster.primary.host"`). Only leaves resolve — a nested section container (`"db"`) is not a value, so ask for one of its fields. The path is checked against the schema before any dotfile is read, so a typo raises `ValueError` even when `env_dir` does not exist; its message names the offending path and, where it can, the mistake (a section container, or an environment variable name) plus the leaf paths that are available. `iter_fields()` enumerates them.
 
-Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments, before any `post_load()` hook rewrites it.
+Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments when the enclosing section is active, before any `post_load()` hook rewrites it.
 
 Only that field is touched. Nothing else is resolved or validated, so:
 
 - A missing unrelated required field does not matter.
 - `extra_policy` (`"warn"` or `"forbid"`) never runs: it governs a whole load's namespace.
 - No `post_load()` hook runs, on the root class or on a nested section — cross-field invariants are outside what a single field can prove.
+- Optional-section activation (`Optional[NestedConfig]`) is **not** evaluated: resolving a leaf inside an optional nested section resolves that leaf as if its enclosing section were active (returning its default or raising `MissingFieldError`), even when full `load()` would leave the section `None`.
 
 `validate=False` skips the built-in constraints (`ge`/`le`, `choices`, `min_length`, …) exactly as it does in `load()`, while coercion and the custom hooks still run — they may transform the value, and transformation is part of loading. A hook declared on a nested section binds to an instance of that section class, not to the root class. That instance is bare, because no sibling field was loaded, so its sibling attributes are `None`: a hook must judge the value it is handed rather than other fields.
 

@@ -153,10 +153,12 @@ A nested config section inherits the enclosing section's `allow_non_finite` unle
 Declarations are checked when the class is defined, before anything is loaded:
 
 - `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises `ValueError`; a bounded numeric field always requires a finite value.
-- An explicit `finite=True` or `finite=False` on an annotation that is neither `float` nor `Decimal` (nor their `Optional`/union forms) raises `TypeError` — including `int`, `str`, collections, and nested sections.
+- Explicit per-field `Field(finite=True)` or `Field(finite=False)` is limited to direct `float` and `Decimal` annotations (and their `Optional`/union forms) — declaring it on `int`, `str`, collections, `Json[T]`, temporal scalars, or nested sections raises `TypeError`.
 - A non-bool `allow_non_finite` or `finite` raises `TypeError`.
 
-`describe()` renders `finite` in the constraints column whenever the effective policy requires finiteness for a `float`/`Decimal` field, and `iter_fields()` exposes the effective value as `spec.field_info.finite`.
+Class-level `allow_non_finite = False` enforces finiteness on any decoded `float` or `Decimal` **root** value — including a non-finite scalar root decoded by bare `Json` or scalar `Json[T]` (for example, `Json[float]` receiving `NaN`). It does **not** recursively walk nested JSON containers (`[NaN]` or `{"a": NaN}` remain accepted as decoded JSON arrays/objects).
+
+`describe()` renders `finite` in the constraints column whenever the effective policy requires finiteness for a direct `float`/`Decimal` field or a scalar/bare `Json` field, and `iter_fields()` exposes the effective policy value as `spec.field_info.finite`.
 
 ---
 

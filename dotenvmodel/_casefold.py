@@ -10,7 +10,12 @@ casefolding is rejected instead of being resolved by declaration order.
 
 from collections.abc import Iterable, Sequence
 
-__all__ = ["canonical_spelling", "casefold_collision", "plain_str_members"]
+__all__ = [
+    "canonical_spelling",
+    "casefold_collision",
+    "casefold_collision_indices",
+    "plain_str_members",
+]
 
 
 def plain_str_members(values: Iterable[object]) -> tuple[str, ...]:
@@ -49,6 +54,31 @@ def casefold_collision(members: Sequence[str]) -> tuple[str, str] | None:
         if folded in seen:
             return seen[folded], member
         seen[folded] = member
+    return None
+
+
+def casefold_collision_indices(values: Sequence[object]) -> tuple[int, int] | None:
+    """Return the first pair of indices whose plain-``str`` items collide under casefold.
+
+    Inspects only exact ``str`` entries (matching ``plain_str_members``) while
+    reporting their positions in *values*, so construction-time checks that run
+    before a field's type annotation is known can report collisions without
+    interpolating values that may belong to a sensitive field type.
+
+    Args:
+        values: Declared entries, in declaration order
+
+    Returns:
+        The first colliding ``(first_index, second_index)`` pair, or ``None``
+    """
+    seen: dict[str, int] = {}
+    for index, value in enumerate(values):
+        if type(value) is not str:
+            continue
+        folded = value.casefold()
+        if folded in seen:
+            return seen[folded], index
+        seen[folded] = index
     return None
 
 

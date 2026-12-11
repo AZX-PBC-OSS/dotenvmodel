@@ -27,6 +27,7 @@ from typing import (
 )
 
 from dotenvmodel._casefold import casefold_collision, plain_str_members
+from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
 from dotenvmodel.coercion import _is_unusable_json, is_non_finite_capable_type
 from dotenvmodel.exceptions import TypeAliasResolutionError
@@ -37,13 +38,13 @@ from dotenvmodel.fields import (
     _bound_family,
     _format_bound,
     _hook_bind,
-    _render_colliding_member,
     _RequiredSentinel,
     _ValidatorHook,
     _ValidatorSpec,
 )
 from dotenvmodel.types import (
     _NOT_JSON,
+    _SECRET_PLACEHOLDER,
     _json_inner_type,
     contains_sensitive_type,
 )
@@ -97,10 +98,11 @@ def _reject_pydantic_validators(namespace: dict[str, Any]) -> None:
 
 
 def _apply_optional_default(field_info: FieldInfo, field_type: Any) -> None:
-    """Default an Optional field with no explicit default or factory to ``None``."""
+    """Default an Optional field with no explicit default, factory, or required marker to ``None``."""
     if (
         field_info.default is _MISSING
         and field_info.default_factory is None
+        and not field_info._explicit_required
         and is_optional_type(field_type)
     ):
         field_info.default = None
@@ -394,6 +396,13 @@ def _casefoldable_members(field_type: Any, field_info: FieldInfo) -> tuple[str, 
     return ()
 
 
+def _render_colliding_literal_member(member: str, *, sensitive: bool) -> str:
+    """Render one member of a Literal casefold-collision error without leaking secrets."""
+    if sensitive:
+        return _SECRET_PLACEHOLDER
+    return redact_url_password(member)
+
+
 def _reject_unsupported_case_insensitive_fields(
     class_name: str,
     fields: Mapping[str, tuple[Any, FieldInfo]],
@@ -457,7 +466,7 @@ def _reject_unsupported_case_insensitive_fields(
         colliding_members = casefold_collision(members)
         if colliding_members is not None:
             first, second = (
-                _render_colliding_member(member, sensitive=field_info.sensitive)
+                _render_colliding_literal_member(member, sensitive=field_info.sensitive)
                 for member in colliding_members
             )
             raise ValueError(
@@ -472,19 +481,20 @@ def _reject_finite_on_unsupported_types(
     fields: Mapping[str, tuple[Any, FieldInfo]],
     own_fields: set[str],
 ) -> None:
-    """Fail class definition when `finite` is declared on a non-`float`/`Decimal` field.
+    """Fail class definition when explicit `Field(finite=...)` is declared on an unsupported type.
 
-    Finiteness only describes a numeric value that can be `NaN` or an
-    infinity, so an explicit `Field(finite=True/False)` on `int`, `str`, a
-    collection, a temporal scalar, or a nested section would either silently
-    never apply or reject a value its type can never hold. Runs after forward
-    references resolve, so the annotation checked is the live type `load()`
-    uses; PEP 695 aliases are expanded first. Inherited fields were already
-    checked against the annotation they were declared with.
+    Explicit per-field `Field(finite=True/False)` is limited to direct `float`,
+    `Decimal`, and their `Optional` forms (after forward-reference and PEP 695
+    alias resolution). Other annotations — `int`, `str`, collections, `Json[T]`,
+    temporal scalars, and nested sections — cannot carry an explicit `finite`
+    override. Class-level `allow_non_finite = False` still validates any decoded
+    `float`/`Decimal` root value at runtime (including a scalar root produced by
+    `Json[T]`) without recursively walking JSON containers. Inherited fields
+    were already checked against the annotation they were declared with.
 
     Raises:
-        TypeError: If a field declares `finite` on a type that cannot hold a
-            non-finite value.
+        TypeError: If a field declares explicit `Field(finite=...)` on an
+            annotation other than `float`, `Decimal`, or their `Optional` forms.
     """
     for field_name, (field_type, field_info) in fields.items():
         if field_name not in own_fields or field_info.finite is None:
@@ -499,9 +509,9 @@ def _reject_finite_on_unsupported_types(
             continue
         rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
         raise TypeError(
-            f"{class_name}.{field_name} declares finite={field_info.finite!r}, but its type "
-            f"{rendered_type} cannot hold a non-finite value; finite applies to float, "
-            "Decimal, and their Optional forms"
+            f"{class_name}.{field_name} declares finite={field_info.finite!r}, which is "
+            f"not supported for type {rendered_type}; explicit Field(finite=...) applies "
+            "only to float, Decimal, and their Optional forms"
         )
 
 
@@ -753,15 +763,15 @@ def _resolve_own_field_hints(
     own_fields: set[str],
     module_globals: dict[str, Any],
     localns: dict[str, Any],
-    explicitly_required: set[str],
 ) -> None:
     """Resolve forward references in this class's own field annotations.
 
     Each unresolved field resolves against a one-field holder class, so a
     failure is attributed to the field that caused it rather than collapsing
-    the whole class's annotations. Fields explicitly marked with `Required` or
-    a bare ellipsis keep that required declaration instead of gaining an
-    implicit `None` default when their resolved annotation is Optional.
+    the whole class's annotations. Fields explicitly marked with `Field(...)`,
+    `Required`, or a bare ellipsis carry `_explicit_required=True` and keep
+    that required declaration instead of gaining an implicit `None` default
+    when their resolved annotation is Optional.
     Class-body names (nested classes, Enums,
     aliases) are in scope; this class's own field names are not, because
     their class attributes are placeholders and a field named after a builtin
@@ -803,8 +813,7 @@ def _resolve_own_field_hints(
             ) from exc
         resolved = hints[field_name]
         field_info = cls._fields[field_name][1]
-        if field_name not in explicitly_required:
-            _apply_optional_default(field_info, resolved)
+        _apply_optional_default(field_info, resolved)
         cls._fields[field_name] = (resolved, field_info)
 
 
@@ -1019,7 +1028,6 @@ class ConfigMeta(type):
         localns = _defining_frame_locals(namespace)
         hints = _get_annotations_from_namespace(namespace, module_globals, localns)
         own_fields: set[str] = set()
-        explicitly_required: set[str] = set()
 
         for field_name, field_type in hints.items():
             if field_name in namespace:
@@ -1056,16 +1064,14 @@ class ConfigMeta(type):
                 field_info = field_value
                 _apply_optional_default(field_info, field_type)
             elif isinstance(field_value, _RequiredSentinel):
-                field_info = FieldInfo()
-                explicitly_required.add(field_name)
+                field_info = FieldInfo(...)
             elif field_value is _MISSING:
                 if is_optional_type(field_type):
                     field_info = FieldInfo(default=None)
                 else:
                     field_info = FieldInfo()
             elif field_value is ...:
-                field_info = FieldInfo()
-                explicitly_required.add(field_name)
+                field_info = FieldInfo(...)
             else:
                 field_info = FieldInfo(default=field_value)
 
@@ -1104,7 +1110,7 @@ class ConfigMeta(type):
             if not isinstance(value, bool):
                 raise TypeError(f"{setting} must be a bool, got {type(value).__name__}: {value!r}")
 
-        _resolve_own_field_hints(cls, own_fields, module_globals, localns, explicitly_required)
+        _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         _reject_mismatched_bound_families(name, fields, own_fields)
         _reject_finite_on_unsupported_types(name, fields, own_fields)
         _reject_unsupported_case_insensitive_fields(name, fields, own_fields)

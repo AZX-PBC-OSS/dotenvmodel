@@ -937,6 +937,31 @@ class TestLoadFieldMultiAliasOptionalAndPolicies:
         with pytest.raises(ValueError, match=r"nested config section.*backend\.host"):
             OptApp.load_field("backend", env_dir=tmp_path / "missing-dir")
 
+    def test_inactive_optional_nested_section_leaves_resolve_without_activation_check(
+        self,
+    ) -> None:
+        """load_field() is leaf-only: it resolves leaves of an inactive optional section as if active."""
+
+        class OptBackend(DotEnvConfig):
+            env_prefix = "LFD_INACT_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class OptApp(DotEnvConfig):
+            env_prefix = "LFD_INACT_APP_"
+            backend: OptBackend | None = Field(default=None)
+
+        # Full load leaves the section inactive (None) when no leaf is set.
+        full = OptApp.load(read_dotfiles=False, read_environ=False)
+        assert full.backend is None
+
+        # load_field() does not evaluate section activation: a defaulted leaf
+        # returns its default and a required leaf raises MissingFieldError.
+        assert OptApp.load_field("backend.port", read_dotfiles=False, read_environ=False) == 5432
+        with pytest.raises(MissingFieldError) as exc_info:
+            OptApp.load_field("backend.host", read_dotfiles=False, read_environ=False)
+        assert exc_info.value.env_var_name == "LFD_INACT_HOST"
+
     def test_case_insensitive_canonicalization_in_load_field(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

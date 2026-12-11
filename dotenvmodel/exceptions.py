@@ -1,11 +1,35 @@
 """Exception types for dotenvmodel."""
 
+import types
 from collections.abc import Sequence
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn, Union, get_args, get_origin
 
 from typing_extensions import TypeForm
 
 from dotenvmodel._redaction import redact_url_password
+
+
+def _format_field_type(field_type: TypeForm[Any]) -> str:
+    """Render *field_type* for diagnostics without dropping Optional members or leaking Literal values.
+
+    ``getattr(typing.Optional[Sec], "__name__")`` returns bare ``"Optional"``
+    on Python 3.12+, losing the constituent type. Conversely, calling ``str()``
+    on ``Literal["secret"]`` would expose declared literal values (which may be
+    secrets on a ``sensitive=True`` field). Plain classes render their
+    ``__name__``, ``Literal[...]`` renders as ``"Literal"``, and unions
+    (including ``typing.Optional[T]`` and ``T | None``) render their formatted
+    members joined with ``" | "``.
+    """
+    origin = get_origin(field_type)
+    if origin is Literal:
+        return "Literal"
+    if origin is types.UnionType or origin is Union:
+        parts = [
+            "None" if member is type(None) else _format_field_type(member)
+            for member in get_args(field_type)
+        ]
+        return " | ".join(parts)
+    return getattr(field_type, "__name__", str(field_type))
 
 
 def _value_repr(value: Any) -> str:
@@ -123,7 +147,7 @@ class ValidationError(DotEnvModelError):
         msg = f"Field '{self.field_name}' validation failed:\n"
         msg += f"  Value: {_value_repr(self.value)}\n"
         if self.field_type:
-            type_name = getattr(self.field_type, "__name__", str(self.field_type))
+            type_name = _format_field_type(self.field_type)
             msg += f"  Expected type: {type_name}\n"
         msg += f"  Error: {self.error_msg}\n"
         msg += f"  Environment variable: {self.env_var_name}"
@@ -162,10 +186,11 @@ class MissingFieldError(ValidationError):
     Attributes:
         field_name: Name of the missing field
         env_var_name: The primary environment variable name that should be set
-        fallback_env_var_names: Any fallback aliases, in priority order. A
-            required optional nested section that is inactive reports its
-            leaf environment variables here: the section's own variable is
-            never read, so its leaves are what can activate it.
+        fallback_env_var_names: Any fallback aliases of a leaf field, in
+            priority order. Empty when the field declares no fallback aliases.
+        hint: Optional custom operator hint replacing the default ``Hint:``
+            line (used for required optional nested sections, where sibling
+            leaves activate a section rather than acting as fallback aliases).
         field_type: The expected type (or None)
 
     Example:
@@ -188,9 +213,11 @@ class MissingFieldError(ValidationError):
         env_var_name: str | None = None,
         *,
         fallback_env_var_names: Sequence[str] = (),
+        hint: str | None = None,
     ) -> None:
         env_name = env_var_name or field_name.upper()
         self.fallback_env_var_names = tuple(fallback_env_var_names)
+        self.hint = hint
         super().__init__(
             field_name=field_name,
             value=None,
@@ -204,9 +231,11 @@ class MissingFieldError(ValidationError):
         msg = f"MissingFieldError: Required field '{self.field_name}' is not set.\n\n"
         msg += f"Environment variable name: {self.env_var_name}\n"
         if self.field_type:
-            type_name = getattr(self.field_type, "__name__", str(self.field_type))
+            type_name = _format_field_type(self.field_type)
             msg += f"Field type: {type_name}\n"
-        if self.fallback_env_var_names:
+        if self.hint is not None:
+            msg += f"Hint: {self.hint}"
+        elif self.fallback_env_var_names:
             fallbacks = ", ".join(self.fallback_env_var_names)
             msg += (
                 f"Hint: Set {self.env_var_name} (or a fallback alias: {fallbacks}) "
@@ -251,7 +280,7 @@ class TypeCoercionError(ValidationError):
         """Format a detailed error message for type coercion failures."""
         type_name = "unknown"
         if self.field_type:
-            type_name = getattr(self.field_type, "__name__", str(self.field_type))
+            type_name = _format_field_type(self.field_type)
         msg = f"TypeCoercionError: Failed to coerce field '{self.field_name}' to type {type_name}.\n\n"
         msg += f"Value: {_value_repr(self.value)}\n"
         msg += f"Environment variable: {self.env_var_name}\n"
