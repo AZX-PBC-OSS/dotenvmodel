@@ -60,9 +60,13 @@ _EMPTY_TUPLE_TAG = object()
 _JSON_TAG = object()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class _UnorderedMembers:
-    """Order-insensitive comparison for union members carrying unhashable metadata."""
+    """Order-insensitive comparison for union members carrying unhashable metadata.
+
+    ``eq=False`` keeps dataclasses from generating an order-sensitive
+    ``__hash__`` alongside the custom ``__eq__`` (leaving instances unhashable).
+    """
 
     members: tuple[object, ...]
 
@@ -342,7 +346,6 @@ def _reconcile(
                 include_validators=include_validators,
                 factory_cache=factory_cache,
                 sensitive=tightened_sensitivity,
-                required=effective_required,
             )
         description = replace(
             description,
@@ -376,6 +379,8 @@ def _reject_incompatible(
     comparing secret defaults would turn the pass/fail result into an equality
     oracle for values that must never be compared.
     """
+    if len(group) <= 1:
+        return
     baseline = group[0][1]
     baseline_type = _canonical_type(unwrap_optional(baseline.spec.field_type))
     baseline_constraints = _constraint_signature(baseline.spec)
@@ -494,34 +499,42 @@ def _ownership_note(
     group: Sequence[tuple[_EnvExampleBlock, _DescribedLeaf]],
     labels: Mapping[type, str],
 ) -> str | None:
-    """Name the other classes that declare the retained variable.
+    """Name the other classes or same-class fields that declare the retained variable.
 
     A later occurrence inside the retained entry's own block is named by the
-    section class that declares it. One reached through another config root is
-    named by that root instead, because the variable then appears nowhere in
-    the other root's block — the block may not list it at all, or may have been
-    pruned once every one of its fields was deduplicated away — so the note is
-    the reader's only trace of it. A later declaration of the variable through
-    a section the first occurrence already declared adds nothing. A later class
-    that made the entry required is marked as such, because that is why the
-    retained entry has no commented default.
+    section class that declares it — or by ``ClassName.field_name`` when a
+    distinct second field on the same section class resolves to the same env
+    var. One reached through another config root is named by that root instead,
+    because the variable then appears nowhere in the other root's block — the
+    block may not list it at all, or may have been pruned once every one of its
+    fields was deduplicated away — so the note is the reader's only trace of it.
+    A repeated mount of the same declaration (same section class and field name)
+    inside the same block adds nothing. A later declaration that made the entry
+    required is marked as such, because that is why the retained entry has no
+    commented default.
     """
-    other_classes: dict[type[Any], bool] = {}
+    other_owners: dict[tuple[type[Any], str | None], bool] = {}
     for block, leaf in group[1:]:
         if block is first_block:
             if leaf.spec.section_cls is first.spec.section_cls:
-                continue
-            owner_cls = leaf.spec.section_cls
+                if leaf.spec.field_name == first.spec.field_name:
+                    continue
+                owner_key: tuple[type[Any], str | None] = (
+                    leaf.spec.section_cls,
+                    leaf.spec.field_name,
+                )
+            else:
+                owner_key = (leaf.spec.section_cls, None)
         else:
-            owner_cls = block.config_cls
+            owner_key = (block.config_cls, None)
         promoted = not first.spec.required and leaf.spec.required
-        other_classes[owner_cls] = other_classes.get(owner_cls, False) or promoted
-    if not other_classes:
+        other_owners[owner_key] = other_owners.get(owner_key, False) or promoted
+    if not other_owners:
         return None
-    others = [
-        f"{labels[owner_cls]} (required)" if promoted else labels[owner_cls]
-        for owner_cls, promoted in other_classes.items()
-    ]
+    others = []
+    for (owner_cls, field_name), promoted in other_owners.items():
+        name = labels[owner_cls] if field_name is None else f"{labels[owner_cls]}.{field_name}"
+        others.append(f"{name} (required)" if promoted else name)
     return f"Also used by: {', '.join(others)}"
 
 

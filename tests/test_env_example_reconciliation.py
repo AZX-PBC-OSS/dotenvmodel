@@ -210,6 +210,54 @@ class TestSharedVariableReconciliation:
         assert calls == ["called"]
         assert generated_value(output, "SHARED_TOKEN") == '"value-1"'
 
+    def test_inherited_default_factory_invokes_once_across_subclasses(self) -> None:
+        calls: list[str] = []
+
+        def next_value() -> str:
+            calls.append("called")
+            return f"value-{len(calls)}"
+
+        class Base(DotEnvConfig):
+            env_prefix = "SHARED_"
+            token: str = Field(default_factory=next_value)
+
+        class AppA(Base):
+            port: int = Field(default=8000)
+
+        class AppB(Base):
+            workers: int = Field(default=4)
+
+        output = generate_env_example([AppA, AppB], line_ending="\n")
+
+        assert calls == ["called"]
+        assert generated_value(output, "SHARED_TOKEN") == '"value-1"'
+        assert "# Also used by: AppB" in output
+
+    def test_overridden_inherited_default_factory_stays_independent(self) -> None:
+        calls: list[str] = []
+
+        def next_value() -> str:
+            calls.append("called")
+            return f"value-{len(calls)}"
+
+        class Base(DotEnvConfig):
+            env_prefix = "SHARED_"
+            token: str = Field(default_factory=next_value)
+
+        class InheritingApp(Base):
+            pass
+
+        class OverridingApp(Base):
+            token: str = Field(default_factory=next_value)
+
+        with pytest.raises(
+            ValueError,
+            match=r"SHARED_TOKEN: InheritingApp and OverridingApp differ in default",
+        ):
+            generate_env_example([InheritingApp, OverridingApp], line_ending="\n")
+
+        assert len(calls) == 2
+
     def test_duplicate_primary_vars_within_one_config_are_merged(self) -> None:
         class Primary(DotEnvConfig):
             url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
@@ -228,6 +276,58 @@ class TestSharedVariableReconciliation:
         # describe() stays lossless where the template merges.
         documented = App.describe(output_format="dotenv", line_ending="\n")
         assert documented.count("# DATABASE_URL=") == 2
+
+    def test_distinct_compatible_fields_in_one_class_note_second_field(self) -> None:
+        class AppConfig(DotEnvConfig):
+            database_url: str = Field(
+                default="postgresql://localhost/main",
+                description="Primary database",
+            )
+            replica_url: str = Field(
+                alias="DATABASE_URL",
+                default="postgresql://localhost/main",
+                description="Replica database",
+            )
+
+        output = generate_env_example(AppConfig, line_ending="\n")
+
+        assert generated_value(output, "DATABASE_URL") == '"postgresql://localhost/main"'
+        assert "# Primary database\n" in output
+        assert "# Replica database" not in output
+        assert "# Also used by: AppConfig.replica_url\n" in output
+
+    def test_distinct_required_field_in_one_class_notes_promoted_field(self) -> None:
+        class AppConfig(DotEnvConfig):
+            database_url: str = Field(
+                default="postgresql://localhost/main",
+                description="Primary database",
+            )
+            replica_url: str = Field(alias="DATABASE_URL")
+
+        output = generate_env_example(AppConfig, line_ending="\n")
+
+        assert output.count("\nDATABASE_URL=\n") == 1
+        assert "# DATABASE_URL=" not in output
+        assert "# Primary database\n" in output
+        assert "# Also used by: AppConfig.replica_url (required)\n" in output
+
+    def test_distinct_fields_in_repeated_nested_section_deduplicate_field_note(self) -> None:
+        class Shared(DotEnvConfig):
+            database_url: str = Field(
+                default="postgresql://localhost/main",
+                description="Primary database",
+            )
+            replica_url: str = Field(alias="DATABASE_URL")
+
+        class Root(DotEnvConfig):
+            left: Shared = Field(default_factory=Shared)
+            right: Shared = Field(default_factory=Shared)
+
+        output = generate_env_example(Root, line_ending="\n")
+
+        assert output.count("\nDATABASE_URL=\n") == 1
+        assert "# Also used by: Shared.replica_url (required)\n" in output
+        assert "Shared.database_url" not in output
 
     def test_a_block_emptied_by_deduplication_disappears(self) -> None:
         output = generate_env_example([_ApiRoot, _WorkerOnlySharedRoot], line_ending="\n")
@@ -735,6 +835,24 @@ class TestSharedVariableReconciliation:
         assert generated_value(output, "DB_URL") == '"postgresql://localhost/a"'
         assert generated_value(output, "DATABASE_URL") == '"postgresql://localhost/a"'
         assert "# Fallback alias for DB_URL in PrimaryDb" in output
+
+    def test_fallback_alias_coupling_diverges_from_lossless_describe_dotenv(self) -> None:
+        class Combined(DotEnvConfig):
+            primary_url: str = Field(
+                alias=["DB_URL", "DATABASE_URL"],
+                default="postgresql://localhost/primary",
+            )
+            legacy_url: str = Field(
+                alias="DATABASE_URL",
+                default="postgresql://localhost/legacy",
+            )
+
+        template = Combined.generate_env_example(line_ending="\n")
+        documented = Combined.describe(output_format="dotenv", line_ending="\n")
+
+        assert "# Fallback alias for DB_URL in Combined\n" in template
+        assert "# Fallback alias for DB_URL in Combined" not in documented
+        assert template != documented
 
     def test_incompatible_types_fail_closed_with_names_only(self) -> None:
         class Counter(DotEnvConfig):

@@ -328,12 +328,15 @@ def generate_env_example(
     """Generate a .env.example file for one or more configuration classes.
 
     A single class renders like ``describe(output_format="dotenv")`` with the
-    same defaults, so the two entry points cannot drift. The one deliberate
-    difference is reconciliation: a class that declares the same primary env
-    var more than once is merged here, while ``describe()`` documents every
-    declaration. A sequence renders each class's block in order, separated by
-    one blank line, which lets an application with several config roots ship one
-    template.
+    same defaults when every primary env var is declared once and no
+    fallback-alias coupling annotations apply, so the two entry points cannot
+    drift. The deliberate difference is reconciliation: duplicate primary
+    declarations are merged here and primary keys that also act as another
+    field's fallback alias are annotated with that coupling, while
+    ``describe()`` stays lossless and documents every declaration without
+    reconciliation notes. A sequence renders each class's block in order,
+    separated by one blank line, which lets an application with several config
+    roots ship one template.
 
     A primary environment variable that several declarations share is written
     once, wherever it first appears: the same nested section reused by two

@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import re
+import sys
 import types
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -1280,6 +1281,33 @@ def format_default(
     return _render_default(value, field_info, field_type, effective_truncate, dotenv=dotenv)
 
 
+def _own_annotation_names(cls: type[Any]) -> collections.abc.Collection[str]:
+    """Return annotation names declared directly on *cls* without evaluating them."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return annotationlib.get_annotations(cls, format=annotationlib.Format.STRING)
+    return inspect.get_annotations(cls)
+
+
+def _declaring_owner(section_cls: type[DotEnvConfig], field_name: str) -> type[Any]:
+    """Return the most-derived class in *section_cls*'s MRO that declares *field_name*.
+
+    Subclasses inheriting a field from a shared base resolve to that base class
+    so a single declaration's ``default_factory`` runs once across the document,
+    while a subclass that overrides the field receives its own identity.
+    """
+    for cls in section_cls.__mro__:
+        fields = cls.__dict__.get("_fields")
+        if (
+            isinstance(fields, collections.abc.Mapping)
+            and field_name in fields
+            and field_name in _own_annotation_names(cls)
+        ):
+            return cls
+    return section_cls
+
+
 def _format_leaf_default(
     spec: FieldSpec,
     field_info: FieldInfo,
@@ -1291,15 +1319,16 @@ def _format_leaf_default(
     """Render one leaf's default, invoking a declaration's ``default_factory`` at most once.
 
     *field_info* may carry a reconciled sensitivity override; *spec* keeps the
-    declaration identity the cache is keyed by. Two config roots that nest the
-    same section therefore share one factory result instead of running a
+    declaration identity the cache is keyed by (the declaring owner class plus
+    field name). Two config roots that nest the same section or inherit the
+    same base field therefore share one factory result instead of running a
     nondeterministic factory twice and conflicting over the two values.
     """
     factory = field_info.default_factory
     if factory is None:
         return format_default(field_info, spec.field_type, truncate=truncate, dotenv=dotenv)
 
-    cache_key = (spec.section_cls, spec.field_name)
+    cache_key = (_declaring_owner(spec.section_cls, spec.field_name), spec.field_name)
     if cache_key not in factory_cache:
         factory_cache[cache_key] = _invoke_default_factory(factory)
     value = factory_cache[cache_key]
@@ -1336,14 +1365,12 @@ def _describe_leaf(
     include_validators: bool,
     factory_cache: collections.abc.MutableMapping[tuple[type, str], object],
     sensitive: bool | None = None,
-    required: bool | None = None,
 ) -> FieldDescription:
-    """Render one leaf, optionally under reconciled sensitivity and requiredness.
+    """Render one leaf, optionally under reconciled sensitivity.
 
     ``sensitive`` masks the default, choices, ``Enum`` members, and ``Literal``
     values from birth, so a plain declaration tightened by a sensitive sibling
-    never renders its secret material first. ``required`` promotes a field to
-    required without inheriting an optional declaration's default.
+    never renders its secret material first.
     """
     field_info = spec.field_info
     if sensitive is not None and sensitive != field_info.sensitive:
@@ -1365,7 +1392,7 @@ def _describe_leaf(
             mask_sensitive_values=field_info.sensitive,
             mask_plain_values=effective_sensitive,
         ),
-        required=spec.required if required is None else required,
+        required=spec.required,
         default=_format_leaf_default(
             spec, field_info, truncate=truncate, dotenv=dotenv, factory_cache=factory_cache
         ),
