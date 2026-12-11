@@ -744,6 +744,19 @@ config = AppConfig.load_from_dict(
 config = AppConfig.load_from_dict(data, validate=False)
 ```
 
+### Single Field
+
+`load_field()` resolves one leaf field through the same cascade, section policies, coercion, constraints, and validators as `load()`, without loading anything else — useful for a bootstrap script, CLI subcommand, health check, or pre-startup hook that needs one value before the rest of the configuration can load:
+
+```python
+# A Python field path: the quick-start schema's top-level "port" field
+port = AppConfig.load_field("port")
+```
+
+A nested leaf uses its exact dotted path, such as `"db.port"` when the schema declares a `db` section with a `port` field.
+
+The field path is checked against the schema before any dotfile is read, so an unknown path, an environment variable name, or a nested section container (`"db"`) raises `ValueError` with the leaf paths that are available. Unrelated required fields are never resolved, `extra_policy` never runs, and `post_load()` hooks never run; see [Loading a Single Field](docs/guides/loading.md#loading-a-single-field).
+
 ## Logging
 
 dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors still surface on stderr via Python's last-resort handler — for example, a within-file `Duplicate key` warning. A load that finds no `.env` files is normal when configuration comes from the process environment, so it logs at `INFO`. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.

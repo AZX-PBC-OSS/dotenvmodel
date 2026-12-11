@@ -24,7 +24,7 @@ _FALSY = frozenset(("false", "0", "no", "off"))
 
 @dataclass(frozen=True, kw_only=True)
 class LoadParams:
-    """Resolved load settings for one `load()` / `reload()` / `cached()` call.
+    """Resolved load settings for one `load()` / `reload()` / `cached()` / `load_field()` call.
 
     Every behavior knob follows the same three-tier model: an explicit
     (non-`None`) argument wins, then the well-known environment variable,

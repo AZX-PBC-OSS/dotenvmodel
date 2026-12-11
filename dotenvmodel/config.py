@@ -544,13 +544,165 @@ def _raise_collected(errors: list[ValidationError] | None) -> None:
 def _layer_for(params: LoadParams) -> DotenvLayer:
     """Read the merged dotfile layer for *params*.
 
-    Shared by ``load()`` and ``reload()``: both resolve the same layer from
-    the same resolved parameters, differing only in their surrounding
-    logging and bookkeeping. ``read_env_files()`` owns the
+    Shared by ``load()``, ``reload()``, and ``load_field()``: all resolve the
+    same layer from the same resolved parameters, differing only in their
+    surrounding logging and bookkeeping. ``read_env_files()`` owns the
     ``read_dotfiles=False`` case, returning an empty layer without probing
     the filesystem.
     """
     return read_env_files(params=params)
+
+
+def _resolve_environ_input(
+    env_var_name: str,
+    field_info: FieldInfo,
+    *,
+    dotenv_layer: DotenvLayer | None,
+    override: bool,
+    read_environ: bool,
+) -> tuple[str | None, FieldSource]:
+    """Resolve one variable from the environment layers, with its provenance.
+
+    Shared by ``_load_fields()`` and ``load_field()`` so both take the raw
+    value and the layer that supplied it from the same call: the single
+    precedence engine, reading the dotfile view *field_info* selects, and the
+    one mapping from "unset in every layer" to the `"default"` source that
+    ``_process_field()`` then acts on.
+
+    Args:
+        env_var_name: The variable to look up.
+        field_info: The field's metadata, with the section's ``interpolate``
+            policy already resolved into it.
+        dotenv_layer: The merged dotfile layer for this load, or None when no
+            file layer was read.
+        override: Whether the dotfile layer beats the process environment.
+        read_environ: Whether the process environment is a value source.
+
+    Returns:
+        The raw value (``None`` when no layer carries the variable) and the
+        `FieldSource` to record for it.
+    """
+    resolved = _resolve_env_value_with_source(
+        env_var_name,
+        dotenv_layer=dotenv_layer,
+        override=override,
+        read_environ=read_environ,
+        interpolate=field_info.interpolate,
+    )
+    # An unset variable resolves from the field default, which is what
+    # `_process_field` records either way.
+    return resolved.raw_value, resolved.source or "default"
+
+
+def _leaf_spec(cls: "type[DotEnvConfig]", field_name: str) -> FieldSpec:
+    """Resolve a Python field path to the schema leaf it names.
+
+    `load_field()`'s fail-fast lookup, backed by the one schema walk
+    (`iter_fields(recursive=True)`) that describes the leaves `load()` reads.
+    The path is resolved before any dotfile I/O, so a typo fails the same way
+    whatever the environment or `env_dir` looks like.
+
+    Args:
+        cls: The config class whose schema is searched.
+        field_name: A top-level leaf name (``"port"``) or an exact dotted
+            nested leaf path (``"db.port"``).
+
+    Returns:
+        The matching `FieldSpec`.
+
+    Raises:
+        ValueError: If *field_name* names no leaf of the schema, or if the
+            config tree contains a cyclic nested section.
+        TypeAliasResolutionError: If a field annotation contains a type
+            alias that cannot be expanded.
+    """
+    specs = list(cls.iter_fields(recursive=True))
+    for spec in specs:
+        if spec.dotted_name == field_name:
+            return spec
+    raise _unknown_leaf_path_error(cls, field_name, specs)
+
+
+def _unknown_leaf_path_error(
+    cls: "type[DotEnvConfig]", field_name: str, specs: list[FieldSpec]
+) -> ValueError:
+    """Build the actionable diagnostic for a path that names no leaf.
+
+    Reports only field paths and environment variable names the caller could
+    have written — never a value — and names the exact mistake when it is
+    recognisable: a nested section container, which is not a value, or an
+    environment variable name, which is not a Python field path.
+    """
+    if _names_section_container(cls, field_name):
+        children = ", ".join(
+            spec.dotted_name for spec in specs if spec.dotted_name.startswith(f"{field_name}.")
+        )
+        detail = (
+            f"pass one of its leaf fields instead: {children}"
+            if children
+            else "it declares no fields"
+        )
+        return ValueError(
+            f"{cls.__name__}.load_field() takes a leaf field path, but {field_name!r} is a "
+            f"nested config section; {detail}"
+        )
+    for spec in specs:
+        if spec.env_var == field_name:
+            return ValueError(
+                f"{cls.__name__}.load_field() takes a Python field path, but {field_name!r} is "
+                f"the environment variable name of {spec.dotted_name!r}; pass "
+                f"{spec.dotted_name!r} instead"
+            )
+    if not specs:
+        return ValueError(
+            f"{cls.__name__}.load_field() found no leaf field path {field_name!r}; "
+            "this schema declares no leaf fields"
+        )
+    available = ", ".join(spec.dotted_name for spec in specs)
+    return ValueError(
+        f"{cls.__name__}.load_field() found no leaf field path {field_name!r}; "
+        f"available leaf field paths: {available}"
+    )
+
+
+def _names_section_container(cls: "type[DotEnvConfig]", field_name: str) -> bool:
+    """Whether *field_name* is a dotted path of nested section containers.
+
+    Depth-aware, so ``"a.b"`` is recognised when ``b`` is a section too, and
+    `_nested_section_class()` expands type aliases exactly as loading does. A
+    fieldless section is a container as well: it has no leaves to name, but it
+    still is not a value.
+    """
+    section_cls = cls
+    for part in field_name.split("."):
+        entry = section_cls._fields.get(part)
+        if entry is None:
+            return False
+        nested = _nested_section_class(entry[0])
+        if nested is None:
+            return False
+        section_cls = nested
+    return True
+
+
+def _enclosing_section_chain(
+    cls: "type[DotEnvConfig]", field_path: tuple[str, ...]
+) -> "tuple[type[DotEnvConfig], ...]":
+    """The section classes enclosing one leaf, outermost first.
+
+    Mirrors the `parent_section_chain` a full load builds while it recurses:
+    the root class followed by each section the leaf's path passes through,
+    excluding the section that declares the leaf. `load_field()` hands it on
+    so an inherited policy resolves exactly as it does for `load()`.
+    """
+    sections: list[type[DotEnvConfig]] = [cls]
+    for name in field_path[:-1]:
+        # A leaf's path intermediates are sections by construction: the schema
+        # walk produces a dotted path only by descending into one.
+        sections.append(
+            cast("type[DotEnvConfig]", _nested_section_class(sections[-1]._fields[name][0]))
+        )
+    return tuple(sections[:-1])
 
 
 def _resolve_default_value(
@@ -1408,7 +1560,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 expanded before any other processing
             field_info: Field metadata, with the section's effective
                 `url_unquote` / `interpolate` values already resolved into it
-                by `_load_fields`
+                by `_load_fields` or `load_field()`'s schema walk
             raw_value: Raw string value from environment (or None)
             env_var_name: Environment variable name for error messages
             raw_source: The layer `raw_value` came from. Every default path
@@ -2046,17 +2198,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
                             raw_value = env_source.get(field_name)
                         raw_source = "dict" if raw_value is not None else "default"
                     else:
-                        resolved = _resolve_env_value_with_source(
+                        raw_value, raw_source = _resolve_environ_input(
                             env_var_name,
+                            resolved_info,
                             dotenv_layer=dotenv_layer,
                             override=override,
                             read_environ=read_environ,
-                            interpolate=resolved_info.interpolate,
                         )
-                        raw_value = resolved.raw_value
-                        # An unset variable resolves from the field default,
-                        # which is what `_process_field` records either way.
-                        raw_source = resolved.source or "default"
                     processed = self._process_field(
                         field_name,
                         field_type,
@@ -2961,6 +3109,200 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # without a prefix.
         instance._load_fields(data, validate=validate, read_environ=True, is_root=True)
         return instance
+
+    @classmethod
+    def load_field(
+        cls,
+        field_name: str,
+        *,
+        env: str | None = None,
+        override: bool | None = None,
+        env_dir: Path | str | None = None,
+        read_dotfiles: bool | None = None,
+        read_environ: bool | None = None,
+        load_local: bool | None = None,
+        validate: bool = True,
+    ) -> Any:
+        """Resolve one typed, validated leaf field without loading the config.
+
+        Bootstrap scripts, CLI subcommands, health checks, and pre-startup
+        hooks often need a single value — `AppConfig.load_field("db.port")` —
+        and must not be blocked by an unrelated required field, by an
+        `extra_policy` scan over the whole namespace, or by a `post_load()`
+        cross-field hook. The field still resolves through the pipeline
+        `load()` uses: the same knobs (`env`, `override`, `env_dir`,
+        `read_dotfiles`, `read_environ`, `load_local`, and the class's
+        `env_selector_var`), the same inherited section policies, and the same
+        coercion, constraint, validator, and sensitive-value handling.
+
+        `field_name` is a **Python field path**, never an environment
+        variable name: a top-level leaf is its own name (`"port"`) and a
+        nested leaf is its exact dotted path from this class (`"db.port"`,
+        `"a.b.c"`). Only leaves resolve — a nested section container
+        (`"db"`) is not a value, so ask for one of its fields instead. The
+        path is checked against the schema before any dotfile is read, so a
+        typo raises `ValueError` even when `env_dir` is missing.
+
+        Only the named field is processed. Unrelated fields are never resolved
+        or validated, so a missing required sibling does not matter;
+        `extra_policy` never runs, because that policy governs a whole load's
+        namespace; and no `post_load()` hook runs on this class or on any
+        nested section, because the value is returned on its own rather than
+        as part of a loaded instance.
+
+        `validate` controls the built-in constraints (`ge`/`le`, `choices`,
+        `min_length`, and so on) exactly as it does in `load()`: with
+        `validate=False` they are skipped, while coercion, the section's strip
+        and URL-unquoting policies, and the custom hooks (`Field(validator=...)`
+        and `@field_validator`, in both `mode="before"` and `"after"`) still
+        run. A hook on a nested section binds to an instance of that section
+        class, exactly as it does when the section loads — but that instance is
+        bare, because no sibling field was loaded, so a sibling attribute is
+        `None` and a hook must judge the value it is handed rather than other
+        fields.
+
+        Diagnostics carry the same sensitive-value protection as `load()`: a
+        `SecretStr`, DSN, or `Field(sensitive=True)` field masks its value in
+        coercion, constraint, and validator errors, and the exception chain is
+        detached so an enclosing `except` block cannot reintroduce it.
+
+        When to use:
+            - To read one setting before the rest of the config can load
+              (a port for a health check, a log level for early setup)
+            - To validate a single field in a script or CLI subcommand
+
+        When NOT to use:
+            - When several fields are needed: `load()` costs one cascade read
+              and returns them all
+            - When cross-field `post_load()` invariants matter: they are
+              deliberately not run here
+
+        Args:
+            field_name: The leaf's Python field path — a top-level field name,
+                or the exact dotted path to a nested section's field.
+            env: Environment name (e.g., "dev", "prod", "test"). If None,
+                reads the class's `env_selector_var` (when set) and then the
+                `ENV` environment variable, defaulting to "dev".
+            override: If True, .env file values take precedence over existing
+                environment variables. If None, `DOTENV_OVERRIDE` applies, else
+                False.
+            env_dir: Custom base directory for .env files — a `str` is
+                accepted and converted to a `Path`. If None, uses the
+                `DOTENV_DIR` environment variable or current working directory.
+            read_dotfiles: If False, skip the .env cascade entirely — no files
+                are probed and a missing `env_dir` does not raise.
+            read_environ: If False, `os.environ` is excluded as a value source,
+                leaving the merged dotfile cascade and field defaults.
+            load_local: Whether `.env.local` and `.env.{env}.local` are read.
+                If None, `DOTENV_LOAD_LOCAL` applies, else the default: skip
+                `.local` files only when the resolved env is "test".
+            validate: Whether to enforce the field's built-in constraints
+                (default True). Custom hooks run either way, because they may
+                transform the value rather than only reject it.
+
+        Returns:
+            The coerced, validated value, exactly as `load()` resolves it for
+            that field — before any `post_load()` hook on the class or a
+            section rewrites it.
+
+        Raises:
+            ValueError: If `field_name` is not a leaf field path of this schema
+                (an unknown name, an environment variable name, or a nested
+                section container), if `env` contains invalid characters, or
+                if the config tree contains a cyclic nested section. The path
+                check runs before any dotfile is read.
+            MissingFieldError: If the field is required and no source supplies
+                it.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded — the schema cannot be walked, so
+                no field path can be resolved at all.
+            TypeCoercionError: If the resolved value cannot be coerced to the
+                field type, or a hook returns `None` for a non-optional field.
+            ConstraintViolationError: If the value fails a built-in constraint
+                or a validator hook (only reachable when `validate=True` for
+                built-in constraints).
+            FileNotFoundError: If dotfiles are read and the resolved `env_dir`
+                does not exist.
+            NotADirectoryError: If dotfiles are read and the resolved `env_dir`
+                exists but is not a directory.
+
+        Example:
+            ```python
+            class Database(DotEnvConfig):
+                env_prefix = "APP_DB_"
+                host: str = Field(default="localhost")
+                port: int = Field(default=5432, ge=1, le=65535)
+
+
+            class AppConfig(DotEnvConfig):
+                env_prefix = "APP_"
+                log_level: str = Field(default="INFO")
+                db: Database = Field(default_factory=Database)
+
+
+            # Neither call depends on any other field in the schema.
+            level = AppConfig.load_field("log_level")
+            port = AppConfig.load_field("db.port")
+            ```
+
+        See Also:
+            - [`load`][dotenvmodel.config.DotEnvConfig.load]: Load every field.
+            - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]:
+              Enumerate the leaf paths this method accepts.
+        """
+        spec = _leaf_spec(cls, field_name)
+        # Resolve the cascade only once the path is known to name a leaf, so a
+        # typo cannot be masked by a missing env_dir or an unreadable file.
+        params = resolve_load_params(
+            env,
+            env_selector_var=cls.env_selector_var,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+        )
+        dotenv_layer = _layer_for(params)
+        raw_value, raw_source = _resolve_environ_input(
+            spec.env_var,
+            spec.field_info,
+            dotenv_layer=dotenv_layer,
+            override=params.override,
+            read_environ=params.read_environ,
+        )
+        chain = _enclosing_section_chain(cls, spec.field_path)
+        # Process the field on a bare instance of the section that declares it,
+        # so an instance-bound @field_validator receives the `self` a full load
+        # would give it (the root class is the wrong receiver for a nested
+        # leaf) and the section's own policy resolution applies unchanged.
+        section = spec.section_cls()
+        try:
+            processed = section._process_field(
+                spec.field_name,
+                spec.field_type,
+                spec.field_info,
+                raw_value,
+                spec.env_var,
+                raw_source=raw_source,
+                validate=validate,
+                dotenv_layer=dotenv_layer,
+                override=params.override,
+                read_environ=params.read_environ,
+                section_policies=resolve_section_policies(
+                    spec.section_cls, _resolve_parent_policies(chain)
+                ),
+                parent_section_chain=chain,
+                section_ancestors=(*chain, spec.section_cls),
+            )
+        except ValidationError as error:
+            # Reuse the load pipeline's single-error boundary so an already
+            # masked sensitive failure keeps its detached chain and the
+            # specific error type reaches the caller unchanged.
+            _raise_collected([error])
+            # _raise_collected always raises for a non-empty list; this is the
+            # terminal statement the type checker needs to see.
+            raise  # pragma: no cover
+        return processed.value
 
     @classmethod
     def cached(

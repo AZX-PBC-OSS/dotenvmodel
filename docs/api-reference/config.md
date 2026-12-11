@@ -23,4 +23,10 @@ override tree above the environment/dotfile cascade and the field defaults,
 validating its shape before any dotfile is read. The applied tree is recorded
 privately and replayed by a bare `reload()`; `reload(overrides={})` clears it.
 
+`load_field()` resolves one leaf field — a top-level name such as `"port"` or an
+exact dotted path such as `"db.port"` — through the same cascade, section
+policies, coercion, constraints, and validators as `load()`, without resolving
+any other field, running `extra_policy`, or running `post_load()`. The path is
+checked against the schema before any dotfile is read.
+
 ::: dotenvmodel.config

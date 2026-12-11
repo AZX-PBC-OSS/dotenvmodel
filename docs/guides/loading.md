@@ -558,6 +558,41 @@ config = AppConfig.load_from_dict(data, validate=False)
 
     `load_from_dict()` is designed for testing. In production, always use `load()` to read from environment variables and `.env` files.
 
+## Loading a Single Field
+
+`load_field()` resolves one leaf field through the same cascade and field pipeline `load()` uses, without loading the rest of the config tree. Use it for a bootstrap script, a CLI subcommand, a health check, or a pre-startup hook that needs a single typed, validated value before the rest of the configuration can load:
+
+```python
+class Database(DotEnvConfig):
+    env_prefix = "APP_DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432, ge=1, le=65535)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    database_url: str = Field()  # required: load() needs it, load_field() does not
+    log_level: str = Field(default="INFO")
+    db: Database = Field(default_factory=Database)
+
+
+# Works even though APP_DATABASE_URL is unset:
+log_level = AppConfig.load_field("log_level")
+db_port = AppConfig.load_field("db.port")
+```
+
+The argument is a **Python field path**, never an environment variable name: a top-level leaf is its own name (`"log_level"`), and a nested leaf is its exact dotted path from the class (`"db.port"`, `"cluster.primary.host"`). Only leaves resolve — a nested section container (`"db"`) is not a value, so ask for one of its fields. The path is checked against the schema before any dotfile is read, so a typo raises `ValueError` even when `env_dir` does not exist; its message names the offending path and, where it can, the mistake (a section container, or an environment variable name) plus the leaf paths that are available. `iter_fields()` enumerates them.
+
+Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments, before any `post_load()` hook rewrites it.
+
+Only that field is touched. Nothing else is resolved or validated, so:
+
+- A missing unrelated required field does not matter.
+- `extra_policy` (`"warn"` or `"forbid"`) never runs: it governs a whole load's namespace.
+- No `post_load()` hook runs, on the root class or on a nested section — cross-field invariants are outside what a single field can prove.
+
+`validate=False` skips the built-in constraints (`ge`/`le`, `choices`, `min_length`, …) exactly as it does in `load()`, while coercion and the custom hooks still run — they may transform the value, and transformation is part of loading. A hook declared on a nested section binds to an instance of that section class, not to the root class. That instance is bare, because no sibling field was loaded, so its sibling attributes are `None`: a hook must judge the value it is handed rather than other fields.
+
 ## Checking for Unknown Variables Before Load
 
 A multi-config application can check the whole set once, before any config is loaded. `find_unknown_env_vars()` scans the same two sources `load()` uses — the merged `.env` cascade and the process environment — across every class you give it, so a variable belonging to one class is never reported by another class's `extra_policy`:
@@ -786,7 +821,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 - [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
 - [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
-- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`
 - [Validation](validation.md) — Constraint validation

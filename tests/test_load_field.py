@@ -1,0 +1,724 @@
+"""Behavioural tests for single-field loading through `DotEnvConfig.load_field()`.
+
+`load_field()` resolves one leaf through the same cascade knobs, inherited
+section policies, and field pipeline a full `load()` uses, but touches only
+that field: unrelated required fields, `extra_policy`, and `post_load()` never
+run. The path is a Python field path, and an unknown path, an environment
+variable name, or a nested section container fails before any dotfile I/O.
+"""
+
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from dotenvmodel import (
+    LOGGER_NAME,
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    MissingFieldError,
+    PostgresDsn,
+    SecretStr,
+    TypeCoercionError,
+    UnknownFieldError,
+    ValidatorContext,
+    field_validator,
+)
+from tests.conftest import assert_secret_absent_from_chain
+
+
+class Database(DotEnvConfig):
+    env_prefix = "LFD_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432, ge=1, le=65535)
+
+
+class Cache(DotEnvConfig):
+    env_prefix = "LFC_"
+    url: str = Field(default="redis://localhost:6379")
+
+
+class Cluster(DotEnvConfig):
+    env_prefix = "LFK_"
+    primary: Database = Field(default_factory=Database)
+    cache: Cache = Field(default_factory=Cache)
+
+
+class App(DotEnvConfig):
+    env_prefix = "LF_"
+    log_level: str = Field(default="INFO")
+    db: Database = Field(default_factory=Database)
+    cluster: Cluster = Field(default_factory=Cluster)
+
+
+type _ClusterAlias = Cluster
+
+
+class AliasedRoot(DotEnvConfig):
+    env_prefix = "LFA_"
+    cluster: _ClusterAlias = Field(default_factory=Cluster)
+
+
+def _remove_bang(value: str, ctx: ValidatorContext) -> str:
+    """Inline `Field(validator=...)` hook: proves the inline hook still runs."""
+    return f"{value}!"
+
+
+class TestLeafPaths:
+    """Only leaf paths resolve, and the schema walk runs before any I/O."""
+
+    def test_top_level_leaf_resolves(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LF_LOG_LEVEL=DEBUG\n")
+
+        assert App.load_field("log_level", env_dir=tmp_path, read_environ=False) == "DEBUG"
+
+    def test_nested_leaf_resolves(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFD_PORT=6543\n")
+
+        assert App.load_field("db.port", env_dir=tmp_path, read_environ=False) == 6543
+
+    def test_deeply_nested_leaf_resolves(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFD_HOST=primary.internal\nLFC_URL=redis://cache:6379\n")
+
+        assert (
+            App.load_field("cluster.primary.host", env_dir=tmp_path, read_environ=False)
+            == "primary.internal"
+        )
+        assert (
+            App.load_field("cluster.cache.url", env_dir=tmp_path, read_environ=False)
+            == "redis://cache:6379"
+        )
+
+    def test_alias_typed_section_path_resolves(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFD_PORT=7777\n")
+
+        assert (
+            AliasedRoot.load_field("cluster.primary.port", env_dir=tmp_path, read_environ=False)
+            == 7777
+        )
+
+    @pytest.mark.parametrize(
+        ("field_name", "expected_leaf"),
+        [
+            ("db", "db.port"),
+            ("cluster", "cluster.cache.url"),
+            ("cluster.primary", "cluster.primary.port"),
+        ],
+    )
+    def test_section_container_is_rejected(self, field_name: str, expected_leaf: str) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            App.load_field(field_name)
+
+        message = str(exc_info.value)
+        assert "nested config section" in message
+        assert expected_leaf in message
+
+    def test_fieldless_section_is_rejected(self) -> None:
+        class Empty(DotEnvConfig):
+            env_prefix = "LFE_"
+
+        class Root(DotEnvConfig):
+            empty: Empty = Field(default_factory=Empty)
+
+        with pytest.raises(ValueError) as exc_info:
+            Root.load_field("empty")
+
+        assert "nested config section" in str(exc_info.value)
+        assert "declares no fields" in str(exc_info.value)
+
+        # A schema whose only field is that fieldless section has no leaves at
+        # all, so an unknown path has nothing to enumerate.
+        with pytest.raises(ValueError) as missing_info:
+            Root.load_field("missing")
+
+        assert "declares no leaf fields" in str(missing_info.value)
+
+    def test_environment_variable_name_is_rejected(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            App.load_field("LF_LOG_LEVEL")
+
+        message = str(exc_info.value)
+        assert "'log_level'" in message
+        assert "Python field path" in message
+
+    def test_unknown_path_lists_the_available_leaves(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            App.load_field("db.missing")
+
+        message = str(exc_info.value)
+        assert "available leaf field paths" in message
+        assert "db.port" in message
+
+    @pytest.mark.parametrize(
+        "field_name", ["missing", "db.port.value", "LF_LOG_LEVEL", "db", "cluster.primary"]
+    )
+    def test_invalid_path_fails_before_any_dotfile_is_read(
+        self, tmp_path: Path, field_name: str
+    ) -> None:
+        missing_dir = tmp_path / "does-not-exist"
+
+        with pytest.raises(ValueError):
+            App.load_field(field_name, env_dir=missing_dir)
+
+        # The same unreadable env_dir does raise once the path is valid, so the
+        # ValueError above proves the schema check ran first.
+        with pytest.raises(FileNotFoundError):
+            App.load_field("db.port", env_dir=missing_dir)
+
+
+class TestCascadeParity:
+    """Every load knob resolves the single field exactly as a full load does."""
+
+    @pytest.fixture
+    def cascade(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        (tmp_path / ".env").write_text("LF_LOG_LEVEL=base\nLFD_PORT=5000\n")
+        (tmp_path / ".env.local").write_text("LF_LOG_LEVEL=local\n")
+        (tmp_path / ".env.dev").write_text("LF_LOG_LEVEL=dev\nLFD_PORT=5001\n")
+        (tmp_path / ".env.prod").write_text("LF_LOG_LEVEL=prod\n")
+        (tmp_path / ".env.prod.local").write_text("LF_LOG_LEVEL=prod-local\n")
+        monkeypatch.setenv("LF_LOG_LEVEL", "environ")
+        return tmp_path
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({}, "environ"),
+            ({"override": True}, "dev"),
+            ({"override": False}, "environ"),
+            ({"read_environ": False}, "dev"),
+            ({"env": "prod"}, "environ"),
+            ({"env": "prod", "read_environ": False}, "prod-local"),
+            ({"env": "prod", "read_environ": False, "load_local": False}, "prod"),
+            ({"read_dotfiles": False}, "environ"),
+            ({"read_dotfiles": False, "read_environ": False}, "INFO"),
+        ],
+        ids=[
+            "process-env-wins",
+            "override-promotes-dotfiles",
+            "explicit-override-false",
+            "read-environ-false",
+            "explicit-env-still-loses-process-env",
+            "prod-cascade-includes-local",
+            "prod-cascade-without-local",
+            "no-dotfiles",
+            "hermetic-defaults",
+        ],
+    )
+    def test_single_field_matches_a_full_load(
+        self, cascade: Path, kwargs: dict[str, Any], expected: str
+    ) -> None:
+        field = App.load_field("log_level", env_dir=cascade, **kwargs)
+
+        assert field == expected
+        assert App.load(env_dir=cascade, **kwargs).log_level == expected
+
+    def test_nested_field_matches_a_full_load(self, cascade: Path) -> None:
+        assert App.load_field("db.port", env_dir=cascade) == 5001
+        assert App.load(env_dir=cascade).db.port == 5001
+
+    def test_env_selector_var_chooses_the_cascade(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".env.prod").write_text("LFS_LOG_LEVEL=prod-level\n")
+
+        class Selected(DotEnvConfig):
+            env_prefix = "LFS_"
+            env_selector_var = "LFS_SELECTOR"
+            log_level: str = Field(default="INFO")
+
+        monkeypatch.setenv("LFS_SELECTOR", "prod")
+        assert Selected.load_field("log_level", env_dir=tmp_path, read_environ=False) == (
+            "prod-level"
+        )
+        assert Selected.load(env_dir=tmp_path, read_environ=False).log_level == "prod-level"
+
+    def test_read_dotfiles_false_never_probes_env_dir(self, tmp_path: Path) -> None:
+        assert App.load_field("log_level", read_dotfiles=False, env_dir=tmp_path / "missing") == (
+            "INFO"
+        )
+
+
+class TestIsolationFromWholeConfigLoading:
+    """Loading one field never drags in the rest of the config's work."""
+
+    def test_missing_unrelated_required_field_is_ignored(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFISO_"
+            required_url: str = Field()
+            port: int = Field(default=8000)
+
+        (tmp_path / ".env").write_text("LFISO_PORT=9100\n")
+
+        with pytest.raises(MissingFieldError):
+            Config.load(env_dir=tmp_path, read_environ=False)
+        assert Config.load_field("port", env_dir=tmp_path, read_environ=False) == 9100
+
+    def test_forbid_extra_policy_is_never_enforced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFISO_"
+            extra_policy = "forbid"
+            port: int = Field(default=8000)
+
+        monkeypatch.setenv("LFISO_PORT", "9100")
+        monkeypatch.setenv("LFISO_UNKNOWN_SETTING", "1")
+
+        with pytest.raises(UnknownFieldError):
+            Config.load(read_dotfiles=False)
+        assert Config.load_field("port", read_dotfiles=False) == 9100
+
+    def test_warn_extra_policy_logs_nothing(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFISO_"
+            extra_policy = "warn"
+            port: int = Field(default=8000)
+
+        monkeypatch.setenv("LFISO_PORT", "9100")
+        monkeypatch.setenv("LFISO_UNKNOWN_SETTING", "1")
+
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            assert Config.load_field("port", read_dotfiles=False) == 9100
+
+        warnings = [record for record in caplog.records if record.name.startswith(LOGGER_NAME)]
+        assert warnings == []
+
+    def test_post_load_never_runs_on_the_root_or_a_section(self, tmp_path: Path) -> None:
+        calls: list[str] = []
+
+        class Inner(DotEnvConfig):
+            env_prefix = "LFIN_"
+            value: int = Field(default=1)
+
+            def post_load(self) -> None:
+                calls.append("inner")
+
+        class Outer(DotEnvConfig):
+            env_prefix = "LFOUT_"
+            inner: Inner = Field(default_factory=Inner)
+            value: int = Field(default=2)
+
+            def post_load(self) -> None:
+                calls.append("outer")
+
+        (tmp_path / ".env").write_text("LFIN_VALUE=7\nLFOUT_VALUE=8\n")
+
+        assert Outer.load_field("inner.value", env_dir=tmp_path, read_environ=False) == 7
+        assert Outer.load_field("value", env_dir=tmp_path, read_environ=False) == 8
+        assert calls == []
+
+    def test_value_is_the_one_the_hook_would_have_rewritten(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFPOST_"
+            level: str = Field(default="INFO")
+
+            def post_load(self) -> None:
+                self.level = self.level.upper()
+
+        (tmp_path / ".env").write_text("LFPOST_LEVEL=debug\n")
+
+        assert Config.load_field("level", env_dir=tmp_path, read_environ=False) == "debug"
+        assert Config.load(env_dir=tmp_path, read_environ=False).level == "DEBUG"
+
+
+class TestInheritedSectionPolicies:
+    """A nested leaf resolves under its section's inherited policies."""
+
+    def test_inherited_strip_policy_applies(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "LFP_SECTION_"
+            host: str = Field(default="localhost")
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFP_"
+            strip_strings = True
+            section: Section = Field(default_factory=Section)
+
+        (tmp_path / ".env").write_text('LFP_SECTION_HOST="  db.internal  "\n')
+
+        assert (
+            Root.load_field("section.host", env_dir=tmp_path, read_environ=False) == "db.internal"
+        )
+        assert Root.load(env_dir=tmp_path, read_environ=False).section.host == "db.internal"
+
+    def test_field_level_strip_override_wins(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "LFP_SECTION_"
+            host: str = Field(default="localhost", strip=False)
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFP_"
+            strip_strings = True
+            section: Section = Field(default_factory=Section)
+
+        (tmp_path / ".env").write_text('LFP_SECTION_HOST="  db.internal  "\n')
+
+        assert (
+            Root.load_field("section.host", env_dir=tmp_path, read_environ=False)
+            == "  db.internal  "
+        )
+
+    def test_inherited_policy_folds_through_intermediate_sections(self, tmp_path: Path) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "LFP_INNER_"
+            host: str = Field(default="localhost")
+
+        class Middle(DotEnvConfig):
+            env_prefix = "LFP_MIDDLE_"
+            strip_strings = True
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFP_"
+            middle: Middle = Field(default_factory=Middle)
+
+        (tmp_path / ".env").write_text('LFP_INNER_HOST="  deep.internal  "\n')
+
+        assert (
+            Root.load_field("middle.inner.host", env_dir=tmp_path, read_environ=False)
+            == "deep.internal"
+        )
+        assert Root.load(env_dir=tmp_path, read_environ=False).middle.inner.host == "deep.internal"
+
+    def test_owning_section_policy_overrides_the_inherited_value(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "LFP_SECTION_"
+            strip_strings = False
+            host: str = Field(default="localhost")
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFP_"
+            strip_strings = True
+            section: Section = Field(default_factory=Section)
+
+        (tmp_path / ".env").write_text('LFP_SECTION_HOST="  db.internal  "\n')
+
+        assert (
+            Root.load_field("section.host", env_dir=tmp_path, read_environ=False)
+            == "  db.internal  "
+        )
+        assert Root.load(env_dir=tmp_path, read_environ=False).section.host == "  db.internal  "
+
+    def test_inherited_url_unquote_policy_applies(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "LFU_SECTION_"
+            password: SecretStr = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFU_"
+            url_unquote_secrets = False
+            section: Section = Field(default_factory=Section)
+
+        (tmp_path / ".env").write_text("LFU_SECTION_PASSWORD=p%40ss\n")
+
+        field = Root.load_field("section.password", env_dir=tmp_path, read_environ=False)
+        assert isinstance(field, SecretStr)
+        assert field.get_secret_value() == "p%40ss"
+        assert (
+            Root.load(env_dir=tmp_path, read_environ=False).section.password.get_secret_value()
+            == "p%40ss"
+        )
+
+    def test_inherited_interpolate_policy_applies(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "LFI_SECTION_"
+            url: str = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFI_"
+            interpolate_values = False
+            section: Section = Field(default_factory=Section)
+
+        (tmp_path / ".env").write_text("LFI_SECTION_URL=${LF_BASE}/api\n")
+
+        field = Root.load_field("section.url", env_dir=tmp_path, read_environ=False)
+        assert field == "${LF_BASE}/api"
+        assert Root.load(env_dir=tmp_path, read_environ=False).section.url == "${LF_BASE}/api"
+
+
+class TestValidation:
+    """`validate` gates built-in constraints; hooks and coercion always run."""
+
+    def test_constraints_run_by_default(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFD_PORT=70000\n")
+
+        with pytest.raises(ConstraintViolationError):
+            App.load_field("db.port", env_dir=tmp_path, read_environ=False)
+
+    def test_validate_false_skips_constraints(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFD_PORT=70000\n")
+
+        field = App.load_field("db.port", env_dir=tmp_path, read_environ=False, validate=False)
+
+        assert field == 70000
+
+    def test_validate_false_still_coerces(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFD_PORT=not-a-port\n")
+
+        with pytest.raises(TypeCoercionError):
+            App.load_field("db.port", env_dir=tmp_path, read_environ=False, validate=False)
+
+    def test_required_field_without_any_value_raises(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFREQ_"
+            token: str = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field("token", read_dotfiles=False, read_environ=False)
+
+    @pytest.mark.parametrize(
+        ("field_name", "raw_value", "expected"),
+        [
+            pytest.param("number", "   ", 5, id="scalar-whitespace-uses-default"),
+            pytest.param("optional_number", "", None, id="optional-empty-is-none"),
+            pytest.param("text", "", "", id="string-empty-is-preserved"),
+        ],
+    )
+    def test_blank_values_match_a_full_load(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        field_name: str,
+        raw_value: str,
+        expected: object,
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFBLANK_"
+            number: int = Field(default=5)
+            optional_number: int | None = Field(default=6)
+            text: str = Field(default="fallback")
+
+        monkeypatch.setenv(f"LFBLANK_{field_name.upper()}", raw_value)
+
+        assert Config.load_field(field_name, read_dotfiles=False) == expected
+        assert getattr(Config.load(read_dotfiles=False), field_name) == expected
+
+    def test_decorator_hooks_run_with_validate_false(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFHOOK_"
+            level: str = Field(min_length=50)
+
+            @field_validator("level", mode="before")
+            def upper(self, value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+            @field_validator("level")
+            def suffix(self, value: str, ctx: ValidatorContext) -> str:
+                return f"{value}-after"
+
+        (tmp_path / ".env").write_text("LFHOOK_LEVEL=abc\n")
+
+        field = Config.load_field("level", env_dir=tmp_path, read_environ=False, validate=False)
+
+        assert field == "ABC-after"
+
+    def test_inline_validator_runs(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFINLINE_"
+            code: str = Field(validator=_remove_bang)
+
+        (tmp_path / ".env").write_text("LFINLINE_CODE=abc\n")
+
+        assert Config.load_field("code", env_dir=tmp_path, read_environ=False) == "abc!"
+
+    def test_string_default_template_resolves(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFTMPL_"
+            api_url: str = Field(default="${LF_TMPL_BASE}/api")
+
+        (tmp_path / ".env").write_text("LF_TMPL_BASE=http://files.internal\n")
+
+        assert (
+            Config.load_field("api_url", env_dir=tmp_path, read_environ=False)
+            == "http://files.internal/api"
+        )
+
+
+class TestValidatorReceiverBinding:
+    """A nested leaf's hook binds the section that declares it, not the root."""
+
+    def test_instance_bound_hook_receives_the_owning_section(self) -> None:
+        receivers: list[Any] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "LFN_SECTION_"
+            port: int = Field(default=10)
+
+            @field_validator("port")
+            def record_and_scale(self, value: int, ctx: ValidatorContext) -> int:
+                receivers.append(self)
+                return value * 3
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFN_"
+            section: Section = Field(default_factory=Section)
+
+        assert Root.load_field("section.port", read_dotfiles=False) == 30
+        assert len(receivers) == 1
+        assert isinstance(receivers[0], Section)
+
+    def test_classmethod_hook_receives_the_owning_section_class(self) -> None:
+        receivers: list[Any] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "LFN_SECTION_"
+            label: str = Field(default="a")
+
+            @field_validator("label")
+            @classmethod
+            def record_and_upper(cls, value: str, ctx: ValidatorContext) -> str:
+                receivers.append(cls)
+                return value.upper()
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFN_"
+            section: Section = Field(default_factory=Section)
+
+        assert Root.load_field("section.label", read_dotfiles=False) == "A"
+        assert receivers == [Section]
+
+    def test_hook_sees_a_bare_section_instance(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        observed: list[str | None] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "LFN_SECTION_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=10)
+
+            @field_validator("port")
+            def record_host(self, value: int, ctx: ValidatorContext) -> int:
+                observed.append(self.host)
+                return value
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFN_"
+            section: Section = Field(default_factory=Section)
+
+        # The sibling is set in the environment, so a load that resolved it
+        # would make the hook observe "db.internal"; a bare section leaves it
+        # unset.
+        monkeypatch.setenv("LFN_SECTION_HOST", "db.internal")
+
+        assert Root.load_field("section.port", read_dotfiles=False) == 10
+        assert observed == [None]
+
+    def test_staticmethod_hook_runs(self) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "LFN_SECTION_"
+            label: str = Field(default="a")
+
+            @field_validator("label")
+            @staticmethod
+            def upper(value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFN_"
+            section: Section = Field(default_factory=Section)
+
+        assert Root.load_field("section.label", read_dotfiles=False) == "A"
+
+
+class TestSensitiveDiagnostics:
+    """Sensitive values stay masked and detached, exactly as in a full load."""
+
+    def test_secret_constraint_failure_is_masked_and_detached(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            password: SecretStr = Field(min_length=64)
+
+        (tmp_path / ".env").write_text("LFSEC_PASSWORD=hunter2-short\n")
+
+        try:
+            raise RuntimeError("ambient caller failure")
+        except RuntimeError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_field("password", env_dir=tmp_path, read_environ=False)
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-short")
+
+    def test_sensitive_validator_failure_is_masked_and_detached(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            token: SecretStr = Field()
+
+            @field_validator("token")
+            def reject(self, value: SecretStr, ctx: ValidatorContext) -> SecretStr:
+                raise ValueError(f"rejected {value.get_secret_value()}")
+
+        monkeypatch.setenv("TOKEN", "hunter2-validator")
+        try:
+            raise RuntimeError("ambient hunter2-context")
+        except RuntimeError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_field("token", read_dotfiles=False)
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-validator", "hunter2-context")
+
+    def test_sensitive_validator_can_supply_a_curated_safe_message(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def reject_weak(value: SecretStr, ctx: ValidatorContext) -> SecretStr:
+            raise ConstraintViolationError(
+                field_name="token",
+                value=None,
+                constraint="strength",
+                error_msg="token is too weak",
+                safe_message=True,
+            )
+
+        class Config(DotEnvConfig):
+            token: SecretStr = Field(validator=reject_weak)
+
+        monkeypatch.setenv("TOKEN", "hunter2-weak")
+        with pytest.raises(ConstraintViolationError, match="token is too weak") as exc_info:
+            Config.load_field("token", read_dotfiles=False)
+
+        assert exc_info.value.error_msg == "token is too weak"
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-weak")
+
+    def test_dsn_coercion_failure_is_masked(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            dsn: PostgresDsn = Field()
+
+        (tmp_path / ".env").write_text("LFSEC_DSN=not-a-postgres-dsn\n")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_field("dsn", env_dir=tmp_path, read_environ=False)
+
+        assert_secret_absent_from_chain(exc_info.value, "not-a-postgres-dsn")
+
+    def test_sensitive_collection_constraint_is_masked(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            tokens: list[SecretStr] = Field(min_items=5)
+
+        (tmp_path / ".env").write_text("LFSEC_TOKENS=hunter2-one,hunter2-two\n")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_field("tokens", env_dir=tmp_path, read_environ=False)
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert_secret_absent_from_chain(err, "hunter2-one", "hunter2-two")
+
+    def test_sensitive_flag_masks_a_plain_string_field(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            token: str = Field(sensitive=True, min_length=64)
+
+        (tmp_path / ".env").write_text("LFSEC_TOKEN=hunter2-plain\n")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_field("token", env_dir=tmp_path, read_environ=False)
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-plain")
