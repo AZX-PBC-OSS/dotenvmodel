@@ -2314,3 +2314,93 @@ class TestMultipleConfigEnvExample:
         # A plain class is a type, but not a DotEnvConfig subclass.
         with pytest.raises(TypeError, match="entries must be DotEnvConfig subclasses"):
             generate_env_example(NotAConfig)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
+class TestMultiConfigExampleAndTypeFeatureIntegration:
+    """`Field(example=...)` and multi-config `generate_env_example()` preserve all type constraints."""
+
+    def test_examples_combine_with_aliases_dates_finiteness_case_insensitive_and_optional_sections(
+        self,
+    ) -> None:
+        def _custom_check(value: str, _ctx: object) -> str:
+            return value
+
+        class AbsentableOpt(DotEnvConfig):
+            env_prefix = "INT_OPT_"
+            tier: Literal["Dev", "Prod"] = Field(
+                default="Dev",
+                alias=["INT_TIER_NEW", "INT_TIER_OLD"],
+                case_sensitive=False,
+                example="Prod",
+                validator=_custom_check,
+            )
+            secret: SecretStr = Field(
+                default=SecretStr("real-opt-secret"),
+                example="opt-placeholder",
+            )
+
+        class RequiredWithRequiredLeaf(DotEnvConfig):
+            env_prefix = "INT_REQ_"
+            endpoint: str = Field(example="https://req.example.com")
+            ratio: float = Field(default=0.5, finite=True, example="0.75")
+
+        class RequiredAllDefaulted(DotEnvConfig):
+            env_prefix = "INT_ACT_"
+            launch: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2020, 1, 1),
+                le=date(2030, 1, 1),
+                example="2026-01-15",
+            )
+
+        class ServiceA(DotEnvConfig):
+            env_prefix = "INT_A_"
+            allow_non_finite = False
+            opt: AbsentableOpt | None = Field(default=None)
+            req: RequiredWithRequiredLeaf | None = Field(...)
+
+        class ServiceB(DotEnvConfig):
+            env_prefix = "INT_B_"
+            activation: RequiredAllDefaulted | None = Field(...)
+
+        rendered = generate_env_example(
+            [ServiceA, ServiceB],
+            line_ending="\n",
+            group_by_section=True,
+            include_validators=False,
+        )
+
+        # Section banners emitted for optional sections across both configs.
+        assert "# Section: opt" in rendered
+        assert "# Section: req" in rendered
+        assert "# Section: activation" in rendered
+
+        # Validator name suppressed while every field constraint stays intact.
+        assert "validator=" not in rendered
+        assert "case_insensitive" in rendered
+        assert "fallback_aliases=INT_TIER_OLD" in rendered
+        assert "finite" in rendered
+        assert "ge=2020-01-01, le=2030-01-01" in rendered
+        assert "activates required section 'activation'" in rendered
+
+        # Examples render cleanly without leaking real defaults or prefilling active required lines.
+        assert "# Example: INT_TIER_NEW=Prod" in rendered
+        assert "# INT_OPT_SECRET=opt-placeholder" in rendered
+        assert "real-opt-secret" not in rendered
+        assert "your_secret_here" not in rendered
+        assert "# Example: INT_REQ_ENDPOINT=https://req.example.com" in rendered
+        assert "\nINT_REQ_ENDPOINT=\n" in rendered
+        assert "# Example: INT_REQ_RATIO=0.75" in rendered
+        assert "# Example: INT_ACT_LAUNCH=2026-01-15" in rendered
+        assert "# INT_ACT_LAUNCH=2025-06-01" in rendered
+
+        # comment_required=True comments out required leaves inside explicitly required optional sections.
+        commented = generate_env_example(
+            [ServiceA, ServiceB],
+            line_ending="\n",
+            comment_required=True,
+            group_by_section=True,
+            include_validators=False,
+        )
+        assert "\n# INT_REQ_ENDPOINT=\n" in commented
+        assert "\nINT_REQ_ENDPOINT=\n" not in commented

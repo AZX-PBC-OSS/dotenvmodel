@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args
 
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._overrides import validated_overrides
-from dotenvmodel._schema import is_nested_config_type
+from dotenvmodel._schema import resolve_nested_section
 from dotenvmodel._typing import resolve_type_aliases
 from dotenvmodel.coercion import _BUILTIN_DSN_TYPES
 from dotenvmodel.exceptions import (
@@ -343,10 +343,9 @@ def _config_typed_dict_schemas(
     input_fields: dict[str, Any] = {}
     output_fields: dict[str, Any] = {}
     for field_name, (field_type, field_info) in cls._fields.items():
-        if is_nested_config_type(field_type):
-            # A PEP 695 alias names a section exactly like the class does; the
-            # typed-dict walk needs the resolved class to read its fields.
-            nested_cls = resolve_type_aliases(field_type)
+        section = resolve_nested_section(field_type)
+        if section is not None:
+            nested_cls, optional = section
             if nested_cls in ancestors:
                 # A recursive section can never load; describe it as an opaque
                 # object rather than recursing without bound.
@@ -359,6 +358,9 @@ def _config_typed_dict_schemas(
                 )
             if field_info.sensitive:
                 output_field = _json_masked_field_schema(output_field)
+            if optional:
+                input_field = core_schema.nullable_schema(input_field)
+                output_field = core_schema.nullable_schema(output_field)
         else:
             input_field = _input_field_schema(handler, field_type, field_info)
             output_field = (
@@ -492,9 +494,10 @@ def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, objec
         value = getattr(instance, field_name, _MISSING)
         if value is _MISSING:
             continue
-        if value is not None and is_nested_config_type(field_type):
+        if value is not None and resolve_nested_section(field_type) is not None:
             # The declared annotation is a section, and load() only ever stores
-            # a loaded section instance in that slot.
+            # a loaded section instance (or None for an optional section) in
+            # that slot.
             value = _field_values(cast("DotEnvConfig", value), mask_json=mask_json)
         values[field_name] = value
     if mask_json:

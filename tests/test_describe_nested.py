@@ -1147,3 +1147,68 @@ class TestNestedExampleRendering:
 
     def test_no_column_when_neither_level_declares_an_example(self) -> None:
         assert "Example" not in Outer.describe(output_format="table")
+
+
+class TestMarkdownControlsWithOptionalSectionsAndTypeFeatures:
+    """Markdown heading/section controls preserve constraints, examples, and requiredness."""
+
+    def test_describe_configs_markdown_grouped_sections_with_examples_and_constraints(self) -> None:
+        def _normalize(value: str, _ctx: object) -> str:
+            return value
+
+        class AbsentableOpt(DotEnvConfig):
+            env_prefix = "MD_OPT_"
+            tier: Literal["Dev", "Prod"] = Field(
+                default="Dev",
+                alias=["MD_TIER_NEW", "MD_TIER_OLD"],
+                case_sensitive=False,
+                example="Prod",
+                validator=_normalize,
+            )
+
+        class RequiredAllDefaulted(DotEnvConfig):
+            env_prefix = "MD_ACT_"
+            launch: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2020, 1, 1),
+                le=date(2030, 1, 1),
+            )
+            ratio: float = Field(default=0.5, finite=True)
+
+        class ServiceA(DotEnvConfig):
+            env_prefix = "MD_A_"
+            name: str = Field(default="svc")
+            opt: AbsentableOpt | None = Field(default=None)
+
+        class ServiceB(DotEnvConfig):
+            env_prefix = "MD_B_"
+            activation: RequiredAllDefaulted | None = Field(...)
+
+        markdown = describe_configs(
+            [ServiceA, ServiceB],
+            output_format="markdown",
+            line_ending="\n",
+            heading_level=3,
+            group_by_section=True,
+            include_validators=False,
+            truncate=False,
+        )
+
+        # Heading hierarchy: root at ###, grouped sections at ####.
+        assert "### ServiceA (prefix: `MD\\_A\\_`)" in markdown
+        assert "#### Section: opt" in markdown
+        assert "### ServiceB (prefix: `MD\\_B\\_`)" in markdown
+        assert "#### Section: activation" in markdown
+
+        # Section `opt` declares an example so its table gets the Example column;
+        # `ServiceA`'s root table and `activation` do not.
+        assert "| Example |" in markdown
+        assert "`Prod`" in markdown
+
+        # Field constraints are preserved while validator names are omitted.
+        assert "validator=" not in markdown
+        assert "case\\_insensitive" in markdown
+        assert "fallback\\_aliases=MD\\_TIER\\_OLD" in markdown
+        assert "ge=2020\\-01\\-01, le=2030\\-01\\-01" in markdown
+        assert "finite" in markdown
+        assert "activates required section 'activation'" in markdown

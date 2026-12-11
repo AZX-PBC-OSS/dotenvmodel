@@ -553,3 +553,109 @@ class TestIsolatedEnvSchemaWalk:
             SelfIsolating.cached()
 
         assert os.environ["ISO_SENTINEL"] == "kept"
+
+
+class OptionalCacheSection(DotEnvConfig):
+    """Optional nested section with its own prefix and multi-alias leaf."""
+
+    env_prefix = "ISO_OPT_CACHE_"
+    host: str = Field(default="localhost")
+    token: str = Field(
+        default="default-token", alias=["ISO_CACHE_NEW_TOKEN", "ISO_CACHE_OLD_TOKEN"]
+    )
+
+
+type OptionalCacheAlias = OptionalCacheSection | None
+
+
+class RootWithOptionalAndMultiAlias(DotEnvConfig):
+    env_prefix = "ISO_ROOT_"
+    api_key: str = Field(default="default-key", alias=["ISO_API_NEW", "ISO_API_OLD", "ISO_API_LEG"])
+    cache: OptionalCacheSection | None = Field(default=None)
+    aliased_cache: OptionalCacheAlias = Field(default=None)
+
+
+class AliasedOnlyOptionalSection(DotEnvConfig):
+    env_prefix = "ISO_ALIASED_ONLY_"
+    endpoint: str = Field(default="https://default.local")
+
+
+type MaybeAliasedOnlySection = AliasedOnlyOptionalSection | None
+
+
+class TestIsolatedEnvMultiAliasAndOptionalSections:
+    """`isolated_env()` scrubs every fallback alias and isolates optional sections."""
+
+    def test_scrubs_and_restores_all_fallback_aliases_and_optional_section_vars(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("ISO_API_NEW", "ambient-new")
+        monkeypatch.setenv("ISO_API_OLD", "ambient-old")
+        monkeypatch.setenv("ISO_API_LEG", "ambient-legacy")
+        monkeypatch.setenv("ISO_CACHE_OLD_TOKEN", "ambient-fallback-token")
+        monkeypatch.setenv("ISO_OPT_CACHE_EXTRA", "ambient-prefixed")
+
+        with isolated_env(RootWithOptionalAndMultiAlias):
+            for name in (
+                "ISO_API_NEW",
+                "ISO_API_OLD",
+                "ISO_API_LEG",
+                "ISO_CACHE_OLD_TOKEN",
+                "ISO_OPT_CACHE_EXTRA",
+            ):
+                assert name not in os.environ
+
+            loaded = RootWithOptionalAndMultiAlias.load(read_dotfiles=False)
+            assert loaded.api_key == "default-key"
+            assert loaded.cache is None
+            assert loaded.aliased_cache is None
+
+        assert os.environ["ISO_API_NEW"] == "ambient-new"
+        assert os.environ["ISO_API_OLD"] == "ambient-old"
+        assert os.environ["ISO_API_LEG"] == "ambient-legacy"
+        assert os.environ["ISO_CACHE_OLD_TOKEN"] == "ambient-fallback-token"
+        assert os.environ["ISO_OPT_CACHE_EXTRA"] == "ambient-prefixed"
+
+    def test_snapshots_clears_and_restores_caches_on_optional_and_aliased_sections(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class DirectOptionalSection(DotEnvConfig):
+            env_prefix = "ISO_DIRECT_OPT_"
+            region: str = Field(default="us-east-1")
+
+        class Parent(DotEnvConfig):
+            env_prefix = "ISO_PARENT_"
+            direct: DirectOptionalSection | None = Field(default=None)
+            aliased: MaybeAliasedOnlySection = Field(default=None)
+
+        monkeypatch.setenv("ISO_DIRECT_OPT_REGION", "eu-west-1")
+        monkeypatch.setenv("ISO_ALIASED_ONLY_ENDPOINT", "https://outer.local")
+
+        outer_parent = Parent.cached()
+        outer_direct = DirectOptionalSection.cached()
+        outer_aliased = AliasedOnlyOptionalSection.cached()
+
+        assert outer_direct.region == "eu-west-1"
+        assert outer_aliased.endpoint == "https://outer.local"
+
+        with isolated_env(
+            Parent,
+            env={
+                "ISO_DIRECT_OPT_REGION": "ap-south-1",
+                "ISO_ALIASED_ONLY_ENDPOINT": "https://inner.local",
+            },
+        ):
+            assert Parent.is_cached() is False
+            assert DirectOptionalSection.is_cached() is False
+            assert AliasedOnlyOptionalSection.is_cached() is False
+
+            inner_direct = DirectOptionalSection.cached()
+            inner_aliased = AliasedOnlyOptionalSection.cached()
+            assert inner_direct.region == "ap-south-1"
+            assert inner_aliased.endpoint == "https://inner.local"
+            assert inner_direct is not outer_direct
+            assert inner_aliased is not outer_aliased
+
+        assert Parent.peek_cached() is outer_parent
+        assert DirectOptionalSection.peek_cached() is outer_direct
+        assert AliasedOnlyOptionalSection.peek_cached() is outer_aliased

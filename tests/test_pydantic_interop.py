@@ -11,11 +11,12 @@ the same secret masking on every surface.
 """
 
 import importlib.metadata
+import json
 import os
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -1148,3 +1149,226 @@ def test_importing_dotenvmodel_does_not_import_pydantic() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False False"
+
+
+type _CyclicOptionalNodeRef = _CyclicOptionalNode | None
+
+
+class _CyclicOptionalNode(DotEnvConfig):
+    child: _CyclicOptionalNodeRef = Field(default=None)
+
+
+class TestOptionalSectionsAndTypeFeaturesInterop:
+    """Pydantic interop covers Optional[NestedConfig], dates, bounds, finite, aliases, and casefolding."""
+
+    def test_optional_nested_section_absent_active_and_json_roundtrip(self) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "PYD_OPT_CACHE_"
+            host: str = Field(default="localhost")
+            password: SecretStr = Field(default=SecretStr("cache-secret"))
+            audit_tag: str = Field(default="internal-tag", sensitive=True)
+
+        class App(DotEnvConfig):
+            env_prefix = "PYD_OPT_APP_"
+            launch: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2020, 1, 1),
+                le=date(2030, 12, 31),
+            )
+            cache: OptCache | None = Field(default=None)
+
+        class Host(BaseModel):
+            cfg: App
+
+        # Absent optional section (omitted and explicit None).
+        for payload in ({}, {"cache": None}):
+            model = Host.model_validate({"cfg": payload})
+            assert model.cfg.cache is None
+            assert model.cfg.launch == date(2025, 6, 1)
+            assert model.model_dump(mode="python")["cfg"]["cache"] is None
+            assert model.model_dump(mode="python")["cfg"]["launch"] == date(2025, 6, 1)
+            dumped_json = json.loads(model.model_dump_json())
+            assert dumped_json == {"cfg": {"launch": "2025-06-01", "cache": None}}
+
+        # Active optional section via mapping.
+        active = Host.model_validate(
+            {
+                "cfg": {
+                    "launch": "2026-04-15",
+                    "cache": {"host": "redis.internal", "password": "live-password"},
+                }
+            }
+        )
+        assert active.cfg.cache is not None
+        assert active.cfg.cache.host == "redis.internal"
+        assert active.cfg.cache.password.get_secret_value() == "live-password"
+        python_dump = active.model_dump(mode="python")
+        assert isinstance(python_dump["cfg"]["cache"]["password"], SecretStr)
+        assert python_dump["cfg"]["launch"] == date(2026, 4, 15)
+
+        json_dump = json.loads(active.model_dump_json())
+        assert json_dump == {
+            "cfg": {
+                "launch": "2026-04-15",
+                "cache": {
+                    "host": "redis.internal",
+                    "password": SENSITIVE_MASK,
+                    "audit_tag": SENSITIVE_MASK,
+                },
+            }
+        }
+        assert "live-password" not in active.model_dump_json()
+        assert "internal-tag" not in active.model_dump_json()
+
+        # JSON schema exposes the optional nested section as nullable.
+        schema = Host.model_json_schema()
+        cfg_props = schema["properties"]["cfg"]["properties"]
+        assert cfg_props["launch"]["format"] == "date"
+        cache_variants = cfg_props["cache"]["anyOf"]
+        assert any(variant.get("type") == "null" for variant in cache_variants)
+        assert any(variant.get("type") == "object" for variant in cache_variants)
+
+    def test_optional_nested_section_prebuilt_instances_serialize_cleanly(self) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "PYD_PRE_CACHE_"
+            host: str = Field(default="localhost")
+            token: SecretStr = Field(default=SecretStr("prebuilt-secret"))
+
+        class App(DotEnvConfig):
+            env_prefix = "PYD_PRE_APP_"
+            cache: OptCache | None = Field(default=None)
+
+        class DirectHost(BaseModel):
+            cache: OptCache | None = None
+
+        class ParentHost(BaseModel):
+            cfg: App
+
+        prebuilt_cache = OptCache.load_from_dict(
+            {"PYD_PRE_CACHE_HOST": "cache.prod", "PYD_PRE_CACHE_TOKEN": "top-secret"}
+        )
+        direct_model = DirectHost.model_validate({"cache": prebuilt_cache})
+        assert direct_model.cache is prebuilt_cache
+        assert json.loads(direct_model.model_dump_json()) == {
+            "cache": {"host": "cache.prod", "token": SENSITIVE_MASK}
+        }
+        assert DirectHost.model_validate({"cache": None}).cache is None
+
+        prebuilt_app = App.load_from_dict(
+            {"PYD_PRE_CACHE_HOST": "cache.prod", "PYD_PRE_CACHE_TOKEN": "top-secret"}
+        )
+        parent_model = ParentHost.model_validate({"cfg": prebuilt_app})
+        assert parent_model.cfg is prebuilt_app
+        assert json.loads(parent_model.model_dump_json()) == {
+            "cfg": {"cache": {"host": "cache.prod", "token": SENSITIVE_MASK}}
+        }
+
+    def test_explicitly_required_optional_section_enforces_activation_in_pydantic(self) -> None:
+        class OptDb(DotEnvConfig):
+            env_prefix = "PYD_REQ_OPT_DB_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class App(DotEnvConfig):
+            db: OptDb | None = Field(...)
+
+        class Host(BaseModel):
+            cfg: App
+
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {}})
+
+        active = Host.model_validate({"cfg": {"db": {"host": "db.internal"}}})
+        assert active.cfg.db is not None
+        assert active.cfg.db.host == "db.internal"
+        assert active.cfg.db.port == 5432
+        assert json.loads(active.model_dump_json()) == {
+            "cfg": {"db": {"host": "db.internal", "port": 5432}}
+        }
+
+    def test_sensitive_optional_section_masks_active_and_preserves_none_in_json(self) -> None:
+        class OptCreds(DotEnvConfig):
+            username: str = Field(default="admin")
+
+        class App(DotEnvConfig):
+            creds: OptCreds | None = Field(default=None, sensitive=True)
+
+        class Host(BaseModel):
+            cfg: App
+
+        inactive = Host.model_validate({"cfg": {}})
+        assert json.loads(inactive.model_dump_json()) == {"cfg": {"creds": None}}
+
+        active = Host.model_validate({"cfg": {"creds": {"username": "root"}}})
+        assert json.loads(active.model_dump_json()) == {"cfg": {"creds": SENSITIVE_MASK}}
+        assert "root" not in active.model_dump_json()
+
+    def test_cyclic_optional_section_schema_generation_terminates(self) -> None:
+        class Host(BaseModel):
+            cfg: _CyclicOptionalNode
+
+        schema = Host.model_json_schema()
+        child_variants = schema["properties"]["cfg"]["properties"]["child"]["anyOf"]
+        assert any(variant.get("type") == "null" for variant in child_variants)
+        assert any(variant.get("type") == "object" for variant in child_variants)
+
+    def test_multi_alias_temporal_bounds_finiteness_and_case_insensitive_choices(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class RichConfig(DotEnvConfig):
+            allow_non_finite = False
+            api_key: str = Field(default="default-key", alias=["PYD_NEW_KEY", "PYD_OLD_KEY"])
+            launch: date = Field(ge=date(2020, 1, 1), le=date(2030, 12, 31))
+            ratio: float = Field(default=0.5)
+            strict_weight: float = Field(default=1.0, finite=True)
+            tier: Literal["Dev", "Prod"] = Field(default="Dev", case_sensitive=False)
+            log_level: str = Field(
+                default="INFO", choices=["DEBUG", "INFO", "ERROR"], case_sensitive=False
+            )
+
+        class Host(BaseModel):
+            cfg: RichConfig
+
+        # Ambient primary and fallback aliases must never bleed into mapping validation.
+        monkeypatch.setenv("PYD_NEW_KEY", "ambient-new")
+        monkeypatch.setenv("PYD_OLD_KEY", "ambient-old")
+
+        model = Host.model_validate(
+            {
+                "cfg": {
+                    "launch": "2025-07-04",
+                    "ratio": 0.75,
+                    "strict_weight": 2.5,
+                    "tier": "prod",
+                    "log_level": "debug",
+                }
+            }
+        )
+        assert model.cfg.api_key == "default-key"
+        assert model.cfg.launch == date(2025, 7, 4)
+        assert model.cfg.tier == "Prod"
+        assert model.cfg.log_level == "DEBUG"
+        assert json.loads(model.model_dump_json()) == {
+            "cfg": {
+                "api_key": "default-key",
+                "launch": "2025-07-04",
+                "ratio": 0.75,
+                "strict_weight": 2.5,
+                "tier": "Prod",
+                "log_level": "DEBUG",
+            }
+        }
+
+        # Temporal bound violation -> ValidationError.
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2019-12-31"}})
+
+        # Non-finite values rejected under allow_non_finite=False and Field(finite=True).
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2025-07-04", "ratio": float("nan")}})
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2025-07-04", "strict_weight": "inf"}})
+
+        # Invalid case-insensitive choice -> ValidationError.
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2025-07-04", "log_level": "TRACE"}})
