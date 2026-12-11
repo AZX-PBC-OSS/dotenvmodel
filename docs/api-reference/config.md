@@ -29,4 +29,11 @@ policies, coercion, constraints, and validators as `load()`, without resolving
 any other field, running `extra_policy`, or running `post_load()`. The path is
 checked against the schema before any dotfile is read.
 
+`load_field()` also accepts `params=` (a resolved `LoadParams` record such as
+`config.loaded_with()`) and `dotenv_layer=` (an already-read `DotenvLayer` from
+`read_env_files(params=params)`), so several single-field lookups can reuse one
+resolved snapshot and one cascade read. An explicit keyword still wins over the
+record, a supplied layer wins over a recorded or ambient `read_dotfiles=False`,
+and `params=config.loaded_with()` never replays the overrides a load adopted.
+
 ::: dotenvmodel.config

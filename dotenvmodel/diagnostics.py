@@ -34,7 +34,13 @@ from dotenvmodel._schema import (
     validate_strict_policy_scope,
 )
 from dotenvmodel.config import DotEnvConfig
-from dotenvmodel.loading import DotenvLayer, read_env_files, resolve_bool, resolve_load_params
+from dotenvmodel.loading import (
+    DotenvLayer,
+    _validate_dotenv_layer,
+    read_env_files,
+    resolve_bool,
+    resolve_load_params,
+)
 
 # Where an unknown variable was found: a `.env` layer or the environment.
 type EnvVarSource = Literal["dotenv", "environ"]
@@ -320,16 +326,6 @@ def _validate_environ(environ: object) -> None:
                 "environ keys must be str (use os.environ rather than os.environb), "
                 f"got {type(name).__name__}"
             )
-
-
-def _validate_dotenv_layer(dotenv_layer: object) -> None:
-    """Reject a *dotenv_layer* that is not a `DotenvLayer`."""
-    if dotenv_layer is not None and not isinstance(dotenv_layer, DotenvLayer):
-        # No repr for the same reason as `_validate_environ`: a layer holds
-        # values that may be secrets.
-        raise TypeError(
-            f"dotenv_layer must be a DotenvLayer or None, got {type(dotenv_layer).__name__}"
-        )
 
 
 def _materialize_configs(configs: Iterable[type[DotEnvConfig]]) -> tuple[type[DotEnvConfig], ...]:

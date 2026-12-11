@@ -244,6 +244,37 @@ def _empty_layer(base_dir: Path) -> DotenvLayer:
     return DotenvLayer(values=empty, base_dir=base_dir, files=(), raw_values=empty)
 
 
+def _validate_load_params(params: object) -> None:
+    """Reject a *params* that is not a `LoadParams` record or `None`.
+
+    The one boundary check for every entry point that accepts an
+    already-resolved record (`read_env_files()`, `resolve_env_value()`,
+    `resolve_env_value_by_names()`, and
+    `DotEnvConfig.load_field()`). Type name only: a mistyped record may be a
+    mapping that holds real values, so no `repr` of it can appear in the
+    message.
+    """
+    if params is not None and not isinstance(params, LoadParams):
+        raise TypeError(
+            f"params must be a LoadParams instance or None, got {type(params).__name__}"
+        )
+
+
+def _validate_dotenv_layer(dotenv_layer: object) -> None:
+    """Reject a *dotenv_layer* that is not a `DotenvLayer` or `None`.
+
+    Shared by every entry point that accepts a pre-read layer
+    (`find_unknown_env_vars()`, `resolve_env_value()`,
+    `resolve_env_value_by_names()`, and `DotEnvConfig.load_field()`). Type
+    name only, for the same secret-safety reason as `_validate_load_params()`:
+    a layer holds values that may be secrets.
+    """
+    if dotenv_layer is not None and not isinstance(dotenv_layer, DotenvLayer):
+        raise TypeError(
+            f"dotenv_layer must be a DotenvLayer or None, got {type(dotenv_layer).__name__}"
+        )
+
+
 def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) -> str:
     """Resolve the environment name: explicit argument > selector > `ENV` > "dev".
 
@@ -490,6 +521,11 @@ def _resolve_env_value_with_source(
     if not names:
         raise ValueError("env_var_names must contain at least one environment-variable name")
 
+    # Boundary checks after the `env_var_names` one, so an invalid name list
+    # keeps reporting itself first whatever else the caller mistyped.
+    _validate_load_params(params)
+    _validate_dotenv_layer(dotenv_layer)
+
     effective_override = (
         override if override is not None else (params.override if params is not None else False)
     )
@@ -579,7 +615,10 @@ def resolve_env_value_by_names(
         so a missing-field error still reports the primary name.
 
     Raises:
-        TypeError: If *env_var_names* is a single string or not a sequence.
+        TypeError: If *env_var_names* is a single string or not a sequence,
+            *params* is not a `LoadParams` instance or None, or
+            *dotenv_layer* is not a `DotenvLayer` or None. The message names
+            only the offending type, never the value.
         ValueError: If *env_var_names* is empty.
     """
     resolved = _resolve_env_value_with_source(
@@ -652,6 +691,11 @@ def resolve_env_value(
 
     Returns:
         The winning raw value, or None when no layer has the variable.
+
+    Raises:
+        TypeError: If *params* is not a `LoadParams` instance or None, or
+            *dotenv_layer* is not a `DotenvLayer` or None. The message names
+            only the offending type, never the value.
 
     Example:
         ```python
@@ -1074,10 +1118,7 @@ def read_env_files(
         - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read one key from a layer, interpolated or as written.
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get a single env var by field name.
     """
-    if params is not None and not isinstance(params, LoadParams):
-        raise TypeError(
-            f"params must be a LoadParams instance or None, got {type(params).__name__}"
-        )
+    _validate_load_params(params)
     if params is not None:
         # A record fills only the knobs left unset, so one explicit keyword can
         # override a single recorded setting while the rest are reused.

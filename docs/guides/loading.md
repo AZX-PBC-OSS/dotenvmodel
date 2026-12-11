@@ -610,6 +610,18 @@ The argument is a **Python field path**, never an environment variable name: a t
 
 Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments when the enclosing section is active, before any `post_load()` hook rewrites it.
 
+`params=` and `dotenv_layer=` let several lookups share one resolved snapshot. `params` accepts a `LoadParams` record — typically `resolve_load_params()` or `config.loaded_with()` — and supplies every knob left unset; `dotenv_layer` accepts a `DotenvLayer` from `read_env_files(params=params)` and is used verbatim, so the cascade is read once and later calls neither probe the filesystem nor re-interpolate its values. An explicit keyword still wins over the record, which wins over the ambient `ENV` / `DOTENV_*` tier. A supplied layer wins over a recorded or ambient `read_dotfiles=False`, because the snapshot is already in hand; an explicit `read_dotfiles=False` together with a layer raises `ValueError`, because nothing would be read from it. `params=config.loaded_with()` carries the load settings only — it never replays the overrides a `load(overrides=...)` adopted.
+
+```python
+from dotenvmodel import read_env_files, resolve_load_params
+
+params = resolve_load_params(env="prod")
+layer = read_env_files(params=params)  # one cascade read
+
+log_level = AppConfig.load_field("log_level", params=params, dotenv_layer=layer)
+db_port = AppConfig.load_field("db.port", params=params, dotenv_layer=layer)
+```
+
 Only that field is touched. Nothing else is resolved or validated, so:
 
 - A missing unrelated required field does not matter.

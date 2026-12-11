@@ -18,7 +18,9 @@ from dotenvmodel import (
     LOGGER_NAME,
     ConstraintViolationError,
     DotEnvConfig,
+    DotenvLayer,
     Field,
+    LoadParams,
     MissingFieldError,
     PostgresDsn,
     SecretStr,
@@ -26,6 +28,8 @@ from dotenvmodel import (
     UnknownFieldError,
     ValidatorContext,
     field_validator,
+    read_env_files,
+    resolve_load_params,
 )
 from tests.conftest import assert_secret_absent_from_chain
 
@@ -482,6 +486,336 @@ class TestInheritedSectionPolicies:
         field = Root.load_field("section.url", env_dir=tmp_path, read_environ=False)
         assert field == "${LF_BASE}/api"
         assert Root.load(env_dir=tmp_path, read_environ=False).section.url == "${LF_BASE}/api"
+
+
+class TestSnapshotReuse:
+    """One resolved `LoadParams` and one `DotenvLayer` serve every field lookup.
+
+    The canonical multi-field pattern resolves the knobs once, reads the
+    cascade once, and passes both to each `load_field()` call, so a caller
+    reading N fields performs one cascade read instead of N.
+    """
+
+    @staticmethod
+    def _layer(values: dict[str, str], base_dir: Path) -> DotenvLayer:
+        return DotenvLayer(values=values, base_dir=base_dir, files=())
+
+    @staticmethod
+    def _params(
+        env_dir: Path,
+        *,
+        read_dotfiles: bool = True,
+        read_environ: bool = False,
+        override: bool = False,
+    ) -> LoadParams:
+        """A record as the public resolver produces it, with the knobs pinned."""
+        return resolve_load_params(
+            "dev",
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=False,
+        )
+
+    def test_snapshot_reuse_matches_a_full_load_across_fields(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text(
+            "LF_LOG_LEVEL=DEBUG\nLFD_PORT=6543\nLFC_URL=redis://cache:6379\n"
+        )
+        params = resolve_load_params(env_dir=tmp_path, read_environ=False)
+        layer = read_env_files(params=params)
+        loaded = App.load(env_dir=tmp_path, read_environ=False)
+
+        for dotted_name in ("log_level", "db.port", "cluster.cache.url"):
+            assert App.load_field(dotted_name, params=params, dotenv_layer=layer) == (
+                _leaf_value(loaded, dotted_name)
+            ), dotted_name
+
+    def test_recorded_read_dotfiles_false_cannot_switch_off_a_supplied_layer(
+        self, tmp_path: Path
+    ) -> None:
+        """Tier-1 layer beats the Tier-2 `read_dotfiles=False` a record may carry."""
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path)
+
+        assert (
+            App.load_field(
+                "log_level",
+                params=self._params(tmp_path, read_dotfiles=False),
+                dotenv_layer=layer,
+            )
+            == "from-layer"
+        )
+
+    def test_ambient_read_dotfiles_false_cannot_switch_off_a_supplied_layer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Tier-1 layer beats the Tier-3 `DOTENV_READ_DOTFILES=false` knob."""
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path)
+
+        assert App.load_field("log_level", dotenv_layer=layer) == "from-layer"
+
+    def test_supplied_layer_ignores_a_malformed_ambient_read_dotfiles(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The knob governs a read that never happens, so it must not warn either."""
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "maybe")
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            assert App.load_field("log_level", dotenv_layer=layer) == "from-layer"
+
+        assert [r for r in caplog.records if "DOTENV_READ_DOTFILES" in r.getMessage()] == []
+
+    def test_supplied_layer_bypasses_the_cascade_read_entirely(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No filesystem probe, duplicate-key warning, or snapshot-metadata check."""
+        # A duplicate-key file that would warn and probe if the cascade ran.
+        (tmp_path / ".env").write_text("LF_LOG_LEVEL=first\nLF_LOG_LEVEL=second\n")
+        # Snapshot metadata deliberately disagrees with the explicit directory:
+        # the caller supplied the values to use, not a location to validate.
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path / "snapshot-metadata")
+
+        def _unexpected_filesystem_access(path: Path) -> bool:
+            raise AssertionError(f"Unexpected filesystem access for {path}")
+
+        for method_name in ("is_dir", "exists", "is_file", "is_fifo"):
+            monkeypatch.setattr(Path, method_name, _unexpected_filesystem_access)
+
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            value = App.load_field("log_level", env_dir=tmp_path, dotenv_layer=layer)
+
+        assert value == "from-layer"
+        assert [r for r in caplog.records if "Duplicate key" in r.getMessage()] == []
+
+    def test_recorded_override_and_read_environ_drive_precedence(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The record's `override` and `read_environ` are honoured, not just its paths."""
+        monkeypatch.setenv("LF_LOG_LEVEL", "from-environ")
+        monkeypatch.setenv("DOTENV_OVERRIDE", "false")
+        monkeypatch.setenv("DOTENV_READ_ENVIRON", "true")
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path)
+
+        assert (
+            App.load_field(
+                "log_level",
+                params=self._params(tmp_path, read_environ=False),
+                dotenv_layer=layer,
+            )
+            == "from-layer"
+        )
+        assert (
+            App.load_field(
+                "log_level",
+                params=self._params(tmp_path, read_environ=False),
+                read_environ=True,
+                dotenv_layer=layer,
+            )
+            == "from-environ"
+        )
+        assert (
+            App.load_field(
+                "log_level",
+                params=self._params(tmp_path, override=True, read_environ=True),
+                dotenv_layer=layer,
+            )
+            == "from-layer"
+        )
+        assert (
+            App.load_field(
+                "log_level",
+                params=self._params(tmp_path, override=True, read_environ=True),
+                override=False,
+                dotenv_layer=layer,
+            )
+            == "from-environ"
+        )
+
+    def test_explicit_keyword_beats_the_recorded_knob(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("LF_LOG_LEVEL=dev-level\n")
+        (tmp_path / ".env.prod").write_text("LF_LOG_LEVEL=prod-level\n")
+        params = self._params(tmp_path)
+
+        assert App.load_field("log_level", params=params) == "dev-level"
+        assert App.load_field("log_level", params=params, env="prod") == "prod-level"
+
+        explicit_dir = tmp_path / "explicit"
+        explicit_dir.mkdir()
+        (explicit_dir / ".env.dev").write_text("LF_LOG_LEVEL=explicit-dir\n")
+        assert App.load_field("log_level", params=params, env_dir=explicit_dir) == "explicit-dir"
+
+    def test_load_local_follows_the_record_then_the_explicit_keyword(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".env").write_text("LF_LOG_LEVEL=base\n")
+        (tmp_path / ".env.local").write_text("LF_LOG_LEVEL=local\n")
+        params = self._params(tmp_path)  # load_local=False
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "true")
+
+        assert App.load_field("log_level", params=params) == "base"
+        assert App.load_field("log_level", params=params, load_local=True) == "local"
+
+    def test_read_dotfiles_follows_the_record_then_the_explicit_keyword(
+        self, tmp_path: Path
+    ) -> None:
+        missing_params = self._params(tmp_path / "missing", read_dotfiles=False)
+        assert App.load_field("log_level", params=missing_params) == "INFO"
+
+        (tmp_path / ".env").write_text("LF_LOG_LEVEL=from-dotfile\n")
+        params = self._params(tmp_path, read_dotfiles=False)
+        assert App.load_field("log_level", params=params) == "INFO"
+        assert App.load_field("log_level", params=params, read_dotfiles=True) == "from-dotfile"
+
+    def test_recorded_knobs_beat_the_ambient_tier(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".env.dev").write_text("LF_LOG_LEVEL=dev-level\n")
+        (tmp_path / ".env.prod").write_text("LF_LOG_LEVEL=prod-level\n")
+        monkeypatch.setenv("ENV", "prod")
+        params = self._params(tmp_path)
+
+        assert App.load_field("log_level", params=params) == "dev-level"
+        assert App.load_field("log_level", env_dir=tmp_path) == "prod-level"
+
+    def test_explicit_read_dotfiles_false_with_a_layer_is_rejected_before_schema_walk(
+        self, tmp_path: Path
+    ) -> None:
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path)
+
+        with pytest.raises(ValueError) as exc_info:
+            App.load_field(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                read_dotfiles=False,
+                dotenv_layer=layer,
+            )
+
+        assert str(exc_info.value) == (
+            "read_dotfiles=False contradicts dotenv_layer: nothing would be read from the "
+            "layer. Omit one of them."
+        )
+
+    def test_invalid_env_name_fails_before_any_io(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The lexical name check runs ahead of the cascade read at every tier."""
+        missing_dir = tmp_path / "missing"
+        layer = self._layer({"LF_LOG_LEVEL": "from-layer"}, tmp_path)
+        # `resolve_load_params()` rejects an invalid name, so a record that
+        # carries one can only be constructed directly — the case an untyped
+        # caller (a hand-built or deserialized record) can still produce.
+        recorded = LoadParams(
+            env="../etc",
+            override=False,
+            env_dir=tmp_path,
+            read_dotfiles=True,
+            read_environ=False,
+            load_local=False,
+        )
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            App.load_field("log_level", env="../etc", env_dir=missing_dir)
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            App.load_field("log_level", params=recorded, dotenv_layer=layer)
+
+        monkeypatch.setenv("ENV", "../etc")
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            App.load_field("log_level", env_dir=missing_dir)
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            App.load_field("log_level", env_dir=missing_dir, dotenv_layer=layer)
+
+    def test_field_interpolate_false_reads_the_raw_layer_view(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSNAP_"
+            interpolated: str = Field()
+            literal: str = Field(interpolate=False)
+
+        (tmp_path / ".env").write_text(
+            "LFSNAP_BASE=base\n"
+            "LFSNAP_INTERPOLATED=${LFSNAP_BASE}/api\n"
+            "LFSNAP_LITERAL=${LFSNAP_BASE}/api\n"
+        )
+        params = resolve_load_params(env_dir=tmp_path, read_environ=False)
+        layer = read_env_files(params=params)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert layer.values["LFSNAP_LITERAL"] == "base/api"
+        assert layer.raw_values["LFSNAP_LITERAL"] == "${LFSNAP_BASE}/api"
+        assert Config.load_field("interpolated", params=params, dotenv_layer=layer) == (
+            loaded.interpolated
+        )
+        assert Config.load_field("literal", params=params, dotenv_layer=layer) == (loaded.literal)
+        assert loaded.literal == "${LFSNAP_BASE}/api"
+
+    def test_non_interpolated_snapshot_is_not_reinterpolated(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSNAP_"
+            value: str = Field()
+
+        (tmp_path / ".env").write_text("LFSNAP_BASE=base\nLFSNAP_VALUE=${LFSNAP_BASE}/api\n")
+        params = resolve_load_params(env_dir=tmp_path, read_environ=False)
+        layer = read_env_files(params=params, interpolate=False)
+
+        assert Config.load_field("value", params=params, dotenv_layer=layer) == (
+            "${LFSNAP_BASE}/api"
+        )
+
+    def test_string_default_template_resolves_against_the_supplied_layer(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSNAP_"
+            api_url: str = Field(default="${LFSNAP_HOST}/api")
+
+        layer = self._layer({"LFSNAP_HOST": "http://db.internal"}, tmp_path)
+
+        assert (
+            Config.load_field("api_url", params=self._params(tmp_path), dotenv_layer=layer)
+            == "http://db.internal/api"
+        )
+
+    def test_string_default_template_honours_the_effective_read_environ(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSNAP_"
+            api_url: str = Field(default="${LFSNAP_HOST:-fallback}/api")
+
+        monkeypatch.setenv("LFSNAP_HOST", "http://environ.internal")
+        params = self._params(tmp_path)  # read_environ=False
+        layer = self._layer({}, tmp_path)
+
+        assert Config.load_field("api_url", params=params, dotenv_layer=layer) == "fallback/api"
+        assert (
+            Config.load_field("api_url", params=params, dotenv_layer=layer, read_environ=True)
+            == "http://environ.internal/api"
+        )
+
+
+class TestSnapshotBoundaryValidation:
+    """Mistyped boundary arguments fail before the schema walk and never echo values."""
+
+    def test_non_load_params_reports_only_the_type(self) -> None:
+        with pytest.raises(TypeError, match="LoadParams") as exc_info:
+            # Deliberately invalid: exercises the runtime guard.
+            App.load_field("log_level", params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_non_layer_dotenv_layer_reports_only_the_type(self) -> None:
+        with pytest.raises(TypeError, match="DotenvLayer") as exc_info:
+            # Deliberately invalid: exercises the runtime guard.
+            App.load_field("log_level", dotenv_layer={"LF_LOG_LEVEL": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_boundary_check_precedes_the_schema_walk(self) -> None:
+        """An unknown path would raise ValueError; the mistyped record wins first."""
+        with pytest.raises(TypeError, match="LoadParams"):
+            # Deliberately invalid: exercises the runtime guard.
+            App.load_field("no_such_field", params={"env": "dev"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
 
 class TestValidation:

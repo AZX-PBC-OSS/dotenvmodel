@@ -37,7 +37,9 @@ Public API:
       selective, validated field overrides (and `overrides=` on `load()` /
       `reload()` layers overrides above the environment cascade)
     - `DotEnvConfig.load_field`: Resolve, coerce, and validate one leaf field
-      (top-level or dotted nested path) without loading the rest of the config
+      (top-level or dotted nested path) without loading the rest of the config,
+      reusing one resolved `LoadParams` record and one `DotenvLayer` snapshot
+      through `params=` and `dotenv_layer=`
     - `FieldSource`: The literal set of value origins a field's provenance
       can report (`"environ"`, `"dotenv"`, `"dict"`, `"override"`,
       `"default"`)

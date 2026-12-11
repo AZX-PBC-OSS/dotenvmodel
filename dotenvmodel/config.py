@@ -91,6 +91,8 @@ from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
     _resolve_env_value_with_source,
+    _validate_dotenv_layer,
+    _validate_load_params,
     get_field_env_var_names,
     interpolate_value,
     read_env_files,
@@ -3296,6 +3298,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         read_dotfiles: bool | None = None,
         read_environ: bool | None = None,
         load_local: bool | None = None,
+        params: LoadParams | None = None,
+        dotenv_layer: DotenvLayer | None = None,
         validate: bool = True,
     ) -> Any:
         """Resolve one typed, validated leaf field without loading the config.
@@ -3342,6 +3346,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `None` and a hook must judge the value it is handed rather than other
         fields.
 
+        Validate at the boundary before the schema walk or any I/O: a
+        non-`LoadParams` *params* or non-`DotenvLayer` *dotenv_layer* raises a
+        `TypeError` naming only the value's type, and an explicit
+        `read_dotfiles=False` together with a *dotenv_layer* raises
+        `ValueError` — that pair contradicts itself, because nothing would be
+        read from the layer.
+
         Diagnostics carry the same sensitive-value protection as `load()`: a
         `SecretStr`, DSN, or `Field(sensitive=True)` field masks its value in
         coercion, constraint, and validator errors, and the exception chain is
@@ -3353,8 +3364,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - To validate a single field in a script or CLI subcommand
 
         When NOT to use:
-            - When several fields are needed: `load()` costs one cascade read
-              and returns them all
+            - When the whole config is needed: `load()` costs one cascade read
+              and returns every field
             - When cross-field `post_load()` invariants matter: they are
               deliberately not run here
             - When optional-section activation (`Optional[NestedConfig]`)
@@ -3380,6 +3391,21 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local: Whether `.env.local` and `.env.{env}.local` are read.
                 If None, `DOTENV_LOAD_LOCAL` applies, else the default: skip
                 `.local` files only when the resolved env is "test".
+            params: A resolved `LoadParams` record — typically
+                `resolve_load_params()` or `config.loaded_with()` — supplying
+                ``env``, ``override``, ``env_dir``, ``read_dotfiles``,
+                ``read_environ``, and ``load_local`` for every keyword left as
+                `None`. Each explicit keyword still wins over the record,
+                which wins over the ambient `ENV` / `DOTENV_*` tier. Recorded
+                `load()` overrides are never replayed.
+            dotenv_layer: An already-read `DotenvLayer` snapshot — typically
+                `read_env_files(params=params)` — to resolve the field from.
+                Supplying it skips the cascade read entirely: no filesystem
+                probe, no duplicate-key warning, and no re-interpolation, so
+                one snapshot can serve any number of fields. It wins over a
+                recorded or ambient `read_dotfiles=False`, because the layer
+                is already in hand; only an explicit `read_dotfiles=False`
+                conflicts with it.
             validate: Whether to enforce the field's built-in constraints
                 (default True). Custom hooks run either way, because they may
                 transform the value rather than only reject it.
@@ -3390,11 +3416,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             hook on the class or a section rewrites it.
 
         Raises:
+            TypeError: If *params* is not a `LoadParams` instance or None, or
+                *dotenv_layer* is not a `DotenvLayer` or None. The message
+                names only the offending type, never the value, so a mistyped
+                record or layer cannot leak a secret into a diagnostic.
             ValueError: If `field_name` is not a leaf field path of this schema
                 (an unknown name, an environment variable name, or a nested
-                section container), if `env` contains invalid characters, or
-                if the config tree contains a cyclic nested section. The path
-                check runs before any dotfile is read.
+                section container), if `env` contains invalid characters, if
+                the config tree contains a cyclic nested section, or if an
+                explicit `read_dotfiles=False` is combined with a
+                *dotenv_layer*. The path check runs before any dotfile is read.
             MissingFieldError: If the field is required and no source supplies
                 it.
             TypeAliasResolutionError: If a field annotation contains a type
@@ -3424,20 +3455,123 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 db: Database = Field(default_factory=Database)
 
 
-            # Neither call depends on any other field in the schema.
+            # None of these calls depends on any other field in the schema.
             level = AppConfig.load_field("log_level")
             port = AppConfig.load_field("db.port")
+
+            # One cascade snapshot, reused across every field.
+            from dotenvmodel import read_env_files, resolve_load_params
+
+            params = resolve_load_params(env="prod")
+            layer = read_env_files(params=params)
+            level = AppConfig.load_field("log_level", params=params, dotenv_layer=layer)
+            port = AppConfig.load_field("db.port", params=params, dotenv_layer=layer)
             ```
 
         See Also:
             - [`load`][dotenvmodel.config.DotEnvConfig.load]: Load every field.
             - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]:
               Enumerate the leaf paths this method accepts.
+            - [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the
+              cascade snapshot a `dotenv_layer` argument carries.
         """
+        # The engine also reports the supplying layer; this entry point
+        # returns the value alone.
+        value, _source = cls._load_field(
+            field_name,
+            env=env,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+            params=params,
+            dotenv_layer=dotenv_layer,
+            validate=validate,
+        )
+        return value
+
+    @classmethod
+    def _load_field(
+        cls,
+        field_name: str,
+        *,
+        env: str | None = None,
+        override: bool | None = None,
+        env_dir: Path | str | None = None,
+        read_dotfiles: bool | None = None,
+        read_environ: bool | None = None,
+        load_local: bool | None = None,
+        params: LoadParams | None = None,
+        dotenv_layer: DotenvLayer | None = None,
+        validate: bool = True,
+    ) -> tuple[Any, FieldSource]:
+        """The shared single-field engine: the value and the layer that supplied it.
+
+        `load_field()` delegates here, so the resolution rules, boundary checks,
+        and error formatting live in one place.
+
+        Resolution follows the same four tiers for every knob — explicit
+        keyword, then *params*, then the ambient `ENV` / `DOTENV_*` variable,
+        then the documented default. The environment name is always resolved
+        through `resolve_load_params()` (with this class's
+        `env_selector_var`), so an invalid explicit, recorded, or ambient name
+        raises `ValueError` before any I/O.
+
+        A supplied *dotenv_layer* is consumed verbatim and replaces the
+        cascade read: ``_layer_for()`` never runs, and the layer's interpolated
+        or raw view is selected per field by `Field(interpolate=...)`,
+        including for `${VAR}` string defaults.
+
+        Args:
+            field_name: The leaf's Python field path.
+            env: Environment name, or None for the record/ambient/default tier.
+            override: Dotfiles-beat-process-env policy, or None for the tier.
+            env_dir: Base directory, or None for the tier.
+            read_dotfiles: Whether to read dotfiles, or None for the tier. Must
+                not be an explicit `False` alongside *dotenv_layer*.
+            read_environ: Whether the process environment is a value source,
+                or None for the tier.
+            load_local: Whether `.local` files join the cascade, or None for
+                the tier.
+            params: The resolved record supplying the knobs left as None.
+            dotenv_layer: An already-read snapshot to resolve from.
+            validate: Whether built-in constraints run.
+
+        Returns:
+            The processed value and the `FieldSource` that supplied it —
+            `"environ"`, `"dotenv"`, or `"default"` for a leaf.
+
+        Raises:
+            TypeError: If *params* or *dotenv_layer* has the wrong type.
+            ValueError: If the path names no leaf, *env* is invalid, the schema
+                contains a cyclic section, or `read_dotfiles=False`
+                contradicts *dotenv_layer*.
+        """
+        _validate_load_params(params)
+        _validate_dotenv_layer(dotenv_layer)
+        if read_dotfiles is False and dotenv_layer is not None:
+            raise ValueError(
+                "read_dotfiles=False contradicts dotenv_layer: nothing would be read from "
+                "the layer. Omit one of them."
+            )
+
         spec = _leaf_spec(cls, field_name)
-        # Resolve the cascade only once the path is known to name a leaf, so a
-        # typo cannot be masked by a missing env_dir or an unreadable file.
-        params = resolve_load_params(
+        # A record fills only the knobs left unset, so one explicit keyword can
+        # override a single recorded setting while the rest are reused.
+        if params is not None:
+            env = params.env if env is None else env
+            env_dir = params.env_dir if env_dir is None else env_dir
+            override = params.override if override is None else override
+            read_dotfiles = params.read_dotfiles if read_dotfiles is None else read_dotfiles
+            read_environ = params.read_environ if read_environ is None else read_environ
+            load_local = params.load_local if load_local is None else load_local
+        if dotenv_layer is not None:
+            # The snapshot is the whole file layer, so a recorded or ambient
+            # `read_dotfiles=False` cannot switch it off: Tier 1 beats those
+            # tiers. Only the explicit `False` above genuinely contradicts it.
+            read_dotfiles = True
+        resolved = resolve_load_params(
             env,
             env_selector_var=cls.env_selector_var,
             override=override,
@@ -3446,13 +3580,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ=read_environ,
             load_local=load_local,
         )
-        dotenv_layer = _layer_for(params)
+        # A supplied layer skips the cascade read entirely, so the snapshot is
+        # reused verbatim: no probes, no duplicate-key warnings, and no
+        # re-interpolation of values the reader already resolved.
+        layer = dotenv_layer if dotenv_layer is not None else _layer_for(resolved)
         env_var_name, raw_value, raw_source = _resolve_environ_input(
             spec.env_vars,
             spec.field_info,
-            dotenv_layer=dotenv_layer,
-            override=params.override,
-            read_environ=params.read_environ,
+            dotenv_layer=layer,
+            override=resolved.override,
+            read_environ=resolved.read_environ,
         )
         chain = _enclosing_section_chain(cls, spec.field_path)
         # Process the field on a bare instance of the section that declares it,
@@ -3469,9 +3606,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 env_var_name,
                 raw_source=raw_source,
                 validate=validate,
-                dotenv_layer=dotenv_layer,
-                override=params.override,
-                read_environ=params.read_environ,
+                dotenv_layer=layer,
+                override=resolved.override,
+                read_environ=resolved.read_environ,
                 section_policies=resolve_section_policies(
                     spec.section_cls, _resolve_parent_policies(chain)
                 ),
@@ -3486,7 +3623,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # _raise_collected always raises for a non-empty list; this is the
             # terminal statement the type checker needs to see.
             raise  # pragma: no cover
-        return processed.value
+        # `_leaf_spec()` only ever returns a leaf, and a leaf always records the
+        # layer that supplied it; the `None` case belongs to section containers.
+        return processed.value, cast(FieldSource, processed.source)
 
     @classmethod
     def cached(
