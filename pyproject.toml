@@ -69,6 +69,9 @@ dev = [
     "mkdocs-material>=9.7.7",
     "mkdocstrings[python]>=1.0.6",
     "pip-audit>=2.10.1",
+    # The v2 hooks rely on json_schema_input_schema, added in pydantic-core
+    # 2.27.2 (pydantic 2.10.4).
+    "pydantic>=2.10.4",
     "pyright>=1.1.414",
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",

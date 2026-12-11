@@ -1,0 +1,492 @@
+"""Lazy Pydantic v2 core-schema hooks for dotenvmodel's public types.
+
+Pydantic is an optional integration, never a runtime dependency. Nothing in
+this module imports :mod:`pydantic` or :mod:`pydantic_core` at module import
+time: the imports live inside the builders, and the builders run only from the
+``__get_pydantic_core_schema__`` / ``__get_pydantic_json_schema__`` hooks that
+Pydantic itself calls while assembling a ``BaseModel``. Importing
+``dotenvmodel``, ``SecretStr``, ``BaseDsn``, or ``DotEnvConfig`` therefore never
+pulls Pydantic into the process.
+
+The hooks keep dotenvmodel's runtime contracts intact while making the types
+first-class Pydantic fields: Python-mode dumps keep the live wrapper instances,
+JSON-mode dumps mask secrets and round-trip DSNs losslessly, and validation
+errors never carry a DSN password in their message or chained cause (Pydantic's
+own echoed input is redacted too).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from enum import Enum
+from functools import partial
+from pathlib import Path
+from types import UnionType
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin
+
+from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel._overrides import validated_overrides
+from dotenvmodel._schema import is_nested_config_type
+from dotenvmodel._typing import resolve_type_aliases
+from dotenvmodel.coercion import _BUILTIN_DSN_TYPES
+from dotenvmodel.exceptions import (
+    DotEnvModelError,
+    TypeAliasResolutionError,
+    _raise_without_context,
+)
+from dotenvmodel.fields import FieldInfo
+from dotenvmodel.types import BaseDsn, SecretStr, contains_sensitive_type, is_field_sensitive
+
+if TYPE_CHECKING:
+    from pydantic import (
+        GetCoreSchemaHandler,
+        SerializationInfo,
+        SerializerFunctionWrapHandler,
+    )
+    from pydantic_core import CoreSchema
+
+    from dotenvmodel.config import DotEnvConfig
+
+# Sentinel for a field whose attribute is absent on a bare or partial instance.
+_MISSING = object()
+
+
+class _RedactedTextInput(str):
+    """A raw secret string whose displayed form is the shared mask.
+
+    Pydantic echoes the rejected input in a ``ValidationError``. Secret text is
+    validated on this wrapper rather than the original string, so a password or
+    API key can never surface through Pydantic's ``input_value``, even when a
+    ``SecretStr`` subclass or a DSN constructor rejects it. ``raw`` keeps the
+    untouched text for construction.
+    """
+
+    __slots__ = ("raw",)
+
+    def __new__(cls, raw: str) -> _RedactedTextInput:
+        instance = str.__new__(cls, SENSITIVE_MASK)
+        instance.raw = raw
+        return instance
+
+
+class _RedactedConfigInput:
+    """A config mapping whose displayed form hides every field value.
+
+    A failed config validation is reported by Pydantic with the ``input`` it
+    received. The mapping can hold plaintext secrets (a ``str`` field declared
+    ``sensitive=True``, for example), so validation runs on this wrapper and
+    Pydantic echoes a value-free placeholder instead of the mapping.
+    """
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw: Mapping[str, object]) -> None:
+        self.raw = raw
+
+    def __repr__(self) -> str:
+        return "<redacted config mapping>"
+
+
+def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
+    """Build the Pydantic core schema for ``SecretStr`` and its subclasses.
+
+    Accepts an instance of ``cls`` or a ``str`` (constructed through ``cls``)
+    and preserves the wrapper in Python mode. JSON serialization always emits
+    the shared mask, in both a ``model_dump(mode="json")`` dict and
+    ``model_dump_json()``.
+    """
+    from pydantic_core import core_schema
+
+    def redact_input(value: object) -> object:
+        if isinstance(value, cls) or not isinstance(value, str):
+            return value
+        return _RedactedTextInput(value)
+
+    def construct(value: object) -> SecretStr:
+        if isinstance(value, cls):
+            return value
+        raw = value.raw if isinstance(value, _RedactedTextInput) else value
+        if not isinstance(raw, str):
+            raise ValueError(f"{cls.__name__} must be constructed from str")
+        try:
+            return cls(raw)
+        except (TypeError, ValueError):
+            # A subclass constructor may quote the secret in its failure
+            # diagnostic. The value is secret by contract, so drop both the
+            # message and the chained cause.
+            _raise_without_context(ValueError(f"{cls.__name__} rejected the supplied value"))
+        finally:
+            if isinstance(value, _RedactedTextInput):
+                del value.raw
+
+    return core_schema.chain_schema(
+        [
+            core_schema.no_info_plain_validator_function(
+                redact_input,
+                json_schema_input_schema=core_schema.str_schema(),
+            ),
+            core_schema.no_info_after_validator_function(
+                construct,
+                core_schema.any_schema(),
+                serialization=core_schema.plain_serializer_function_ser_schema(
+                    lambda _value: SENSITIVE_MASK,
+                    when_used="json-unless-none",
+                    return_schema=core_schema.str_schema(),
+                ),
+            ),
+        ]
+    )
+
+
+def secret_str_json_schema() -> dict[str, Any]:
+    """Return the JSON Schema describing a serialized ``SecretStr`` field."""
+    return {"type": "string", "format": "password", "writeOnly": True}
+
+
+def dsn_core_schema(cls: type[BaseDsn]) -> CoreSchema:
+    """Build the Pydantic core schema for ``BaseDsn`` and its subclasses.
+
+    Validation constructs the concrete ``cls`` so ``HttpUrl``, ``PostgresDsn``,
+    ``RedisDsn``, and custom subclasses all enforce their own rules. The parsed
+    wrapper is preserved in Python mode and serialized as its raw, usable string
+    in JSON mode, matching Pydantic's URL types and ``BaseDsn``'s own
+    ``str`` semantics.
+    """
+    from pydantic_core import core_schema
+
+    def redact_input(value: object) -> object:
+        if isinstance(value, cls) or not isinstance(value, str):
+            return value
+        return _RedactedTextInput(value)
+
+    return core_schema.chain_schema(
+        [
+            core_schema.no_info_plain_validator_function(
+                redact_input,
+                json_schema_input_schema=core_schema.str_schema(),
+            ),
+            core_schema.no_info_after_validator_function(
+                partial(_construct_dsn, cls),
+                core_schema.any_schema(),
+                serialization=core_schema.plain_serializer_function_ser_schema(
+                    _dsn_as_string,
+                    when_used="json-unless-none",
+                    return_schema=core_schema.str_schema(),
+                ),
+            ),
+        ]
+    )
+
+
+def _dsn_as_string(value: BaseDsn) -> str:
+    """Serialize a DSN to the raw connection string, without its ``repr`` redaction."""
+    return str.__str__(value)
+
+
+def _construct_dsn(cls: type[BaseDsn], value: object) -> BaseDsn:
+    """Validate *value* into an instance of *cls*, keeping the cause secret-free."""
+    if isinstance(value, cls):
+        return value
+    raw = value.raw if isinstance(value, _RedactedTextInput) else value
+    if not isinstance(raw, str):
+        raise ValueError(f"{cls.__name__} must be validated from a string or instance")
+    try:
+        return cls(raw)
+    except ValueError as exc:
+        # Built-in messages name only the scheme or a fixed validation rule. A
+        # custom subclass can quote the rejected connection string, so its
+        # diagnostic stays generic and its exception chain is detached.
+        message = str(exc) if cls in _BUILTIN_DSN_TYPES else f"Invalid {cls.__name__} value"
+        _raise_without_context(ValueError(message))
+    finally:
+        if isinstance(value, _RedactedTextInput):
+            del value.raw
+
+
+def dsn_json_schema() -> dict[str, Any]:
+    """Return the JSON Schema describing a serialized DSN field."""
+    return {"type": "string", "format": "uri"}
+
+
+def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -> CoreSchema:
+    """Build the Pydantic core schema for a ``DotEnvConfig`` subclass.
+
+    A mapping input is validated hermetically through ``cls.load(overrides=...)``
+    with every load knob pinned, so ambient ``ENV``, ``DOTENV_DIR``,
+    ``.env`` files, and class-level selectors cannot influence the result. A
+    ``DotEnvModelError`` becomes a ``ValueError`` (and therefore a
+    ``pydantic.ValidationError``) with its already-redacted message; other
+    exceptions, including programming errors in ``post_load()``, propagate.
+    """
+    from pydantic_core import core_schema
+
+    input_schema, output_schema = _config_typed_dict_schemas(cls, handler, ancestors=(cls,))
+
+    def redact_input(value: object) -> object:
+        if isinstance(value, cls) or not isinstance(value, Mapping):
+            return value
+        return _RedactedConfigInput(value)
+
+    def validate(input_value: object) -> DotEnvConfig:
+        data = input_value.raw if isinstance(input_value, _RedactedConfigInput) else input_value
+        try:
+            if isinstance(data, cls):
+                return data
+            if not isinstance(data, Mapping):
+                raise ValueError(
+                    f"{cls.__name__} must be validated from an instance or a "
+                    f"mapping of field names, got {type(data).__name__}"
+                )
+            # Surface a non-mapping nested section as a pydantic validation error
+            # instead of the raw TypeError load() raises for the same input, while
+            # leaving every exception raised later (post_load and validators) alone.
+            try:
+                validated_overrides(cls, data, subject="pydantic validation")
+            except TypeError as exc:
+                _raise_without_context(ValueError(str(exc)))
+            try:
+                return cls.load(
+                    env="dev",
+                    env_dir=Path.cwd(),
+                    override=False,
+                    read_dotfiles=False,
+                    read_environ=False,
+                    load_local=False,
+                    overrides=data,
+                )
+            except DotEnvModelError as exc:
+                _raise_without_context(ValueError(str(exc)))
+        finally:
+            if isinstance(input_value, _RedactedConfigInput):
+                del input_value.raw
+
+    return core_schema.chain_schema(
+        [
+            core_schema.no_info_plain_validator_function(
+                redact_input,
+                json_schema_input_schema=input_schema,
+            ),
+            core_schema.no_info_after_validator_function(
+                validate,
+                core_schema.any_schema(),
+                serialization=core_schema.wrap_serializer_function_ser_schema(
+                    _serialize_config,
+                    when_used="unless-none",
+                    info_arg=True,
+                    schema=output_schema,
+                    return_schema=_serialized_typed_dict_schema(cls),
+                ),
+            ),
+        ]
+    )
+
+
+def _serialized_typed_dict_schema(cls: type[DotEnvConfig]) -> CoreSchema:
+    """Describe the already-serialized dict a config dump produces.
+
+    Pydantic serializes a serializer's return value against ``return_schema``,
+    so this schema must accept primitives that a declared field serializer has
+    already converted (an ``Enum`` member became its string value, a mask
+    replaced a collection). Every value is therefore unconstrained; the field
+    names keep the serialization-mode JSON schema recognizable.
+    """
+    from pydantic_core import core_schema
+
+    return core_schema.typed_dict_schema(
+        {
+            field_name: core_schema.typed_dict_field(core_schema.any_schema(), required=False)
+            for field_name in cls._fields
+        }
+    )
+
+
+def _config_typed_dict_schemas(
+    cls: type[DotEnvConfig],
+    handler: GetCoreSchemaHandler,
+    *,
+    ancestors: tuple[type[DotEnvConfig], ...],
+) -> tuple[CoreSchema, CoreSchema]:
+    """Describe a config's fields as typed dicts for input and serialized output.
+
+    The input schema documents what a mapping may contain. The output schema
+    additionally accepts the shared mask for every field whose JSON value is
+    replaced as a whole, so a JSON dump and a serialization-mode JSON schema
+    agree with what ``_serialize_config`` actually emits.
+
+    ``ancestors`` carries the classes already on the walk so a cyclically
+    declared nested section (which ``load()`` rejects) cannot recurse forever
+    while the model schema is built.
+    """
+    from pydantic_core import core_schema
+
+    input_fields: dict[str, Any] = {}
+    output_fields: dict[str, Any] = {}
+    for field_name, (field_type, field_info) in cls._fields.items():
+        if is_nested_config_type(field_type):
+            # A PEP 695 alias names a section exactly like the class does; the
+            # typed-dict walk needs the resolved class to read its fields.
+            nested_cls = resolve_type_aliases(field_type)
+            if nested_cls in ancestors:
+                # A recursive section can never load; describe it as an opaque
+                # object rather than recursing without bound.
+                input_field = output_field = core_schema.dict_schema(
+                    core_schema.str_schema(), core_schema.any_schema()
+                )
+            else:
+                input_field, output_field = _config_typed_dict_schemas(
+                    nested_cls, handler, ancestors=(*ancestors, nested_cls)
+                )
+            if field_info.sensitive:
+                output_field = _json_masked_field_schema(output_field)
+        else:
+            input_field = _input_field_schema(handler, field_type, field_info)
+            output_field = (
+                _json_masked_field_schema(input_field)
+                if _masks_whole_json_value(field_type, field_info)
+                else input_field
+            )
+        input_fields[field_name] = core_schema.typed_dict_field(input_field, required=False)
+        output_fields[field_name] = core_schema.typed_dict_field(output_field, required=False)
+    return core_schema.typed_dict_schema(input_fields), core_schema.typed_dict_schema(output_fields)
+
+
+def _json_masked_field_schema(declared_schema: CoreSchema) -> CoreSchema:
+    """Accept either the declared value or the shared mask during serialization.
+
+    The declared branch preserves live values in Python mode, while the
+    additional string branch accepts the whole-value mask emitted in JSON mode.
+    """
+    from pydantic_core import core_schema
+
+    return core_schema.union_schema([declared_schema, core_schema.str_schema()])
+
+
+def _masks_whole_json_value(field_type: Any, field_info: FieldInfo) -> bool:
+    """Whether a field's entire JSON value becomes the shared mask.
+
+    ``SecretStr`` masks itself through its own serializer, and a scalar
+    ``BaseDsn`` deliberately round-trips as a connection string, so those two
+    keep their own serialization. Every other field the canonical sensitivity
+    predicate flags — an explicit ``Field(sensitive=True)``, a collection whose
+    declared type holds a secret, or a secret-bearing ``Enum``/``Literal`` —
+    is replaced as a whole.
+    """
+    if field_info.sensitive:
+        return True
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        # An annotation whose aliases cannot be expanded has unknown contents:
+        # masking is the only safe rendering.
+        return True
+    if _is_scalar_self_masking_type(resolved):
+        return False
+    return is_field_sensitive(sensitive=False, field_type=resolved)
+
+
+def _is_scalar_self_masking_type(node: object) -> bool:
+    """True for a single ``SecretStr``/``BaseDsn`` annotation, ignoring ``Annotated``/``None``."""
+    while get_origin(node) is Annotated:
+        args = get_args(node)
+        if not args:
+            return False
+        node = args[0]
+    origin = get_origin(node)
+    if origin is Union or origin is UnionType:
+        members = [argument for argument in get_args(node) if argument is not type(None)]
+        return len(members) == 1 and _is_scalar_self_masking_type(members[0])
+    return isinstance(node, type) and issubclass(node, (SecretStr, BaseDsn))
+
+
+def _input_field_schema(
+    handler: GetCoreSchemaHandler, field_type: Any, field_info: FieldInfo
+) -> CoreSchema:
+    """Describe a leaf field's accepted input.
+
+    A sensitive ``Enum``/``Literal`` input is opaque to Pydantic's JSON schema
+    generator, which tries to make its secret member values JSON-serializable.
+    The field is masked on output, so an unconstrained input schema keeps the
+    host model's schema generation working without pretending to describe a
+    value the config still validates itself.
+    """
+    from pydantic_core import core_schema
+
+    if _masks_whole_json_value(field_type, field_info) and _is_sensitive_enum_input(
+        field_type, field_info
+    ):
+        return core_schema.any_schema()
+    return _field_core_schema(handler, field_type)
+
+
+def _is_sensitive_enum_input(field_type: Any, field_info: FieldInfo) -> bool:
+    """True when an annotation's ``Enum``/``Literal`` members must stay out of schema."""
+    try:
+        node = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    if isinstance(node, type) and issubclass(node, Enum):
+        return field_info.sensitive or contains_sensitive_type(node)
+    origin = get_origin(node)
+    if origin is Literal:
+        return field_info.sensitive or any(
+            isinstance(argument, Enum) and contains_sensitive_type(type(argument))
+            for argument in get_args(node)
+        )
+    if origin is Annotated:
+        args = get_args(node)
+        return bool(args) and _is_sensitive_enum_input(args[0], field_info)
+    return any(_is_sensitive_enum_input(argument, field_info) for argument in get_args(node))
+
+
+def _field_core_schema(handler: GetCoreSchemaHandler, field_type: Any) -> CoreSchema:
+    """Generate the schema for one leaf field, degrading for unrepresentable types.
+
+    ``DotEnvConfig`` coerces types Pydantic has no schema for (``Json[...]``
+    payloads, for example). Validation still goes through ``load()``, so an
+    unrepresentable annotation only needs a serialization passthrough rather
+    than failing the host model's schema generation.
+    """
+    from pydantic import PydanticSchemaGenerationError
+    from pydantic_core import core_schema
+
+    try:
+        return handler.generate_schema(field_type)
+    except PydanticSchemaGenerationError:
+        return core_schema.any_schema()
+
+
+def _serialize_config(
+    instance: DotEnvConfig,
+    handler: SerializerFunctionWrapHandler,
+    info: SerializationInfo,
+) -> Any:
+    """Serialize a config through its typed-dict schema, masking JSON secrets."""
+    return handler(_field_values(instance, mask_json=info.mode == "json"))
+
+
+def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, object]:
+    """Return field values as plain dicts, applying JSON masking at every depth."""
+    values: dict[str, object] = {}
+    for field_name, (field_type, _field_info) in type(instance)._fields.items():
+        value = getattr(instance, field_name, _MISSING)
+        if value is _MISSING:
+            continue
+        if value is not None and is_nested_config_type(field_type):
+            # The declared annotation is a section, and load() only ever stores
+            # a loaded section instance in that slot.
+            value = _field_values(cast("DotEnvConfig", value), mask_json=mask_json)
+        values[field_name] = value
+    if mask_json:
+        _mask_whole_json_values(values, instance)
+    return values
+
+
+def _mask_whole_json_values(values: dict[str, object], instance: DotEnvConfig) -> None:
+    """Replace whole-value secrets with the shared mask before JSON serialization."""
+    for field_name, (field_type, field_info) in type(instance)._fields.items():
+        if (
+            field_name in values
+            and values[field_name] is not None
+            and _masks_whole_json_value(field_type, field_info)
+        ):
+            values[field_name] = SENSITIVE_MASK

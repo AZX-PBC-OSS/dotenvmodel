@@ -4145,6 +4145,21 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     yield secret
 
     @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Embed this config as a Pydantic v2 field without a runtime dependency.
+
+        A field may be validated from a config instance or from a field-name
+        mapping. A mapping is resolved hermetically through
+        ``load(overrides=...)`` with every load knob pinned, so ambient ``ENV``,
+        ``DOTENV_DIR``, ``.env`` files, and class-level selectors never affect
+        validation. The builder is imported inside the hook, which Pydantic
+        calls only while assembling a model schema.
+        """
+        from dotenvmodel._pydantic import config_core_schema
+
+        return config_core_schema(cls, handler)
+
+    @classmethod
     def describe(
         cls,
         output_format: Literal["table", "markdown", "json", "html", "dotenv"] = "table",

@@ -825,6 +825,80 @@ A self-referential alias (`type X = X`, or a cycle through several aliases) fail
 
 ---
 
+## Pydantic v2 Integration
+
+`SecretStr`, the DSN types, and `DotEnvConfig` subclasses embed directly in
+Pydantic v2 `BaseModel` definitions. Pydantic stays optional: nothing is added
+to the package's runtime dependencies, and importing `dotenvmodel` never
+imports Pydantic. The hooks require Pydantic 2.10.4 or newer; that floor is
+installed as a development dependency for the test suite.
+
+```python
+from pydantic import BaseModel
+
+from dotenvmodel import DotEnvConfig, Field, HttpUrl, SecretStr
+
+
+class Database(DotEnvConfig):
+    url: HttpUrl = Field()
+    password: SecretStr = Field()
+
+
+class Settings(BaseModel):
+    app_name: str
+    api_key: SecretStr
+    database: Database
+
+
+settings = Settings.model_validate(
+    {
+        "app_name": "billing",
+        "api_key": "sk-live-example",
+        "database": {
+            "url": "https://db.example.com",
+            "password": "hunter2",
+        },
+    }
+)
+print(settings.model_dump(mode="json"))
+# {'app_name': 'billing', 'api_key': '**********',
+#  'database': {'url': 'https://db.example.com', 'password': '**********'}}
+```
+
+A field validated from a mapping runs `DotEnvConfig.load(..., overrides=...)`
+with every load knob pinned: no `.env` file is read, `os.environ` supplies no
+values, and `ENV`, `DOTENV_DIR`, and a class's `env_selector_var` are ignored.
+Mapping keys are Python field names, and values follow the
+[override contract](loading.md#layered-overrides): a scalar
+accepts a raw string and coerces it, while a typed collection takes its members
+already typed (`list[SecretStr]`, not `list[str]`).
+
+Serialization depends on the mode:
+
+- `model_dump(mode="python")` returns a dict of field values, preserving
+  `SecretStr` and `BaseDsn` instances; a nested section becomes a nested dict.
+- `model_dump(mode="json")` and `model_dump_json()` mask `SecretStr` values,
+  any field declared `Field(sensitive=True)`, and a field type the canonical
+  sensitivity check flags as holding a secret (a collection such as
+  `list[SecretStr]`, or a secret-bearing `Enum`), replacing the whole value
+  with `**********`. A scalar DSN is serialized as its raw connection string
+  (not its `repr`-redacted form), so it round-trips through
+  `model_validate_json`. Declare `Field(sensitive=True)` on a DSN field to mask
+  it instead.
+- `model_json_schema()` reports
+  `{"type": "string", "format": "password", "writeOnly": true}` for
+  `SecretStr` and `{"type": "string", "format": "uri"}` for DSNs. A config
+  is an object whose properties mirror its fields.
+
+A `DotEnvModelError` raised while loading the config becomes a
+`pydantic.ValidationError` whose message carries the already-redacted
+dotenvmodel diagnostic, and Pydantic's echoed `input_value` is a value-free
+placeholder rather than the mapping. An exception dotenvmodel does not
+translate — a programming error inside `post_load()`, for example — propagates
+unchanged.
+
+---
+
 ## See Also
 
 - [Field Definitions](fields.md) — how to define fields with `Field()`
