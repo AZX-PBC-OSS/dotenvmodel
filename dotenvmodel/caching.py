@@ -2,7 +2,10 @@
 
 Provides the internal implementation behind ``DotEnvConfig.cached()``,
 ``DotEnvConfig.reset_cached()``, ``DotEnvConfig.cached_override()``,
-``DotEnvConfig.is_cached()``, and ``DotEnvConfig.peek_cached()``.
+``DotEnvConfig.is_cached()``, and ``DotEnvConfig.peek_cached()``, plus the
+bulk save/clear/restore pair ``begin_isolation`` / ``end_isolation`` that
+``dotenvmodel.testing.isolated_env()`` uses to clear several classes' caches
+at once.
 The public API lives on ``DotEnvConfig`` itself as thin classmethod wrappers
 that preserve concrete-subclass typing (``Self``); this module operates on
 plain ``type[DotEnvConfig]`` / ``DotEnvConfig`` and is not part of the
@@ -17,7 +20,8 @@ become collectible together.
 Thread safety:
     A module-level ``threading.RLock`` guards the double-checked-locking
     initialization path and the save/restore operations in
-    ``begin_override`` / ``end_override``. A reentrant lock (not a plain
+    ``begin_override`` / ``end_override`` / ``begin_isolation`` /
+    ``end_isolation``. A reentrant lock (not a plain
     ``Lock``) is required because the lock is held across ``cls.load()``:
     ``post_load()`` and field ``validator`` hooks may legitimately touch
     the cache for *other* classes, and a non-reentrant lock would
@@ -30,13 +34,13 @@ Thread safety:
     remain invalid: ``cached()`` cannot return an instance that does not
     exist yet (the nested call would see a cold cache and recurse into
     ``load()`` without bound), and ``reset_cached()`` /
-    ``cached_override()`` would be silently overwritten when the
-    in-flight load installs its instance. A ``threading.local`` set
-    tracks classes currently loading on each thread; all three entry
-    points raise ``RuntimeError`` in that case. A circular cross-class
-    chain (A's hook loads B, B's hook loads A) collapses back onto the
-    first class and is likewise reported as a same-class
-    ``RuntimeError``.
+    ``cached_override()`` / an isolation snapshot would be silently
+    overwritten when the in-flight load installs its instance. A
+    ``threading.local`` set tracks classes currently loading on each
+    thread; all four entry points raise ``RuntimeError`` in that case. A
+    circular cross-class chain (A's hook loads B, B's hook loads A)
+    collapses back onto the first class and is likewise reported as a
+    same-class ``RuntimeError``.
 
     One residual hazard sits outside this design: the lock is held for
     the duration of a load, so a hook must not block on another thread
@@ -54,6 +58,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -115,6 +120,21 @@ def set_cached(cls: type[DotEnvConfig], instance: DotEnvConfig) -> None:
     setattr(cls, _CACHED_ATTR, instance)
 
 
+def _reject_in_flight(cls: type[DotEnvConfig], operation: str, consequence: str) -> None:
+    """Raise if *cls* is mid-load on this thread and an operation would overwrite that load.
+
+    *operation* names the public entry point being refused and *consequence*
+    carries its own advice, so each caller explains the specific damage in its
+    own terms while sharing the one explanation of the hazard.
+    """
+    if cls in _get_loading_set():
+        raise RuntimeError(
+            f"{operation} called for {cls.__name__} from within that "
+            f"class's own in-flight load (load() / post_load() / "
+            f"validator): {consequence}"
+        )
+
+
 def clear_cached(cls: type[DotEnvConfig]) -> None:
     """Remove *cls*'s own cached instance entry if one exists.
 
@@ -129,14 +149,13 @@ def clear_cached(cls: type[DotEnvConfig]) -> None:
             Cross-class calls (e.g. one class's hook resetting another
             class) are permitted.
     """
-    if cls in _get_loading_set():
-        raise RuntimeError(
-            f"reset_cached() called for {cls.__name__} from within that "
-            f"class's own in-flight load (load() / post_load() / "
-            f"validator): the load installs its instance when it "
-            f"completes, which would silently undo this reset. Call "
-            f"reset_cached() after the load finishes instead."
-        )
+    _reject_in_flight(
+        cls,
+        "reset_cached()",
+        "the load installs its instance when it completes, which would "
+        "silently undo this reset. Call reset_cached() after the load "
+        "finishes instead.",
+    )
     with _cache_lock:
         if has_cached(cls):
             delattr(cls, _CACHED_ATTR)
@@ -340,14 +359,13 @@ def begin_override(
             Cross-class calls (e.g. one class's hook overriding another
             class) are permitted.
     """
-    if cls in _get_loading_set():
-        raise RuntimeError(
-            f"cached_override() entered for {cls.__name__} from within "
-            f"that class's own in-flight load (load() / post_load() / "
-            f"validator): the load installs its instance when it "
-            f"completes, which would silently discard the override. "
-            f"Enter the override after the load finishes instead."
-        )
+    _reject_in_flight(
+        cls,
+        "cached_override()",
+        "the load installs its instance when it completes, which would "
+        "silently discard the override. Enter the override after the load "
+        "finishes instead.",
+    )
     with _cache_lock:
         had_cached = has_cached(cls)
         previous = get_cached(cls)
@@ -375,3 +393,74 @@ def end_override(
             set_cached(cls, cast("DotEnvConfig", previous))
         elif has_cached(cls):
             delattr(cls, _CACHED_ATTR)
+
+
+# One class's pre-isolation cache: the instance it held, or ``None`` when its
+# cache was cold. Pairing the class with the entry lets :func:`end_isolation`
+# reproduce the exact earlier state, including "was cold", from one value.
+type CachedEntry = tuple[type[DotEnvConfig], DotEnvConfig | None]
+
+
+def begin_isolation(classes: Iterable[type[DotEnvConfig]]) -> tuple[CachedEntry, ...]:
+    """Snapshot *classes*' cached instances and clear them for a scoped isolation.
+
+    Returns the entries :func:`end_isolation` restores. Every class is
+    checked for an in-flight load on this thread before any cache is touched,
+    so a rejected call leaves all of them exactly as they were. Acquires
+    ``_cache_lock`` around the snapshot and the clear, so no concurrent
+    ``cached()`` call can install an instance between the two.
+
+    Args:
+        classes: The classes to isolate, in any order and possibly with
+            duplicates. Each class's own ``__dict__`` entry is snapshotted;
+            an inherited entry is not a cache hit (see :func:`get_cached`).
+
+    Returns:
+        One ``(cls, previous)`` entry per distinct class, in first-seen order.
+        ``previous`` is ``None`` when the cache was cold.
+
+    Raises:
+        RuntimeError: If called for any of *classes* from within that class's
+            own in-flight load (``load()`` / ``post_load()`` / field
+            ``validator`` on this thread): the load installs its instance when
+            it completes, which would silently discard the isolation.
+            Cross-class calls are permitted.
+    """
+    wanted = tuple(dict.fromkeys(classes))
+    for cls in wanted:
+        _reject_in_flight(
+            cls,
+            "isolated_env()",
+            "the load installs its instance when it completes, which would "
+            "silently discard the isolation. Enter isolated_env() after the "
+            "load finishes instead.",
+        )
+    with _cache_lock:
+        entries: tuple[CachedEntry, ...] = tuple((cls, get_cached(cls)) for cls in wanted)
+        for cls in wanted:
+            if has_cached(cls):
+                delattr(cls, _CACHED_ATTR)
+    return entries
+
+
+def end_isolation(entries: Iterable[CachedEntry]) -> None:
+    """Restore exactly the cache state :func:`begin_isolation` snapshotted.
+
+    A class that held an instance gets the same instance back; a class that
+    was cold loses any entry populated during the isolation. Acquires
+    ``_cache_lock`` internally.
+
+    No same-class loading guard here by design: via ``isolated_env()`` this
+    only runs after a successful :func:`begin_isolation`, which already
+    rejected entry while any of *entries* was loading on this thread.
+
+    Args:
+        entries: The value returned by :func:`begin_isolation`.
+    """
+    with _cache_lock:
+        for cls, previous in entries:
+            if previous is None:
+                if has_cached(cls):
+                    delattr(cls, _CACHED_ATTR)
+            else:
+                set_cached(cls, previous)

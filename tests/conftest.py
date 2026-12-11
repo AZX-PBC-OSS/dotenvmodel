@@ -5,21 +5,15 @@ from collections.abc import Iterator
 
 import pytest
 
-from dotenvmodel import DotEnvConfig
+from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig
 from dotenvmodel.caching import _CACHED_ATTR
 
 # Environment variables that steer load() behavior (explicit argument >
 # env var > default). Scrubbed at setup so an ambient value in the
 # developer's or CI's shell cannot silently flip behavior for one test
-# and not the next.
-_KNOB_ENV_VARS = (
-    "ENV",
-    "DOTENV_DIR",
-    "DOTENV_OVERRIDE",
-    "DOTENV_READ_DOTFILES",
-    "DOTENV_READ_ENVIRON",
-    "DOTENV_LOAD_LOCAL",
-)
+# and not the next. The names come from the package's single source of
+# truth, so a knob added to load() is scrubbed here automatically.
+_KNOB_ENV_VARS = DOTENV_KNOB_VARS
 
 # Env vars that tests use as field lookups but that distro profiles,
 # containers, or developer shells commonly set. NAME is derived from the

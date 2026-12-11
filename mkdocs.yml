@@ -122,6 +122,7 @@ nav:
       - Validation: api-reference/validation.md
       - Logging Config: api-reference/logging-config.md
       - Constants: api-reference/constants.md
+      - Testing Helpers: api-reference/testing.md
   - Examples:
       - Complete Application: examples/complete-app.md
   - Changelog: changelog.md

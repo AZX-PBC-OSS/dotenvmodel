@@ -62,6 +62,10 @@ Public API:
     - `FieldInfo`: Field metadata, as returned by `DotEnvConfig.get_fields()`
     - `FieldSpec`: One env-var-bearing leaf of a configuration schema, as
       yielded by `DotEnvConfig.iter_fields()`
+    - `DOTENV_KNOB_VARS`: The six env vars that steer `load()`'s behavior knobs
+      (`ENV`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
+      `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL`), for hermetically scrubbing a
+      test environment (`dotenvmodel.testing.isolated_env` does this for you)
     - `UnknownEnvVar` / `find_unknown_env_vars`: A variable no scanned config
       class reads, and the multi-config scan that reports them with the source
       each came from and typo suggestions
@@ -92,7 +96,7 @@ __email__ = "oss@azx.io"
 __license__ = "MIT"
 __url__ = "https://github.com/AZX-PBC-OSS/dotenvmodel"
 
-from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._constants import DOTENV_KNOB_VARS, LOGGER_NAME
 from dotenvmodel._schema import FieldSpec
 from dotenvmodel.config import DotEnvConfig, FieldSource
 from dotenvmodel.describe import describe_configs, generate_env_example
@@ -129,6 +133,7 @@ from dotenvmodel.types import (
 )
 
 __all__ = [
+    "DOTENV_KNOB_VARS",
     "LOGGER_NAME",
     "BaseDsn",
     "ConstraintViolationError",

@@ -701,6 +701,8 @@ Every load behavior knob resolves through argument > environment variable > defa
 | `read_environ` | `DOTENV_READ_ENVIRON` | `True` |
 | `load_local` | `DOTENV_LOAD_LOCAL` | `True`, except `False` when env is `test` |
 
+The complete set of knob variable names is exported as `DOTENV_KNOB_VARS`, so a test can scrub them without keeping a drifting copy of its own.
+
 See [CHANGELOG.md](CHANGELOG.md) for release history and upgrade notes.
 
 ### From Environment Variables
@@ -1705,6 +1707,21 @@ def reset_config_cache():
 ```
 
 See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
+
+When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins `.env.local` off, clears the config tree's caches, and restores the exact prior environment and cache state on exit, even when the test fails:
+
+```python
+from dotenvmodel.testing import isolated_env
+
+
+def test_dotenv_cascade(tmp_path):
+    (tmp_path / ".env").write_text("APP_PORT=9000\n")
+
+    with isolated_env(AppConfig, read_dotfiles=True):
+        assert AppConfig.load(env="dev", env_dir=tmp_path).port == 9000
+```
+
+See the [Testing guide](docs/guides/testing.md#isolating-the-process-environment-and-caches) for the full isolation contract.
 
 ## Best Practices
 

@@ -20,6 +20,8 @@ expanded so aliased nested sections are recognised, and each leaf is typed
 exactly as the class's field map records it. Field annotations are resolved (or
 rejected with a clear error) when the class is created, so a leaf's recorded
 type is always a live runtime object, exactly as `load()` treats it.
+`iter_section_classes()` walks the same tree one level up, reporting the
+classes a config contains rather than their leaves.
 
 The same walk's `ConfigEnvSchema` is what `filter_unknown_env_vars()` and
 `validate_strict_policy_scope()` classify candidate keys against. Those two are
@@ -34,7 +36,7 @@ from __future__ import annotations
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, NoReturn, Union, get_args, get_origin
 
 from typing_extensions import TypeForm
 
@@ -538,6 +540,88 @@ def leaf_fields(
     )
 
 
+def iter_section_classes(config_cls: type[DotEnvConfig]) -> Iterator[type[DotEnvConfig]]:
+    """Yield *config_cls* and every nested config section class it contains.
+
+    Nested sections are recognised by `resolve_nested_section()` — the same
+    predicate `leaf_fields()` uses — so both plain nested sections and
+    `Optional[Nested]` sections (including PEP 695 type aliases of either) are
+    descended into. Each class is yielded once, in depth-first field
+    declaration order, even when several sections reuse it; a true
+    `A -> B -> A` cycle is rejected exactly as the field walk rejects it.
+
+    Use this to reason about every class a config tree loads — clearing or
+    snapshotting process-wide cache state for a root must cover the sections
+    nested inside it, not just the class the caller named.
+
+    Args:
+        config_cls: The root class whose tree is walked.
+
+    Yields:
+        The root class first, then each distinct nested section class.
+
+    Raises:
+        ValueError: If recursion reaches a class already on the current path
+            (a true `A -> B -> A` cycle).
+        TypeAliasResolutionError: If a field's declared type contains a type
+            alias that cannot be expanded (the same failure `leaf_fields()`
+            reports for that field).
+
+    Example:
+        ```python
+        class Database(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+
+        class AppConfig(DotEnvConfig):
+            db: Database = Field(default_factory=Database)
+
+
+        [cls.__name__ for cls in iter_section_classes(AppConfig)]
+        # ['AppConfig', 'Database']
+        ```
+    """
+    yield from _walk_sections(config_cls, ancestors=(config_cls,), seen=set())
+
+
+def _walk_sections(
+    config_cls: type[DotEnvConfig],
+    *,
+    ancestors: tuple[type[DotEnvConfig], ...],
+    seen: set[type[DotEnvConfig]],
+) -> Iterator[type[DotEnvConfig]]:
+    """Yield *config_cls* and its unseen nested sections, depth-first."""
+    seen.add(config_cls)
+    yield config_cls
+    for field_type, _ in config_cls._fields.values():
+        resolved_type = resolve_type_aliases(field_type)
+        section = resolve_nested_section(resolved_type)
+        if section is None:
+            continue
+        section_cls, _ = section
+        if section_cls in ancestors:
+            _reject_cycle(ancestors, section_cls)
+        if section_cls in seen:
+            continue
+        yield from _walk_sections(
+            section_cls,
+            ancestors=(*ancestors, section_cls),
+            seen=seen,
+        )
+
+
+def _reject_cycle(
+    ancestors: tuple[type[DotEnvConfig], ...],
+    repeated: type[DotEnvConfig],
+) -> NoReturn:
+    """Raise the shared cyclic-section error naming the full chain."""
+    chain = " -> ".join(cls.__name__ for cls in (*ancestors, repeated))
+    raise ValueError(
+        f"cyclic nested configuration: {chain}; a DotEnvConfig class "
+        "cannot contain itself directly or indirectly"
+    )
+
+
 def resolve_nested_section(
     field_type: TypeForm[Any],
 ) -> tuple[type[DotEnvConfig], bool] | None:
@@ -637,11 +721,7 @@ def _walk(
         if section is not None and recursive:
             section_cls, optional = section
             if section_cls in ancestors:
-                chain = " -> ".join(cls.__name__ for cls in (*ancestors, section_cls))
-                raise ValueError(
-                    f"cyclic nested configuration: {chain}; a DotEnvConfig class "
-                    "cannot contain itself directly or indirectly"
-                )
+                _reject_cycle(ancestors, section_cls)
             section_path = (*path, field_name)
             # Only optional sections that may legitimately stay absent suppress
             # leaf requiredness. An explicitly required optional section

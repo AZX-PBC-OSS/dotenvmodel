@@ -35,6 +35,7 @@ The package exports the following public API:
 - [`configure_logging`][dotenvmodel.logging_config.configure_logging]: Enable logging
 - [`disable_logging`][dotenvmodel.logging_config.disable_logging]: Disable logging
 - [`LOGGER_NAME`][dotenvmodel._constants]: Logger name constant (`"dotenvmodel"`)
+- [`DOTENV_KNOB_VARS`][dotenvmodel._constants]: The six environment variables that resolve `load()` behavior knobs, for hermetically scrubbing a test's environment (see `dotenvmodel.testing.isolated_env`)
 - [`DotEnvModelError`][dotenvmodel.exceptions.DotEnvModelError]: Base exception
 - [`ValidationError`][dotenvmodel.exceptions.ValidationError]: Validation failure
 - [`MissingFieldError`][dotenvmodel.exceptions.MissingFieldError]: Missing required field
