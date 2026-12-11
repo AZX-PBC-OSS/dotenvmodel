@@ -114,16 +114,22 @@ def _format_table_example(example: str | None) -> str:
     return _sanitize_for_table(_display_example(example))
 
 
-def _format_markdown_code_span(value: str) -> str:
-    """Format *value* as a CommonMark code span safe inside a Markdown table cell.
+def _format_markdown_code_span(value: str, *, escape_pipes: bool) -> str:
+    """Format *value* as a CommonMark code span.
 
     CommonMark does not interpret backslash escapes inside code spans, so
-    ordinary punctuation stays verbatim. Only ``|`` is escaped as ``\\|`` so
-    GFM table parsers do not split the cell, and the backtick fence is strictly
-    longer than any contiguous backtick run in the content (padded with a
-    single space on each side when required by CommonMark §6.1).
+    ordinary punctuation stays verbatim. Control whitespace is sanitized so a
+    multi-line value cannot break the surrounding line, the backtick fence is
+    strictly longer than any contiguous backtick run in the content, and a
+    single space of edge padding is added when required by CommonMark §6.1.
+
+    ``escape_pipes`` selects the escaping rule by context: GFM table cells
+    escape ``|`` as ``\\|`` so table parsers do not split the cell, while
+    headings (outside any table) leave pipes verbatim.
     """
-    content = _sanitize_for_table(value).replace("|", r"\|")
+    content = _sanitize_for_table(value)
+    if escape_pipes:
+        content = content.replace("|", r"\|")
     longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", content)), default=0)
     fence = "`" * (longest_run + 1)
     needs_padding = (
@@ -247,15 +253,21 @@ def _markdown_table_lines(fields: list[FieldDescription]) -> list[str]:
         required_str = "Yes" if f.required else "No"
 
         env_var = escape_markdown(_sanitize_for_table(f.env_var))
-        type_name = _format_markdown_code_span(f.type_name)
-        default = _format_markdown_code_span(f.default) if f.default != "-" else "-"
+        type_name = _format_markdown_code_span(f.type_name, escape_pipes=True)
+        default = (
+            _format_markdown_code_span(f.default, escape_pipes=True) if f.default != "-" else "-"
+        )
         description = escape_markdown(_sanitize_for_table(f.description))
-        constraints = _format_markdown_code_span(f.constraints) if f.constraints != "-" else "-"
+        constraints = (
+            _format_markdown_code_span(f.constraints, escape_pipes=True)
+            if f.constraints != "-"
+            else "-"
+        )
 
         row = f"| {env_var} | {type_name} | {required_str} | {default} | {description} | {constraints} |"
         if show_example:
             example = (
-                _format_markdown_code_span(_display_example(f.example))
+                _format_markdown_code_span(_display_example(f.example), escape_pipes=True)
                 if f.example is not None
                 else "-"
             )
@@ -290,7 +302,7 @@ def render_markdown(
 
     title = class_name
     if prefix:
-        title += f" (prefix: `{escape_markdown(prefix)}`)"
+        title += f" (prefix: {_format_markdown_code_span(prefix, escape_pipes=False)})"
 
     lines: list[str] = [f"{hashes} {title}", ""]
     groups = _section_groups(fields) if group_by_section else [("", fields)]
@@ -463,10 +475,11 @@ def render_html(
     show_example = _shows_example_column(fields)
     lines: list[str] = []
 
+    html_class_name = _escape_html(class_name)
     lines.append("<!DOCTYPE html>")
     lines.append("<html>")
     lines.append("<head>")
-    lines.append(f"<title>{class_name} Configuration</title>")
+    lines.append(f"<title>{html_class_name} Configuration</title>")
     lines.append("<style>")
     lines.append(
         "  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; margin: 40px; }"
@@ -493,9 +506,9 @@ def render_html(
     lines.append("</head>")
     lines.append("<body>")
 
-    title = f"{class_name}"
+    title = html_class_name
     if prefix:
-        title += f" <span class='subtitle'>(prefix: <code>{prefix}</code>)</span>"
+        title += f" <span class='subtitle'>(prefix: <code>{_escape_html(prefix)}</code>)</span>"
     lines.append(f"<h1>{title}</h1>")
 
     if not fields:

@@ -29,6 +29,7 @@ from dotenvmodel.describe.formatters import (
     generate_constraint_examples,
 )
 from dotenvmodel.describe.renderers import (
+    render_html,
     render_json,
     render_markdown,
     render_table,
@@ -1412,8 +1413,8 @@ class TestRenderFunctions:
             constraints="-",
         )
         output = render_markdown("AppConfig", "APP_", [field], "\n")
-        # Markdown escapes underscores with backslash
-        assert "prefix: `APP\\_`" in output or "prefix: `APP_`" in output
+        # CommonMark code spans render verbatim: no backslash escapes inside backticks.
+        assert "prefix: `APP_`" in output
 
     def test_markdown_pipe_escaping(self) -> None:
         """Test that pipe characters are escaped in markdown output."""
@@ -1479,6 +1480,66 @@ class TestRenderFunctions:
 
         # Should only have one row for this field
         assert len(table_rows) == 1
+
+    @pytest.mark.parametrize(
+        ("prefix", "parsed_code_text"),
+        [
+            ("APP_", "APP_"),
+            ("A|B", "A|B"),
+            ("a`b", "a`b"),
+            ("a``b", "a``b"),
+            ("A`", "A`"),
+            ("A\\B", "A\\B"),
+            ("A\nB", "A B"),
+            ("A\rB", "AB"),
+            ("A\tB", "A B"),
+        ],
+    )
+    def test_markdown_heading_prefix_parses_verbatim_inside_the_code_span(
+        self, prefix: str, parsed_code_text: str
+    ) -> None:
+        """Heading prefixes survive a CommonMark parse with their exact text.
+
+        Backslash escapes are not interpreted inside code spans, so the prefix
+        must be fenced verbatim (with a longer fence for embedded backticks and
+        control whitespace sanitized) rather than backslash-escaped.
+        """
+        import markdown as md_lib  # type: ignore[import-untyped]
+
+        field = FieldDescription(
+            env_var="APP_PORT",
+            field_name="port",
+            type_name="int",
+            required=False,
+            default="8000",
+            description="Server port",
+            constraints="-",
+        )
+        output = render_markdown("AppConfig", prefix, [field], "\n")
+
+        html = md_lib.markdown(output, extensions=["tables"])
+        assert f"<h2>AppConfig (prefix: <code>{parsed_code_text}</code>)</h2>" in html
+
+    def test_render_html_escapes_class_name_and_prefix_in_title_and_heading(self) -> None:
+        """Test class_name and prefix cannot inject raw HTML into <title> or <h1>."""
+        field = FieldDescription(
+            env_var="APP_PORT",
+            field_name="port",
+            type_name="int",
+            required=False,
+            default="8000",
+            description="Server port",
+            constraints="-",
+        )
+        output = render_html("Beta<a>&", "APP_&<b>", [field], "\n")
+
+        assert "<title>Beta&lt;a&gt;&amp; Configuration</title>" in output
+        assert (
+            "<h1>Beta&lt;a&gt;&amp; "
+            "<span class='subtitle'>(prefix: <code>APP_&amp;&lt;b&gt;</code>)</span></h1>" in output
+        )
+        assert "Beta<a>&" not in output
+        assert "APP_&<b>" not in output
 
 
 class TestTableTruncation:

@@ -482,7 +482,7 @@ class TestGroupedSectionMarkdown:
         output = Outer.describe(output_format="markdown", group_by_section=True, line_ending="\n")
         lines = output.splitlines()
 
-        assert lines[0] == r"## Outer (prefix: `APP\_`)"
+        assert lines[0] == "## Outer (prefix: `APP_`)"
         assert "### Section: section" in lines
         assert output.count("| ENV Variable |") == 2
 
@@ -1194,9 +1194,9 @@ class TestMarkdownControlsWithOptionalSectionsAndTypeFeatures:
         )
 
         # Heading hierarchy: root at ###, grouped sections at ####.
-        assert "### ServiceA (prefix: `MD\\_A\\_`)" in markdown
+        assert "### ServiceA (prefix: `MD_A_`)" in markdown
         assert "#### Section: opt" in markdown
-        assert "### ServiceB (prefix: `MD\\_B\\_`)" in markdown
+        assert "### ServiceB (prefix: `MD_B_`)" in markdown
         assert "#### Section: activation" in markdown
 
         # Section `opt` declares an example so its table gets the Example column;

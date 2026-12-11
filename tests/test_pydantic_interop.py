@@ -1273,7 +1273,7 @@ class TestAssembledApplicationJourney:
     ) -> None:
         guides = deployed_app.guides
 
-        assert guides.startswith("### AppConfig (prefix: `APP\\_`")
+        assert guides.startswith("### AppConfig (prefix: `APP_`")
         assert "#### Section: database" in guides
         example_header = (
             "| ENV Variable | Type | Required | Default | Description | Constraints | Example |"

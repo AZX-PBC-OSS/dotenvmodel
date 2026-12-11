@@ -216,7 +216,7 @@ print(AppConfig.describe(output_format="markdown", heading_level=3, group_by_sec
 ```
 
 ```markdown
-### AppConfig (prefix: `APP\_`)
+### AppConfig (prefix: `APP_`)
 
 | ENV Variable | Type | Required | Default | Description | Constraints |
 |--------------|------|----------|---------|-------------|-------------|
