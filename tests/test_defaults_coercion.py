@@ -222,6 +222,70 @@ class TestDefaultCoercionFactory:
         assert config.api_key.get_secret_value() == "factory-secret"
 
 
+class TestTypedPathDefaultFinalization:
+    """Typed Path defaults finalize once, without touching the declaration.
+
+    A ``Path`` default value skips string coercion, so default resolution
+    routes it through `_finalize_path()` itself. A ``str`` default for a
+    ``Path`` field is finalized inside `coerce_value`, so the two branches
+    must never both run.
+    """
+
+    def test_str_default_finalized_exactly_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A str default for a Path field resolves exactly once, never twice."""
+        expected = (Path.home() / "dotenvmodel-once").resolve()
+        resolve_calls = 0
+        real_resolve = Path.resolve
+
+        def counting_resolve(self: Path) -> Path:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return real_resolve(self)
+
+        monkeypatch.setattr(Path, "resolve", counting_resolve)
+
+        class Config(DotEnvConfig):
+            location: Path = Field(default="~/dotenvmodel-once")
+
+        config = Config.load_from_dict({})
+        assert config.location == expected
+        assert resolve_calls == 1
+
+    def test_field_declaration_default_stays_raw(self) -> None:
+        """Loading finalizes the value, never the FieldInfo.default it came from."""
+
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/dotenvmodel-raw-declaration"))
+
+        Config.load_from_dict({})
+
+        (spec,) = Config.iter_fields()
+        assert spec.field_info.default == Path("~/dotenvmodel-raw-declaration")
+        assert not spec.field_info.default.is_absolute()
+
+    def test_schema_rendering_preserves_raw_default_without_path_io(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Documentation rendering neither finalizes nor probes a Path default."""
+        resolved = str(Path("~/raw-logs").expanduser().resolve())
+
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/raw-logs"), require_exists=True)
+
+        def unexpected_path_io(_self: Path) -> None:
+            raise AssertionError("schema rendering must not access the filesystem")
+
+        monkeypatch.setattr(Path, "resolve", unexpected_path_io)
+        monkeypatch.setattr(Path, "exists", unexpected_path_io)
+
+        output = Config.describe(truncate=False)
+        example = Config.generate_env_example()
+
+        assert "~/raw-logs" in output
+        assert resolved not in output
+        assert "~/raw-logs" in example
+
+
 class TestDefaultCoercionUnwrapGate:
     """str defaults for str-ish types are NOT re-coerced (the unwrap gate)."""
 

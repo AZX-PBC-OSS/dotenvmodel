@@ -1,12 +1,18 @@
 """Tests for path resolution and require_exists options."""
 
+import logging
 import sys
 from pathlib import Path
 
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel.exceptions import TypeCoercionError
+from tests.conftest import assert_secret_absent_from_chain
+
+type LogDirPath = Path
+type MaybeLogDirPath = Path | None
 
 
 class TestPathResolution:
@@ -110,3 +116,190 @@ class TestRequireExists:
 
         config = Config.load_from_dict({"CERT": "/nonexistent/path.pem"})
         assert isinstance(config.cert, Path)
+
+
+class TestTypedPathDefaults:
+    """A typed Path default finalizes like a loaded or overridden Path value.
+
+    A ``default=Path(...)`` / ``default_factory`` Path skips string coercion
+    entirely, so default resolution must apply the field's
+    ``resolve_path``/``require_exists`` options itself; before this was
+    wired, such a default silently loaded raw and unchecked.
+    """
+
+    def test_load_resolves_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("LOG_DIR", raising=False)
+
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/typed-default-logs"))
+
+        config = Config.load(read_dotfiles=False)
+        assert config.log_dir == (Path.home() / "typed-default-logs").resolve()
+
+    def test_default_factory_resolves(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default_factory=lambda: Path("./typed-factory-logs"))
+
+        config = Config.load_from_dict({})
+        assert config.log_dir == Path("./typed-factory-logs").resolve()
+
+    def test_blank_external_value_falls_back_to_resolved_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "TPD_"
+            log_dir: Path = Field(default=Path("~/typed-blank-logs"))
+
+        monkeypatch.setenv("TPD_LOG_DIR", "   ")
+        config = Config.load(read_dotfiles=False)
+        assert config.log_dir == (Path.home() / "typed-blank-logs").resolve()
+
+    def test_blank_override_falls_back_to_resolved_default(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/typed-override-blank-logs"))
+
+        config = Config.load_from_dict({})
+        overridden = config.with_overrides(log_dir="")
+
+        assert overridden.log_dir == (Path.home() / "typed-override-blank-logs").resolve()
+        assert overridden.field_sources["log_dir"] == "default"
+
+    def test_load_field_resolves_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "TPD_LF_"
+            log_dir: Path = Field(default=Path("~/typed-load-field-logs"))
+
+        monkeypatch.delenv("TPD_LF_LOG_DIR", raising=False)
+        assert (
+            Config.load_field("log_dir", read_dotfiles=False)
+            == (Path.home() / "typed-load-field-logs").resolve()
+        )
+
+    def test_load_field_with_source_resolves_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "TPD_LFS_"
+            log_dir: Path = Field(default=Path("~/typed-with-source-logs"))
+
+        monkeypatch.delenv("TPD_LFS_LOG_DIR", raising=False)
+        value, source = Config.load_field_with_source("log_dir", read_dotfiles=False)
+        assert value == (Path.home() / "typed-with-source-logs").resolve()
+        assert source == "default"
+
+    def test_reload_resolves_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("LOG_DIR", raising=False)
+
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/typed-reload-logs"))
+
+        assert (
+            Config.load(read_dotfiles=False).reload(read_dotfiles=False).log_dir
+            == (Path.home() / "typed-reload-logs").resolve()
+        )
+
+    def test_resolve_path_false_keeps_raw_default(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/typed-raw-logs"), resolve_path=False)
+
+        assert Config.load_from_dict({}).log_dir == Path("~/typed-raw-logs")
+
+    def test_require_exists_missing_default_raises(self) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(
+                default=Path("/nonexistent/typed-default/cert.pem"), require_exists=True
+            )
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({})
+
+    def test_require_exists_existing_default_passes(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(default_factory=lambda: tmp_path, require_exists=True)
+
+        assert Config.load_from_dict({}).cert == tmp_path.resolve()
+
+    def test_optional_default_none_stays_none(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path | None = Field(default=None)
+
+        assert Config.load_from_dict({}).log_dir is None
+
+    def test_optional_path_default_finalizes(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path | None = Field(default=Path("~/typed-optional-logs"))
+
+        assert Config.load_from_dict({}).log_dir == (Path.home() / "typed-optional-logs").resolve()
+
+    def test_alias_default_finalizes(self) -> None:
+        """A PEP 695 alias to scalar Path finalizes through its target."""
+
+        class Config(DotEnvConfig):
+            log_dir: LogDirPath = Field(default=Path("~/typed-alias-logs"))
+
+        assert Config.load_from_dict({}).log_dir == (Path.home() / "typed-alias-logs").resolve()
+
+    def test_optional_alias_default_finalizes(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: MaybeLogDirPath = Field(default=Path("~/typed-opt-alias-logs"))
+
+        assert Config.load_from_dict({}).log_dir == (Path.home() / "typed-opt-alias-logs").resolve()
+
+    def test_path_subclass_default_value_finalizes(self) -> None:
+        """A Path subclass instance finalizes: the isinstance gate admits it."""
+
+        class StampedPath(Path):
+            pass
+
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=StampedPath("~/typed-subclass-logs"))
+
+        config = Config.load_from_dict({})
+        assert config.log_dir == (Path.home() / "typed-subclass-logs").resolve()
+        assert isinstance(config.log_dir, Path)
+
+    def test_validate_false_still_finalizes(self) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/typed-unvalidated-logs"))
+
+        config = Config.load_from_dict({}, validate=False)
+        assert config.log_dir == (Path.home() / "typed-unvalidated-logs").resolve()
+
+    def test_sensitive_missing_default_masks_path_and_detaches_chain(self) -> None:
+        secret_path = "/nonexistent/typed-default-secret/cert.pem"
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(default=Path(secret_path), require_exists=True, sensitive=True)
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_sensitive_resolution_failure_masks_warning(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        secret_path = "/nonexistent/typed-default-warning"
+
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path(secret_path), sensitive=True)
+
+        def fail_resolve(_self: Path) -> Path:
+            raise OSError(f"could not resolve {secret_path}")
+
+        monkeypatch.setattr(Path, "resolve", fail_resolve)
+        caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dir == Path(secret_path)
+        assert secret_path not in caplog.text
+        assert "could not resolve" not in caplog.text
+        assert "**********" in caplog.text
+        assert "OSError" in caplog.text

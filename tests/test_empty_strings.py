@@ -260,7 +260,7 @@ class TestWhitespaceOnlyExternalValue:
         assert config.started == default_started
         assert config.released == default_released
         assert config.ttl == timedelta(minutes=5)
-        assert config.log_dir == Path("/var/log")
+        assert config.log_dir == Path("/var/log").resolve()
 
     @pytest.mark.parametrize("strip_strings", _STRIP_MODES)
     def test_default_factory_applies(self, strip_strings: bool) -> None:

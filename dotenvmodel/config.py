@@ -64,6 +64,7 @@ from dotenvmodel.caching import (
 from dotenvmodel.coercion import (
     _adopt_override_value,
     _declared_type_name,
+    _finalize_path,
     _is_sensitive_field,
     _is_unusable_json,
     _masked_report_value,
@@ -900,8 +901,13 @@ def _resolve_default_value(
     dotenv_layer is None) — independent of the override knob.
     read_environ=False excludes os.environ from this base too: the merged
     dotfile values when a layer was read, an empty mapping when none was (so
-    references resolve to "" or the :- default). In every mode default_factory
-    results are built programmatically and stay verbatim. The "${" membership
+    references resolve to "" or the :- default). String defaults, including
+    factory results, are coerced below for non-str field types. Other
+    default_factory results stay verbatim, except a scalar ``Path`` one:
+    like a ``Path`` default value it finalizes through `_finalize_path()` so
+    the field's `resolve_path` / `require_exists` options apply on this path
+    too (unconditionally, even with ``validate=False``, matching string
+    coercion and typed override adoption). The "${" membership
     check keeps ordinary defaults off the interpolation path entirely;
     resolution re-runs on every load()/reload(), so a changed environment
     re-resolves the template. When ``field_info.interpolate`` is False, literal
@@ -986,6 +992,14 @@ def _resolve_default_value(
                         error_msg="resolved template value was redacted because coercion failed",
                     )
                 )
+    elif isinstance(value, Path) and unwrap_optional(field_type) is Path:
+        # A typed Path default never reaches the coercion branch above, so
+        # without this it skipped the resolve_path/require_exists options every
+        # other Path surface (string coercion, typed overrides) applies. The
+        # shared helper keeps masking and diagnostics identical; this branch
+        # only sees Path-instance defaults because a str default for a Path
+        # field was already coerced and finalized there, exactly once.
+        value = _finalize_path(field_name, value, field_type, field_info, env_var_name)
     return value, template
 
 
