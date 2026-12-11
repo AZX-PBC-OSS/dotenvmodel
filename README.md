@@ -18,6 +18,7 @@
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
 - **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names and `extra_ignored_prefixes` exempting whole shared namespaces
+- **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions
 - **Validation**: Numeric constraints (ge, le, gt, lt), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
@@ -1346,6 +1347,20 @@ db = DatabaseConfig.load()  # Reads DB_HOST, DB_PORT
 redis = RedisConfig.load()  # Reads REDIS_HOST, REDIS_PORT
 app = AppConfig.load()  # Reads APP_NAME, APP_VERSION
 ```
+
+#### Checking All Configs Before Loading
+
+With overlapping prefix scopes, loading one config with `extra_policy="forbid"` can report a sibling's variables as unknown. Check the whole set at once instead:
+
+```python
+from dotenvmodel import find_unknown_env_vars
+
+for unknown in find_unknown_env_vars([AppConfig, DatabaseConfig, RedisConfig], env="prod"):
+    print(unknown.name, unknown.sources, unknown.suggestions)
+    # APP_PROT ('dotenv',) ('APP_PORT',)
+```
+
+Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. An explicit `environ` mapping or a pre-read `dotenv_layer` can be scanned instead of the real sources, and invalid arguments fail before any dotfile is read. See [Diagnostics](docs/api-reference/diagnostics.md).
 
 ### Nested Configuration
 

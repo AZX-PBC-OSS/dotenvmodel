@@ -183,6 +183,19 @@ The rules:
 - **`load_from_dict(validate=False)` performs no unknown-key enforcement**, so a test dict with extra keys loads unchanged.
 - **Warnings and errors are values-free**: only key names appear, so a secret that happens to sit in an unknown variable never reaches a log line or an exception.
 
+### Checking Several Configs at Once
+
+A strict policy is per config class, so when sibling scopes overlap, loading one config in isolation can report another's variables as unknown. For an application composed of several config classes over the same `.env` files or process environment, check the whole set before loading anything:
+
+```python
+from dotenvmodel import find_unknown_env_vars
+
+for unknown in find_unknown_env_vars([AppConfig, DatabaseConfig, RedisConfig], env="prod"):
+    print(unknown.name, unknown.sources, unknown.suggestions)
+```
+
+`find_unknown_env_vars()` applies exactly these rules to the union of the given trees: a variable any sibling reads or exempts is recognised, and only a key no class reads is reported, with the source(s) it came from and typo suggestions drawn from the declared names. The combined scope is the union of the trees' prefixes — unless any tree declares none, in which case the scan sees every candidate so an unprefixed sibling's keys are never hidden. It also enforces the same prefix-scope requirement per root whenever it reads the unbounded process environment. See [Diagnostics](../api-reference/diagnostics.md).
+
 ### Empty-Prefix Root Containers
 
 The root class itself does not need a prefix. A common shape is an empty-prefix root container whose fields are all nested sections with their own `env_prefix`:
@@ -285,6 +298,7 @@ Strict.load()  # ValueError: Strict sets extra_policy='forbid' but has no env_pr
 ## See Also
 
 - [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix`, `env_selector_var`, `extra_policy`, `extra_ignored_vars`, and `extra_ignored_prefixes` attributes, `load()`, `load_from_dict()`
+- [Diagnostics](../api-reference/diagnostics.md) — `find_unknown_env_vars()` checks several config classes at once with the same rules
 - [Error Handling](error-handling.md) — `UnknownFieldError` and the rest of the exception hierarchy
 - [Field Definitions](fields.md) — `Field()` and `alias` parameter
 - [Configuration Documentation](configuration-docs.md) — `describe()` shows prefixed env var names

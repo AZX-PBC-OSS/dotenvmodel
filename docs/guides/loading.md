@@ -485,6 +485,22 @@ config = AppConfig.load_from_dict(data, validate=False)
 
     `load_from_dict()` is designed for testing. In production, always use `load()` to read from environment variables and `.env` files.
 
+## Checking for Unknown Variables Before Load
+
+A multi-config application can check the whole set once, before any config is loaded. `find_unknown_env_vars()` scans the same two sources `load()` uses — the merged `.env` cascade and the process environment — across every class you give it, so a variable belonging to one class is never reported by another class's `extra_policy`:
+
+```python
+from dotenvmodel import find_unknown_env_vars
+
+for unknown in find_unknown_env_vars([AppConfig, WorkerConfig], env="prod"):
+    print(unknown.name, unknown.sources, unknown.suggestions)
+# APP_PROT ('dotenv',) ('APP_PORT',)
+```
+
+Recognition is exactly [`extra_policy`](prefixes.md#strict-unknown-key-handling)'s: every leaf field's env-var name (aliases included), nested sections, the root classes' `env_selector_var` names, and every class's `extra_ignored_vars` / `extra_ignored_prefixes`. Reports are sorted by name and carry the source(s) each key was found in; `suggestions` are close matches among the scanned schemas' declared names. Only names are reported — scanned values are never returned or expanded.
+
+The call takes the same knobs as `load()` (`env`, `env_dir`, `override`, `read_dotfiles`, `read_environ`, `load_local`), plus an explicit `environ` mapping or an already-read `dotenv_layer` to scan instead. Invalid arguments — a non-`bool` `include_suggestions`, a bare `str` ignore iterable, a cyclic config tree, conflicting `env_selector_var` settings without `env=`, or `read_dotfiles=False` together with `dotenv_layer` — raise before any dotfile is read. See [Diagnostics API Reference](../api-reference/diagnostics.md) for the full contract, including the prefix-scope requirement when the scan reads the unbounded process environment.
+
 ## Reloading Configuration
 
 The `reload()` method lets you refresh configuration at runtime without creating a new instance. This is useful for picking up environment changes or switching environments.
@@ -671,6 +687,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 ## See Also
 
 - [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
+- [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
 - [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`

@@ -20,12 +20,13 @@ The same walk's `ConfigEnvSchema` is what `filter_unknown_env_vars()` and
 `validate_strict_policy_scope()` classify candidate keys against. Those two are
 the single unknown-key engine and the single per-root scope predicate, so an
 `extra_policy` load and any namespace inspection apply the same rules rather
-than drifting apart.
+than drifting apart. `merge_env_schemas()` unions several trees' schemas into
+the one surface a multi-config namespace scan needs.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -198,6 +199,10 @@ class FieldSpec:
 class ConfigEnvSchema:
     """The environment-variable surface of one config tree.
 
+    `merge_env_schemas()` produces the same shape for several trees at once,
+    so a multi-config scan classifies candidates against their combined
+    surface.
+
     Attributes:
         env_names: Every environment-variable name a leaf field in the tree
             resolves, including absolute aliases, plus the root class's
@@ -234,6 +239,59 @@ class ConfigEnvSchema:
     ignored_vars: frozenset[str]
     ignored_prefixes: tuple[str, ...]
     unprefixed_field_names: tuple[str, ...]
+
+
+def merge_env_schemas(schemas: Sequence[ConfigEnvSchema]) -> ConfigEnvSchema:
+    """Union several trees' schemas into the surface a joint namespace scan uses.
+
+    An application that composes sibling config classes over one `.env` fetch
+    or one process environment needs the union of what all of them recognise:
+    a variable read by any sibling is known, so only a key no sibling reads is
+    unknown.
+
+    Scope is merged conservatively. If **any** input tree declares no
+    `env_prefix` anywhere, the merged schema has no scope either (`prefixes` is
+    empty), which puts every candidate in scope: a prefixed sibling must never
+    narrow the scan and hide the unprefixed sibling's unknown keys. Only when
+    every input tree brings a prefix does the merged scope become the sorted
+    union of them.
+
+    Args:
+        schemas: The trees' schemas, in any order. An empty sequence merges to
+            an empty schema rather than raising.
+
+    Returns:
+        One `ConfigEnvSchema` holding the union of every name, distinction, and
+        exemption. `prefixes` is `()` when any input is unscoped.
+    """
+    env_names: set[str] = set()
+    dict_field_names: set[str] = set()
+    prefixes: set[str] = set()
+    ignored_vars: set[str] = set()
+    ignored_prefixes: set[str] = set()
+    unprefixed_field_names: set[str] = set()
+    unscoped = False
+
+    for schema in schemas:
+        env_names.update(schema.env_names)
+        dict_field_names.update(schema.dict_field_names)
+        ignored_vars.update(schema.ignored_vars)
+        ignored_prefixes.update(schema.ignored_prefixes)
+        unprefixed_field_names.update(schema.unprefixed_field_names)
+        prefixes.update(schema.prefixes)
+        # A tree with no prefix anywhere has no boundary of its own, so a
+        # merged scan cannot use its siblings' prefixes to hide its keys.
+        if not schema.prefixes:
+            unscoped = True
+
+    return ConfigEnvSchema(
+        env_names=frozenset(env_names),
+        dict_field_names=frozenset(dict_field_names),
+        prefixes=() if unscoped else tuple(sorted(prefixes)),
+        ignored_vars=frozenset(ignored_vars),
+        ignored_prefixes=tuple(sorted(ignored_prefixes)),
+        unprefixed_field_names=tuple(sorted(unprefixed_field_names)),
+    )
 
 
 def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:

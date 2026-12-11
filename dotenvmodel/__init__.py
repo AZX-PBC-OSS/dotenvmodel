@@ -51,6 +51,9 @@ Public API:
     - `FieldInfo`: Field metadata, as returned by `DotEnvConfig.get_fields()`
     - `FieldSpec`: One env-var-bearing leaf of a configuration schema, as
       yielded by `DotEnvConfig.iter_fields()`
+    - `UnknownEnvVar` / `find_unknown_env_vars`: A variable no scanned config
+      class reads, and the multi-config scan that reports them with the source
+      each came from and typo suggestions
     - `get_env_var_name`: Compute a field's env var name, honouring its alias
       and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
@@ -80,6 +83,7 @@ from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._schema import FieldSpec
 from dotenvmodel.config import DotEnvConfig
 from dotenvmodel.describe import describe_configs, generate_env_example
+from dotenvmodel.diagnostics import UnknownEnvVar, find_unknown_env_vars
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     DotEnvModelError,
@@ -131,6 +135,7 @@ __all__ = [
     "SecretStr",
     "TypeAliasResolutionError",
     "TypeCoercionError",
+    "UnknownEnvVar",
     "UnknownFieldError",
     "ValidationError",
     "ValidatorContext",
@@ -139,6 +144,7 @@ __all__ = [
     "describe_configs",
     "disable_logging",
     "field_validator",
+    "find_unknown_env_vars",
     "generate_env_example",
     "get_env_var_name",
     "read_env_file",
