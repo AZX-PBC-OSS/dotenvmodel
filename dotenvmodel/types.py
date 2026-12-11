@@ -14,6 +14,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ForwardRef,
     Literal,
     Self,
     Union,
@@ -1156,6 +1157,8 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
         unwrapped = unwrap_optional(tp)
     except TypeAliasResolutionError:
         return True
+    if isinstance(unwrapped, (str, ForwardRef)):
+        return True
     return inspect.isclass(unwrapped) and issubclass(unwrapped, (SecretStr, BaseDsn))
 
 
@@ -1164,7 +1167,20 @@ def _contains_targets_resolved(
     targets: tuple[type, ...],
     *,
     check_json_alias: bool,
+    fail_closed_unresolved: bool = False,
 ) -> bool:
+    if isinstance(node, (str, ForwardRef)):
+        return fail_closed_unresolved
+    if isinstance(node, list):
+        return any(
+            _contains_targets_resolved(
+                arg,
+                targets,
+                check_json_alias=check_json_alias,
+                fail_closed_unresolved=fail_closed_unresolved,
+            )
+            for arg in node
+        )
     if inspect.isclass(node):
         if issubclass(node, targets):
             return True
@@ -1182,20 +1198,47 @@ def _contains_targets_resolved(
                     return True
             return False
         return False
-    if get_origin(node) is Literal:
+    origin = get_origin(node)
+    if origin is Literal:
         return any(
             isinstance(arg, Enum)
-            and _contains_targets_resolved(type(arg), targets, check_json_alias=check_json_alias)
+            and _contains_targets_resolved(
+                type(arg),
+                targets,
+                check_json_alias=check_json_alias,
+                fail_closed_unresolved=fail_closed_unresolved,
+            )
             for arg in get_args(node)
         )
+    if origin is Annotated:
+        # Only the first argument is a type annotation; metadata entries are
+        # arbitrary user data and may be plain strings.
+        args = get_args(node)
+        return bool(args) and _contains_targets_resolved(
+            args[0],
+            targets,
+            check_json_alias=check_json_alias,
+            fail_closed_unresolved=fail_closed_unresolved,
+        )
     return any(
-        _contains_targets_resolved(arg, targets, check_json_alias=check_json_alias)
+        _contains_targets_resolved(
+            arg,
+            targets,
+            check_json_alias=check_json_alias,
+            fail_closed_unresolved=fail_closed_unresolved,
+        )
         for arg in get_args(node)
     )
 
 
 def _contains_sensitive_resolved(node: Any) -> bool:
-    return _contains_targets_resolved(node, (SecretStr, BaseDsn), check_json_alias=True)
+    return _contains_targets_resolved(
+        node, (SecretStr, BaseDsn), check_json_alias=True, fail_closed_unresolved=True
+    )
+
+
+def _contains_unresolved_annotation(node: Any) -> bool:
+    return _contains_targets_resolved(node, (), check_json_alias=False, fail_closed_unresolved=True)
 
 
 def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
@@ -1330,7 +1373,11 @@ def _redact_choice_value(
             try:
                 resolved = resolve_type_aliases(field_type)
             except TypeAliasResolutionError:
-                resolved = None
+                # An unresolvable alias may hide a SecretStr or DSN: fail closed
+                # rather than returning the choice unredacted.
+                return _SECRET_PLACEHOLDER
+            if _contains_unresolved_annotation(resolved):
+                return _SECRET_PLACEHOLDER
         if resolved is not None and _is_dsn_only_sensitive_resolved(resolved):
             return redact_url_password(unwrapped)
         if effective_sensitive and (mask_plain_type_sensitive or isinstance(choice, Enum)):

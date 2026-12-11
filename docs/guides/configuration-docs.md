@@ -196,7 +196,7 @@ list(config.iter_sensitive_values())
 # ['sk-live-...', 'signing-...', 'p%40ss', 'p@ss']
 ```
 
-Each value is yielded once, in first-seen order. A `SecretStr` field yields its plaintext, a DSN yields its password both percent-encoded and decoded (and, with `sensitive=True`, its whole URL first), a `sensitive=True` string or collection yields its strings, and `Enum` members and typed containers are descended into. Empty strings are skipped while whitespace-only secrets are kept, non-string scalars are never converted with `str()`, and mapping keys are ignored unless their declared or runtime type is itself secret — a `sensitive=True` `dict[str, str]` yields its values, never its ordinary key names.
+Each value is yielded once, in first-seen order (element order for `set`/`frozenset` fields follows Python iteration order). A `SecretStr` field yields its plaintext, a DSN yields its userinfo password and any sensitive `;`-params, query, or fragment credentials both percent-encoded and decoded (and, with `sensitive=True`, its whole URL first), a `sensitive=True` string or collection yields its strings, and `Enum` members and typed containers are descended into. Empty strings are skipped while whitespace-only secrets are kept, non-string scalars are never converted with `str()`, and mapping keys are ignored unless their declared or runtime type is itself secret — a `sensitive=True` `dict[str, str]` yields its values, never its ordinary key names.
 
 The walk is schema-driven and pure: it reads only declared fields (never `post_load()`-computed attributes), logs nothing, coerces nothing, and is safe on a bare or partially populated instance. Pass `recursive=False` to stay at this class's own fields.
 

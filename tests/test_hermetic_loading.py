@@ -105,6 +105,26 @@ class TestEnvironIsolationFixture:
         assert os.environ["NAME"] == "ambient-hostname-value"
         assert os.environ["PORT"] == "8080"
 
+    def test_setup_pops_the_ambient_scanned_prefixes(self) -> None:
+        """Setup removes ambient variables under scanned test prefixes and restores them."""
+        from tests.conftest import _AMBIENT_SCANNED_PREFIXES, _snapshot_and_restore_environ
+
+        sample_vars = [f"{prefix}AMBIENT_SENTINEL" for prefix in _AMBIENT_SCANNED_PREFIXES]
+        for var in sample_vars:
+            os.environ[var] = "from-shell"
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+
+        for var in sample_vars:
+            assert var not in os.environ
+
+        with pytest.raises(StopIteration):
+            next(gen)  # teardown restores the pre-test snapshot
+
+        for var in sample_vars:
+            assert os.environ[var] == "from-shell"
+
     def test_teardown_restores_the_exact_snapshot(self) -> None:
         """Values added or removed during the test do not survive it."""
         from tests.conftest import _snapshot_and_restore_environ

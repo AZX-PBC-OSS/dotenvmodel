@@ -18,6 +18,7 @@ from collections.abc import Iterator, Mapping
 from enum import Enum
 from typing import Annotated, Any, get_args, get_origin
 
+from dotenvmodel._redaction import iter_url_component_secrets
 from dotenvmodel._typing import unwrap_optional
 from dotenvmodel.types import BaseDsn, SecretStr, contains_sensitive_type
 
@@ -165,22 +166,24 @@ def _walk_container(
 
 
 def _dsn_secrets(dsn: BaseDsn, *, in_sensitive_field: bool) -> Iterator[str]:
-    """Yield a DSN value's secret material: its whole URL and/or its password.
+    """Yield a DSN value's secret material: whole URL (when sensitive) and credentials.
 
     A `sensitive=True` DSN is secret as a whole — fail closed, because a
-    credential can sit outside the userinfo (a webhook token in the path, a
-    SAS token in the query) where neither `BaseDsn`'s own redaction nor the
-    password rules below reach it. A DSN typed field that is not declared
-    sensitive exposes only its password, both percent-encoded and decoded, so
-    a scrubber matches whichever form a downstream sink logs.
+    credential can sit outside the parsed credential positions (for example a
+    webhook token in the path). A DSN-typed field that is not declared
+    sensitive yields only its credential components — userinfo password plus
+    any sensitive `;`-params, query, or fragment values — in both raw and
+    URL-decoded forms, matching the credentials `redact_url_password()` masks.
     """
     if in_sensitive_field:
         url = str.__str__(dsn)
         if url:
             yield url
-    for password in (dsn.parsed.password, dsn.password):
+    parsed = dsn.parsed
+    for password in (parsed.password, dsn.password):
         if password:
             yield password
+    yield from iter_url_component_secrets(parsed)
 
 
 def _mapping_annotations(node_type: Any) -> tuple[Any, Any]:

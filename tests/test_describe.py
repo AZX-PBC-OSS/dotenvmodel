@@ -163,10 +163,29 @@ class TestFormatConstraints:
         assert "regex=" in result
 
     def test_choices_constraint(self) -> None:
-        """Test choices constraint formatting."""
+        """Test choices constraint formatting preserves literal non-sensitive choices."""
         field_info = FieldInfo(choices=["dev", "prod"])
-        result = format_constraints(field_info)
-        assert "choices=" in result
+        result = format_constraints(field_info, field_type=str)
+        assert result == "choices=[dev, prod]"
+        assert "<secret>" not in result
+
+    def test_non_sensitive_choices_render_verbatim_across_all_formats(self) -> None:
+        """Ordinary non-sensitive str choices stay literal in every describe format and .env.example."""
+
+        class Config(DotEnvConfig):
+            env: str = Field(choices=["dev", "staging", "prod"])
+
+        for output_format in ("table", "markdown", "json", "html", "dotenv"):
+            rendered = Config.describe(output_format=output_format)
+            for literal in ("dev", "staging", "prod"):
+                assert literal in rendered, output_format
+            assert "<secret>" not in rendered, output_format
+            assert "&lt;secret&gt;" not in rendered, output_format
+
+        env_example = Config.generate_env_example()
+        for literal in ("dev", "staging", "prod"):
+            assert literal in env_example
+        assert "<secret>" not in env_example
 
     def test_collection_constraints(self) -> None:
         """Test collection constraint formatting."""

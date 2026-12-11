@@ -726,7 +726,13 @@ class FieldInfo:
         self._interpolate = value
         self._interpolate_inherited = False
 
-    def with_class_defaults(self, *, url_unquote: bool, interpolate: bool) -> "FieldInfo":
+    def with_class_defaults(
+        self,
+        *,
+        url_unquote: bool,
+        interpolate: bool,
+        always_copy: bool = False,
+    ) -> "FieldInfo":
         """Resolve inherited field options against the section's effective settings.
 
         `url_unquote` and `interpolate` are tri-state at the `Field()` level:
@@ -740,22 +746,72 @@ class FieldInfo:
         Args:
             url_unquote: The section's effective `url_unquote_secrets` policy.
             interpolate: The section's effective `interpolate_values` policy.
+            always_copy: When True, always return an independent shallow
+                snapshot (with copied `choices` and validator-hook lists) so
+                public introspection callers cannot mutate the class's live
+                declaration.
 
         Returns:
-            This same object when every option already holds its effective
-            value (the common case — a shallow copy would buy nothing), else
-            a copy carrying the resolved values.
+            This same object when *always_copy* is False and every option
+            already holds its effective value (the common load-path case),
+            else a copy carrying the resolved values.
         """
         effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
         effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
-        if self.url_unquote == effective_url_unquote and self.interpolate == effective_interpolate:
+        if (
+            not always_copy
+            and self.url_unquote == effective_url_unquote
+            and self.interpolate == effective_interpolate
+        ):
             return self
         resolved = copy.copy(self)
         resolved._url_unquote = effective_url_unquote
         resolved._interpolate = effective_interpolate
         resolved._url_unquote_inherited = False
         resolved._interpolate_inherited = False
+        if always_copy:
+            if resolved.choices is not None:
+                resolved.choices = list(resolved.choices)
+            resolved.before_validators = list(resolved.before_validators)
+            resolved.after_validators = list(resolved.after_validators)
         return resolved
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, FieldInfo) or type(self) is not type(other):
+            return NotImplemented
+        return (
+            (self.default is other.default or self.default == other.default)
+            and self.default_factory == other.default_factory
+            and self.alias == other.alias
+            and self.description == other.description
+            and self.metadata == other.metadata
+            and self.ge == other.ge
+            and self.le == other.le
+            and self.gt == other.gt
+            and self.lt == other.lt
+            and self.min_length == other.min_length
+            and self.max_length == other.max_length
+            and self.regex == other.regex
+            and self.starts_with == other.starts_with
+            and self.ends_with == other.ends_with
+            and self.strip == other.strip
+            and self.choices == other.choices
+            and self.validator == other.validator
+            and self.before_validators == other.before_validators
+            and self.after_validators == other.after_validators
+            and self.min_items == other.min_items
+            and self.max_items == other.max_items
+            and self.uuid_version == other.uuid_version
+            and self.separator == other.separator
+            and self._url_unquote == other._url_unquote
+            and self._url_unquote_inherited == other._url_unquote_inherited
+            and self._interpolate == other._interpolate
+            and self._interpolate_inherited == other._interpolate_inherited
+            and self.resolve_path == other.resolve_path
+            and self.require_exists == other.require_exists
+            and self.sensitive == other.sensitive
+            and self.required == other.required
+        )
 
     def get_default(self) -> Any:
         """Get the default value for this field.

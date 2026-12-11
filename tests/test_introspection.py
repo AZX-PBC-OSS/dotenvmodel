@@ -8,7 +8,6 @@ secrets those leaves hold.
 
 import logging
 from collections.abc import Callable
-from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from enum import Enum, StrEnum
 from pathlib import Path
@@ -102,9 +101,42 @@ class TestFieldSpecProperties:
 
         (spec,) = Config.iter_fields()
 
-        assert not hasattr(spec, "__dict__")
-        with pytest.raises(FrozenInstanceError):
+        with pytest.raises(AttributeError):
             spec.env_var = "OTHER"  # type: ignore[misc]  # ty: ignore[invalid-assignment]
+
+    def test_spec_equality_is_stable_across_class_policies(self) -> None:
+        class DefaultPolicy(DotEnvConfig):
+            token: SecretStr = Field(default=SecretStr("x"))
+
+        class CustomPolicy(DotEnvConfig):
+            url_unquote_secrets = False
+            interpolate_values = False
+            token: SecretStr = Field(default=SecretStr("x"))
+
+        assert next(DefaultPolicy.iter_fields()) == next(DefaultPolicy.iter_fields())
+        assert next(CustomPolicy.iter_fields()) == next(CustomPolicy.iter_fields())
+        assert next(DefaultPolicy.iter_fields()) != next(CustomPolicy.iter_fields())
+        assert next(DefaultPolicy.iter_fields()).field_info != "not-a-field-info"
+
+    def test_mutating_spec_field_info_does_not_mutate_class_declaration(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            mode: str = Field(default="dev", choices=["dev", "prod"])
+
+        (spec,) = Config.iter_fields()
+        spec.field_info.alias = "MUTATED_ALIAS"
+        assert spec.field_info.choices is not None
+        spec.field_info.choices.append("injected")
+
+        (fresh_spec,) = Config.iter_fields()
+        assert fresh_spec.env_var == "APP_MODE"
+        assert fresh_spec.field_info.alias is None
+        assert fresh_spec.field_info.choices == ["dev", "prod"]
+        assert Config.get_fields()["mode"][1].alias is None
+        assert Config.get_fields()["mode"][1].choices == ["dev", "prod"]
+
+        loaded = Config.load_from_dict({"APP_MODE": "prod", "MUTATED_ALIAS": "injected"})
+        assert loaded.mode == "prod"
 
 
 class TestFieldSpecRepr:
@@ -544,6 +576,71 @@ class TestSensitiveValues:
         config = Config.load_from_dict({"DSN": "postgresql://user:p%40ss@localhost:5432/app"})
 
         assert list(config.iter_sensitive_values()) == ["p%40ss", "p@ss"]
+
+    @pytest.mark.parametrize(
+        ("field_type", "url", "expected"),
+        [
+            pytest.param(
+                HttpUrl,
+                "https://storage.example.com/blob?sig=sas-secret&mode=read",
+                ["sas-secret"],
+                id="httpurl-query-sig",
+            ),
+            pytest.param(
+                PostgresDsn,
+                "postgresql://host/db?password=query-secret&sslmode=require",
+                ["query-secret"],
+                id="postgres-query-password",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://api.example.com/v1;token=param-secret;version=2",
+                ["param-secret"],
+                id="httpurl-semicolon-params",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://api.example.com/v1?db=0;password=subpair-secret&mode=ro",
+                ["subpair-secret"],
+                id="httpurl-semicolon-subpair-in-query",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://api.example.com/callback#access_token=frag-secret&state=ok",
+                ["frag-secret"],
+                id="httpurl-fragment-token",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://storage.example.com/blob?sig=abc%2Bdef%3D&mode=read",
+                ["abc%2Bdef%3D", "abc+def="],
+                id="httpurl-percent-encoded-query",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://user:u%2Bpw@api.example.com/v1;token=p%2Bsec?sig=q%2Bsec#access_token=f%2Bsec",
+                ["u%2Bpw", "u+pw", "p%2Bsec", "p+sec", "q%2Bsec", "q+sec", "f%2Bsec", "f+sec"],
+                id="httpurl-all-credential-components",
+            ),
+        ],
+    )
+    def test_dsn_yields_sensitive_query_params_and_fragment_credentials_without_whole_url(
+        self,
+        field_type: type[BaseDsn],
+        url: str,
+        expected: list[str],
+    ) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {"__annotations__": {"endpoint": field_type}, "endpoint": Field()},
+        )
+        config = config_cls.load_from_dict({"ENDPOINT": url})
+
+        extracted = list(config.iter_sensitive_values())
+
+        assert extracted == expected
+        assert url not in extracted
 
     def test_sensitive_dsn_yields_the_whole_url_before_its_passwords(self) -> None:
         class Config(DotEnvConfig):

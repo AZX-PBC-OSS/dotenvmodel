@@ -132,9 +132,9 @@ class FieldSpec:
             the leaf field, outermost first.
         field_type: The field's declared type annotation, with type aliases
             expanded so it can be inspected directly.
-        field_info: The field's metadata, with `url_unquote` and
+        field_info: A snapshot of the field's metadata, with `url_unquote` and
             `interpolate` already resolved against the owning section's
-            policies.
+            policies. Mutating it does not affect the class's declared schema.
         section_cls: The class that declares the field — the root class for a
             top-level leaf, or the nested section that owns it.
         strip_strings: The effective `strip_strings` policy of the owning
@@ -566,6 +566,7 @@ def _walk(
             field_info=field_info.with_class_defaults(
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
+                always_copy=True,
             ),
             section_cls=config_cls,
             strip_strings=policies.strip_strings,

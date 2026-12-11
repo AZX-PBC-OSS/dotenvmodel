@@ -18,7 +18,6 @@ Known non-field variables are exempted from the scan by exact name
 neither supplies the prefix scope a strict policy requires.
 """
 
-import os
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 
@@ -33,25 +32,6 @@ from dotenvmodel import (
 )
 from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import FieldInfo
-
-# Every env-var prefix any test in this module scans through ``os.environ``.
-# Add a prefix here when a test starts scanning it.
-_SCANNED_PREFIXES = ("APP_", "DB_", "CACHE_", "EMPTY_")
-
-
-@pytest.fixture(autouse=True)
-def _isolate_prefixed_environ(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strip ambient variables under every prefix this module scans.
-
-    The strict-policy tests read ``os.environ`` through ``read_environ=True``,
-    so an ambient ``APP_PORT`` or ``DB_HOST`` would silently join the scan
-    (and, under ``forbid``, fail a load the test expects to succeed). Each
-    test sets exactly the keys it exercises; anything else under a scanned
-    prefix is removed and restored by ``monkeypatch`` after the test.
-    """
-    for name in list(os.environ):
-        if name.startswith(_SCANNED_PREFIXES):
-            monkeypatch.delenv(name)
 
 
 def _simple_config(

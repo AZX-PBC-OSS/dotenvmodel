@@ -32,6 +32,7 @@ from typing import (
     Any,
     Concatenate,
     Final,
+    ForwardRef,
     Literal,
     TypeAliasType,
     TypeVarTuple,
@@ -115,6 +116,11 @@ def unwrap_type_alias(field_type: object) -> Any:
     while True:
         application = _as_alias_application(node)
         if application is None:
+            if active and isinstance(node, (str, ForwardRef)):
+                raise TypeAliasResolutionError(
+                    f"type alias '{active[-1][1]}' contains an unresolved forward reference {node!r}",
+                    alias_chain=_chain(active),
+                )
             return node
         alias, raw_args = application
         key, body, mapping = _prepare_expansion(alias, raw_args, active)
@@ -183,6 +189,11 @@ def _resolve(node: _AnnotationNode, active: tuple[_AliasKey, ...]) -> _Annotatio
         # An alias body may be the bare ``None`` annotation node
         # (``type JustNone = None``), which means NoneType.
         return type(None)
+    if active and isinstance(node, (str, ForwardRef)):
+        raise TypeAliasResolutionError(
+            f"type alias '{active[-1][1]}' contains an unresolved forward reference {node!r}",
+            alias_chain=_chain(active),
+        )
     application = _as_alias_application(node)
     if application is not None:
         alias, raw_args = application

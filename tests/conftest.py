@@ -46,6 +46,17 @@ _AMBIENT_FIELD_ENV_VARS = (
     "WORKERS",
 )
 
+# Prefixes scanned against the ambient process environment by extra_policy and
+# diagnostics tests. Scrubbed suite-wide so exported developer-shell variables
+# under these prefixes cannot silently join an unknown-variable scan.
+_AMBIENT_SCANNED_PREFIXES = (
+    "APP_",
+    "CACHE_",
+    "DB_",
+    "EMPTY_",
+    "WORKER_",
+)
+
 
 def _all_dotenv_subclasses() -> Iterator[type[DotEnvConfig]]:
     """Yield DotEnvConfig itself and every currently-alive subclass, recursively.
@@ -112,6 +123,9 @@ def _snapshot_and_restore_environ() -> Iterator[None]:
     before = dict(os.environ)
     for var in (*_KNOB_ENV_VARS, *_AMBIENT_FIELD_ENV_VARS):
         os.environ.pop(var, None)
+    for name in list(os.environ):
+        if name.startswith(_AMBIENT_SCANNED_PREFIXES):
+            os.environ.pop(name, None)
     yield
     os.environ.clear()
     os.environ.update(before)

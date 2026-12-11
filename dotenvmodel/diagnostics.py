@@ -145,9 +145,10 @@ def find_unknown_env_vars(
         ValueError: If an ignore entry is blank, *read_dotfiles* is False while
             *dotenv_layer* is given, *read_environ* is False while *environ* is
             given, the config classes declare conflicting selectors with *env*
-            None, the environment name is invalid, or a tree has no usable
-            prefix scope while the scan would read the unbounded ambient
-            environment. All of these are raised before any dotfile is read.
+            None when the scan reads the dotfile cascade, the environment name
+            is invalid, or a tree has no usable prefix scope while the scan
+            would read the unbounded ambient environment. All of these are
+            raised before any dotfile is read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
@@ -192,16 +193,17 @@ def find_unknown_env_vars(
     schemas = [env_schema(config_cls) for config_cls in roots]
     merged = merge_env_schemas(schemas)
 
-    # Resolve read_dotfiles once so selector agreement is only enforced when
-    # the scan will actually read the dotfile cascade (never for a pre-read
-    # dotenv_layer or read_dotfiles=False), without double-reading DOTENV_READ_DOTFILES.
+    # Resolve read_dotfiles once so class selectors are only consulted and
+    # validated when the scan will actually read the dotfile cascade (never
+    # for a pre-read dotenv_layer or read_dotfiles=False), without
+    # double-reading DOTENV_READ_DOTFILES.
     resolved_read_dotfiles = (
         True
         if dotenv_layer is not None and read_dotfiles is None
         else resolve_bool(read_dotfiles, "DOTENV_READ_DOTFILES", default=True)
     )
     will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
-    selector = _resolve_selector(roots, env=env, require_agreement=will_read_cascade)
+    selector = _resolve_selector(roots, env=env, read_cascade=will_read_cascade)
     params = resolve_load_params(
         env,
         env_selector_var=selector,
@@ -359,25 +361,23 @@ def _resolve_selector(
     roots: tuple[type[DotEnvConfig], ...],
     *,
     env: str | None,
-    require_agreement: bool = True,
+    read_cascade: bool = True,
 ) -> str | None:
     """Return the single selector the scanned classes agree on.
 
-    An explicit *env* argument settles the environment outright, so the
-    classes' selectors are irrelevant and are not checked. A selector-less
-    root (``env_selector_var is None``) selects via the default ``ENV``
-    variable — the same effective selector as ``env_selector_var="ENV"`` — so
-    mixing a selector-less root with a root declaring a different selector
-    is a conflict whenever the scan reads the dotfile cascade. When
-    *require_agreement* is False (no cascade will be read), conflicting
-    selectors return ``None`` rather than blocking the scan.
+    An explicit *env* argument settles the environment outright, and a scan
+    that does not read the dotfile cascade (*read_cascade* False) never selects
+    a cascade environment; in either case selectors are irrelevant and ``None``
+    is returned without consulting them. A selector-less root
+    (``env_selector_var is None``) selects via the default ``ENV`` variable —
+    the same effective selector as ``env_selector_var="ENV"`` — so mixing a
+    selector-less root with a root declaring a different selector is a conflict
+    whenever the scan reads the dotfile cascade.
     """
-    if env is not None:
+    if env is not None or not read_cascade:
         return None
     effective_selectors = {config_cls.env_selector_var or "ENV" for config_cls in roots}
     if len(effective_selectors) > 1:
-        if not require_agreement:
-            return None
         has_default = any(config_cls.env_selector_var is None for config_cls in roots)
         labels = [
             "ENV (default)" if name == "ENV" and has_default else name

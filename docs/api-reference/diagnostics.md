@@ -51,10 +51,11 @@ All argument validation happens before any dotfile is read: non-`bool`
 `include_suggestions`, bare `str`/`bytes`/`bytearray` ignore iterables, blank
 ignore entries, a non-`str`-keyed `environ` (`os.environb` is rejected),
 non-`DotEnvConfig` entries in `configs`, cyclic config trees, conflicting
-`env_selector_var` settings without an explicit `env`, and the
-`read_dotfiles=False` + `dotenv_layer` / `read_environ=False` + `environ`
-contradictions raise `TypeError` or `ValueError`. An empty `configs` iterable
-returns `[]` without touching the filesystem.
+`env_selector_var` settings without an explicit `env` when the scan reads the
+dotfile cascade, and the `read_dotfiles=False` + `dotenv_layer` /
+`read_environ=False` + `environ` contradictions raise `TypeError` or
+`ValueError`. An empty `configs` iterable returns `[]` without touching the
+filesystem.
 
 ## API Reference
 

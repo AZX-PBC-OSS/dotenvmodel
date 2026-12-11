@@ -3,6 +3,7 @@
 import json
 from enum import Enum
 from pathlib import Path
+from typing import Annotated, Any, ForwardRef
 
 import pytest
 
@@ -11,10 +12,15 @@ from dotenvmodel import (
     DotEnvConfig,
     Field,
     HttpUrl,
+    Json,
     MultipleValidationErrors,
     SecretStr,
+    TypeAliasResolutionError,
 )
-from dotenvmodel.describe.formatters import generate_constraint_examples
+from dotenvmodel.describe.formatters import format_constraints, generate_constraint_examples
+from dotenvmodel.fields import FieldInfo
+from dotenvmodel.types import contains_sensitive_type, is_sensitive_type
+from dotenvmodel.validation import validate_field
 
 
 class TestSecretStrChoices:
@@ -587,3 +593,141 @@ class TestSensitiveChoicesErrorRedaction:
         err = exc_info.value
         assert "plain-enum-secret" not in str(err)
         assert err.constraint == "choices=['<secret>']"
+
+
+def _build_unresolved_aliases() -> dict[str, Any]:
+    """Build string-bodied and cyclic PEP 695 aliases from source.
+
+    Type checkers reject intentionally cyclic or string-bodied alias bodies, so
+    constructing them in a local namespace keeps the runtime contract tested
+    without silencing real checker diagnostics elsewhere.
+    """
+    namespace: dict[str, Any] = {"Annotated": Annotated, "HttpUrl": HttpUrl, "Json": Json}
+    exec(
+        'type Cyc = "Cyc | HttpUrl"\n'
+        "type Ann = \"Annotated[HttpUrl, 'm']\"\n"
+        "type DirectCycle = DirectCycle\n"
+        "json_Cyc = Json[Cyc]\n"
+        "json_Ann = Json[Ann]\n",
+        namespace,
+    )
+    return namespace
+
+
+_UNRESOLVED_ALIASES = _build_unresolved_aliases()
+
+
+class TestUnresolvedAliasChoiceRedaction:
+    """String-bodied and unresolvable type aliases fail closed across every surface."""
+
+    @pytest.mark.parametrize(
+        "alias_name", ["Cyc", "Ann"], ids=["string-cyclic", "string-annotated"]
+    )
+    def test_string_bodied_alias_fails_closed_across_docs_examples_and_errors(
+        self, alias_name: str
+    ) -> None:
+        alias = _UNRESOLVED_ALIASES[alias_name]
+        secret_choice = "https://user:pw-secret@api.example.com"
+
+        assert contains_sensitive_type(alias) is True
+        assert is_sensitive_type(alias) is True
+        assert contains_sensitive_type(_UNRESOLVED_ALIASES[f"json_{alias_name}"]) is True
+
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"endpoint": alias},
+                "endpoint": Field(choices=[secret_choice]),
+            },
+        )
+        _, field_info = config_cls.get_fields()["endpoint"]
+
+        for output_format in ("table", "markdown", "json", "html", "dotenv"):
+            with pytest.raises(TypeAliasResolutionError) as desc_exc:
+                config_cls.describe(output_format=output_format)
+            assert "pw-secret" not in str(desc_exc.value)
+
+        with pytest.raises(TypeAliasResolutionError) as example_exc:
+            config_cls.generate_env_example()
+        assert "pw-secret" not in str(example_exc.value)
+
+        with pytest.raises(TypeAliasResolutionError) as constraint_ex_exc:
+            generate_constraint_examples(alias, field_info)
+        assert "pw-secret" not in str(constraint_ex_exc.value)
+
+        with pytest.raises(ConstraintViolationError) as err_exc:
+            validate_field(
+                "endpoint",
+                "https://other.example.com",
+                field_info,
+                "ENDPOINT",
+                field_type=alias,
+            )
+
+        err = err_exc.value
+        assert "pw-secret" not in str(err)
+        assert "pw-secret" not in err.constraint
+        assert "pw-secret" not in err.error_msg
+        assert err.constraint == "choices=['<secret>']"
+
+    def test_cyclic_alias_resolution_error_fails_closed_in_constraint_violation_error(
+        self,
+    ) -> None:
+        direct_cycle = _UNRESOLVED_ALIASES["DirectCycle"]
+        field_info = FieldInfo(choices=["https://user:pw-secret@api.example.com"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            validate_field(
+                "endpoint",
+                "https://other.example.com",
+                field_info,
+                "ENDPOINT",
+                field_type=direct_cycle,
+            )
+
+        err = exc_info.value
+        assert "pw-secret" not in str(err)
+        assert "pw-secret" not in err.constraint
+        assert "pw-secret" not in err.error_msg
+        assert err.constraint == "choices=['<secret>']"
+
+    @pytest.mark.parametrize(
+        "annotation",
+        [
+            pytest.param(ForwardRef("HttpUrl"), id="forward-ref"),
+            pytest.param("Annotated[HttpUrl, 'm']", id="raw-string"),
+        ],
+    )
+    def test_bare_unresolved_forward_reference_fails_closed(self, annotation: Any) -> None:
+        field_info = FieldInfo(choices=["https://user:pw-secret@api.example.com"])
+
+        assert contains_sensitive_type(annotation) is True
+        assert is_sensitive_type(annotation) is True
+
+        constraints = format_constraints(field_info, field_type=annotation)
+        assert constraints == "choices=[<secret>]"
+        assert "pw-secret" not in constraints
+
+        examples = generate_constraint_examples(annotation, field_info)
+        assert examples["valid"] == ["<secret>"]
+        assert all("pw-secret" not in item for item in examples["valid"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            validate_field(
+                "endpoint",
+                "https://other.example.com",
+                field_info,
+                "ENDPOINT",
+                field_type=annotation,
+            )
+        assert "pw-secret" not in str(exc_info.value)
+        assert exc_info.value.constraint == "choices=['<secret>']"
+
+    def test_annotated_non_sensitive_string_metadata_stays_non_sensitive(self) -> None:
+        annotation = Annotated[str, "plain-metadata"]
+        field_info = FieldInfo(choices=["dev", "prod"])
+
+        assert contains_sensitive_type(annotation) is False
+        assert format_constraints(field_info, field_type=annotation) == "choices=[dev, prod]"
+        assert generate_constraint_examples(annotation, field_info)["valid"] == ["dev", "prod"]

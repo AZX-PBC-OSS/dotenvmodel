@@ -16,7 +16,6 @@ environment, proving the surfaces agree and stay secret-safe.
 """
 
 import logging
-import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -37,28 +36,6 @@ from dotenvmodel import (
 from dotenvmodel.exceptions import UnknownFieldError
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import DotenvLayer
-
-# Every env-var prefix any test in this module scans through ``os.environ``.
-# Add a prefix here when a test starts scanning it.
-_SCANNED_PREFIXES = (
-    "APP_",
-    "WORKER_",
-    "DB_",
-)
-
-
-@pytest.fixture(autouse=True)
-def _isolate_scanned_environ(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Strip ambient variables under every prefix this module scans.
-
-    The ambient-environment tests read ``os.environ``, so an exported
-    ``APP_PORT`` or ``DB_HOST`` from a developer shell would silently join the
-    scan (and change its result). Each test sets exactly the keys it exercises;
-    ``monkeypatch`` restores everything afterwards.
-    """
-    for name in list(os.environ):
-        if name.startswith(_SCANNED_PREFIXES):
-            monkeypatch.delenv(name)
 
 
 class _DatabaseSection(DotEnvConfig):
@@ -648,14 +625,9 @@ class TestInputValidation:
         assert _names(reports) == ["APP_PROT"]
 
     def test_mixed_selector_and_default_env_root_rejects_ambiguous_scan(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path
     ) -> None:
-        """Mixing a declared selector with a selector-less root rejects an ambiguous cascade.
-
-        Covers both failure directions when APP_ENVIRONMENT and ENV diverge:
-        APP_ENVIRONMENT=prod with ENV=dev (false negative on .env.dev) and
-        APP_ENVIRONMENT=dev with ENV=prod (false positive on .env.dev).
-        """
+        """Mixing a declared selector with a selector-less root rejects an ambiguous cascade."""
 
         class Selected(DotEnvConfig):
             env_prefix = "APP_"
@@ -667,24 +639,11 @@ class TestInputValidation:
             extra_policy = "forbid"
             queue: str = Field(default="jobs")
 
-        (tmp_path / ".env.dev").write_text("WORKER_TYPO=1\n")
-        (tmp_path / ".env.prod").write_text("APP_PORT=8000\nWORKER_QUEUE=jobs\n")
-
-        # False-negative direction: APP_ENVIRONMENT=prod, ENV=dev
-        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
-        monkeypatch.setenv("ENV", "dev")
         with pytest.raises(ValueError, match="conflicting env_selector_var") as exc_info:
-            find_unknown_env_vars([Selected, DefaultEnv], env_dir=tmp_path, read_environ=False)
-        message = str(exc_info.value)
-        assert "APP_ENVIRONMENT" in message
-        assert "ENV (default)" in message
-        assert "env=" in message
+            find_unknown_env_vars(
+                [Selected, DefaultEnv], env_dir=tmp_path / "missing", read_environ=False
+            )
 
-        # False-positive direction: APP_ENVIRONMENT=dev, ENV=prod
-        monkeypatch.setenv("APP_ENVIRONMENT", "dev")
-        monkeypatch.setenv("ENV", "prod")
-        with pytest.raises(ValueError, match="conflicting env_selector_var") as exc_info:
-            find_unknown_env_vars([Selected, DefaultEnv], env_dir=tmp_path, read_environ=False)
         message = str(exc_info.value)
         assert "APP_ENVIRONMENT" in message
         assert "ENV (default)" in message
@@ -766,6 +725,39 @@ class TestInputValidation:
             read_environ=False,
         )
         assert _names(layer_only) == ["WORKER_TYPO"]
+
+    def test_invalid_custom_selector_is_ignored_when_scan_skips_the_cascade(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No-cascade scans never consult or validate a root's custom env_selector_var."""
+
+        class First(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENV"
+            port: int = Field(default=8000)
+
+        class Second(DotEnvConfig):
+            env_prefix = "WORKER_"
+            env_selector_var = "APP_ENV"
+            queue: str = Field(default="jobs")
+
+        monkeypatch.setenv("APP_ENV", "bad!")
+        layer = DotenvLayer(values={"APP_PROT": "1"}, base_dir=tmp_path, files=())
+
+        for roots in ([First], [First, Second]):
+            env_only = find_unknown_env_vars(
+                roots,
+                environ={"APP_PROT": "1"},
+                read_dotfiles=False,
+            )
+            assert _names(env_only) == ["APP_PROT"]
+
+            layer_only = find_unknown_env_vars(
+                roots,
+                dotenv_layer=layer,
+                read_environ=False,
+            )
+            assert _names(layer_only) == ["APP_PROT"]
 
         # Explicit invalid env= is still validated even when no cascade is read.
         with pytest.raises(ValueError, match="Invalid environment name"):
@@ -995,7 +987,7 @@ class TestValuesFreeReporting:
         assert "hunter2!" not in caplog.text
 
     def test_invalid_selector_value_never_reaches_the_error(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         class EnvSelected(DotEnvConfig):
             env_prefix = "APP_"
@@ -1005,7 +997,7 @@ class TestValuesFreeReporting:
         monkeypatch.setenv("APP_ENVIRONMENT", "hunter2!")
 
         with pytest.raises(ValueError, match="Invalid environment name") as exc_info:
-            find_unknown_env_vars([EnvSelected], read_dotfiles=False)
+            find_unknown_env_vars([EnvSelected], env_dir=tmp_path, read_environ=False)
 
         assert "hunter2!" not in str(exc_info.value)
 

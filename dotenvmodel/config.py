@@ -2565,7 +2565,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Walks the schema `iter_fields()` reports and extracts the actual secret
         material of each leaf, so a caller can seed a log scrubber or a
         redaction filter without hand-rolling a recursive walk. `SecretStr`
-        values yield their plaintext, a DSN yields its password (and, when the
+        values yield their plaintext, a DSN yields its userinfo password and
+        any sensitive `;`-params, query, or fragment credentials (and, when the
         field is `sensitive=True`, the whole URL), a `sensitive=True` string or
         collection yields its strings, and `Enum` members and typed containers
         are descended into. Non-string scalars are skipped rather than passed
@@ -2573,12 +2574,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         runtime type is itself secret — a sensitive `dict[str, str]` yields its
         values without leaking ordinary key names.
 
-        Each value is yielded once, in first-seen traversal order. Empty strings
-        are skipped; a whitespace-only secret is real secret material and is
-        kept. The walk is pure — it logs nothing, performs no I/O, and coerces
-        no values — and it is safe on a bare or partially populated instance:
-        unset fields and absent nested sections are skipped. Only declared
-        fields are inspected, never `post_load()`-computed attributes.
+        Each value is yielded once, in first-seen traversal order (for `set`
+        and `frozenset` fields, element order follows Python iteration order).
+        Empty strings are skipped; a whitespace-only secret is real secret
+        material and is kept. The walk is pure — it logs nothing, performs no
+        I/O, and coerces no values — and it is safe on a bare or partially
+        populated instance: unset fields and absent nested sections are
+        skipped. Only declared fields are inspected, never `post_load()`-computed
+        attributes.
 
         !!! warning "The yielded values are plaintext"
             Feed them straight into your scrubber and never log, persist, or
