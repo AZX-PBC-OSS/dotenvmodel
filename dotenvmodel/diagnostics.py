@@ -33,7 +33,7 @@ from dotenvmodel._schema import (
     validate_strict_policy_scope,
 )
 from dotenvmodel.config import DotEnvConfig
-from dotenvmodel.loading import DotenvLayer, read_env_files, resolve_load_params
+from dotenvmodel.loading import DotenvLayer, read_env_files, resolve_bool, resolve_load_params
 
 # Where an unknown variable was found: a `.env` layer or the environment.
 type EnvVarSource = Literal["dotenv", "environ"]
@@ -103,8 +103,10 @@ def find_unknown_env_vars(
             known. Duplicates are collapsed; an empty iterable scans nothing
             and returns immediately without touching the filesystem.
         env: Environment name for the `.env.{env}` files, or None to use the
-            config classes' `env_selector_var` and then `ENV`. When the
-            classes declare more than one distinct selector and *env* is None,
+            config classes' `env_selector_var` and then `ENV`. When the scan
+            reads the dotfile cascade and the classes resolve to more than one
+            distinct selector (including mixing a declared `env_selector_var`
+            with a selector-less root that uses `ENV`) while *env* is None,
             the scan cannot know which environment to read and raises.
         env_dir: Base directory for the `.env` cascade, or None for
             `DOTENV_DIR` and then the current working directory.
@@ -190,16 +192,25 @@ def find_unknown_env_vars(
     schemas = [env_schema(config_cls) for config_cls in roots]
     merged = merge_env_schemas(schemas)
 
-    selector = _resolve_selector(roots, env=env)
+    # Resolve read_dotfiles once so selector agreement is only enforced when
+    # the scan will actually read the dotfile cascade (never for a pre-read
+    # dotenv_layer or read_dotfiles=False), without double-reading DOTENV_READ_DOTFILES.
+    resolved_read_dotfiles = (
+        True
+        if dotenv_layer is not None and read_dotfiles is None
+        else resolve_bool(read_dotfiles, "DOTENV_READ_DOTFILES", default=True)
+    )
+    will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
+    selector = _resolve_selector(roots, env=env, require_agreement=will_read_cascade)
     params = resolve_load_params(
         env,
         env_selector_var=selector,
         override=override,
         env_dir=env_dir,
-        # An explicit layer/mapping is a source in its own right, so it wins
-        # over a DOTENV_READ_* env var that would switch that source off —
-        # the same tier rule load() applies to explicit arguments.
-        read_dotfiles=True if dotenv_layer is not None and read_dotfiles is None else read_dotfiles,
+        read_dotfiles=resolved_read_dotfiles,
+        # An explicit mapping is a source in its own right, so it wins over a
+        # DOTENV_READ_ENVIRON env var that would switch that source off — the
+        # same tier rule load() applies to explicit arguments.
         read_environ=True if environ is not None and read_environ is None else read_environ,
         load_local=load_local,
     )
@@ -344,22 +355,38 @@ def _materialize_configs(configs: Iterable[type[DotEnvConfig]]) -> tuple[type[Do
     return tuple(dict.fromkeys(entries))
 
 
-def _resolve_selector(roots: tuple[type[DotEnvConfig], ...], *, env: str | None) -> str | None:
+def _resolve_selector(
+    roots: tuple[type[DotEnvConfig], ...],
+    *,
+    env: str | None,
+    require_agreement: bool = True,
+) -> str | None:
     """Return the single selector the scanned classes agree on.
 
     An explicit *env* argument settles the environment outright, so the
-    classes' selectors are irrelevant and are not checked. Otherwise the
-    classes' distinct selectors must agree: the scan reads one cascade, and
-    picking one class's selector over another's would silently read the wrong
-    environment's files.
+    classes' selectors are irrelevant and are not checked. A selector-less
+    root (``env_selector_var is None``) selects via the default ``ENV``
+    variable — the same effective selector as ``env_selector_var="ENV"`` — so
+    mixing a selector-less root with a root declaring a different selector
+    is a conflict whenever the scan reads the dotfile cascade. When
+    *require_agreement* is False (no cascade will be read), conflicting
+    selectors return ``None`` rather than blocking the scan.
     """
     if env is not None:
         return None
-    selectors = {config_cls.env_selector_var for config_cls in roots if config_cls.env_selector_var}
-    if len(selectors) > 1:
-        names = ", ".join(sorted(selectors))
+    effective_selectors = {config_cls.env_selector_var or "ENV" for config_cls in roots}
+    if len(effective_selectors) > 1:
+        if not require_agreement:
+            return None
+        has_default = any(config_cls.env_selector_var is None for config_cls in roots)
+        labels = [
+            "ENV (default)" if name == "ENV" and has_default else name
+            for name in sorted(effective_selectors)
+        ]
+        names = ", ".join(labels)
         raise ValueError(
             f"configs declare conflicting env_selector_var settings ({names}), so the "
             "environment to scan is ambiguous. Pass env= to name it explicitly."
         )
-    return next(iter(selectors), None)
+    selector = next(iter(effective_selectors))
+    return None if selector == "ENV" else selector

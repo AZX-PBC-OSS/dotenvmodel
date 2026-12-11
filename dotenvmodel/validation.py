@@ -5,13 +5,26 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
+from typing_extensions import TypeForm
+
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import FieldInfo
-from dotenvmodel.types import SecretStr, is_sensitive_value
+from dotenvmodel.types import (
+    SecretStr,
+    _redact_choice_value,
+    is_field_sensitive,
+    is_sensitive_value,
+)
 
 
-def _reported_value(value: Any, field_info: FieldInfo, *, sensitive: bool) -> Any:
+def _reported_value(
+    value: Any,
+    field_info: FieldInfo,
+    *,
+    sensitive: bool,
+    field_type: TypeForm[Any] | None = None,
+) -> Any:
     """Return the value to expose in a raised error.
 
     ``SecretStr``/``BaseDsn`` values mask themselves on ``repr``, so they are
@@ -22,15 +35,17 @@ def _reported_value(value: Any, field_info: FieldInfo, *, sensitive: bool) -> An
 
     ``sensitive`` carries the caller's declared-type decision (a collection of
     ``SecretStr``/DSN values is sensitive without ``Field(sensitive=True)``),
-    and is combined here with the field's own flag so every constraint path
-    masks for the same reasons.
+    and is combined via ``is_field_sensitive`` with the field's own flag and
+    ``field_type`` so every constraint path masks for the same reasons.
 
     Invariant: every ``error_msg`` raised in this module is built from the
     constraint parameters and scalar metadata (length or UUID version) and
     never embeds the field's value, because ``DotEnvConfig._process_field``
     forwards it verbatim for an unresolved ``${VAR}`` template default.
     """
-    if (field_info.sensitive or sensitive) and not is_sensitive_value(value):
+    if is_field_sensitive(
+        sensitive=field_info.sensitive or sensitive, field_type=field_type
+    ) and not is_sensitive_value(value):
         return SENSITIVE_MASK
     return value
 
@@ -42,6 +57,7 @@ def validate_field(
     env_var_name: str,
     *,
     sensitive: bool = False,
+    field_type: TypeForm[Any] | None = None,
 ) -> None:
     """Validate a field value against its constraints.
 
@@ -63,9 +79,12 @@ def validate_field(
         field_info: Field metadata containing validation constraints
         env_var_name: Name of the environment variable (for error messages)
         sensitive: Whether the declared field type holds secret values, as
-            decided by `dotenvmodel.types.contains_sensitive_type`. The
+            decided by `dotenvmodel.types.is_field_sensitive`. The
             reported value is masked when the field is sensitive either by
             declaration or by `Field(sensitive=True)`.
+        field_type: Optional declared type annotation of the field, used for
+            sensitivity detection and DSN/collection choice redaction in
+            raised `ConstraintViolationError` messages.
 
     Raises:
         ConstraintViolationError: If any constraint is violated
@@ -78,7 +97,7 @@ def validate_field(
     if value is None:
         return
 
-    reported = _reported_value(value, field_info, sensitive=sensitive)
+    reported = _reported_value(value, field_info, sensitive=sensitive, field_type=field_type)
 
     # Numeric validation (int, float, Decimal)
     if isinstance(value, (int, float, Decimal)):
@@ -101,7 +120,15 @@ def validate_field(
 
     # Choice validation (works for any type)
     if field_info.choices is not None:
-        _validate_choices(field_name, value, field_info, env_var_name, report_value=reported)
+        _validate_choices(
+            field_name,
+            value,
+            field_info,
+            env_var_name,
+            report_value=reported,
+            sensitive=sensitive,
+            field_type=field_type,
+        )
 
     # Collection size validation (for list, set, tuple, dict)
     if isinstance(value, (list, set, tuple, dict)):
@@ -289,25 +316,40 @@ def _validate_choices(
     field_info: FieldInfo,
     env_var_name: str,
     report_value: object | None = None,
+    *,
+    sensitive: bool = False,
+    field_type: TypeForm[Any] | None = None,
 ) -> None:
     """Validate that value is in allowed choices.
 
     Comparison unwraps secrets on both sides: a ``SecretStr`` never compares
     equal to a plain string, so the value and each choice are reduced to
     their plaintext before comparing. The error reports ``report_value`` (the
-    original value by default), whose ``repr`` masks any secret, so no
-    plaintext reaches the message.
+    original value by default), whose ``repr`` masks any secret, and redacts
+    declared choices via ``_redact_choice_value`` so ``sensitive=True``
+    choices, DSN passwords, and sensitive collections never leak through
+    ``constraint`` or ``error_msg``.
     """
     reported = value if report_value is None else report_value
     choices = field_info.choices
     if choices is not None and not any(
         _matches_choice(_unwrap_secret(value), _unwrap_secret(choice)) for choice in choices
     ):
+        redacted_choices = [
+            _redact_choice_value(
+                choice,
+                sensitive=field_info.sensitive,
+                field_type=field_type,
+                type_sensitive=sensitive,
+                mask_plain_type_sensitive=False,
+            )
+            for choice in choices
+        ]
         raise ConstraintViolationError(
             field_name=field_name,
             value=reported,
-            constraint=f"choices={choices!r}",
-            error_msg=f"Value must be one of: {choices}",
+            constraint=f"choices={redacted_choices!r}",
+            error_msg=f"Value must be one of: {redacted_choices}",
             env_var_name=env_var_name,
         )
 

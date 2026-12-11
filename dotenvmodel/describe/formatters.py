@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
 from uuid import UUID
 
 from dotenv import dotenv_values
@@ -43,7 +43,9 @@ from dotenvmodel.types import (
     BaseDsn,
     SecretStr,
     _json_inner_type,
+    _redact_choice_value,
     contains_sensitive_type,
+    is_field_sensitive,
 )
 
 if TYPE_CHECKING:
@@ -380,17 +382,9 @@ def generate_constraint_examples(
             invalid.append(f"{'x' * (max_len + 1)} (too long)")
 
     if field_info.choices is not None:
-        # The same masking contract format_constraints applies: an explicit
-        # sensitive flag hides every choice, and a secret-bearing enum hides
-        # its plain string members too.
-        mask_plain_values = _mask_plain_enum_values(field_type)
+        # Uses the same effective-sensitivity choice renderer as format_constraints().
         valid.extend(
-            _format_choice_value(
-                c,
-                field_type,
-                mask=field_info.sensitive,
-                mask_plain_strings=mask_plain_values,
-            )
+            _format_choice_value(c, field_type, mask=field_info.sensitive)
             for c in field_info.choices[:3]
         )
         if len(field_info.choices) > 0:
@@ -429,13 +423,13 @@ def format_constraints(
     constraints: list[str] = []
 
     enum_type = _extract_enum_from_type(field_type) if field_type is not None else None
-    mask_plain_values = field_type is not None and _mask_plain_enum_values(field_type)
+    effective_sensitive = is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
     if enum_type is not None:
         values = [
             _format_enum_member_value(
                 member.value,
                 mask=field_info.sensitive,
-                mask_plain_strings=mask_plain_values,
+                mask_plain_strings=effective_sensitive,
             )
             for member in enum_type
         ]
@@ -476,12 +470,7 @@ def format_constraints(
 
     if field_info.choices is not None:
         choices_str = ", ".join(
-            _format_choice_value(
-                choice,
-                field_type,
-                mask=field_info.sensitive,
-                mask_plain_strings=mask_plain_values,
-            )
+            _format_choice_value(choice, field_type, mask=field_info.sensitive)
             for choice in field_info.choices
         )
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
@@ -551,25 +540,6 @@ def _is_type_in_union(field_type: TypeForm[Any] | types.UnionType, target: type)
     return any(isinstance(m, type) and issubclass(m, target) for m in _union_members(field_type))
 
 
-def _mask_plain_enum_values(field_type: TypeForm[Any]) -> bool:
-    """Whether plain strings of a secret-bearing enum annotation need masking."""
-    field_type = resolve_type_aliases(field_type)
-    if inspect.isclass(field_type) and issubclass(field_type, Enum):
-        return contains_sensitive_type(field_type)
-
-    origin = get_origin(field_type)
-    args = get_args(field_type)
-    if origin is Annotated:
-        return _mask_plain_enum_values(args[0])
-    if origin is Literal:
-        return any(isinstance(value, Enum) for value in args) and contains_sensitive_type(
-            field_type
-        )
-    if origin is types.UnionType or origin is Union:
-        return any(_mask_plain_enum_values(member) for member in args)
-    return False
-
-
 def _url_unquote_applies_to(field_type: TypeForm[Any] | types.UnionType | None) -> bool:
     """Whether coercion applies ``url_unquote`` to this type or its elements."""
     if field_type is None:
@@ -618,39 +588,24 @@ def _format_enum_member_value(
 
 def _format_choice_value(
     choice: object,
-    field_type: TypeForm[Any] | types.UnionType | None = None,
+    field_type: TypeForm[Any] | None = None,
     *,
     mask: bool = False,
-    mask_plain_strings: bool = False,
 ) -> str:
     """Render a ``choices`` entry for display or examples, masking sensitive values.
 
-    Unwraps ``Enum`` members, masks ``SecretStr`` instances and sensitive
-    collection values, redacts ``BaseDsn`` instances, and redacts plain-string
-    choices when ``field_type`` includes a ``BaseDsn`` member so credentials
-    embedded in choice URLs never leak.
+    Delegates redaction to ``dotenvmodel.types._redact_choice_value`` so
+    ``sensitive=True`` fields, non-DSN sensitive types (including ``SecretStr``
+    and sensitive collections/enums), and DSN URL passwords follow one unified
+    effective-sensitivity contract across display and example outputs.
     """
-    if mask:
-        return "<secret>"
-    value = choice.value if isinstance(choice, Enum) else choice
-    if (
-        isinstance(value, (list, tuple, set, frozenset, collections.abc.Mapping))
-        and field_type is not None
-        and any(contains_sensitive_type(member) for member in _union_members(field_type))
-    ):
-        # Element annotations do not make an already-plain runtime value safe
-        # to stringify: the collection can contain the exact plaintext that
-        # iter_sensitive_values() extracts. Mask the whole choice instead.
-        return "<secret>"
-    if mask_plain_strings and isinstance(value, str) and not isinstance(value, BaseDsn):
-        return "<secret>"
-    if (
-        isinstance(value, str)
-        and not isinstance(value, BaseDsn)
-        and field_type is not None
-        and _is_type_in_union(field_type, BaseDsn)
-    ):
-        return redact_url_password(value)
+    redacted = _redact_choice_value(
+        choice,
+        sensitive=mask,
+        field_type=field_type,
+        mask_plain_type_sensitive=True,
+    )
+    value = redacted.value if isinstance(redacted, Enum) else redacted
     return _format_enum_member_value(value)
 
 
@@ -1311,7 +1266,9 @@ def describe_class(
                 type_name=format_type_name(
                     leaf.field_type,
                     mask_sensitive_values=field_info.sensitive,
-                    mask_plain_values=contains_sensitive_type(leaf.field_type),
+                    mask_plain_values=is_field_sensitive(
+                        sensitive=field_info.sensitive, field_type=leaf.field_type
+                    ),
                 ),
                 required=field_info.required,
                 default=default_str,

@@ -35,7 +35,7 @@ from typing_extensions import TypeIs
 from dotenvmodel._typing import resolve_type_aliases
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import get_env_var_name
-from dotenvmodel.types import contains_sensitive_type
+from dotenvmodel.types import is_field_sensitive
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -170,12 +170,15 @@ class FieldSpec:
 
     @property
     def sensitive(self) -> bool:
-        """Whether the field is masked on display and error surfaces.
+        """Whether the field is masked on display/docs and runtime error surfaces.
 
         True when the field is declared `sensitive=True` or its type holds a
-        `SecretStr`/DSN value at any nesting depth.
+        `SecretStr`/DSN value at any nesting depth. This describes the field's
+        value and supported display, documentation, and runtime error surfaces;
+        `repr(spec.field_info)` only masks based on the explicit
+        `sensitive=True` flag because `FieldInfo` carries no declared type.
         """
-        return self.field_info.sensitive or contains_sensitive_type(self.field_type)
+        return is_field_sensitive(sensitive=self.field_info.sensitive, field_type=self.field_type)
 
     @property
     def metadata(self) -> Mapping[str, Any]:

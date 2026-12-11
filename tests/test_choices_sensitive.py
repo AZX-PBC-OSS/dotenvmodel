@@ -411,3 +411,179 @@ class TestSensitiveChoicesDescribeRedaction:
 
         for surface, text in documents.items():
             assert "hunter2" not in text, surface
+
+    def test_secretstr_plain_string_choices_mask_across_all_outputs(self) -> None:
+        """Plain-string choices on SecretStr fields mask across describe and examples."""
+
+        class Config(DotEnvConfig):
+            token: SecretStr = Field(choices=["hunter2"])
+            optional_token: SecretStr | None = Field(choices=["opt-hunter2"])
+
+        documents = {
+            f"describe {output_format}": Config.describe(
+                output_format=output_format, truncate=False
+            )
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents["env example"] = Config.generate_env_example()
+        for field_name in ("token", "optional_token"):
+            field_type, field_info = Config.get_fields()[field_name]
+            examples = generate_constraint_examples(field_type, field_info)
+            assert examples["valid"] == ["<secret>"], field_name
+            documents[f"{field_name} constraint examples"] = repr(examples)
+
+        for surface, text in documents.items():
+            assert "hunter2" not in text, surface
+            assert "opt-hunter2" not in text, surface
+            expected_mask = "&lt;secret&gt;" if surface == "describe html" else "<secret>"
+            assert expected_mask in text, surface
+
+    def test_scalar_choice_on_secretstr_collection_masks_across_all_outputs(self) -> None:
+        """Scalar string choices on list[SecretStr] mask across describe and examples."""
+
+        class Config(DotEnvConfig):
+            tokens: list[SecretStr] = Field(choices=["hunter2"])
+
+        documents = {
+            f"describe {output_format}": Config.describe(
+                output_format=output_format, truncate=False
+            )
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents["env example"] = Config.generate_env_example()
+        _, field_info = Config.get_fields()["tokens"]
+        examples = generate_constraint_examples(list[SecretStr], field_info)
+        assert examples["valid"] == ["<secret>"]
+        documents["constraint examples"] = repr(examples)
+
+        for surface, text in documents.items():
+            assert "hunter2" not in text, surface
+            expected_mask = "&lt;secret&gt;" if surface == "describe html" else "<secret>"
+            assert expected_mask in text, surface
+
+
+class TestSensitiveChoicesErrorRedaction:
+    """ConstraintViolationError redacts sensitive and DSN choices in constraint and message."""
+
+    def test_dsn_choice_credential_never_reaches_the_error_message(self) -> None:
+        """A plain-string DSN choice redacts its password in constraint and error message."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field(choices=["https://user:pw-secret@api.example.com"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"API_URL": "https://example.com"})
+
+        err = exc_info.value
+        message = str(err)
+        assert "pw-secret" not in message
+        assert "pw-secret" not in err.constraint
+        assert "pw-secret" not in err.error_msg
+        assert err.constraint == "choices=['https://user:***@api.example.com']"
+        assert "choices=['https://user:***@api.example.com']" in message
+
+    def test_sensitive_field_choices_never_reach_the_error_message(self) -> None:
+        """A sensitive=True field masks declared choices in constraint and error message."""
+
+        class Config(DotEnvConfig):
+            token: str = Field(sensitive=True, choices=["s3cret-one", "s3cret-two"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": "wrong"})
+
+        err = exc_info.value
+        message = str(err)
+        for secret in ("s3cret-one", "s3cret-two", "wrong"):
+            assert secret not in message
+            assert secret not in err.constraint
+            assert secret not in err.error_msg
+        assert err.constraint == "choices=['<secret>', '<secret>']"
+
+    @pytest.mark.parametrize(
+        ("field_type", "choices", "bad_default", "secret"),
+        [
+            pytest.param(
+                list[SecretStr],
+                [["list-secret"]],
+                ["wrong"],
+                "list-secret",
+                id="list-secretstr",
+            ),
+            pytest.param(
+                dict[str, SecretStr],
+                [{"key": "dict-secret"}],
+                {"key": "wrong"},
+                "dict-secret",
+                id="dict-secretstr",
+            ),
+            pytest.param(
+                list[HttpUrl],
+                [["https://user:url-secret@api.example.com"]],
+                ["https://other.example.com"],
+                "url-secret",
+                id="list-httpurl",
+            ),
+        ],
+    )
+    def test_sensitive_collection_choices_never_reach_the_error_message(
+        self,
+        field_type: object,
+        choices: list[object],
+        bad_default: object,
+        secret: str,
+    ) -> None:
+        """Collection choices on sensitive-typed fields mask nested secrets in errors."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"items": field_type},
+                "items": Field(default=bad_default, choices=choices),
+            },
+        )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        err = exc_info.value
+        message = str(err)
+        assert secret not in message
+        assert secret not in err.constraint
+        assert secret not in err.error_msg
+        assert err.constraint == "choices=['<secret>']"
+
+    def test_scalar_url_choice_on_dsn_list_redacts_in_error_and_masks_in_docs(
+        self,
+    ) -> None:
+        """A scalar URL string choice on list[HttpUrl] redacts passwords in errors and masks in docs."""
+
+        class Config(DotEnvConfig):
+            urls: list[HttpUrl] = Field(choices=["https://user:list-url-secret@api.example.com"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"URLS": "https://other.example.com"})
+
+        err = exc_info.value
+        assert "list-url-secret" not in str(err)
+        assert err.constraint == "choices=['https://user:***@api.example.com']"
+
+        table = Config.describe(output_format="table", truncate=False)
+        assert "list-url-secret" not in table
+        assert "<secret>" in table
+
+    def test_secret_bearing_enum_choice_masks_plain_member_in_error(self) -> None:
+        """A secret-bearing enum's plain-string member does not leak in ConstraintViolationError."""
+
+        class Credential(Enum):
+            PRIMARY = SecretStr("wrapped-secret")
+            FALLBACK = "plain-enum-secret"
+
+        class Config(DotEnvConfig):
+            credential: Credential = Field(choices=[Credential.FALLBACK])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"CREDENTIAL": "PRIMARY"})
+
+        err = exc_info.value
+        assert "plain-enum-secret" not in str(err)
+        assert err.constraint == "choices=['<secret>']"

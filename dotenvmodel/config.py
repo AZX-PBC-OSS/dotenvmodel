@@ -74,7 +74,7 @@ from dotenvmodel.metaclass import ConfigMeta
 from dotenvmodel.types import (
     BaseDsn,
     SecretStr,
-    contains_sensitive_type,
+    is_field_sensitive,
     is_sensitive_type,
     is_sensitive_value,
 )
@@ -103,12 +103,10 @@ def _masked_report_value(value: Any, field_type: TypeForm[Any]) -> Any:
 def _is_sensitive_field(field_info: FieldInfo, field_type: TypeForm[Any]) -> bool:
     """True when a field's value must be masked on error/display paths.
 
-    Combines the declared-type rule — ``SecretStr``, ``BaseDsn``, or a
-    collection/nested generic holding one of them — with the per-field
-    ``sensitive=True`` opt-in, so every masking site makes the same decision
-    from one predicate.
+    Delegates to the canonical ``dotenvmodel.types.is_field_sensitive``
+    predicate so every masking site makes the same decision.
     """
-    return field_info.sensitive or contains_sensitive_type(field_type)
+    return is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
 
 
 def _is_dsn_field(field_type: TypeForm[Any]) -> bool:
@@ -1345,7 +1343,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # "**********" and that is the stronger guarantee, so the
             # template substitution defers to it rather than replacing it.
             if template is None or is_sensitive:
-                validate_field(field_name, value, field_info, env_var_name, sensitive=is_sensitive)
+                validate_field(
+                    field_name,
+                    value,
+                    field_info,
+                    env_var_name,
+                    sensitive=is_sensitive,
+                    field_type=field_type,
+                )
             else:
                 # A str field skips the coercion route above, so the
                 # constraint path needs the same template substitution
@@ -1357,7 +1362,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 constraint_failure: tuple[str, str] | None = None
                 try:
                     validate_field(
-                        field_name, value, field_info, env_var_name, sensitive=is_sensitive
+                        field_name,
+                        value,
+                        field_info,
+                        env_var_name,
+                        sensitive=is_sensitive,
+                        field_type=field_type,
                     )
                 except ConstraintViolationError as err:
                     constraint_failure = (err.constraint, err.error_msg)

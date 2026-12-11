@@ -1360,7 +1360,7 @@ for unknown in find_unknown_env_vars([AppConfig, DatabaseConfig, RedisConfig], e
     # APP_PROT ('dotenv',) ('APP_PORT',)
 ```
 
-Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. An explicit `environ` mapping or a pre-read `dotenv_layer` can be scanned instead of the real sources, and invalid arguments fail before any dotfile is read. See [Diagnostics](docs/api-reference/diagnostics.md).
+Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. Pass `environ=` to replace `os.environ` or `dotenv_layer=` to replace the dotfile cascade (use `read_dotfiles=False` or `read_environ=False` to skip the other source), and invalid arguments fail before any dotfile is read. See [Diagnostics](docs/api-reference/diagnostics.md).
 
 ### Nested Configuration
 

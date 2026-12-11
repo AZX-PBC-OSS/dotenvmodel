@@ -1407,7 +1407,7 @@ class TestSensitiveCollectionRedaction:
             ),
             pytest.param(
                 {"default": ["tok-one"], "choices": [["other"]]},
-                "choices=[['other']]",
+                "choices=['<secret>']",
                 id="choices",
             ),
         ],

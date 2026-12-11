@@ -9,8 +9,18 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from itertools import zip_longest
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Self, get_args, get_origin, override
+from types import MappingProxyType, UnionType
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    Self,
+    Union,
+    get_args,
+    get_origin,
+    override,
+)
 from urllib.parse import ParseResult, parse_qs, unquote, urlparse
 from uuid import UUID
 
@@ -1149,13 +1159,18 @@ def is_sensitive_type(tp: TypeForm[Any]) -> bool:
     return inspect.isclass(unwrapped) and issubclass(unwrapped, (SecretStr, BaseDsn))
 
 
-def _contains_sensitive_resolved(node: Any) -> bool:
+def _contains_targets_resolved(
+    node: Any,
+    targets: tuple[type, ...],
+    *,
+    check_json_alias: bool,
+) -> bool:
     if inspect.isclass(node):
-        if issubclass(node, (SecretStr, BaseDsn)):
+        if issubclass(node, targets):
             return True
         if issubclass(node, Enum):
-            return any(isinstance(member.value, (SecretStr, BaseDsn)) for member in node)
-        if _is_runtime_json(node):
+            return any(isinstance(member.value, targets) for member in node)
+        if check_json_alias and _is_runtime_json(node):
             # Json stays opaque to full resolution so recursive payloads can work.
             # A payload that cannot even be shallow-unwrapped is nevertheless an
             # unknown security boundary, so its input must be masked on failure.
@@ -1169,10 +1184,18 @@ def _contains_sensitive_resolved(node: Any) -> bool:
         return False
     if get_origin(node) is Literal:
         return any(
-            isinstance(arg, Enum) and _contains_sensitive_resolved(type(arg))
+            isinstance(arg, Enum)
+            and _contains_targets_resolved(type(arg), targets, check_json_alias=check_json_alias)
             for arg in get_args(node)
         )
-    return any(_contains_sensitive_resolved(arg) for arg in get_args(node))
+    return any(
+        _contains_targets_resolved(arg, targets, check_json_alias=check_json_alias)
+        for arg in get_args(node)
+    )
+
+
+def _contains_sensitive_resolved(node: Any) -> bool:
+    return _contains_targets_resolved(node, (SecretStr, BaseDsn), check_json_alias=True)
 
 
 def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
@@ -1207,6 +1230,117 @@ def contains_sensitive_type(tp: TypeForm[Any]) -> bool:
     except TypeAliasResolutionError:
         return True
     return _contains_sensitive_resolved(resolved)
+
+
+def is_field_sensitive(
+    *,
+    sensitive: bool,
+    field_type: TypeForm[Any] | None = None,
+) -> bool:
+    """True when a field is sensitive via ``Field(sensitive=True)`` or its type.
+
+    The single canonical effective-sensitivity predicate combining an explicit
+    ``sensitive=True`` opt-in with ``contains_sensitive_type(field_type)``.
+    Runtime masking, schema introspection (``FieldSpec.sensitive``), constraint
+    validation, and documentation rendering all share this decision so they
+    cannot drift apart.
+
+    Args:
+        sensitive: Whether the field declared ``Field(sensitive=True)``
+        field_type: The field's declared type annotation, or ``None`` when
+            only the explicit flag is available
+
+    Returns:
+        True if the field is sensitive by explicit flag or declared type
+    """
+    return sensitive or (field_type is not None and contains_sensitive_type(field_type))
+
+
+_COLLECTION_CHOICE_TYPES = (list, tuple, set, frozenset, Mapping)
+_SECRET_PLACEHOLDER = "<secret>"
+
+
+def _unwrap_annotated_and_union_members(node: Any) -> list[Any]:
+    """Return non-None union members with ``Annotated[...]`` unwrapped."""
+    origin = get_origin(node)
+    if origin is Annotated:
+        args = get_args(node)
+        return _unwrap_annotated_and_union_members(args[0]) if args else []
+    if origin is UnionType or origin is Union:
+        members: list[Any] = []
+        for arg in get_args(node):
+            if arg is not type(None):
+                members.extend(_unwrap_annotated_and_union_members(arg))
+        return members
+    return [node]
+
+
+def _is_dsn_only_sensitive_resolved(resolved: Any) -> bool:
+    """True when ``resolved``'s sensitivity comes solely from scalar ``BaseDsn`` members."""
+    members = _unwrap_annotated_and_union_members(resolved)
+    has_dsn = False
+    for member in members:
+        if inspect.isclass(member) and issubclass(member, BaseDsn):
+            has_dsn = True
+        elif _contains_sensitive_resolved(member):
+            return False
+    return has_dsn
+
+
+def _redact_choice_value(
+    choice: object,
+    *,
+    sensitive: bool,
+    field_type: TypeForm[Any] | None = None,
+    type_sensitive: bool = False,
+    mask_plain_type_sensitive: bool = False,
+) -> object:
+    """Return a redacted form of one ``choices`` entry for errors or docs.
+
+    Shared by constraint-violation errors (``mask_plain_type_sensitive=False``)
+    and documentation/example rendering (``mask_plain_type_sensitive=True``):
+
+    - ``sensitive=True`` masks every entry wholesale as ``"<secret>"``.
+    - Collection entries on any effectively sensitive field mask wholesale as
+      ``"<secret>"`` so nested plaintext secrets or URL credentials never leak.
+    - ``BaseDsn`` instances and plain-string choices on DSN fields have URL
+      credentials redacted with ``redact_url_password()``.
+    - Secret-bearing ``Enum`` plain-string members mask as ``"<secret>"``.
+    - With ``mask_plain_type_sensitive=True``, plain-string choices on non-DSN
+      sensitive types (such as ``SecretStr``, ``SecretStr | None``, or
+      ``list[SecretStr]``) also mask as ``"<secret>"``.
+    """
+    if sensitive:
+        return _SECRET_PLACEHOLDER
+
+    effective_sensitive = is_field_sensitive(sensitive=type_sensitive, field_type=field_type) or (
+        isinstance(choice, Enum) and contains_sensitive_type(type(choice))
+    )
+    unwrapped = choice.value if isinstance(choice, Enum) else choice
+
+    if isinstance(unwrapped, _COLLECTION_CHOICE_TYPES) and effective_sensitive:
+        return _SECRET_PLACEHOLDER
+
+    if isinstance(unwrapped, BaseDsn):
+        return redact_url_password(str.__str__(unwrapped))
+
+    if isinstance(unwrapped, str):
+        resolved: Any | None = None
+        if field_type is not None:
+            try:
+                resolved = resolve_type_aliases(field_type)
+            except TypeAliasResolutionError:
+                resolved = None
+        if resolved is not None and _is_dsn_only_sensitive_resolved(resolved):
+            return redact_url_password(unwrapped)
+        if effective_sensitive and (mask_plain_type_sensitive or isinstance(choice, Enum)):
+            return _SECRET_PLACEHOLDER
+        if resolved is not None and _contains_targets_resolved(
+            resolved, (BaseDsn,), check_json_alias=False
+        ):
+            return redact_url_password(unwrapped)
+
+    return choice
 
 
 def is_sensitive_value(value: Any) -> bool:

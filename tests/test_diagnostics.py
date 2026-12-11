@@ -19,9 +19,11 @@ import logging
 import os
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+import dotenvmodel.diagnostics as diagnostics_mod
 from dotenvmodel import (
     DotEnvConfig,
     Field,
@@ -645,6 +647,135 @@ class TestInputValidation:
 
         assert _names(reports) == ["APP_PROT"]
 
+    def test_mixed_selector_and_default_env_root_rejects_ambiguous_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Mixing a declared selector with a selector-less root rejects an ambiguous cascade.
+
+        Covers both failure directions when APP_ENVIRONMENT and ENV diverge:
+        APP_ENVIRONMENT=prod with ENV=dev (false negative on .env.dev) and
+        APP_ENVIRONMENT=dev with ENV=prod (false positive on .env.dev).
+        """
+
+        class Selected(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            port: int = Field(default=8000)
+
+        class DefaultEnv(DotEnvConfig):
+            env_prefix = "WORKER_"
+            extra_policy = "forbid"
+            queue: str = Field(default="jobs")
+
+        (tmp_path / ".env.dev").write_text("WORKER_TYPO=1\n")
+        (tmp_path / ".env.prod").write_text("APP_PORT=8000\nWORKER_QUEUE=jobs\n")
+
+        # False-negative direction: APP_ENVIRONMENT=prod, ENV=dev
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        monkeypatch.setenv("ENV", "dev")
+        with pytest.raises(ValueError, match="conflicting env_selector_var") as exc_info:
+            find_unknown_env_vars([Selected, DefaultEnv], env_dir=tmp_path, read_environ=False)
+        message = str(exc_info.value)
+        assert "APP_ENVIRONMENT" in message
+        assert "ENV (default)" in message
+        assert "env=" in message
+
+        # False-positive direction: APP_ENVIRONMENT=dev, ENV=prod
+        monkeypatch.setenv("APP_ENVIRONMENT", "dev")
+        monkeypatch.setenv("ENV", "prod")
+        with pytest.raises(ValueError, match="conflicting env_selector_var") as exc_info:
+            find_unknown_env_vars([Selected, DefaultEnv], env_dir=tmp_path, read_environ=False)
+        message = str(exc_info.value)
+        assert "APP_ENVIRONMENT" in message
+        assert "ENV (default)" in message
+        assert "env=" in message
+
+    def test_explicit_env_settles_mixed_selector_and_default_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Selected(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            port: int = Field(default=8000)
+
+        class DefaultEnv(DotEnvConfig):
+            env_prefix = "WORKER_"
+            queue: str = Field(default="jobs")
+
+        (tmp_path / ".env.prod").write_text("WORKER_TYPO=1\n")
+        monkeypatch.setenv("APP_ENVIRONMENT", "dev")
+        monkeypatch.setenv("ENV", "staging")
+
+        reports = find_unknown_env_vars(
+            [Selected, DefaultEnv], env="prod", env_dir=tmp_path, read_environ=False
+        )
+
+        assert _names(reports) == ["WORKER_TYPO"]
+
+    def test_explicit_env_selector_var_env_agrees_with_selectorless_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class ExplicitEnv(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "ENV"
+            port: int = Field(default=8000)
+
+        class DefaultEnv(DotEnvConfig):
+            env_prefix = "WORKER_"
+            queue: str = Field(default="jobs")
+
+        (tmp_path / ".env.prod").write_text("APP_PROT=1\n")
+        monkeypatch.setenv("ENV", "prod")
+
+        reports = find_unknown_env_vars(
+            [ExplicitEnv, DefaultEnv], env_dir=tmp_path, read_environ=False
+        )
+
+        assert _names(reports) == ["APP_PROT"]
+
+    def test_conflicting_selectors_do_not_block_scans_that_skip_the_cascade(
+        self, tmp_path: Path
+    ) -> None:
+        """When no cascade is read (read_dotfiles=False or dotenv_layer), selectors don't conflict."""
+
+        class First(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            port: int = Field(default=8000)
+
+        class Second(DotEnvConfig):
+            env_prefix = "WORKER_"
+            env_selector_var = "WORKER_ENVIRONMENT"
+            queue: str = Field(default="jobs")
+
+        class DefaultEnv(DotEnvConfig):
+            env_prefix = "DB_"
+            host: str = Field(default="localhost")
+
+        env_only = find_unknown_env_vars(
+            [First, Second, DefaultEnv],
+            environ={"APP_PROT": "1"},
+            read_dotfiles=False,
+        )
+        assert _names(env_only) == ["APP_PROT"]
+
+        layer = DotenvLayer(values={"WORKER_TYPO": "1"}, base_dir=tmp_path, files=())
+        layer_only = find_unknown_env_vars(
+            [First, Second, DefaultEnv],
+            dotenv_layer=layer,
+            read_environ=False,
+        )
+        assert _names(layer_only) == ["WORKER_TYPO"]
+
+        # Explicit invalid env= is still validated even when no cascade is read.
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            find_unknown_env_vars(
+                [First, Second],
+                env="../prod",
+                environ={"APP_PORT": "8000"},
+                read_dotfiles=False,
+            )
+
 
 class TestScopeGuards:
     """The unbounded process environment needs a prefix scope, per root."""
@@ -784,6 +915,47 @@ class TestValuesFreeReporting:
         for report in reports:
             assert "hunter2" not in report.name
             assert all("hunter2" not in suggestion for suggestion in report.suggestions)
+
+    def test_dotfile_scan_calls_read_env_files_without_interpolation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Dotfile scanning passes interpolate=False to read_env_files."""
+        real_read_env_files = diagnostics_mod.read_env_files
+        observed_interpolate: list[bool] = []
+
+        def spy_read_env_files(*args: Any, **kwargs: Any) -> DotenvLayer:
+            observed_interpolate.append(kwargs.get("interpolate", True))
+            return real_read_env_files(*args, **kwargs)
+
+        monkeypatch.setattr(diagnostics_mod, "read_env_files", spy_read_env_files)
+        (tmp_path / ".env").write_text("APP_TOKEN=${SESSION_SECRET}\n")
+
+        reports = find_unknown_env_vars([_AppConfig], env_dir=tmp_path, read_environ=False)
+
+        assert _names(reports) == ["APP_TOKEN"]
+        assert observed_interpolate == [False]
+
+    def test_dotfile_scan_skips_read_env_files_when_layer_supplied_or_disabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """read_env_files is not invoked when dotenv_layer is supplied or read_dotfiles=False."""
+        calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+        def fail_if_called(*args: Any, **kwargs: Any) -> DotenvLayer:
+            calls.append((args, kwargs))
+            raise AssertionError("read_env_files must not be called")
+
+        monkeypatch.setattr(diagnostics_mod, "read_env_files", fail_if_called)
+
+        layer = DotenvLayer(values={"APP_FROM_LAYER": "1"}, base_dir=tmp_path, files=())
+        from_layer = find_unknown_env_vars([_AppConfig], dotenv_layer=layer, read_environ=False)
+        from_env = find_unknown_env_vars(
+            [_AppConfig], environ={"APP_FROM_ENV": "1"}, read_dotfiles=False
+        )
+
+        assert _names(from_layer) == ["APP_FROM_LAYER"]
+        assert _names(from_env) == ["APP_FROM_ENV"]
+        assert calls == []
 
     def test_environment_values_never_reach_the_report(self) -> None:
         reports = find_unknown_env_vars(

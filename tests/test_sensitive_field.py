@@ -108,7 +108,7 @@ class TestSensitiveConstraintErrors:
                 str,
                 {"choices": ["alpha", "beta"]},
                 "hunter2-choice",
-                "choices=['alpha', 'beta']",
+                "choices=['<secret>', '<secret>']",
                 id="choices",
             ),
             pytest.param(
