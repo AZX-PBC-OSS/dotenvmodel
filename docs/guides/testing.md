@@ -9,6 +9,8 @@ override covered below. The same handful of seams make every test deterministic:
 - `cached_override()` for a scoped singleton replacement
 - `is_cached()` / `peek_cached()` for reading cache state without loading
 - `tmp_path` plus the `read_dotfiles` / `read_environ` knobs for the file cascade
+- `isolated_env()` to scrub the process environment and clear a config tree's
+  caches for the duration of a block
 
 ## Unit tests with `load_from_dict()`
 
@@ -201,6 +203,97 @@ Both probes read the cache installed by `cached_override()`, and a subclass of
 a cached class reports its own cold cache (`False` / `None`) until it has been
 cached itself.
 
+## Isolating the process environment and caches
+
+`load()` reads the process environment twice: for field values, and for the six
+behavior knobs (`ENV`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
+`DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL`). A test that exercises the real
+cascade therefore inherits whatever the developer's shell, the CI runner, or a
+previous test left behind — and a `cached()` instance from an earlier test can
+outlive the inputs it was built from.
+
+`isolated_env()` gives the test a clean slate and guarantees the previous state
+comes back:
+
+```python
+from pathlib import Path
+
+from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel.testing import isolated_env
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "APP_"
+    host: str = Field(default="localhost")
+
+
+def test_dotfiles_are_read_inside_the_isolation(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("APP_HOST=base\n")
+    (tmp_path / ".env.test").write_text("APP_HOST=test\n")
+
+    with isolated_env(Settings, read_dotfiles=True):
+        settings = Settings.load(env="test", env_dir=tmp_path)
+
+    assert settings.host == "test"
+```
+
+Inside the block:
+
+- every knob variable, the config's recursive field env vars (nested sections
+  included), every `env_selector_var` in the passed config trees, and every
+  variable starting with one of its recursive `env_prefix` values are removed;
+- `DOTENV_LOAD_LOCAL` is pinned to `"false"` by default, suppressing
+  `.env.local` and `.env.{env}.local` even when `read_dotfiles=True`;
+- `DOTENV_READ_DOTFILES` follows the `read_dotfiles` argument (default
+  `False`);
+- every section class in each config's tree has its `cached()` entry cleared
+  (pass `reset_caches=False` to keep caches);
+- `env={...}` values are installed last, so they win over both the scrub and
+  the default `DOTENV_LOAD_LOCAL` / `DOTENV_READ_DOTFILES` pins (for example,
+  passing `env={"DOTENV_LOAD_LOCAL": "true"}` re-enables local dotfiles). Pass
+  only the explicit overrides the test requires — passing `os.environ` or a
+  copy of the ambient environment reinstates scrubbed variables and knobs.
+
+On exit — including when the block raises — `os.environ` is restored
+differentially to its exact pre-entry keys and values, and every cleared cache
+is restored to the instance it held before the block (or to cold). Nested
+blocks and an enclosing fixture's environment therefore compose cleanly.
+
+Invalid arguments are rejected before anything changes: the flags must be
+`bool`, every positional argument must be a concrete `DotEnvConfig` subclass,
+and `env` must map `str` to `str`.
+
+Scrubbing removes the knob variables, the config classes' declared field/alias
+names and every `env_selector_var` in the passed config trees, and every
+variable sharing any of their recursive `env_prefix` values (including variables
+no field reads). A `${VAR}`
+reference to a variable outside that scrub set still resolves against whatever
+remains in `os.environ`, so pass those names through `env={...}` (or pin
+`read_environ=False` / `interpolate_values=False` on the load) when the
+referenced variable must be fixed too.
+
+Pass no config classes to isolate only the knobs:
+
+```python
+with isolated_env():
+    settings = Settings.load(env_dir=Path("config"))
+```
+
+The block mutates process-global state, so keep it in the test that owns the
+values it sets rather than sharing it across threads.
+
+`DOTENV_KNOB_VARS` is the complete set of knob variable names, for the rare
+case that needs to scrub them by hand:
+
+```python
+import os
+
+from dotenvmodel import DOTENV_KNOB_VARS
+
+for name in DOTENV_KNOB_VARS:
+    os.environ.pop(name, None)
+```
+
 ## Cascade integration tests
 
 When the behaviour under test *is* the cascade — file precedence, environment
@@ -248,7 +341,9 @@ def test_env_specific_file_beats_the_base_file(tmp_path: Path) -> None:
 Use `monkeypatch.setenv()` for process-environment values and
 `monkeypatch.delenv(..., raising=False)` for absence. `monkeypatch` automatically
 restores the previous environment when the test ends, so no manual snapshot is
-needed.
+needed. When ambient `APP_*` variables or a warm `cached()` instance would make
+the load fragile, wrap it in `isolated_env(Settings, read_dotfiles=True)`
+(above) instead of pinning every knob by hand.
 
 For interpolation tests, write both keys into the same fixture file and let the
 real parser resolve them — that exercises the same code path production uses:
@@ -273,8 +368,10 @@ def test_value_interpolates_an_earlier_key(tmp_path: Path) -> None:
 ## Avoid these patterns
 
 - **Global `os.environ` save/restore.** Hand-rolled snapshot/teardown is easy to
-  get wrong and hides what a test actually depends on. Use `load_from_dict()` or
-  `monkeypatch`; use `tmp_path` for files.
+  get wrong and hides what a test actually depends on. Use `isolated_env()` when
+  a test genuinely must control the process environment and caches; use
+  `load_from_dict()` or `monkeypatch` when it only needs one value, and
+  `tmp_path` for files.
 - **Pydantic test idioms.** dotenvmodel is Pydantic-style, not Pydantic: there is
   no `BaseSettings`, `SettingsConfigDict`, or `model_config`, so there is nothing
   to patch there. Configure the load through the documented arguments and knobs.

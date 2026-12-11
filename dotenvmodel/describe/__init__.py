@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -22,6 +23,8 @@ from dotenvmodel.describe.renderers import (
     render_json,
     render_markdown,
     render_table,
+    validate_heading_level,
+    validate_markdown_layout,
 )
 
 if TYPE_CHECKING:
@@ -32,6 +35,9 @@ OutputFormat = Literal["table", "markdown", "json", "html", "dotenv"]
 # Formats that render every value in full unless truncation is forced. Table
 # and markdown get bounded rendering by default to keep prose readable.
 _FULL_VALUE_FORMATS = ("json", "dotenv", "html")
+
+# Formats that have somewhere to put grouped section headings.
+_GROUPED_FORMATS = ("markdown", "dotenv")
 
 
 def _resolve_truncate(output_format: OutputFormat, truncate: bool | None) -> bool:
@@ -45,6 +51,67 @@ def _resolve_truncate(output_format: OutputFormat, truncate: bool | None) -> boo
     return output_format not in _FULL_VALUE_FORMATS
 
 
+def _validate_layout(
+    output_format: OutputFormat, heading_level: int, group_by_section: bool
+) -> None:
+    """Reject layout options the requested format cannot honour.
+
+    ``group_by_section`` is a real layout only where section headings exist
+    (markdown and dotenv). Accepting it for, say, a table and silently
+    ignoring it would make the option's effect depend on a sibling argument.
+    Markdown's heading rules live in the renderer, so a direct
+    ``render_markdown()`` call is validated identically.
+    """
+    if group_by_section and output_format not in _GROUPED_FORMATS:
+        raise ValueError(
+            "group_by_section is only supported for markdown and dotenv output, "
+            f"not {output_format!r}"
+        )
+    if output_format == "markdown":
+        validate_markdown_layout(heading_level, group_by_section)
+    else:
+        validate_heading_level(heading_level)
+
+
+def _resolve_config_classes(
+    config_cls: type[DotEnvConfig] | Sequence[type[DotEnvConfig]],
+) -> tuple[type[DotEnvConfig], ...]:
+    """Validate and normalise a single config class or a sequence of them.
+
+    Runs before any rendering or file I/O, so a bad entry can never leave a
+    half-written file behind. Messages carry type names only: a mistyped
+    entry may be a mapping that holds real values.
+    """
+    # Function-local import: config.py imports this module lazily from its
+    # describe methods, so a module-level config import here would be circular.
+    from dotenvmodel.config import DotEnvConfig
+
+    raw_entries: tuple[object, ...]
+    if isinstance(config_cls, type):
+        raw_entries = (config_cls,)
+    elif isinstance(config_cls, (str, bytes, bytearray)) or not isinstance(config_cls, Sequence):
+        raise TypeError(
+            "config_cls must be a DotEnvConfig subclass or a sequence of them, "
+            f"got {type(config_cls).__name__}"
+        )
+    else:
+        raw_entries = tuple(config_cls)
+
+    resolved: list[type[DotEnvConfig]] = []
+    for entry in raw_entries:
+        if not isinstance(entry, type) or not issubclass(entry, DotEnvConfig):
+            raise TypeError(
+                f"config_cls entries must be DotEnvConfig subclasses, got {type(entry).__name__}"
+            )
+        if entry is DotEnvConfig:
+            raise TypeError(
+                "config_cls entries must be concrete DotEnvConfig subclasses, not "
+                "DotEnvConfig itself, which declares no fields"
+            )
+        resolved.append(entry)
+    return tuple(resolved)
+
+
 def describe_single(
     config_cls: type[DotEnvConfig],
     output_format: OutputFormat = "table",
@@ -53,6 +120,9 @@ def describe_single(
     *,
     truncate: bool | None = None,
     recursive: bool = True,
+    heading_level: int = 2,
+    group_by_section: bool = False,
+    include_validators: bool = True,
 ) -> str:
     """Generate documentation for a single config class.
 
@@ -67,12 +137,26 @@ def describe_single(
             `True` forces truncation; `False` renders full values everywhere.
         recursive: Whether to descend into nested `DotEnvConfig` fields
             (default `True`), emitting one row per nested leaf.
+        heading_level: Root Markdown heading depth, 1-6 (default 2). Only
+            affects `markdown` output; out-of-range or non-int values are
+            rejected in every format.
+        group_by_section: Group rendered fields by their nested section,
+            emitting a heading per section in `markdown` output and a
+            `# Section: <dotted>` banner in `dotenv` output. Only changes
+            output with `recursive=True`; with `recursive=False` there are no
+            nested leaves to group. Only supported for those two formats.
+        include_validators: Whether `validator=<name>` entries appear in the
+            constraints column. `False` hides internal hook names from the
+            generated documentation.
 
     Returns:
         Formatted string describing the configuration
 
     Raises:
-        ValueError: If output_format is not recognized
+        TypeError: If `heading_level` is not an `int`
+        ValueError: If output_format is not recognized, `heading_level` is
+            outside 1-6, `group_by_section` is requested for a format without
+            section headings, or a Markdown grouping would exceed level 6
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
@@ -82,6 +166,7 @@ def describe_single(
         AppConfig.describe(output_format="dotenv", output=".env.example")
         ```
     """
+    _validate_layout(output_format, heading_level, group_by_section)
     line_ending = line_ending if line_ending is not None else os.linesep
 
     resolved_truncate = _resolve_truncate(output_format, truncate)
@@ -90,23 +175,33 @@ def describe_single(
         truncate=resolved_truncate,
         recursive=recursive,
         dotenv=output_format == "dotenv",
+        include_validators=include_validators,
     )
 
     if output_format == "table":
         result = render_table(class_name, prefix, fields, line_ending, truncate=resolved_truncate)
     elif output_format == "markdown":
-        result = render_markdown(class_name, prefix, fields, line_ending)
+        result = render_markdown(
+            class_name,
+            prefix,
+            fields,
+            line_ending,
+            heading_level=heading_level,
+            group_by_section=group_by_section,
+        )
     elif output_format == "json":
         result = render_json(class_name, prefix, fields, line_ending)
     elif output_format == "html":
         result = render_html(class_name, prefix, fields, line_ending)
     elif output_format == "dotenv":
-        result = render_dotenv(class_name, prefix, fields, line_ending)
+        result = render_dotenv(
+            class_name, prefix, fields, line_ending, group_by_section=group_by_section
+        )
     else:
         raise ValueError(f"Unknown output_format: {output_format}")
 
     if output:
-        Path(output).write_text(result, encoding="utf-8")
+        Path(output).write_text(result, encoding="utf-8", newline="")
 
     return result
 
@@ -119,6 +214,9 @@ def describe_configs(
     *,
     truncate: bool | None = None,
     recursive: bool = True,
+    heading_level: int = 2,
+    group_by_section: bool = False,
+    include_validators: bool = True,
 ) -> str:
     """Generate documentation for multiple config classes.
 
@@ -131,12 +229,19 @@ def describe_configs(
             constraints (see `describe_single()`)
         recursive: Whether to descend into nested `DotEnvConfig` fields
             (see `describe_single()`)
+        heading_level: Root Markdown heading depth, 1-6 (see `describe_single()`)
+        group_by_section: Group each configuration's fields by nested section
+            (see `describe_single()`)
+        include_validators: Whether `validator=<name>` entries appear in the
+            constraints column (see `describe_single()`)
 
     Returns:
         Formatted string describing all configurations
 
     Raises:
-        ValueError: If output_format is not recognized
+        TypeError: If `heading_level` has the wrong type
+        ValueError: If output_format is not recognized or a layout option is
+            not supported by it
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
@@ -146,6 +251,7 @@ def describe_configs(
                          output="docs/configuration.md")
         ```
     """
+    _validate_layout(output_format, heading_level, group_by_section)
     if not config_classes:
         return "No configuration classes provided."
 
@@ -159,6 +265,7 @@ def describe_configs(
                 cls,
                 truncate=resolved_truncate,
                 recursive=recursive,
+                include_validators=include_validators,
             )
             results.append(build_json_data(class_name, prefix, fields))
         result = json.dumps(results, indent=2)
@@ -172,6 +279,9 @@ def describe_configs(
                 line_ending=line_ending,
                 truncate=truncate,
                 recursive=recursive,
+                heading_level=heading_level,
+                group_by_section=group_by_section,
+                include_validators=include_validators,
             )
             for cls in config_classes
         ]
@@ -185,37 +295,111 @@ def describe_configs(
         result = separator.join(sections)
 
     if output:
-        Path(output).write_text(result, encoding="utf-8")
+        Path(output).write_text(result, encoding="utf-8", newline="")
 
     return result
 
 
 def generate_env_example(
-    config_cls: type[DotEnvConfig],
+    config_cls: type[DotEnvConfig] | Sequence[type[DotEnvConfig]],
     output: str | Path | None = None,
     *,
     recursive: bool = True,
+    line_ending: str | None = None,
+    comment_required: bool = False,
+    include_header: bool = True,
+    include_validators: bool = True,
+    group_by_section: bool = False,
 ) -> str:
-    """Generate a .env.example file for onboarding.
+    """Generate a .env.example file for one or more configuration classes.
 
-    Convenience wrapper around describe_single with output_format="dotenv".
+    A single class renders exactly like ``describe(output_format="dotenv")``
+    with the same defaults, so the two entry points cannot drift. A sequence
+    renders each class's block in order, separated by one blank line, which
+    lets an application with several config roots ship one template.
 
     Args:
-        config_cls: The DotEnvConfig subclass to generate example for
+        config_cls: One `DotEnvConfig` subclass, or a sequence of them.
+            Every entry is validated before any rendering or file I/O; an
+            empty sequence returns an empty string.
         output: Optional file path to save the .env.example to
         recursive: Whether to descend into nested `DotEnvConfig` fields
             (default `True`), emitting each nested leaf's real env var.
+        line_ending: Line ending to use. If None, uses platform default.
+        comment_required: Render required fields' value lines commented out
+            (`# VAR=`) instead of active (`VAR=`).
+        include_header: Whether to emit the `# Configuration for ...` banner.
+        include_validators: Whether `validator=<name>` entries appear in the
+            constraints comment.
+        group_by_section: Emit a `# Section: <dotted>` banner before each
+            nested section. Only has an effect with `recursive=True`; with
+            `recursive=False` there are no nested leaves to group.
 
     Returns:
         .env.example file content as a string
 
     Raises:
+        TypeError: If `config_cls` is not a `DotEnvConfig` subclass or a
+            sequence of them, or an entry is not a concrete subclass
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
     Example:
         ```python
         AppConfig.generate_env_example(output=".env.example")
+        generate_env_example([AppConfig, DatabaseConfig],
+                             output=".env.example", comment_required=True)
         ```
     """
-    return describe_single(config_cls, output_format="dotenv", output=output, recursive=recursive)
+    config_classes = _resolve_config_classes(config_cls)
+    resolved_line_ending = line_ending if line_ending is not None else os.linesep
+
+    sections = [
+        _render_dotenv_example(
+            cls,
+            recursive=recursive,
+            line_ending=resolved_line_ending,
+            comment_required=comment_required,
+            include_header=include_header,
+            include_validators=include_validators,
+            group_by_section=group_by_section,
+        )
+        for cls in config_classes
+    ]
+    # A config with no fields renders nothing once the header is suppressed;
+    # filtering those blocks keeps the file free of stray blank lines.
+    result = resolved_line_ending.join(section for section in sections if section)
+
+    if output:
+        Path(output).write_text(result, encoding="utf-8", newline="")
+
+    return result
+
+
+def _render_dotenv_example(
+    config_cls: type[DotEnvConfig],
+    *,
+    recursive: bool,
+    line_ending: str,
+    comment_required: bool,
+    include_header: bool,
+    include_validators: bool,
+    group_by_section: bool,
+) -> str:
+    """Render one class's .env.example block with the generate-only knobs."""
+    class_name, prefix, fields = describe_class(
+        config_cls,
+        truncate=False,
+        recursive=recursive,
+        dotenv=True,
+        include_validators=include_validators,
+    )
+    return render_dotenv(
+        class_name,
+        prefix,
+        fields,
+        line_ending,
+        comment_required=comment_required,
+        include_header=include_header,
+        group_by_section=group_by_section,
+    )

@@ -428,6 +428,18 @@ class Config(DotEnvConfig):
     timeout: float = Field(default=30.0, description="Request timeout in seconds")
 ```
 
+### Field Examples
+
+Declare a public placeholder for a field. It appears in the `Example` column of the table, markdown, and HTML formats, as an `"example"` key in JSON, and as a comment line in `.env.example`:
+
+```python
+class Config(DotEnvConfig):
+    api_url: str = Field(example="https://api.example.com/v1")
+    api_key: SecretStr = Field(default=SecretStr("change_me"), example="sk-your-key-here")
+```
+
+An example is documentation, never a runtime value: it never pre-fills a required variable's active `VAR=` line, and on a sensitive field with a masked default it replaces the generic `your_secret_here` placeholder. Output is unchanged when no field declares one. See [Examples and Placeholders](docs/guides/configuration-docs.md#examples-and-placeholders) for how each format renders it.
+
 ### String Stripping
 
 Raw environment values often come with stray whitespace or wrapping quotes. Use `strip` to clean string-like values (`str`, `SecretStr`, their `Optional` forms, `str` subclasses like `HttpUrl`, and `Literal["a", "b"]` fields whose every member is `str`) **before** coercion and validation:
@@ -688,6 +700,8 @@ Every load behavior knob resolves through argument > environment variable > defa
 | `read_dotfiles` | `DOTENV_READ_DOTFILES` | `True` |
 | `read_environ` | `DOTENV_READ_ENVIRON` | `True` |
 | `load_local` | `DOTENV_LOAD_LOCAL` | `True`, except `False` when env is `test` |
+
+The complete set of knob variable names is exported as `DOTENV_KNOB_VARS`, so a test can scrub them without keeping a drifting copy of its own.
 
 See [CHANGELOG.md](CHANGELOG.md) for release history and upgrade notes.
 
@@ -1070,6 +1084,21 @@ print(Settings.describe(output_format="dotenv"))
 
 Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output. In that mode a nested section is rendered as one opaque, non-loadable placeholder row (e.g. `# WARDEN_OIDC=OIDCSettings(...)` showing the section's repr) rather than as settable environment variables — only the recursive output's leaf env vars load back.
 
+### Markdown Heading and Section Controls
+
+Markdown output defaults to a level-2 root heading. `heading_level` (1–6) lets the generated table sit correctly inside a larger documentation page, and `group_by_section=True` gives each nested config section its own subheading and table. `include_validators=False` drops `validator=<name>` entries while keeping every other constraint.
+
+```python
+Settings.describe(
+    output_format="markdown",
+    heading_level=3,
+    group_by_section=True,  # `#### Section: oidc` and its own table
+    include_validators=False,
+)
+```
+
+Section subheadings render one level below the root, so `heading_level=6` with `group_by_section=True` raises `ValueError`; a non-`int` `heading_level` or one outside 1–6 is rejected too. `group_by_section` is supported for `markdown` and `dotenv` output only, and raises `ValueError` for `table`, `html`, or `json` rather than silently rendering an ungrouped table. The same keywords are accepted by `describe_configs()`.
+
 ### Truncating Values
 
 Long values, descriptions, and constraints are truncated in the `table` and `markdown` formats by default; `json`, `dotenv`, and `html` render them in full. The `truncate` keyword overrides this per call:
@@ -1157,9 +1186,21 @@ The `.env.example` file includes:
 - **Type information** - Shows the expected Python type
 - **Parsing hints** - Explains how to format complex types (e.g., "comma-separated values" for lists)
 - **Constraints** - Documents validation rules (min/max length, numeric ranges, etc.)
-- **Examples** - Shows example values for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
+- **Examples** - Shows an author-declared `Field(example=...)` for any field, and generic type-based examples for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
 - **Commented defaults** - Optional fields are commented out with their default values
 - **Secret handling** - SecretStr fields are masked appropriately
+
+`generate_env_example()` also accepts `line_ending`, `comment_required` (write required value lines as `# VAR=`), `include_header` (omit the `# Configuration for ...` banner), `include_validators` (hide `validator=<name>` from the constraints comment), and `group_by_section` (emit a `# Section: <dotted>` banner before each nested section).
+
+Pass a list of config classes to render one combined `.env.example`; every entry is validated before rendering or file I/O, blocks appear in order separated by one blank line, and an empty list returns `""`:
+
+```python
+from dotenvmodel import generate_env_example
+
+generate_env_example([AppConfig, DatabaseConfig], output=".env.example", comment_required=True)
+```
+
+`AppConfig.generate_env_example()` keeps its single-class form and matches `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output.
 
 ### Document Multiple Configurations
 
@@ -1194,15 +1235,10 @@ print(all_docs)
 # Generate .env.example with helpful comments and type information
 AppConfig.generate_env_example(output=".env.example")
 
-# Or combine multiple configs
-from dotenvmodel import describe_configs
+# Or combine every configuration root into one template
+from dotenvmodel import generate_env_example
 
-with open(".env.example", "w") as f:
-    f.write("# Application Configuration\n\n")
-    f.write("# Copy this file to .env and fill in the values\n\n")
-    for config_cls in [AppConfig, DatabaseConfig, RedisConfig]:
-        f.write(config_cls.generate_env_example())
-        f.write("\n\n")
+generate_env_example([AppConfig, DatabaseConfig, RedisConfig], output=".env.example")
 ```
 
 **2. CI Configuration Validation:**
@@ -1671,6 +1707,21 @@ def reset_config_cache():
 ```
 
 See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
+
+When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins `.env.local` off by default, clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override the default pins, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
+
+```python
+from dotenvmodel.testing import isolated_env
+
+
+def test_dotenv_cascade(tmp_path):
+    (tmp_path / ".env").write_text("APP_PORT=9000\n")
+
+    with isolated_env(AppConfig, read_dotfiles=True):
+        assert AppConfig.load(env="dev", env_dir=tmp_path).port == 9000
+```
+
+See the [Testing guide](docs/guides/testing.md#isolating-the-process-environment-and-caches) for the full isolation contract.
 
 ## Best Practices
 

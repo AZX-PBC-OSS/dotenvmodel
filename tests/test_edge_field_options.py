@@ -382,3 +382,116 @@ class TestAliasDeclarations:
         assert Field(alias=["A", "B"]) == Field(alias=["A", "B"])
         assert Field(alias=["A", "B"]) != Field(alias=["A"])
         assert Field(alias=["A", "B"]) != Field(alias="A")
+
+
+class TestFieldExampleOption:
+    """`Field(example=...)` is a validated, public placeholder declaration."""
+
+    def test_defaults_to_none_on_both_constructors(self) -> None:
+        assert Field().example is None
+        assert FieldInfo().example is None
+
+    def test_empty_string_is_a_valid_example(self) -> None:
+        assert Field(example="").example == ""
+        assert FieldInfo(example="").example == ""
+
+    def test_example_is_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            Field(None, "placeholder")  # type: ignore[call-arg]  # ty: ignore[too-many-positional-arguments]
+        with pytest.raises(TypeError):
+            FieldInfo(None, "placeholder")  # type: ignore[call-arg]  # ty: ignore[too-many-positional-arguments]
+
+    @pytest.mark.parametrize(
+        "value",
+        [0, 1.5, True, b"placeholder", ["placeholder"], {"placeholder": "value"}],
+        ids=["int", "float", "bool", "bytes", "list", "dict"],
+    )
+    def test_rejects_non_str_example(self, value: Any) -> None:
+        with pytest.raises(TypeError, match="example must be str or None"):
+            Field(example=value)
+
+    @pytest.mark.parametrize(
+        "character",
+        ["\x00", "\n", "\r", "\t", "\x1f", "\x7f", "\x85", "\x9f", "\u2028", "\u2029"],
+        ids=[
+            "nul",
+            "line-feed",
+            "carriage-return",
+            "tab",
+            "unit-separator",
+            "delete",
+            "next-line",
+            "c1-max",
+            "line-separator",
+            "paragraph-separator",
+        ],
+    )
+    def test_rejects_control_characters_and_unicode_line_separators(self, character: str) -> None:
+        with pytest.raises(ValueError, match="example must not contain"):
+            Field(example=f"https://example.com{character}APP_KEY=leaked")
+
+    def test_rejection_message_never_echoes_the_rejected_value(self) -> None:
+        rejected = "https://example.com\nAPP_KEY=leaked"
+
+        with pytest.raises(ValueError) as excinfo:
+            Field(example=rejected)
+
+        message = str(excinfo.value)
+        assert "APP_KEY" not in message
+        assert "https://example.com" not in message
+        assert "\n" not in message
+
+    @pytest.mark.parametrize(
+        "example",
+        [
+            "https://api.example.com/v1?region=eu&tier=gold",
+            "sk-your-key-here",
+            "naïve placeholder",
+            "two  spaces",
+            "quote \" and ' apostrophe",
+            "${TOKEN}",
+            "-",
+        ],
+        ids=["url", "token", "unicode", "spaces", "quotes", "interpolation-syntax", "dash"],
+    )
+    def test_accepts_public_placeholder_text_verbatim(self, example: str) -> None:
+        assert Field(example=example).example == example
+
+    def test_example_survives_inheritance_and_class_default_resolution(self) -> None:
+        class Base(DotEnvConfig):
+            url_unquote_secrets = False
+            token: SecretStr = Field(example="sk-placeholder")
+
+        class Child(Base):
+            @field_validator("token")
+            def normalize(self, value: SecretStr, ctx: ValidatorContext) -> SecretStr:
+                return value
+
+        inherited = Child.get_fields()["token"][1]
+        resolved = inherited.with_class_defaults(
+            url_unquote=True, interpolate=True, always_copy=True
+        )
+
+        assert inherited is not Base.get_fields()["token"][1]
+        assert inherited.example == "sk-placeholder"
+        assert resolved is not inherited
+        assert resolved.example == "sk-placeholder"
+
+    def test_redeclaring_a_field_resets_the_example(self) -> None:
+        class Base(DotEnvConfig):
+            token: str = Field(default="x", example="placeholder")
+
+        class Redeclared(Base):
+            token: str = Field(default="x")
+
+        assert Redeclared.get_fields()["token"][1].example is None
+
+    def test_example_participates_in_equality(self) -> None:
+        assert Field(example="a") == Field(example="a")
+        assert Field(example="a") != Field(example="b")
+        assert Field() != Field(example="")
+
+    def test_repr_shows_a_declared_example(self) -> None:
+        assert "example='placeholder'" in repr(Field(example="placeholder"))
+        assert "example=''" in repr(Field(example=""))
+        assert "example" not in repr(Field())

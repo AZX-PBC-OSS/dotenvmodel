@@ -1,0 +1,1707 @@
+"""Behavioural tests for the Pydantic v2 integration of dotenvmodel types.
+
+The integration is optional: Pydantic is a development dependency used only to
+prove that ``SecretStr``, the DSN types, and ``DotEnvConfig`` behave as native
+``BaseModel`` fields without becoming runtime dependencies of the package.
+
+An assembled multi-config application journey additionally proves the delivered
+features compose through the real public entry points: generated documentation,
+a hermetic `.env` load inside ``isolated_env()``, and Pydantic embedding with
+the same secret masking on every surface.
+"""
+
+import importlib.metadata
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Literal, NoReturn
+from uuid import UUID
+
+import pytest
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    StringConstraints,
+    ValidationError,
+    create_model,
+)
+from pydantic import Field as PydanticField
+
+from dotenvmodel import (
+    BaseDsn,
+    DotEnvConfig,
+    Field,
+    HttpUrl,
+    Json,
+    PostgresDsn,
+    RedisDsn,
+    SecretStr,
+    ValidatorContext,
+    describe_configs,
+    generate_env_example,
+)
+from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel.loading import LoadParams
+from dotenvmodel.testing import isolated_env
+from tests.conftest import assert_secret_absent_from_chain
+
+
+class CustomDsn(BaseDsn):
+    """A custom DSN subclass exercising the inherited Pydantic hook."""
+
+    allowed_schemes = ("custom",)
+
+
+class Credential(Enum):
+    """An enum whose member values are themselves secret material."""
+
+    PROD = SecretStr("prod-token")
+    DEV = SecretStr("dev-token")
+
+
+type CredentialAlias = Credential
+
+
+class Section(DotEnvConfig):
+    """A nested configuration section shared by the interop tests."""
+
+    token: SecretStr = Field()
+    host: HttpUrl = Field(default=HttpUrl("http://localhost"))
+
+
+type SectionAlias = Section
+
+
+class FlatConfig(DotEnvConfig):
+    """A flat config covering every masking decision JSON serialization makes."""
+
+    api_key: SecretStr = Field()
+    endpoint: HttpUrl = Field()
+    database_url: PostgresDsn = Field()
+    note: str = Field(default="plain", sensitive=True)
+    scopes: list[SecretStr] = Field(default_factory=list)
+    webhooks: list[str] = Field(default_factory=list, sensitive=True)
+    section: Section = Field()
+
+
+FLAT_INPUT = {
+    "api_key": "s3cr3t-api-key",
+    "endpoint": "https://api.example.com/v1",
+    "database_url": "postgresql://dbuser:dbpass@db.example.com:5432/app",
+    "note": "a-plain-secret",
+    "scopes": [SecretStr("scope-a"), SecretStr("scope-b")],
+    "webhooks": ["https://hooks.example.com/a"],
+    "section": {"token": "section-secret"},
+}
+
+
+class TestSecretStrInterop:
+    """`SecretStr` keeps its wrapper in Python mode and masks every JSON surface."""
+
+    def test_accepts_str_and_instance_and_preserves_wrapper(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+
+        from_str = Model.model_validate({"key": "hunter2"})
+        from_instance = Model.model_validate({"key": SecretStr("hunter2")})
+
+        dumped = from_str.model_dump(mode="python")
+        assert isinstance(dumped["key"], SecretStr)
+        assert dumped["key"].get_secret_value() == "hunter2"
+        assert from_instance.key.get_secret_value() == "hunter2"
+
+    def test_json_dump_and_dump_json_replace_the_value_with_the_mask(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+            optional_key: SecretStr | None = None
+
+        model = Model.model_validate({"key": "hunter2"})
+
+        assert model.model_dump(mode="json") == {
+            "key": SENSITIVE_MASK,
+            "optional_key": None,
+        }
+        assert json.loads(model.model_dump_json()) == {
+            "key": SENSITIVE_MASK,
+            "optional_key": None,
+        }
+
+    def test_validate_json_accepts_plain_text_and_masks_the_dump(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+
+        model = Model.model_validate_json('{"key":"hunter2"}')
+
+        assert model.key.get_secret_value() == "hunter2"
+        assert model.model_dump(mode="json")["key"] == SENSITIVE_MASK
+
+    def test_subclass_is_constructed_and_preserved(self) -> None:
+        class ApiKey(SecretStr):
+            pass
+
+        class Model(BaseModel):
+            key: ApiKey
+
+        model = Model.model_validate({"key": "hunter2"})
+
+        assert isinstance(model.key, ApiKey)
+        assert isinstance(model.model_dump(mode="python")["key"], ApiKey)
+        assert model.model_dump(mode="json")["key"] == SENSITIVE_MASK
+
+    def test_json_schema_is_a_write_only_password(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+            optional_key: SecretStr | None = None
+
+        properties = Model.model_json_schema()["properties"]
+        optional = properties["optional_key"]["anyOf"]
+        assert any(
+            item.get("format") == "password" and item.get("writeOnly") is True for item in optional
+        )
+        assert properties["key"]["type"] == "string"
+        assert properties["key"]["format"] == "password"
+        assert properties["key"]["writeOnly"] is True
+
+    def test_invalid_input_reports_the_type_without_a_secret_value(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+            port: int
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"key": "hunter2", "port": "not-an-integer"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_non_string_input_does_not_leak_secret_bytes(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"key": b"hunter2-from-environb"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-from-environb")
+        assert "hunter2-from-environb" not in exc_info.value.json()
+        error_input = exc_info.value.errors()[0]["input"]
+        assert not hasattr(error_input, "raw")
+
+    def test_non_string_error_detaches_preexisting_exception_context(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"key": b"hunter2-from-environb"})
+
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    def test_host_hide_input_in_errors_prevents_outer_validator_plaintext_leak(self) -> None:
+        def reject_key(value: SecretStr) -> SecretStr:
+            raise ValueError("key was rejected")
+
+        class Model(BaseModel):
+            model_config = ConfigDict(hide_input_in_errors=True)
+            key: Annotated[SecretStr, AfterValidator(reject_key)]
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"key": "hunter2"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+        assert "hunter2" not in exc_info.value.json(include_input=False)
+        assert "hunter2" not in repr(exc_info.value.errors(include_input=False))
+
+    def test_subclass_rejection_does_not_leak_the_rejected_value(self) -> None:
+        class StrictKey(SecretStr):
+            def __init__(self, value: str) -> None:
+                if len(value) < 8:
+                    raise ValueError(f"key too short: {value}")
+                super().__init__(value)
+
+        class Model(BaseModel):
+            key: StrictKey
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"key": "short"})
+
+        assert_secret_absent_from_chain(exc_info.value, "short")
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert_secret_absent_from_chain(context_error, "short")
+        error_input = error["input"]
+        assert not hasattr(error_input, "raw")
+
+    def test_length_and_strict_constraints_raise_validation_error(self) -> None:
+        class Model(BaseModel):
+            model_config = ConfigDict(hide_input_in_errors=True)
+            password: SecretStr = PydanticField(min_length=8, max_length=16)
+            token: Annotated[SecretStr, StringConstraints(min_length=8, max_length=16, strict=True)]
+
+        ok_from_str = Model.model_validate({"password": "long-enough", "token": "valid-token-12"})
+        ok_from_instance = Model.model_validate(
+            {"password": SecretStr("long-enough"), "token": SecretStr("valid-token-12")}
+        )
+        assert ok_from_str.password.get_secret_value() == "long-enough"
+        assert ok_from_instance.token.get_secret_value() == "valid-token-12"
+
+        # Existing SecretStr instance failing min_length stays masked everywhere.
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {"password": SecretStr("pw123"), "token": SecretStr("valid-token-12")}
+            )
+        assert exc_info.value.errors()[0]["type"] == "too_short"
+        assert_secret_absent_from_chain(exc_info.value, "pw123")
+        assert "pw123" not in exc_info.value.json()
+
+        # Raw string failing min_length produces too_short and honours host hiding.
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"password": "pw123", "token": "valid-token-12"})
+        assert exc_info.value.errors()[0]["type"] == "too_short"
+        assert_secret_absent_from_chain(exc_info.value, "pw123")
+        assert "pw123" not in exc_info.value.json(include_input=False)
+        assert "pw123" not in repr(exc_info.value.errors(include_input=False))
+
+        # Raw string failing max_length produces too_long.
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {"password": "way-too-long-secret-value", "token": "valid-token-12"}
+            )
+        assert exc_info.value.errors()[0]["type"] == "too_long"
+        assert_secret_absent_from_chain(exc_info.value, "way-too-long-secret-value")
+
+        # JSON Schema preserves both password metadata and length bounds.
+        props = Model.model_json_schema()["properties"]
+        assert props["password"]["format"] == "password"
+        assert props["password"]["writeOnly"] is True
+        assert props["password"]["minLength"] == 8
+        assert props["password"]["maxLength"] == 16
+        assert props["token"]["minLength"] == 8
+        assert props["token"]["maxLength"] == 16
+
+    def test_embedded_config_enforces_secret_length_and_regex_without_leaking(self) -> None:
+        class CredConfig(DotEnvConfig):
+            password: SecretStr = Field(min_length=8, regex=r"^[a-z0-9-]+$")
+
+        class Model(BaseModel):
+            cfg: CredConfig
+
+        ok = Model.model_validate({"cfg": {"password": "long-enough-1"}})
+        assert ok.cfg.password.get_secret_value() == "long-enough-1"
+
+        for bad in ("pw123", "INVALID!PASSWORD"):
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": {"password": bad}})
+            assert_secret_absent_from_chain(exc_info.value, bad)
+            assert bad not in exc_info.value.json()
+
+
+class TestDsnInterop:
+    """DSN hooks validate the concrete subclass and round-trip JSON losslessly."""
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "value"),
+        [
+            pytest.param(HttpUrl, "https://api.example.com/v1", id="http-url"),
+            pytest.param(PostgresDsn, "postgresql://user:pass@db.example.com/app", id="postgres"),
+            pytest.param(RedisDsn, "redis://cache.example.com:6380/2", id="redis"),
+            pytest.param(CustomDsn, "custom://service.example.com/resource", id="custom"),
+        ],
+    )
+    def test_str_is_validated_into_the_declared_subclass(
+        self, dsn_type: type[BaseDsn], value: str
+    ) -> None:
+        model_cls = create_model("DsnModel", dsn=(dsn_type, ...))
+        model = model_cls.model_validate({"dsn": value})
+        dumped = model.model_dump(mode="python")
+
+        assert isinstance(dumped["dsn"], dsn_type)
+        assert str(dumped["dsn"]) == value
+        assert model.model_dump(mode="json")["dsn"] == value
+        assert type(model.model_dump(mode="json")["dsn"]) is str
+
+    def test_instance_is_accepted_unchanged(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        dsn = PostgresDsn("postgresql://user:pass@db.example.com/app")
+        model = Model.model_validate({"dsn": dsn})
+
+        assert model.dsn is dsn
+
+    def test_validate_json_round_trips_a_usable_connection_string(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        raw = "postgresql+asyncpg://user:p%40ss@db.example.com:6432/app?sslmode=require"
+        model = Model.model_validate_json(f'{{"dsn":"{raw}"}}')
+
+        assert model.dsn.password == "p@ss"
+        assert model.model_dump(mode="json")["dsn"] == raw
+
+    def test_json_schema_is_a_uri_string(self) -> None:
+        class Model(BaseModel):
+            dsn: HttpUrl
+            optional_dsn: PostgresDsn | None = None
+
+        properties = Model.model_json_schema()["properties"]
+        optional = properties["optional_dsn"]["anyOf"]
+        assert any(item.get("format") == "uri" for item in optional)
+        assert properties["dsn"]["type"] == "string"
+        assert properties["dsn"]["format"] == "uri"
+
+    def test_invalid_dsn_error_never_contains_the_password(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": "postgresql://dbuser:supersecret@example.com:notaport/db"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+
+    def test_non_string_input_does_not_leak_a_dsn_password(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": b"postgresql://dbuser:supersecret@example.com/db"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        assert "supersecret" not in exc_info.value.json()
+        error_input = exc_info.value.errors()[0]["input"]
+        assert not hasattr(error_input, "raw")
+
+    def test_scheme_less_input_does_not_leak_its_password(self) -> None:
+        class Model(BaseModel):
+            dsn: HttpUrl
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": "admin:supersecret@example.com"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+
+    def test_custom_subclass_rejection_does_not_leak_credentials(self) -> None:
+        class RejectingDsn(BaseDsn):
+            @classmethod
+            def _parse_url(cls, value: str) -> NoReturn:
+                raise ValueError(f"rejected connection string: {value}")
+
+        class Model(BaseModel):
+            dsn: RejectingDsn
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": "custom://user:supersecret@example.com/db"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert_secret_absent_from_chain(context_error, "supersecret")
+        error_input = error["input"]
+        assert not hasattr(error_input, "raw")
+
+    def test_non_string_error_detaches_preexisting_exception_context(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"dsn": b"postgresql://dbuser:supersecret@example.com/db"})
+
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    def test_custom_subclass_type_error_is_redacted_and_reported_as_validation(self) -> None:
+        class RejectingDsn(BaseDsn):
+            @classmethod
+            def _parse_url(cls, value: str) -> NoReturn:
+                raise TypeError(f"rejected connection string: {value}")
+
+        class Model(BaseModel):
+            dsn: RejectingDsn
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": "custom://user:supersecret@example.com/db"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert_secret_absent_from_chain(context_error, "supersecret")
+        error_input = error["input"]
+        assert not hasattr(error_input, "raw")
+
+
+class TestDotEnvConfigInterop:
+    """Embedding a config as a Pydantic field validates mappings hermetically."""
+
+    def test_python_dump_preserves_wrappers_and_json_dump_masks(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        model = Model.model_validate({"cfg": FLAT_INPUT})
+        dumped = model.model_dump(mode="python")
+
+        assert isinstance(dumped["cfg"]["api_key"], SecretStr)
+        assert isinstance(dumped["cfg"]["endpoint"], HttpUrl)
+        assert isinstance(dumped["cfg"]["database_url"], PostgresDsn)
+        assert [scope.get_secret_value() for scope in dumped["cfg"]["scopes"]] == [
+            "scope-a",
+            "scope-b",
+        ]
+        assert dumped["cfg"]["note"] == "a-plain-secret"
+        assert isinstance(dumped["cfg"]["section"]["token"], SecretStr)
+
+        masked = model.model_dump(mode="json")["cfg"]
+        assert masked["api_key"] == SENSITIVE_MASK
+        assert masked["note"] == SENSITIVE_MASK
+        assert masked["scopes"] == SENSITIVE_MASK
+        assert masked["webhooks"] == SENSITIVE_MASK
+        assert masked["section"]["token"] == SENSITIVE_MASK
+        assert masked["endpoint"] == "https://api.example.com/v1"
+        assert masked["database_url"] == FLAT_INPUT["database_url"]
+        assert masked["section"]["host"] == "http://localhost"
+
+    def test_dump_json_uses_the_same_masking(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        model = Model.model_validate({"cfg": FLAT_INPUT})
+        dumped = model.model_dump_json()
+
+        assert '"api_key":"**********"' in dumped
+        assert '"scopes":"**********"' in dumped
+        assert f'"database_url":"{FLAT_INPUT["database_url"]}"' in dumped
+
+    def test_instance_is_accepted_unchanged(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        config = Model.model_validate({"cfg": FLAT_INPUT}).cfg
+        again = Model.model_validate({"cfg": config}).cfg
+
+        assert again is config
+
+    def test_sensitive_dsn_field_is_masked_although_dsns_round_trip(self) -> None:
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field(sensitive=True)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate(
+            {"cfg": {"database_url": "postgresql://dbuser:dbpass@db.example.com/app"}}
+        )
+
+        assert isinstance(model.cfg.database_url, PostgresDsn)
+        assert model.model_dump(mode="json")["cfg"]["database_url"] == SENSITIVE_MASK
+
+    def test_nested_sensitive_plain_value_is_masked_in_json(self) -> None:
+        class Credentials(DotEnvConfig):
+            password: str = Field(sensitive=True)
+
+        class Config(DotEnvConfig):
+            credentials: Credentials = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate({"cfg": {"credentials": {"password": "nested-secret"}}})
+
+        assert model.model_dump(mode="python")["cfg"]["credentials"]["password"] == (
+            "nested-secret"
+        )
+        assert model.model_dump(mode="json")["cfg"]["credentials"]["password"] == (SENSITIVE_MASK)
+        assert "nested-secret" not in model.model_dump_json()
+
+    def test_optional_sensitive_none_remains_null_in_json(self) -> None:
+        class Config(DotEnvConfig):
+            password: str | None = Field(default=None, sensitive=True)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate({"cfg": {}})
+
+        assert model.model_dump(mode="json") == {"cfg": {"password": None}}
+        assert json.loads(model.model_dump_json()) == {"cfg": {"password": None}}
+
+    def test_validate_json_builds_the_config_from_a_mapping(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        model = Model.model_validate_json(
+            '{"cfg": {'
+            '"api_key": "s3cr3t-api-key",'
+            '"endpoint": "https://api.example.com/v1",'
+            '"database_url": "postgresql://dbuser:dbpass@db.example.com:5432/app",'
+            '"section": {"token": "section-secret"}'
+            "}}"
+        )
+
+        assert model.cfg.api_key.get_secret_value() == "s3cr3t-api-key"
+        assert model.model_dump(mode="json")["cfg"]["section"]["token"] == SENSITIVE_MASK
+
+    def test_empty_mapping_resolves_required_defaults(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate({"cfg": {}})
+
+        assert model.cfg.port == 8000
+
+    def test_validation_json_schema_publishes_required_fields_and_forbids_extras(self) -> None:
+        class AllDefaultSection(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        class ConfigWithSections(DotEnvConfig):
+            defaulted_section: AllDefaultSection = Field()
+            optional_section: Section | None = Field(default=None)
+            required_optional_section: AllDefaultSection | None = Field(...)
+
+        class Model(BaseModel):
+            cfg: FlatConfig
+            sections: ConfigWithSections
+
+        schema = Model.model_json_schema(mode="validation")
+        flat_schema = schema["properties"]["cfg"]
+
+        assert flat_schema["type"] == "object"
+        assert flat_schema["additionalProperties"] is False
+        assert set(flat_schema["required"]) == {"api_key", "endpoint", "database_url", "section"}
+        assert flat_schema["properties"]["api_key"]["format"] == "password"
+        assert flat_schema["properties"]["endpoint"]["format"] == "uri"
+
+        section_schema = flat_schema["properties"]["section"]
+        assert section_schema["type"] == "object"
+        assert section_schema["additionalProperties"] is False
+        assert section_schema["required"] == ["token"]
+
+        sections_schema = schema["properties"]["sections"]
+        assert sections_schema["additionalProperties"] is False
+        # Non-optional section with all defaults can be omitted; absentable optional
+        # section can be omitted; explicitly required optional section cannot.
+        assert sections_schema["required"] == ["required_optional_section"]
+
+    def test_serialization_mode_json_schema_describes_the_dumped_object(self) -> None:
+        class Color(Enum):
+            RED = "red"
+            BLUE = "blue"
+
+        class RichDumpConfig(DotEnvConfig):
+            port: int = Field(default=8000)
+            debug: bool = Field(default=False)
+            price: Decimal = Field(default=Decimal("12.50"))
+            color: Color = Field(default=Color.RED)
+            tags: list[str] = Field(default=["a"])
+            api_key: SecretStr = Field(default=SecretStr("secret"))
+            endpoint: HttpUrl = Field(default=HttpUrl("https://api.example.com"))
+            note: str = Field(default="plain", sensitive=True)
+            optional_secret: str | None = Field(default=None, sensitive=True)
+            scopes: list[SecretStr] = Field(default_factory=list)
+            section: Section = Field(default_factory=Section)
+            optional_section: Section | None = Field(default=None)
+            sensitive_section: Section | None = Field(default=None, sensitive=True)
+
+        class Model(BaseModel):
+            cfg: RichDumpConfig
+
+        full_schema = Model.model_json_schema(mode="serialization")
+        schema = full_schema["properties"]["cfg"]
+        props = schema["properties"]
+
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+        assert set(schema["required"]) == set(RichDumpConfig._fields)
+        assert props["port"]["type"] == "integer"
+        assert props["debug"]["type"] == "boolean"
+        assert props["price"]["type"] == "string"
+        assert "$ref" in props["color"]
+        assert full_schema["$defs"]["Color"]["enum"] == ["red", "blue"]
+        assert props["tags"]["type"] == "array"
+        assert props["tags"]["items"]["type"] == "string"
+        assert props["api_key"]["type"] == "string"
+        assert props["api_key"]["format"] == "password"
+        assert props["endpoint"]["type"] == "string"
+        assert props["endpoint"]["format"] == "uri"
+        assert props["note"]["type"] == "string"
+        assert props["scopes"]["type"] == "string"
+        assert any(v.get("type") == "string" for v in props["optional_secret"]["anyOf"])
+        assert any(v.get("type") == "null" for v in props["optional_secret"]["anyOf"])
+
+        nested = props["section"]
+        assert nested["type"] == "object"
+        assert nested["additionalProperties"] is False
+        assert set(nested["required"]) == {"token", "host"}
+        assert nested["properties"]["token"]["type"] == "string"
+        assert nested["properties"]["host"]["type"] == "string"
+
+        opt_variants = props["optional_section"]["anyOf"]
+        assert any(v.get("type") == "null" for v in opt_variants)
+        assert any(v.get("type") == "object" for v in opt_variants)
+
+        sens_variants = props["sensitive_section"]["anyOf"]
+        assert any(v.get("type") == "null" for v in sens_variants)
+        assert any(v.get("type") == "string" for v in sens_variants)
+
+    def test_missing_required_field_becomes_a_mapping_validation_error(self) -> None:
+        class ExplicitConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            explicit: str = Field()
+
+        class Model(BaseModel):
+            cfg: ExplicitConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {}})
+
+        message = str(exc_info.value)
+        assert "explicit" in message
+        assert "configuration mapping" in message
+        assert "environment" not in message.lower()
+        assert ".env" not in message
+        assert "APP_EXPLICIT" not in message
+
+    def test_multiple_missing_fields_report_mapping_errors_without_env_hints(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {"note": "top-secret-plain"}})
+
+        message = str(exc_info.value)
+        for field_name in ("api_key", "endpoint", "database_url", "token"):
+            assert field_name in message
+        assert "environment" not in message.lower()
+        assert ".env" not in message
+        assert "API_KEY" not in message
+        assert_secret_absent_from_chain(exc_info.value, "top-secret-plain")
+
+    def test_coercion_constraint_and_post_load_errors_omit_env_hints(self) -> None:
+        from dotenvmodel.exceptions import ValidationError as DotEnvValidationError
+
+        class CheckedConfig(DotEnvConfig):
+            env_prefix = "CHK_"
+            port: int = Field(ge=1, le=65535)
+            max_port: int = Field(default=9000)
+
+            def post_load(self) -> list[DotEnvValidationError] | None:
+                if self.port > self.max_port:
+                    return [
+                        DotEnvValidationError(
+                            field_name="port",
+                            value=self.port,
+                            error_msg="port must not exceed max_port",
+                        )
+                    ]
+                return None
+
+        class Model(BaseModel):
+            cfg: CheckedConfig
+
+        for payload, expected_fragment in [
+            ({"port": "not-an-int"}, "port"),
+            ({"port": 99999}, "le=65535"),
+            ({"port": 9500, "max_port": 9000}, "port must not exceed max_port"),
+        ]:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": payload})
+
+            message = str(exc_info.value)
+            assert expected_fragment in message
+            assert "environment" not in message.lower()
+            assert ".env" not in message
+            assert "CHK_PORT" not in message
+
+    def test_unknown_field_becomes_a_validation_error(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError, match="unknown override field 'bogus'"):
+            Model.model_validate({"cfg": {**FLAT_INPUT, "bogus": 1}})
+
+    def test_non_mapping_section_becomes_a_validation_error(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError, match="must be a mapping of field names"):
+            Model.model_validate({"cfg": {**FLAT_INPUT, "section": 5}})
+
+    def test_non_mapping_config_input_becomes_a_validation_error(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError, match="instance or a mapping"):
+            Model.model_validate({"cfg": "not-a-config"})
+
+    @pytest.mark.parametrize(
+        "input_value",
+        ["not-a-config", {**FLAT_INPUT, "bogus": 1}],
+        ids=["non-mapping", "unknown-field"],
+    )
+    def test_input_error_detaches_preexisting_exception_context(self, input_value: object) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": input_value})
+
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    def test_programming_error_in_post_load_propagates(self) -> None:
+        class BrokenConfig(DotEnvConfig):
+            port: int = Field(default=8000)
+
+            def post_load(self) -> None:
+                raise RuntimeError("post_load defect")
+
+        class Model(BaseModel):
+            cfg: BrokenConfig
+
+        with pytest.raises(RuntimeError, match="post_load defect"):
+            Model.model_validate({"cfg": {}})
+
+    def test_validation_error_does_not_expose_a_sensitive_mapping_value(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {**FLAT_INPUT, "endpoint": "not-a-url"}})
+
+        assert_secret_absent_from_chain(
+            exc_info.value, "s3cr3t-api-key", "a-plain-secret", "section-secret"
+        )
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert_secret_absent_from_chain(
+            context_error, "s3cr3t-api-key", "a-plain-secret", "section-secret"
+        )
+        error_input = error["input"]
+        assert not hasattr(error_input, "raw")
+        serialized_error = exc_info.value.json()
+        assert "s3cr3t-api-key" not in serialized_error
+        assert "a-plain-secret" not in serialized_error
+        assert "section-secret" not in serialized_error
+
+    def test_cyclic_section_schema_generation_terminates(self) -> None:
+        class Model(BaseModel):
+            cfg: _CyclicSectionA
+
+        properties = Model.model_json_schema()["properties"]["cfg"]["properties"]
+
+        assert "child" in properties
+        assert properties["child"]["type"] == "object"
+        assert properties["child"]["properties"]["parent"]["type"] == "object"
+
+    def test_collection_of_secrets_and_dsns_accepts_json_string_arrays_safely(self) -> None:
+        class RejectingDsn(BaseDsn):
+            @classmethod
+            def _parse_url(cls, value: str) -> NoReturn:
+                raise ValueError(f"rejected connection string: {value}")
+
+        class NestedSecrets(DotEnvConfig):
+            tokens: list[SecretStr] = Field(default_factory=list)
+
+        class SecretCollectionConfig(DotEnvConfig):
+            scopes: list[SecretStr] = Field(default_factory=list)
+            endpoints: dict[str, HttpUrl] = Field(default_factory=dict)
+            custom_dsns: list[RejectingDsn] = Field(default_factory=list)
+            nested: NestedSecrets = Field(default_factory=NestedSecrets)
+
+        class Model(BaseModel):
+            cfg: SecretCollectionConfig
+
+        from_mapping = Model.model_validate(
+            {
+                "cfg": {
+                    "scopes": ["scope-a", "scope-b"],
+                    "endpoints": {"api": "https://api.example.com/v1"},
+                    "nested": {"tokens": ["nested-a"]},
+                }
+            }
+        )
+        assert [s.get_secret_value() for s in from_mapping.cfg.scopes] == ["scope-a", "scope-b"]
+        assert isinstance(from_mapping.cfg.endpoints["api"], HttpUrl)
+        assert [t.get_secret_value() for t in from_mapping.cfg.nested.tokens] == ["nested-a"]
+
+        from_json = Model.model_validate_json(
+            json.dumps(
+                {
+                    "cfg": {
+                        "scopes": ["json-a", "json-b"],
+                        "endpoints": {"api": "https://api.example.com/v2"},
+                        "nested": {"tokens": ["nested-json"]},
+                    }
+                }
+            )
+        )
+        assert [s.get_secret_value() for s in from_json.cfg.scopes] == ["json-a", "json-b"]
+        assert str(from_json.cfg.endpoints["api"]) == "https://api.example.com/v2"
+        assert [t.get_secret_value() for t in from_json.cfg.nested.tokens] == ["nested-json"]
+
+        # Invalid elements never leak secrets and always detach pre-existing context.
+        for bad_payload, secret in [
+            ({"scopes": [b"raw-secret-bytes"]}, "raw-secret-bytes"),
+            (
+                {"custom_dsns": ["custom://user:custom-dsn-secret@example.com/db"]},
+                "custom-dsn-secret",
+            ),
+            (
+                {"endpoints": {"api": "http://user:dsn-secret@example.com:notaport/v1"}},
+                "dsn-secret",
+            ),
+        ]:
+            try:
+                raise ValueError("ambient-secret")
+            except ValueError:
+                with pytest.raises(ValidationError) as exc_info:
+                    Model.model_validate({"cfg": bad_payload})
+
+            assert_secret_absent_from_chain(exc_info.value, secret, "ambient-secret")
+            assert secret not in exc_info.value.json()
+            err = exc_info.value.errors()[0]
+            ctx = err.get("ctx")
+            assert isinstance(ctx, dict)
+            ctx_err = ctx.get("error")
+            assert isinstance(ctx_err, ValueError)
+            assert ctx_err.__cause__ is None
+            assert ctx_err.__context__ is None
+
+    def test_set_frozenset_and_tuple_round_trip_through_json(self) -> None:
+        class CollectionConfig(DotEnvConfig):
+            ports: set[int] = Field()
+            tags: frozenset[str] = Field()
+            coords: tuple[int, int] = Field()
+            labels: tuple[str, ...] = Field(default=())
+            empty_tuple: tuple[()] = Field(default=())
+
+        class Model(BaseModel):
+            cfg: CollectionConfig
+
+        initial = Model.model_validate(
+            {
+                "cfg": {
+                    "ports": [8000, 8001, 8000],
+                    "tags": ["alpha", "beta"],
+                    "coords": [10, 20],
+                    "labels": ["one", "two"],
+                    "empty_tuple": [],
+                }
+            }
+        )
+        assert initial.cfg.ports == {8000, 8001}
+        assert initial.cfg.tags == frozenset({"alpha", "beta"})
+        assert initial.cfg.coords == (10, 20)
+        assert initial.cfg.labels == ("one", "two")
+        assert initial.cfg.empty_tuple == ()
+
+        round_tripped = Model.model_validate_json(initial.model_dump_json())
+        assert round_tripped.cfg.ports == {8000, 8001}
+        assert round_tripped.cfg.tags == frozenset({"alpha", "beta"})
+        assert round_tripped.cfg.coords == (10, 20)
+        assert round_tripped.cfg.labels == ("one", "two")
+        assert round_tripped.cfg.empty_tuple == ()
+
+        # Wrong-arity fixed-length tuple is rejected cleanly.
+        with pytest.raises(ValidationError, match="declared with 2 element"):
+            Model.model_validate_json(
+                json.dumps({"cfg": {"ports": [8000], "tags": ["a"], "coords": [10]}})
+            )
+
+        # Bool elements inside an int set are rejected rather than collapsing into 1.
+        with pytest.raises(ValidationError, match="bool is not a valid"):
+            Model.model_validate({"cfg": {"ports": [1, True], "tags": ["a"], "coords": [1, 2]}})
+
+        # Unhashable elements inside a set/frozenset produce a ValidationError.
+        with pytest.raises(ValidationError, match="hashable"):
+            Model.model_validate({"cfg": {"ports": [[1]], "tags": ["a"], "coords": [1, 2]}})
+
+    def test_aliased_nested_section_is_recognised(self) -> None:
+        class Config(DotEnvConfig):
+            section: SectionAlias = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate({"cfg": {"section": {"token": "aliased"}}})
+
+        dumped = model.model_dump(mode="json")["cfg"]["section"]
+        assert dumped["token"] == SENSITIVE_MASK
+        assert dumped["host"] == "http://localhost"
+
+    def test_leaf_type_without_a_pydantic_schema_still_round_trips(self) -> None:
+        class Config(DotEnvConfig):
+            payload: Json[dict[str, int]] = Field(default_factory=dict)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate({"cfg": {"payload": {"retries": 3}}})
+
+        assert model.model_dump(mode="json")["cfg"]["payload"] == {"retries": 3}
+        assert "payload" in Model.model_json_schema()["properties"]["cfg"]["properties"]
+
+    def test_sensitive_enum_value_is_masked_and_schema_generation_still_works(self) -> None:
+        class Config(DotEnvConfig):
+            credential: Credential = Field(default=Credential.PROD)
+            aliased_credential: CredentialAlias = Field(default=Credential.PROD)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate(
+            {"cfg": {"credential": Credential.DEV, "aliased_credential": Credential.DEV}}
+        )
+
+        dumped = model.model_dump(mode="json")["cfg"]
+        assert dumped["credential"] == SENSITIVE_MASK
+        assert dumped["aliased_credential"] == SENSITIVE_MASK
+        schema_properties = Model.model_json_schema()["properties"]["cfg"]["properties"]
+        assert "credential" in schema_properties
+        assert "aliased_credential" in schema_properties
+
+    def test_sensitive_enum_collection_is_masked_and_schema_generation_still_works(self) -> None:
+        class Config(DotEnvConfig):
+            credentials: list[Credential] = Field(default_factory=list)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate({"cfg": {"credentials": [Credential.DEV]}})
+
+        assert model.model_dump(mode="json")["cfg"]["credentials"] == SENSITIVE_MASK
+        assert "credentials" in Model.model_json_schema()["properties"]["cfg"]["properties"]
+
+    def test_explicitly_sensitive_choice_values_stay_out_of_json_schema(self) -> None:
+        class Deployment(Enum):
+            PROD = "deployment-secret"
+
+        class Config(DotEnvConfig):
+            credential: Literal["literal-secret"] = Field(sensitive=True)
+            deployment: Deployment = Field(sensitive=True)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate(
+            {"cfg": {"credential": "literal-secret", "deployment": "deployment-secret"}}
+        )
+
+        dumped = model.model_dump(mode="json")["cfg"]
+        assert dumped == {"credential": SENSITIVE_MASK, "deployment": SENSITIVE_MASK}
+        schema = repr(Model.model_json_schema())
+        assert "literal-secret" not in schema
+        assert "deployment-secret" not in schema
+
+    def test_supported_leaf_types_use_pydantic_json_serializers(self) -> None:
+        class Config(DotEnvConfig):
+            path: Path = Field()
+            price: Decimal = Field()
+            created_at: datetime = Field()
+            timeout: timedelta = Field()
+            request_id: UUID = Field()
+            ports: set[int] = Field()
+            payload: Json[dict[str, int]] = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate(
+            {
+                "cfg": {
+                    "path": "/tmp/example",
+                    "price": "12.50",
+                    "created_at": "2026-01-02T03:04:05",
+                    "timeout": "1h30m",
+                    "request_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "ports": {8000, 8001},
+                    "payload": {"retries": 3},
+                }
+            }
+        )
+
+        dumped = model.model_dump(mode="json")["cfg"]
+
+        assert set(dumped.pop("ports")) == {8000, 8001}
+        assert dumped == {
+            "path": str(Path("/tmp/example").resolve()),
+            "price": "12.50",
+            "created_at": "2026-01-02T03:04:05",
+            "timeout": "PT1H30M",
+            "request_id": "550e8400-e29b-41d4-a716-446655440000",
+            "payload": {"retries": 3},
+        }
+
+    def test_mapping_validation_is_hermetic_against_ambient_configuration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_selector_var = "APP_ENV"
+            api_key: SecretStr = Field()
+            endpoint: HttpUrl = Field()
+
+        (tmp_path / ".env").write_text(
+            "API_KEY=from-dotfile\nENDPOINT=https://dotfile.example\n",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+        for name, value in {
+            "ENV": "../ambient",
+            "DOTENV_DIR": str(tmp_path / "missing"),
+            "APP_ENV": "../selector-ambient",
+            "DOTENV_OVERRIDE": "true",
+            "DOTENV_READ_DOTFILES": "true",
+            "DOTENV_READ_ENVIRON": "true",
+            "DOTENV_LOAD_LOCAL": "true",
+            "API_KEY": "from-environ",
+            "ENDPOINT": "https://environ.example",
+        }.items():
+            monkeypatch.setenv(name, value)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        model = Model.model_validate(
+            {"cfg": {"api_key": "from-mapping", "endpoint": "https://mapping.example/x"}}
+        )
+
+        assert model.cfg.api_key.get_secret_value() == "from-mapping"
+        assert str(model.cfg.endpoint) == "https://mapping.example/x"
+        assert model.cfg.loaded_with() == LoadParams(
+            env="dev",
+            override=False,
+            env_dir=tmp_path,
+            read_dotfiles=False,
+            read_environ=False,
+            load_local=False,
+        )
+
+
+def _cap_pool_size(value: int, ctx: ValidatorContext) -> int:
+    """Cap the pool size: a realistic `Field(validator=...)` normalization hook."""
+    return min(value, 64)
+
+
+class AppDatabase(DotEnvConfig):
+    """Nested section: the application's database topology."""
+
+    env_prefix = "APP_DB_"
+    url: PostgresDsn = Field(description="Primary database connection")
+    pool_size: int = Field(default=10, ge=1, validator=_cap_pool_size)
+
+
+class AppConfig(DotEnvConfig):
+    """The web application's configuration root."""
+
+    env_prefix = "APP_"
+    service_name: str = Field(description="Service identity", example="payments-service")
+    secret_key: SecretStr = Field(default=SecretStr("generated-in-prod"))
+    dashboard_url: HttpUrl = Field(default=HttpUrl("https://dashboard.example.com"))
+    announce_webhook: str = Field(
+        default="internal-webhook-token",
+        sensitive=True,
+        example="https://hooks.example.com/announce",
+    )
+    database: AppDatabase = Field(default_factory=AppDatabase)
+
+
+class WorkerConfig(DotEnvConfig):
+    """A second config root: the deployment's background worker."""
+
+    env_prefix = "WORKER_"
+    worker_id: str = Field(example="worker-01")
+    queue_name: str = Field(default="tasks")
+
+
+# What a real deployment of the app above writes into its `.env`.
+DEPLOYMENT = {
+    "APP_SERVICE_NAME": "payments",
+    "APP_SECRET_KEY": "live-secret-value",
+    "APP_ANNOUNCE_WEBHOOK": "live-webhook-token",
+    "APP_DB_URL": "postgresql://dbuser:dbpass@db.example.com:5432/app",
+    "APP_DB_POOL_SIZE": "128",
+    "WORKER_WORKER_ID": "worker-07",
+    "WORKER_QUEUE_NAME": "events",
+}
+DEPLOYED_DSN = DEPLOYMENT["APP_DB_URL"]
+
+# What a developer's or CI shell has exported while the deployment loads.
+_AMBIENT_POLLUTION = {
+    "ENV": "production",
+    "DOTENV_OVERRIDE": "true",
+    "APP_SERVICE_NAME": "from-ambient-shell",
+    "WORKER_QUEUE_NAME": "from-ambient-shell",
+}
+
+
+class RuntimeSnapshot(BaseModel):
+    """The deployment's two config roots embedded as Pydantic model fields."""
+
+    app: AppConfig
+    worker: WorkerConfig
+
+
+@dataclass(frozen=True)
+class _DeployedApp:
+    """What one assembled deployment produced: its docs plus loaded configs."""
+
+    template: str
+    guides: str
+    environ_inside_isolation: frozenset[str]
+    app: AppConfig
+    worker: WorkerConfig
+
+
+@pytest.fixture
+def deployed_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _DeployedApp:
+    """Document, deploy, and load one multi-config application end to end.
+
+    The shared act behind the assembled-journey tests: generate the combined
+    `.env.example` and Markdown guides, write a real `.env` populated from the
+    schema, pollute the shell the way a developer's environment would, and
+    load both config roots inside `isolated_env()`. Nothing here is doubled:
+    real files, real process environment, real loads.
+    """
+    template = generate_env_example(
+        [AppConfig, WorkerConfig],
+        line_ending="\n",
+        group_by_section=True,
+        comment_required=True,
+        include_validators=False,
+    )
+    guides = describe_configs(
+        [AppConfig, WorkerConfig],
+        output_format="markdown",
+        line_ending="\n",
+        heading_level=3,
+        group_by_section=True,
+        include_validators=False,
+    )
+
+    (tmp_path / ".env").write_text(
+        "".join(f"{name}={value}\n" for name, value in DEPLOYMENT.items()),
+        encoding="utf-8",
+    )
+    for name, value in _AMBIENT_POLLUTION.items():
+        monkeypatch.setenv(name, value)
+
+    with isolated_env(
+        AppConfig,
+        WorkerConfig,
+        read_dotfiles=True,
+        env={"WORKER_QUEUE_NAME": "from-deploy-override"},
+    ):
+        environ_inside_isolation = frozenset(os.environ)
+        app = AppConfig.load(env_dir=tmp_path)
+        worker = WorkerConfig.load(env_dir=tmp_path)
+
+    return _DeployedApp(template, guides, environ_inside_isolation, app, worker)
+
+
+class TestAssembledApplicationJourney:
+    """One realistic multi-config deployment through every delivered feature.
+
+    The `deployed_app` fixture performs the real composition — generated
+    documentation, a real `.env` load inside `isolated_env()`, Pydantic
+    embedding — and each test asserts one phase's observable contract.
+    """
+
+    def test_env_example_template_publishes_examples_and_masks_secrets(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        template = deployed_app.template
+
+        # The deployment may only set names the generated schema publishes.
+        for name in DEPLOYMENT:
+            assert name in template
+
+        # Declared examples drive comment hints; commented required lines stay
+        # unset; secret defaults stay masked.
+        assert "# Example: APP_SERVICE_NAME=payments-service" in template
+        assert "\n# APP_SERVICE_NAME=\n" in template
+        assert "\n# APP_DB_URL=\n" in template
+        assert "# APP_SECRET_KEY=your_secret_here" in template
+        assert "# APP_ANNOUNCE_WEBHOOK=https://hooks.example.com/announce" in template
+        assert "generated-in-prod" not in template
+        assert "internal-webhook-token" not in template
+        assert "validator=" not in template
+        assert "# Section: database" in template
+
+    def test_markdown_guides_group_sections_and_add_the_example_column_conditionally(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        guides = deployed_app.guides
+
+        assert guides.startswith("### AppConfig (prefix: `APP\\_`")
+        assert "#### Section: database" in guides
+        example_header = (
+            "| ENV Variable | Type | Required | Default | Description | Constraints | Example |"
+        )
+        # The 7th Example column appears only where an example is declared:
+        # both roots declare one, the nested database section does not.
+        assert guides.count(example_header) == 2
+        app_guide, worker_guide = guides.split("\n---\n")
+        assert "| Example |" not in app_guide.split("#### Section: database")[1]
+        assert "| Example |" in worker_guide
+        assert "<secret>" in guides
+        assert "live-secret-value" not in guides
+
+    def test_deployment_loads_hermetically_and_restores_the_ambient_environment(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        app = deployed_app.app
+        worker = deployed_app.worker
+
+        assert app.service_name == "payments"
+        assert app.secret_key.get_secret_value() == "live-secret-value"
+        assert app.announce_webhook == "live-webhook-token"
+        assert str(app.dashboard_url) == "https://dashboard.example.com"
+        assert str(app.database.url) == DEPLOYED_DSN
+        # The `Field(validator=...)` hook capped the .env's 128.
+        assert app.database.pool_size == 64
+        assert worker.worker_id == "worker-07"
+        # The env= override beat both the scrubbed ambient value and the .env.
+        assert worker.queue_name == "from-deploy-override"
+
+        # Inside the block the ambient shell values and knob variables were
+        # gone, and the dotfile knobs were pinned.
+        assert "ENV" not in deployed_app.environ_inside_isolation
+        assert "DOTENV_OVERRIDE" not in deployed_app.environ_inside_isolation
+        assert "APP_SERVICE_NAME" not in deployed_app.environ_inside_isolation
+        assert "DOTENV_LOAD_LOCAL" in deployed_app.environ_inside_isolation
+
+        # ...and every polluted name is back on exit, nothing left behind.
+        assert os.environ["ENV"] == "production"
+        assert os.environ["DOTENV_OVERRIDE"] == "true"
+        assert os.environ["APP_SERVICE_NAME"] == "from-ambient-shell"
+        assert os.environ["WORKER_QUEUE_NAME"] == "from-ambient-shell"
+        assert "DOTENV_LOAD_LOCAL" not in os.environ
+
+    def test_loaded_configs_embed_into_pydantic_with_the_documented_masking(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        snapshot = RuntimeSnapshot.model_validate(
+            {"app": deployed_app.app, "worker": deployed_app.worker}
+        )
+
+        python_dump = snapshot.model_dump(mode="python")
+        assert isinstance(python_dump["app"]["secret_key"], SecretStr)
+        assert python_dump["app"]["secret_key"].get_secret_value() == "live-secret-value"
+        assert isinstance(python_dump["app"]["database"]["url"], PostgresDsn)
+        assert python_dump["worker"]["worker_id"] == "worker-07"
+
+        json_dump = snapshot.model_dump(mode="json")
+        assert json_dump["app"]["secret_key"] == SENSITIVE_MASK
+        assert json_dump["app"]["announce_webhook"] == SENSITIVE_MASK
+        assert json_dump["app"]["database"]["url"] == DEPLOYED_DSN
+
+        # DSNs round-trip JSON losslessly; a secret only ever re-emerges masked.
+        round_tripped = RuntimeSnapshot.model_validate_json(snapshot.model_dump_json())
+        assert str(round_tripped.app.database.url) == DEPLOYED_DSN
+        assert round_tripped.app.secret_key.get_secret_value() == SENSITIVE_MASK
+
+        schema = snapshot.model_json_schema()
+        assert schema["properties"]["app"]["properties"]["secret_key"]["format"] == "password"
+        database_schema = schema["properties"]["app"]["properties"]["database"]
+        assert database_schema["properties"]["url"]["format"] == "uri"
+
+    def test_dict_payloads_embed_with_the_same_masking_as_loaded_instances(self) -> None:
+        record = RuntimeSnapshot.model_validate(
+            {
+                "app": {
+                    "service_name": "payments",
+                    "secret_key": "payload-secret-value",
+                    "announce_webhook": "payload-webhook-token",
+                    "database": {"url": DEPLOYED_DSN},
+                },
+                "worker": {"worker_id": "worker-08"},
+            }
+        )
+        json_dump = record.model_dump(mode="json")
+
+        assert json_dump["app"]["secret_key"] == SENSITIVE_MASK
+        assert json_dump["app"]["announce_webhook"] == SENSITIVE_MASK
+        assert json_dump["app"]["database"]["url"] == DEPLOYED_DSN
+        assert json_dump["worker"]["worker_id"] == "worker-08"
+
+
+# Runs in a fresh interpreter with pydantic blocked on sys.meta_path: it must
+# import and operate the full delivered surface -- the package root, its
+# testing helpers, and the docs generators -- without Pydantic anywhere.
+_ZERO_PYDANTIC_SURFACE_SCRIPT = """\
+import sys
+
+
+class _BlockedPydanticFinder:
+    BLOCKED = frozenset({"pydantic", "pydantic_core"})
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in self.BLOCKED:
+            raise ImportError(f"{fullname} is blocked for this check")
+
+
+for name in list(sys.modules):
+    if name.split(".")[0] in _BlockedPydanticFinder.BLOCKED:
+        del sys.modules[name]
+sys.meta_path.insert(0, _BlockedPydanticFinder())
+
+import dotenvmodel
+import dotenvmodel.testing
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    PostgresDsn,
+    SecretStr,
+    describe_configs,
+    generate_env_example,
+)
+from dotenvmodel.testing import isolated_env
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "ZD_"
+    token: SecretStr = Field(default=SecretStr("boot-secret"))
+    dsn: PostgresDsn = Field()
+
+
+example = generate_env_example(Settings, line_ending="\\n", comment_required=True)
+guides = describe_configs([Settings], output_format="markdown", line_ending="\\n")
+with isolated_env(Settings, env={"ZD_DSN": "postgresql://user:pass@localhost/db"}):
+    loaded = Settings.load(read_dotfiles=False)
+
+assert loaded.token.get_secret_value() == "boot-secret"
+assert str(loaded.dsn) == "postgresql://user:pass@localhost/db"
+assert "# ZD_TOKEN=your_secret_here" in example
+assert "ZD\\_TOKEN" in guides  # Markdown output escapes the underscore.
+assert "pydantic" not in sys.modules and "pydantic_core" not in sys.modules
+print("ok")
+"""
+
+
+def test_full_public_surface_operates_without_pydantic_installed() -> None:
+    """Every delivered entry point works when pydantic is absent entirely.
+
+    Blocking ``pydantic``/``pydantic_core`` on ``sys.meta_path`` in a fresh
+    interpreter is the real condition: this module imports Pydantic itself,
+    so only a subprocess can observe the dependency-free operation.
+    """
+    result = subprocess.run(
+        [sys.executable, "-c", _ZERO_PYDANTIC_SURFACE_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    # Surface the child's traceback (blocked import, failed assert) on failure.
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_runtime_metadata_declares_no_pydantic_requirement() -> None:
+    """The installed distribution's runtime requirements never name pydantic."""
+    requires = importlib.metadata.requires("dotenvmodel")
+
+    assert requires is not None
+    assert not any("pydantic" in requirement for requirement in requires)
+
+
+def test_importing_dotenvmodel_does_not_import_pydantic() -> None:
+    """The package's own import graph stays free of its optional integration.
+
+    A fresh interpreter is the only way to observe the real import graph: this
+    test module imports Pydantic itself.
+    """
+    code = (
+        "import sys\n"
+        "import dotenvmodel\n"
+        "print('pydantic' in sys.modules, 'pydantic_core' in sys.modules)\n"
+    )
+
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=10
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "False False"
+
+
+type _CyclicSectionARef = _CyclicSectionA
+type _CyclicSectionBRef = _CyclicSectionB
+
+
+class _CyclicSectionA(DotEnvConfig):
+    child: _CyclicSectionBRef = Field()
+
+
+class _CyclicSectionB(DotEnvConfig):
+    parent: _CyclicSectionARef = Field()
+
+
+type _CyclicOptionalNodeRef = _CyclicOptionalNode | None
+
+
+class _CyclicOptionalNode(DotEnvConfig):
+    child: _CyclicOptionalNodeRef = Field(default=None)
+
+
+class TestOptionalSectionsAndTypeFeaturesInterop:
+    """Pydantic interop covers Optional[NestedConfig], dates, bounds, finite, aliases, and casefolding."""
+
+    def test_optional_nested_section_absent_active_and_json_roundtrip(self) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "PYD_OPT_CACHE_"
+            host: str = Field(default="localhost")
+            password: SecretStr = Field(default=SecretStr("cache-secret"))
+            audit_tag: str = Field(default="internal-tag", sensitive=True)
+
+        class App(DotEnvConfig):
+            env_prefix = "PYD_OPT_APP_"
+            launch: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2020, 1, 1),
+                le=date(2030, 12, 31),
+            )
+            cache: OptCache | None = Field(default=None)
+
+        class Host(BaseModel):
+            cfg: App
+
+        # Absent optional section (omitted and explicit None).
+        for payload in ({}, {"cache": None}):
+            model = Host.model_validate({"cfg": payload})
+            assert model.cfg.cache is None
+            assert model.cfg.launch == date(2025, 6, 1)
+            assert model.model_dump(mode="python")["cfg"]["cache"] is None
+            assert model.model_dump(mode="python")["cfg"]["launch"] == date(2025, 6, 1)
+            dumped_json = json.loads(model.model_dump_json())
+            assert dumped_json == {"cfg": {"launch": "2025-06-01", "cache": None}}
+
+        # Active optional section via mapping.
+        active = Host.model_validate(
+            {
+                "cfg": {
+                    "launch": "2026-04-15",
+                    "cache": {"host": "redis.internal", "password": "live-password"},
+                }
+            }
+        )
+        assert active.cfg.cache is not None
+        assert active.cfg.cache.host == "redis.internal"
+        assert active.cfg.cache.password.get_secret_value() == "live-password"
+        python_dump = active.model_dump(mode="python")
+        assert isinstance(python_dump["cfg"]["cache"]["password"], SecretStr)
+        assert python_dump["cfg"]["launch"] == date(2026, 4, 15)
+
+        json_dump = json.loads(active.model_dump_json())
+        assert json_dump == {
+            "cfg": {
+                "launch": "2026-04-15",
+                "cache": {
+                    "host": "redis.internal",
+                    "password": SENSITIVE_MASK,
+                    "audit_tag": SENSITIVE_MASK,
+                },
+            }
+        }
+        assert "live-password" not in active.model_dump_json()
+        assert "internal-tag" not in active.model_dump_json()
+
+        # JSON schema exposes the optional nested section as nullable.
+        schema = Host.model_json_schema()
+        cfg_props = schema["properties"]["cfg"]["properties"]
+        assert cfg_props["launch"]["format"] == "date"
+        cache_variants = cfg_props["cache"]["anyOf"]
+        assert any(variant.get("type") == "null" for variant in cache_variants)
+        assert any(variant.get("type") == "object" for variant in cache_variants)
+
+    def test_optional_nested_section_prebuilt_instances_serialize_cleanly(self) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "PYD_PRE_CACHE_"
+            host: str = Field(default="localhost")
+            token: SecretStr = Field(default=SecretStr("prebuilt-secret"))
+
+        class App(DotEnvConfig):
+            env_prefix = "PYD_PRE_APP_"
+            cache: OptCache | None = Field(default=None)
+
+        class DirectHost(BaseModel):
+            cache: OptCache | None = None
+
+        class ParentHost(BaseModel):
+            cfg: App
+
+        prebuilt_cache = OptCache.load_from_dict(
+            {"PYD_PRE_CACHE_HOST": "cache.prod", "PYD_PRE_CACHE_TOKEN": "top-secret"}
+        )
+        direct_model = DirectHost.model_validate({"cache": prebuilt_cache})
+        assert direct_model.cache is prebuilt_cache
+        assert json.loads(direct_model.model_dump_json()) == {
+            "cache": {"host": "cache.prod", "token": SENSITIVE_MASK}
+        }
+        assert DirectHost.model_validate({"cache": None}).cache is None
+
+        prebuilt_app = App.load_from_dict(
+            {"PYD_PRE_CACHE_HOST": "cache.prod", "PYD_PRE_CACHE_TOKEN": "top-secret"}
+        )
+        parent_model = ParentHost.model_validate({"cfg": prebuilt_app})
+        assert parent_model.cfg is prebuilt_app
+        assert json.loads(parent_model.model_dump_json()) == {
+            "cfg": {"cache": {"host": "cache.prod", "token": SENSITIVE_MASK}}
+        }
+
+    def test_explicitly_required_optional_section_enforces_activation_in_pydantic(self) -> None:
+        class OptDb(DotEnvConfig):
+            env_prefix = "PYD_REQ_OPT_DB_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class App(DotEnvConfig):
+            db: OptDb | None = Field(...)
+
+        class Host(BaseModel):
+            cfg: App
+
+        with pytest.raises(ValidationError) as exc_info:
+            Host.model_validate({"cfg": {}})
+
+        message = str(exc_info.value)
+        assert "Missing required section 'db'" in message
+        assert "environment" not in message.lower()
+        assert ".env" not in message
+        assert "PYD_REQ_OPT_DB_HOST" not in message
+
+        active = Host.model_validate({"cfg": {"db": {"host": "db.internal"}}})
+        assert active.cfg.db is not None
+        assert active.cfg.db.host == "db.internal"
+        assert active.cfg.db.port == 5432
+        assert json.loads(active.model_dump_json()) == {
+            "cfg": {"db": {"host": "db.internal", "port": 5432}}
+        }
+
+    def test_sensitive_optional_section_masks_active_and_preserves_none_in_json(self) -> None:
+        class OptCreds(DotEnvConfig):
+            username: str = Field(default="admin")
+
+        class App(DotEnvConfig):
+            creds: OptCreds | None = Field(default=None, sensitive=True)
+
+        class Host(BaseModel):
+            cfg: App
+
+        inactive = Host.model_validate({"cfg": {}})
+        assert json.loads(inactive.model_dump_json()) == {"cfg": {"creds": None}}
+
+        active = Host.model_validate({"cfg": {"creds": {"username": "root"}}})
+        assert json.loads(active.model_dump_json()) == {"cfg": {"creds": SENSITIVE_MASK}}
+        assert "root" not in active.model_dump_json()
+
+    def test_cyclic_optional_section_schema_generation_terminates(self) -> None:
+        class Host(BaseModel):
+            cfg: _CyclicOptionalNode
+
+        schema = Host.model_json_schema()
+        child_variants = schema["properties"]["cfg"]["properties"]["child"]["anyOf"]
+        assert any(variant.get("type") == "null" for variant in child_variants)
+        assert any(variant.get("type") == "object" for variant in child_variants)
+
+    def test_multi_alias_temporal_bounds_finiteness_and_case_insensitive_choices(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class RichConfig(DotEnvConfig):
+            allow_non_finite = False
+            api_key: str = Field(default="default-key", alias=["PYD_NEW_KEY", "PYD_OLD_KEY"])
+            launch: date = Field(ge=date(2020, 1, 1), le=date(2030, 12, 31))
+            ratio: float = Field(default=0.5)
+            strict_weight: float = Field(default=1.0, finite=True)
+            tier: Literal["Dev", "Prod"] = Field(default="Dev", case_sensitive=False)
+            log_level: str = Field(
+                default="INFO", choices=["DEBUG", "INFO", "ERROR"], case_sensitive=False
+            )
+
+        class Host(BaseModel):
+            cfg: RichConfig
+
+        # Ambient primary and fallback aliases must never bleed into mapping validation.
+        monkeypatch.setenv("PYD_NEW_KEY", "ambient-new")
+        monkeypatch.setenv("PYD_OLD_KEY", "ambient-old")
+
+        model = Host.model_validate(
+            {
+                "cfg": {
+                    "launch": "2025-07-04",
+                    "ratio": 0.75,
+                    "strict_weight": 2.5,
+                    "tier": "prod",
+                    "log_level": "debug",
+                }
+            }
+        )
+        assert model.cfg.api_key == "default-key"
+        assert model.cfg.launch == date(2025, 7, 4)
+        assert model.cfg.tier == "Prod"
+        assert model.cfg.log_level == "DEBUG"
+        assert json.loads(model.model_dump_json()) == {
+            "cfg": {
+                "api_key": "default-key",
+                "launch": "2025-07-04",
+                "ratio": 0.75,
+                "strict_weight": 2.5,
+                "tier": "Prod",
+                "log_level": "DEBUG",
+            }
+        }
+
+        # Temporal bound violation -> ValidationError.
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2019-12-31"}})
+
+        # Non-finite values rejected under allow_non_finite=False and Field(finite=True).
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2025-07-04", "ratio": float("nan")}})
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2025-07-04", "strict_weight": "inf"}})
+
+        # Invalid case-insensitive choice -> ValidationError.
+        with pytest.raises(ValidationError):
+            Host.model_validate({"cfg": {"launch": "2025-07-04", "log_level": "TRACE"}})

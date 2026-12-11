@@ -293,6 +293,30 @@ class TestDsnCoercionErrorRedaction:
         assert err.__context__ is None
         self._assert_password_masked(err)
 
+    def test_custom_dsn_type_error_is_never_echoed_through_its_prose(self) -> None:
+        """A subclass hook that rejects with TypeError is masked like a ValueError."""
+
+        class RaisingDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+            @classmethod
+            def _parse_url(cls, value: str) -> Any:
+                raise TypeError(f"cannot parse {value}")
+
+        class Config(DotEnvConfig):
+            endpoint: RaisingDsn = Field()
+
+        bad = f"custom://dbuser:{SECRET}@db.example.com/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": bad})
+
+        err = exc_info.value
+        assert err.error_msg == "Invalid RaisingDsn value"
+        assert err.value == SecretStr("**********")
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
     def test_custom_dsn_error_drops_preexisting_exception_context(self) -> None:
         """A caller's active exception cannot carry credentials into the DSN error."""
 
@@ -686,8 +710,7 @@ class TestEmptyAuthorityDsnRedaction:
         assert url not in described_table
         assert masked in described_table
         assert url not in described_markdown
-        markdown_masked = masked.replace("+", r"\+").replace("***", r"\*\*\*")
-        assert markdown_masked in described_markdown
+        assert f'`"{masked}"`' in described_markdown
 
     @pytest.mark.parametrize(
         "bad",

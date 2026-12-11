@@ -13,7 +13,15 @@ from typing import Literal
 
 from dotenv import dotenv_values
 
-from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._constants import (
+    DOTENV_DIR,
+    DOTENV_LOAD_LOCAL,
+    DOTENV_OVERRIDE,
+    DOTENV_READ_DOTFILES,
+    DOTENV_READ_ENVIRON,
+    ENV,
+    LOGGER_NAME,
+)
 from dotenvmodel.fields import FieldInfo, normalize_aliases
 
 # Module-level logger
@@ -264,7 +272,7 @@ def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) ->
     """
     if env is None:
         selected = os.getenv(env_selector_var) if env_selector_var is not None else None
-        env = selected or os.getenv("ENV") or "dev"
+        env = selected or os.getenv(ENV) or "dev"
 
     if not env or not all(c.isalnum() or c in ("-", "_") for c in env):
         raise ValueError(
@@ -311,7 +319,7 @@ def resolve_env_dir(env_dir: Path | str | None) -> Path:
     """
     if env_dir is not None:
         return _absolutize_path(env_dir)
-    env_dir_str = os.getenv("DOTENV_DIR")
+    env_dir_str = os.getenv(DOTENV_DIR)
     if env_dir_str:
         return _absolutize_path(env_dir_str)
     return Path.cwd()
@@ -425,12 +433,12 @@ def resolve_load_params(
     resolved_env = resolve_env_name(env, env_selector_var=env_selector_var)
     return LoadParams(
         env=resolved_env,
-        override=resolve_bool(override, "DOTENV_OVERRIDE", default=False),
+        override=resolve_bool(override, DOTENV_OVERRIDE, default=False),
         env_dir=resolve_env_dir(env_dir),
-        read_dotfiles=resolve_bool(read_dotfiles, "DOTENV_READ_DOTFILES", default=True),
-        read_environ=resolve_bool(read_environ, "DOTENV_READ_ENVIRON", default=True),
+        read_dotfiles=resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True),
+        read_environ=resolve_bool(read_environ, DOTENV_READ_ENVIRON, default=True),
         load_local=resolve_bool(
-            load_local, "DOTENV_LOAD_LOCAL", default=resolved_env.lower() != "test"
+            load_local, DOTENV_LOAD_LOCAL, default=resolved_env.lower() != "test"
         ),
     )
 
@@ -1087,7 +1095,7 @@ def read_env_files(
 
     # Same tier resolution as load(): explicit argument > params >
     # DOTENV_READ_DOTFILES > default True.
-    resolved_read_dotfiles = resolve_bool(read_dotfiles, "DOTENV_READ_DOTFILES", default=True)
+    resolved_read_dotfiles = resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True)
     if not resolved_read_dotfiles:
         # Skip every filesystem probe, including the directory check below:
         # a dotfile-free deployment may have no readable env_dir at all.
@@ -1110,7 +1118,7 @@ def read_env_files(
     # > the auto rule (skip .local files when the resolved env is "test",
     # matched case-insensitively).
     resolved_load_local = resolve_bool(
-        load_local, "DOTENV_LOAD_LOCAL", default=resolved_env.lower() != "test"
+        load_local, DOTENV_LOAD_LOCAL, default=resolved_env.lower() != "test"
     )
 
     # Same tier resolution as load(): explicit argument > DOTENV_READ_ENVIRON
@@ -1118,7 +1126,7 @@ def read_env_files(
     # still resolves from os.environ even when it resolves to False; the
     # False value excludes os.environ as a VALUE source (the interpolation
     # base below) only.
-    resolved_read_environ = resolve_bool(read_environ, "DOTENV_READ_ENVIRON", default=True)
+    resolved_read_environ = resolve_bool(read_environ, DOTENV_READ_ENVIRON, default=True)
 
     env_files = [base_dir / ".env"]  # Base shared configuration
     if resolved_load_local:

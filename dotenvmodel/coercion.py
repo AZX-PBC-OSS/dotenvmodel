@@ -1040,16 +1040,18 @@ def coerce_value(
 
         case type() if issubclass(field_type, BaseDsn):
             # A DSN is a connection string, so it may carry a password in the
-            # userinfo or even in the port position. A construction failure
-            # (`ValueError`, BaseDsn's contract) is reported with the value
-            # masked and raised outside the `except` block, so neither the raw
-            # value nor the original exception is attached to the caller's
-            # error.
+            # userinfo or even in the port position. A construction failure is
+            # reported with the value masked and raised outside the `except`
+            # block, so neither the raw value nor the original exception is
+            # attached to the caller's error. `BaseDsn` rejects with
+            # `ValueError`, but a subclass hook is arbitrary code, so a
+            # `TypeError` from it is a rejection too: its prose must not carry
+            # the value out through a traceback.
             error_msg = f"Invalid {field_type.__name__} value"
             try:
                 return field_type(value)
-            except ValueError as e:
-                if field_type in _BUILTIN_DSN_TYPES:
+            except (TypeError, ValueError) as e:
+                if field_type in _BUILTIN_DSN_TYPES and isinstance(e, ValueError):
                     # Built-ins never quote the value; redaction is defence in
                     # depth for their scheme/host diagnostics.
                     error_msg = redact_url_password(str(e))

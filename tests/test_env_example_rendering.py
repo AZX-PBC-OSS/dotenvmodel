@@ -27,10 +27,10 @@ from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import DotEnvConfig, Field, generate_env_example
 from dotenvmodel.coercion import coerce_value
-from dotenvmodel.describe.formatters import format_default
-from dotenvmodel.describe.renderers import escape_markdown
+from dotenvmodel.describe.formatters import describe_class, format_default
+from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json, PostgresDsn, SecretStr
 
@@ -607,7 +607,7 @@ class TestParseableRendering:
         assert "Path(" not in example
 
         assert "Path('/data')" in Config.describe(output_format="table")
-        assert "Path\\('/data'\\)" in Config.describe(output_format="markdown")
+        assert "`Path('/data')`" in Config.describe(output_format="markdown")
         assert "Path('/data')" in Config.describe(output_format="json")
         assert "Path('/data')" in Config.describe(output_format="html")
 
@@ -1557,7 +1557,7 @@ class TestScalarDisplayParity:
     def test_markdown_keeps_display_rendering(self) -> None:
         markdown = _ScalarDefaults.describe(output_format="markdown", truncate=False)
         for display in _DISPLAY_DEFAULTS.values():
-            assert escape_markdown(display) in markdown
+            assert f"`{display}`" in markdown
 
     def test_html_keeps_display_rendering(self) -> None:
         html = _ScalarDefaults.describe(output_format="html", truncate=False)
@@ -1799,13 +1799,7 @@ class TestAssembledRoundTrip:
         output = ServiceConfig.describe(output_format=output_format, truncate=False)
 
         assert "1:30:00" in output
-        # The markdown renderer escapes cell text; the other formats do not.
-        price_repr = (
-            escape_markdown("Decimal('19.99')")
-            if output_format == "markdown"
-            else "Decimal('19.99')"
-        )
-        assert price_repr in output
+        assert "Decimal('19.99')" in output
         assert "PT1H30M" not in output
 
 
@@ -1965,3 +1959,487 @@ class TestAssembledTypeFeaturesRoundTrip:
 
         assert config.service is None
         assert config.metrics.launch == date(2026, 3, 1)
+
+
+class TestAuthorDeclaredExampleRendering:
+    """`Field(example=...)` drives the public placeholder in .env.example."""
+
+    def test_required_field_example_is_a_comment_and_never_prefills_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            api_url: str = Field(example="https://api.example.com")
+
+        example = Config.generate_env_example()
+
+        assert "# Example: API_URL=https://api.example.com" in example
+        assert "\nAPI_URL=\n" in example
+        assert "\nAPI_URL=https://api.example.com" not in example
+
+    def test_required_field_example_replaces_the_type_based_hint(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(example="9000")
+
+        example = Config.generate_env_example()
+
+        assert "# Example: PORT=9000" in example
+        assert "# Example: PORT=8000" not in example
+        assert "\nPORT=\n" in example
+
+    def test_defaulted_field_shows_the_example_above_its_commented_default(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, example="9000")
+
+        example = Config.generate_env_example()
+        lines = example.splitlines()
+
+        assert lines.index("# Example: PORT=9000") < lines.index("# PORT=8000")
+
+    def test_declared_example_replaces_the_masked_secret_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field(default=SecretStr("real-secret"), example="sk-placeholder")
+
+        example = Config.generate_env_example()
+
+        assert "# API_KEY=sk-placeholder" in example
+        assert "real-secret" not in example
+        assert "your_secret_here" not in example
+        assert "# Example: API_KEY" not in example
+
+    def test_flagged_sensitive_field_uses_the_declared_example(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(default="real-secret", sensitive=True, example="placeholder")
+
+        example = Config.generate_env_example()
+
+        assert "# TOKEN=placeholder" in example
+        assert "real-secret" not in example
+
+    def test_omitting_the_example_keeps_the_existing_masking(self) -> None:
+        class Config(DotEnvConfig):
+            declared: SecretStr = Field(default=SecretStr("d"), example="placeholder")
+            undeclared: SecretStr = Field(default=SecretStr("u"))
+
+        example = Config.generate_env_example()
+
+        assert "# DECLARED=placeholder" in example
+        assert "# UNDECLARED=your_secret_here" in example
+
+    def test_empty_example_renders_an_empty_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            blank: str = Field(default="", example="")
+            secret: SecretStr = Field(default=SecretStr("real-secret"), example="")
+
+        lines = Config.generate_env_example().splitlines()
+
+        assert "# Example: BLANK=" in lines
+        assert '# BLANK=""' in lines
+        assert "# SECRET=" in lines
+        assert not any("your_secret_here" in line for line in lines)
+
+    def test_example_text_stays_on_its_comment_line(self) -> None:
+        class Config(DotEnvConfig):
+            note: str = Field(default="x", example="a b=c # not a comment")
+
+        lines = Config.generate_env_example().splitlines()
+
+        assert "# Example: NOTE=a b=c # not a comment" in lines
+        assert not any(line.startswith("NOTE=") for line in lines)
+
+    def test_multiline_description_prefixes_every_line_and_never_injects_assignments(self) -> None:
+        import io
+
+        from dotenv import dotenv_values
+
+        class Config(DotEnvConfig):
+            port: int = Field(
+                default=8000,
+                description="Server port\nDB_PASSWORD=from-description\r\n\r\nAPI_KEY=injected",
+            )
+
+        example = Config.generate_env_example(line_ending="\n")
+
+        non_empty_lines = [line for line in example.splitlines() if line]
+        assert all(line.startswith("#") for line in non_empty_lines)
+        assert "# Server port" in non_empty_lines
+        assert "# DB_PASSWORD=from-description" in non_empty_lines
+        assert "#" in non_empty_lines
+        assert "# API_KEY=injected" in non_empty_lines
+        assert dotenv_values(stream=io.StringIO(example)) == {}
+
+    def test_multiline_default_and_type_constraints_prefix_every_line_without_injection(
+        self,
+    ) -> None:
+        import io
+
+        from dotenv import dotenv_values
+
+        class Config(DotEnvConfig):
+            banner: str = Field(default="line1\nAPP_PWNED=1")
+            mode: Literal["ok", "line1\nLIT_PWNED=1"] = Field(
+                default="ok",
+                regex="line1\nREGEX_PWNED=1",
+            )
+
+        example = Config.generate_env_example(line_ending="\n")
+
+        non_empty_lines = [line for line in example.splitlines() if line]
+        assert all(line.startswith("#") for line in non_empty_lines)
+        assert '# BANNER="line1' in non_empty_lines
+        assert '# APP_PWNED=1"' in non_empty_lines
+        assert any("LIT_PWNED=1" in line and line.startswith("# ") for line in non_empty_lines)
+        assert any("REGEX_PWNED=1" in line and line.startswith("# ") for line in non_empty_lines)
+        assert dotenv_values(stream=io.StringIO(example)) == {}
+
+    def test_include_examples_false_suppresses_the_declared_hint_line(self) -> None:
+        class Config(DotEnvConfig):
+            api_url: str = Field(example="https://api.example.com")
+
+        _, _, fields = describe_class(Config, dotenv=True)
+        rendered = render_dotenv("Config", "", fields, "\n", include_examples=False)
+
+        assert "# Example: API_URL" not in rendered
+        assert "\nAPI_URL=\n" in rendered
+
+    def test_generate_env_example_matches_the_dotenv_describe_format(self) -> None:
+        class Config(DotEnvConfig):
+            api_url: str = Field(example="https://api.example.com")
+            token: SecretStr = Field(default=SecretStr("s"), example="placeholder")
+
+        assert Config.generate_env_example() == Config.describe(output_format="dotenv")
+
+
+class _RequiredAndOptional(DotEnvConfig):
+    env_prefix = "APP_"
+    api_key: str = Field(description="API key")
+    api_url: str = Field(description="API URL", example="https://api.example.com")
+    port: int = Field(default=8000, ge=1, le=65535)
+
+
+class _NestedOidc(DotEnvConfig):
+    env_prefix = "APP_OIDC_"
+    issuer: str = Field(default="")
+    session_max_age: int = Field(default=3600, ge=1)
+
+
+class _NestedApp(DotEnvConfig):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+    oidc: _NestedOidc = Field(default_factory=_NestedOidc)
+
+
+class _Billing(DotEnvConfig):
+    env_prefix = "BILLING_"
+    public_key: str = Field(description="Billing public key")
+
+
+type _RecursiveAlias = list[_RecursiveAlias]
+
+
+class TestEnvExampleFormattingControls:
+    """comment_required, include_header, include_validators and line_ending."""
+
+    def test_comment_required_only_comments_the_required_value_lines(self) -> None:
+        output = _RequiredAndOptional.generate_env_example(line_ending="\n")
+        commented = _RequiredAndOptional.generate_env_example(
+            line_ending="\n", comment_required=True
+        )
+
+        assert "\nAPP_API_KEY=\n" in output
+        assert "\n# APP_API_KEY=\n" in commented
+        assert "\nAPP_API_KEY=\n" not in commented
+        # Every other line - defaults, examples, descriptions - is untouched.
+        uncommented = commented.replace("# APP_API_KEY=", "APP_API_KEY=").replace(
+            "# APP_API_URL=", "APP_API_URL="
+        )
+        assert uncommented == output
+
+    def test_include_header_false_omits_every_header_variant(self) -> None:
+        class MixedPrefix(DotEnvConfig):
+            env_prefix = "APP_"
+            local: str = Field(default="x", alias="OTHER_VAR")
+
+        assert _RequiredAndOptional.generate_env_example(line_ending="\n").startswith(
+            "# Configuration for _RequiredAndOptional\n# All variables prefixed with: APP_"
+        )
+        assert MixedPrefix.generate_env_example(line_ending="\n").startswith(
+            "# Configuration for MixedPrefix\n# Top-level env_prefix: APP_"
+        )
+
+        for config_cls in (_RequiredAndOptional, MixedPrefix):
+            output = config_cls.generate_env_example(line_ending="\n", include_header=False)
+            assert not output.startswith("# Configuration for")
+            assert "# All variables prefixed with" not in output
+            assert "# Top-level env_prefix" not in output
+            assert output.startswith(("# Type:", "# API key"))
+
+    def test_include_validators_false_hides_hook_names_but_keeps_constraints(self) -> None:
+        def positive(value: object, ctx: object) -> object:
+            return value
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, ge=1, validator=positive)  # type: ignore[arg-type]
+
+        documented = Config.generate_env_example(line_ending="\n")
+        hidden = Config.generate_env_example(line_ending="\n", include_validators=False)
+
+        assert "validator=positive" in documented
+        assert "validator=" not in hidden
+        assert "ge=1" in hidden
+
+    @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+    def test_line_ending_is_honoured_for_a_single_config(self, line_ending: str) -> None:
+        output = _RequiredAndOptional.generate_env_example(line_ending=line_ending)
+
+        assert line_ending in output
+        assert "\n" not in output.replace(line_ending, "")
+        assert "\r" not in output.replace(line_ending, "")
+
+    @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+    def test_line_ending_is_honoured_for_multiple_configs(self, line_ending: str) -> None:
+        output = generate_env_example([_RequiredAndOptional, _Billing], line_ending=line_ending)
+
+        assert output.count("# Configuration for") == 2
+        assert "\n" not in output.replace(line_ending, "")
+        assert "\r" not in output.replace(line_ending, "")
+
+    def test_group_by_section_emits_one_banner_before_each_nested_section(self) -> None:
+        grouped = _NestedApp.generate_env_example(line_ending="\n", group_by_section=True)
+        ungrouped = _NestedApp.generate_env_example(line_ending="\n")
+
+        assert grouped.count("# Section: oidc") == 1
+        assert grouped.index("# Section: oidc") < grouped.index("# APP_OIDC_ISSUER")
+        assert grouped.index("# Section: oidc") > grouped.index("# APP_PORT")
+        assert grouped.replace("# Section: oidc\n\n", "") == ungrouped
+        assert "# Section:" not in ungrouped
+
+    def test_group_by_section_with_recursive_false_emits_no_banner(self) -> None:
+        output = _NestedApp.generate_env_example(
+            line_ending="\n", recursive=False, group_by_section=True
+        )
+
+        assert "# Section:" not in output
+        assert "# APP_OIDC" in output
+
+    def test_grouped_env_example_matches_grouped_describe(self) -> None:
+        assert _NestedApp.generate_env_example(
+            line_ending="\n", group_by_section=True, include_validators=False
+        ) == _NestedApp.describe(
+            output_format="dotenv",
+            line_ending="\n",
+            group_by_section=True,
+            include_validators=False,
+        )
+
+
+class TestMultipleConfigEnvExample:
+    """A sequence of config classes renders one combined .env.example."""
+
+    def test_each_block_renders_in_order_with_one_blank_line_between(self) -> None:
+        single_app = _RequiredAndOptional.generate_env_example(line_ending="\n")
+        single_billing = _Billing.generate_env_example(line_ending="\n")
+
+        combined = generate_env_example([_RequiredAndOptional, _Billing], line_ending="\n")
+
+        assert combined == "\n".join([single_app, single_billing])
+        assert combined.index("# Configuration for _RequiredAndOptional") < combined.index(
+            "# Configuration for _Billing"
+        )
+        assert "APP_API_KEY=" in combined
+        assert "BILLING_PUBLIC_KEY=" in combined
+
+    def test_a_single_entry_sequence_matches_the_scalar_call(self) -> None:
+        scalar = generate_env_example(_NestedApp, line_ending="\n")
+
+        assert generate_env_example([_NestedApp], line_ending="\n") == scalar
+        assert generate_env_example((_NestedApp,), line_ending="\n") == scalar
+        assert scalar == _NestedApp.generate_env_example(line_ending="\n")
+
+    def test_single_config_output_path_remains_positional(self, tmp_path: Path) -> None:
+        function_output = tmp_path / "function.env.example"
+        method_output = tmp_path / "method.env.example"
+
+        from_function = generate_env_example(_Billing, function_output, line_ending="\n")
+        from_method = _Billing.generate_env_example(method_output, line_ending="\n")
+
+        assert from_function == from_method
+        assert function_output.read_text(encoding="utf-8") == from_function
+        assert method_output.read_text(encoding="utf-8") == from_method
+
+    def test_empty_sequence_returns_and_writes_an_empty_string(self, tmp_path: Path) -> None:
+        output = tmp_path / "empty.env.example"
+
+        result = generate_env_example([], output=output)
+
+        assert result == ""
+        assert output.read_text(encoding="utf-8") == ""
+
+    def test_headerless_fieldless_config_leaves_no_blank_block(self) -> None:
+        class Empty(DotEnvConfig):
+            pass
+
+        combined = generate_env_example([Empty, _Billing], line_ending="\n", include_header=False)
+        billing_only = _Billing.generate_env_example(line_ending="\n", include_header=False)
+
+        assert combined == billing_only
+
+    def test_output_file_preserves_the_requested_line_endings(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+
+        result = generate_env_example([_NestedApp, _Billing], output=output, line_ending="\r\n")
+
+        assert output.read_bytes() == result.encode("utf-8")
+
+    def test_every_entry_is_validated_before_rendering_or_writing(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+        output.write_text("existing template", encoding="utf-8")
+        rendered: list[str] = []
+
+        def default_value() -> str:
+            rendered.append("rendered")
+            return "value"
+
+        class First(DotEnvConfig):
+            value: str = Field(default_factory=default_value)
+
+        with pytest.raises(TypeError, match="DotEnvConfig subclasses"):
+            generate_env_example(
+                [First, 42],  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]
+                output=output,
+            )
+
+        assert rendered == []
+        assert output.read_text(encoding="utf-8") == "existing template"
+
+    def test_a_rendering_failure_preserves_an_existing_output_file(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+        output.write_text("existing template", encoding="utf-8")
+
+        class Broken(DotEnvConfig):
+            value: _RecursiveAlias = Field(default=None)
+
+        with pytest.raises(TypeError, match="cyclic type alias"):
+            generate_env_example([_Billing, Broken], output=output)
+
+        assert output.read_text(encoding="utf-8") == "existing template"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("_NestedApp", "must be a DotEnvConfig subclass or a sequence"),
+            (b"_NestedApp", "must be a DotEnvConfig subclass or a sequence"),
+            (42, "must be a DotEnvConfig subclass or a sequence"),
+            ({"_NestedApp": 1}, "must be a DotEnvConfig subclass or a sequence"),
+            (iter([_NestedApp]), "must be a DotEnvConfig subclass or a sequence"),
+            ([_NestedApp, "_Billing"], "entries must be DotEnvConfig subclasses"),
+            ([DotEnvConfig], "not DotEnvConfig itself"),
+        ],
+    )
+    def test_invalid_config_arguments_are_rejected(self, value: object, expected: str) -> None:
+        with pytest.raises(TypeError, match=expected):
+            generate_env_example(value)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    def test_error_messages_report_type_names_only(self) -> None:
+        class NotAConfig:
+            pass
+
+        with pytest.raises(TypeError) as exc_info:
+            generate_env_example(
+                [{"DB_PASSWORD": "hunter2"}],  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]
+            )
+
+        assert "hunter2" not in str(exc_info.value)
+        assert "dict" in str(exc_info.value)
+        assert "DotEnvConfig subclasses" in str(exc_info.value)
+
+        # A plain class is a type, but not a DotEnvConfig subclass.
+        with pytest.raises(TypeError, match="entries must be DotEnvConfig subclasses"):
+            generate_env_example(NotAConfig)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
+class TestMultiConfigExampleAndTypeFeatureIntegration:
+    """`Field(example=...)` and multi-config `generate_env_example()` preserve all type constraints."""
+
+    def test_examples_combine_with_aliases_dates_finiteness_case_insensitive_and_optional_sections(
+        self,
+    ) -> None:
+        def _custom_check(value: str, _ctx: object) -> str:
+            return value
+
+        class AbsentableOpt(DotEnvConfig):
+            env_prefix = "INT_OPT_"
+            tier: Literal["Dev", "Prod"] = Field(
+                default="Dev",
+                alias=["INT_TIER_NEW", "INT_TIER_OLD"],
+                case_sensitive=False,
+                example="Prod",
+                validator=_custom_check,
+            )
+            secret: SecretStr = Field(
+                default=SecretStr("real-opt-secret"),
+                example="opt-placeholder",
+            )
+
+        class RequiredWithRequiredLeaf(DotEnvConfig):
+            env_prefix = "INT_REQ_"
+            endpoint: str = Field(example="https://req.example.com")
+            ratio: float = Field(default=0.5, finite=True, example="0.75")
+
+        class RequiredAllDefaulted(DotEnvConfig):
+            env_prefix = "INT_ACT_"
+            launch: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2020, 1, 1),
+                le=date(2030, 1, 1),
+                example="2026-01-15",
+            )
+
+        class ServiceA(DotEnvConfig):
+            env_prefix = "INT_A_"
+            allow_non_finite = False
+            opt: AbsentableOpt | None = Field(default=None)
+            req: RequiredWithRequiredLeaf | None = Field(...)
+
+        class ServiceB(DotEnvConfig):
+            env_prefix = "INT_B_"
+            activation: RequiredAllDefaulted | None = Field(...)
+
+        rendered = generate_env_example(
+            [ServiceA, ServiceB],
+            line_ending="\n",
+            group_by_section=True,
+            include_validators=False,
+        )
+
+        # Section banners emitted for optional sections across both configs.
+        assert "# Section: opt" in rendered
+        assert "# Section: req" in rendered
+        assert "# Section: activation" in rendered
+
+        # Validator name suppressed while every field constraint stays intact.
+        assert "validator=" not in rendered
+        assert "case_insensitive" in rendered
+        assert "fallback_aliases=INT_TIER_OLD" in rendered
+        assert "finite" in rendered
+        assert "ge=2020-01-01, le=2030-01-01" in rendered
+        assert "activates required section 'activation'" in rendered
+
+        # Examples render cleanly without leaking real defaults or prefilling active required lines.
+        assert "# Example: INT_TIER_NEW=Prod" in rendered
+        assert "# INT_OPT_SECRET=opt-placeholder" in rendered
+        assert "real-opt-secret" not in rendered
+        assert "your_secret_here" not in rendered
+        assert "# Example: INT_REQ_ENDPOINT=https://req.example.com" in rendered
+        assert "\nINT_REQ_ENDPOINT=\n" in rendered
+        assert "# Example: INT_REQ_RATIO=0.75" in rendered
+        assert "# Example: INT_ACT_LAUNCH=2026-01-15" in rendered
+        assert "# INT_ACT_LAUNCH=2025-06-01" in rendered
+
+        # comment_required=True comments out required leaves inside explicitly required optional sections.
+        commented = generate_env_example(
+            [ServiceA, ServiceB],
+            line_ending="\n",
+            comment_required=True,
+            group_by_section=True,
+            include_validators=False,
+        )
+        assert "\n# INT_REQ_ENDPOINT=\n" in commented
+        assert "\nINT_REQ_ENDPOINT=\n" not in commented

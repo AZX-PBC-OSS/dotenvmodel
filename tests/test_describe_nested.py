@@ -475,6 +475,119 @@ class TestRecursiveDescribe:
         )
 
 
+class TestGroupedSectionMarkdown:
+    """group_by_section splits nested leaves into their own Markdown tables."""
+
+    def test_root_fields_and_each_nested_section_get_their_own_table(self) -> None:
+        output = Outer.describe(output_format="markdown", group_by_section=True, line_ending="\n")
+        lines = output.splitlines()
+
+        assert lines[0] == r"## Outer (prefix: `APP\_`)"
+        assert "### Section: section" in lines
+        assert output.count("| ENV Variable |") == 2
+
+        subheading = lines.index("### Section: section")
+        root_row = next(line for line in lines if r"APP\_NAME" in line)
+        nested_rows = [line for line in lines if r"APP\_SECTION\_" in line]
+        assert lines.index(root_row) < subheading
+        assert all(lines.index(row) > subheading for row in nested_rows)
+
+    def test_section_subheading_is_one_level_below_the_root(self) -> None:
+        output = Outer.describe(
+            output_format="markdown", heading_level=1, group_by_section=True, line_ending="\n"
+        )
+
+        assert output.startswith("# Outer")
+        assert "\n## Section: section\n" in output
+
+    def test_deeply_nested_section_path_is_escaped_in_the_subheading(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "APP_INNER_"
+            value: int = Field(default=1)
+
+        class Middle(DotEnvConfig):
+            env_prefix = "APP_MIDDLE_"
+            inner_section: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            middle_section: Middle = Field(default_factory=Middle)
+
+        output = Root.describe(output_format="markdown", group_by_section=True, line_ending="\n")
+
+        assert r"### Section: middle\_section\.inner\_section" in output
+        assert output.count("| ENV Variable |") == 1
+
+    def test_config_with_only_nested_fields_skips_the_empty_root_table(self) -> None:
+        class Wrapper(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section = Field(default_factory=Section)
+
+        output = Wrapper.describe(output_format="markdown", group_by_section=True, line_ending="\n")
+        lines = output.splitlines()
+
+        assert lines[0].startswith("## Wrapper")
+        assert lines[1] == ""
+        assert lines[2] == "### Section: section"
+        assert output.count("| ENV Variable |") == 1
+
+    def test_recursive_false_keeps_the_single_opaque_table(self) -> None:
+        output = Outer.describe(
+            output_format="markdown", recursive=False, group_by_section=True, line_ending="\n"
+        )
+
+        assert "Section:" not in output
+        assert output.count("| ENV Variable |") == 1
+        assert r"APP\_SECTION" in output
+
+    def test_dotenv_grouping_emits_one_banner_per_nested_section(self) -> None:
+        grouped = Outer.describe(output_format="dotenv", group_by_section=True, line_ending="\n")
+        ungrouped = Outer.describe(output_format="dotenv", line_ending="\n")
+
+        assert grouped.count("# Section: section") == 1
+        assert grouped.index("# Section: section") < grouped.index("# APP_SECTION_PORT")
+        assert grouped.index("# Section: section") > grouped.index("# APP_NAME")
+        assert grouped.replace("# Section: section\n\n", "") == ungrouped
+
+    def test_root_group_precedes_sections_when_a_nested_section_is_declared_first(self) -> None:
+        class NestedFirst(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section = Field(default_factory=Section)
+            last: int = Field(default=2)
+
+        markdown = NestedFirst.describe(
+            output_format="markdown", group_by_section=True, line_ending="\n"
+        )
+        dotenv = NestedFirst.describe(
+            output_format="dotenv", group_by_section=True, line_ending="\n"
+        )
+
+        assert markdown.index(r"APP\_LAST") < markdown.index("### Section: section")
+        assert dotenv.index("# APP_LAST") < dotenv.index("# Section: section")
+
+    def test_interleaved_top_level_fields_stay_in_one_root_group(self) -> None:
+        class Interleaved(DotEnvConfig):
+            env_prefix = "APP_"
+            first: int = Field(default=1)
+            section: Section = Field(default_factory=Section)
+            last: int = Field(default=2)
+
+        markdown = Interleaved.describe(
+            output_format="markdown", group_by_section=True, line_ending="\n"
+        )
+        root_table = markdown.split("### Section: section")[0]
+
+        assert markdown.count("| ENV Variable |") == 2
+        assert r"APP\_FIRST" in root_table
+        assert r"APP\_LAST" in root_table
+
+        dotenv = Interleaved.describe(
+            output_format="dotenv", group_by_section=True, line_ending="\n"
+        )
+        assert dotenv.index("# APP_FIRST") < dotenv.index("# Section: section")
+        assert dotenv.index("# APP_LAST") < dotenv.index("# Section: section")
+
+
 class TestTruncate:
     """`truncate` defaults per format and overrides it on every entry point."""
 
@@ -524,9 +637,8 @@ class TestTruncate:
 
         for output_format in ("table", "markdown", "json", "dotenv", "html"):
             output = Config.describe(output_format=output_format, truncate=True)
-            ellipsis = r"\.\.\." if output_format == "markdown" else "..."
             assert str(path) not in output, output_format
-            assert ellipsis in output, output_format
+            assert "..." in output, output_format
 
     def test_explicit_flag_controls_constraints_in_every_format(self) -> None:
         pattern = "a" * 40
@@ -977,3 +1089,125 @@ class TestAssembledTypeFeaturesDescribe:
                 "constraints",
                 "separator",
             }
+
+
+class TestNestedExampleRendering:
+    """A nested leaf's declared example reaches its flattened row."""
+
+    @staticmethod
+    def _outer_with_documented_leaf() -> type[DotEnvConfig]:
+        class DocumentedSection(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            api_url: str = Field(default="https://localhost", example="https://api.example.com")
+
+        class DocumentedOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            name: str = Field(default="outer")
+            section: DocumentedSection = Field(default_factory=DocumentedSection)
+
+        return DocumentedOuter
+
+    def test_nested_example_renders_in_the_leaves_json_entry(self) -> None:
+        outer = self._outer_with_documented_leaf()
+
+        fields = {
+            field["field_name"]: field
+            for field in json.loads(outer.describe(output_format="json"))["fields"]
+        }
+
+        assert fields["section.api_url"]["env_var"] == "APP_SECTION_API_URL"
+        assert fields["section.api_url"]["example"] == "https://api.example.com"
+        assert "example" not in fields["name"]
+
+    def test_nested_example_drives_the_display_column_and_row(self) -> None:
+        outer = self._outer_with_documented_leaf()
+
+        output = outer.describe(output_format="table")
+        rows: dict[str, list[str]] = {}
+        for line in output.splitlines():
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if cells and cells[0] in ("APP_NAME", "APP_SECTION_API_URL"):
+                rows[cells[0]] = cells
+
+        assert "| Example" in output
+        assert rows["APP_SECTION_API_URL"][-1] == "https://api.example.com"
+        assert rows["APP_NAME"][-1] == "-"
+
+    @pytest.mark.parametrize(
+        ("output_format", "header"),
+        [("markdown", "| Example |"), ("html", "<th>Example</th>")],
+    )
+    def test_nested_example_adds_the_column_header(
+        self, output_format: Literal["markdown", "html"], header: str
+    ) -> None:
+        outer = self._outer_with_documented_leaf()
+
+        assert header in outer.describe(output_format=output_format)
+
+    def test_no_column_when_neither_level_declares_an_example(self) -> None:
+        assert "Example" not in Outer.describe(output_format="table")
+
+
+class TestMarkdownControlsWithOptionalSectionsAndTypeFeatures:
+    """Markdown heading/section controls preserve constraints, examples, and requiredness."""
+
+    def test_describe_configs_markdown_grouped_sections_with_examples_and_constraints(self) -> None:
+        def _normalize(value: str, _ctx: object) -> str:
+            return value
+
+        class AbsentableOpt(DotEnvConfig):
+            env_prefix = "MD_OPT_"
+            tier: Literal["Dev", "Prod"] = Field(
+                default="Dev",
+                alias=["MD_TIER_NEW", "MD_TIER_OLD"],
+                case_sensitive=False,
+                example="Prod",
+                validator=_normalize,
+            )
+
+        class RequiredAllDefaulted(DotEnvConfig):
+            env_prefix = "MD_ACT_"
+            launch: date = Field(
+                default=date(2025, 6, 1),
+                ge=date(2020, 1, 1),
+                le=date(2030, 1, 1),
+            )
+            ratio: float = Field(default=0.5, finite=True)
+
+        class ServiceA(DotEnvConfig):
+            env_prefix = "MD_A_"
+            name: str = Field(default="svc")
+            opt: AbsentableOpt | None = Field(default=None)
+
+        class ServiceB(DotEnvConfig):
+            env_prefix = "MD_B_"
+            activation: RequiredAllDefaulted | None = Field(...)
+
+        markdown = describe_configs(
+            [ServiceA, ServiceB],
+            output_format="markdown",
+            line_ending="\n",
+            heading_level=3,
+            group_by_section=True,
+            include_validators=False,
+            truncate=False,
+        )
+
+        # Heading hierarchy: root at ###, grouped sections at ####.
+        assert "### ServiceA (prefix: `MD\\_A\\_`)" in markdown
+        assert "#### Section: opt" in markdown
+        assert "### ServiceB (prefix: `MD\\_B\\_`)" in markdown
+        assert "#### Section: activation" in markdown
+
+        # Section `opt` declares an example so its table gets the Example column;
+        # `ServiceA`'s root table and `activation` do not.
+        assert "| Example |" in markdown
+        assert "`Prod`" in markdown
+
+        # Field constraints are preserved while validator names are omitted.
+        assert "validator=" not in markdown
+        assert "`case_insensitive, fallback_aliases=MD_TIER_OLD`" in markdown
+        assert "ge=2020-01-01, le=2030-01-01" in markdown
+        assert r"ge=2020\-01\-01" not in markdown
+        assert "finite" in markdown
+        assert "activates required section 'activation'" in markdown

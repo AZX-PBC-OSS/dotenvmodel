@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from dotenvmodel._constants import DOTENV_READ_DOTFILES, ENV
 from dotenvmodel._schema import (
     env_schema,
     filter_unknown_env_vars,
@@ -200,7 +201,7 @@ def find_unknown_env_vars(
     resolved_read_dotfiles = (
         True
         if dotenv_layer is not None and read_dotfiles is None
-        else resolve_bool(read_dotfiles, "DOTENV_READ_DOTFILES", default=True)
+        else resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True)
     )
     will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
     selector = _resolve_selector(roots, env=env, read_cascade=will_read_cascade)
@@ -376,11 +377,11 @@ def _resolve_selector(
     """
     if env is not None or not read_cascade:
         return None
-    effective_selectors = {config_cls.env_selector_var or "ENV" for config_cls in roots}
+    effective_selectors = {config_cls.env_selector_var or ENV for config_cls in roots}
     if len(effective_selectors) > 1:
         has_default = any(config_cls.env_selector_var is None for config_cls in roots)
         labels = [
-            "ENV (default)" if name == "ENV" and has_default else name
+            "ENV (default)" if name == ENV and has_default else name
             for name in sorted(effective_selectors)
         ]
         names = ", ".join(labels)
@@ -389,4 +390,4 @@ def _resolve_selector(
             "environment to scan is ambiguous. Pass env= to name it explicitly."
         )
     selector = next(iter(effective_selectors))
-    return None if selector == "ENV" else selector
+    return None if selector == ENV else selector

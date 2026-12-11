@@ -590,10 +590,10 @@ class Config(DotEnvConfig):
 
 Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
 `_validate_authority` for scheme or authority rules beyond the built-ins. A
-construction failure (`ValueError`) on a custom subclass is reported with the
-value masked and a generic `Invalid <Type> value` diagnostic: the subclass's own
-error message is never surfaced, because it may quote the credential-bearing
-input.
+construction failure (`TypeError` or `ValueError`) on a custom subclass is
+reported with the value masked and a generic `Invalid <Type> value` diagnostic:
+the subclass's own error message is never surfaced, because it may quote the
+credential-bearing input.
 
 ---
 
@@ -822,6 +822,108 @@ class Config(DotEnvConfig):
 The section loads from its own `DB_` prefix, `describe()` expands it like any other nested section, and it takes part in nested policy inheritance — the section inherits the enclosing section's `strip_strings`, `url_unquote_secrets`, `interpolate_values`, and `allow_non_finite` unless it declares its own, as described in [String Stripping](fields.md#string-stripping) and [Numeric Finiteness](fields.md#numeric-finiteness).
 
 A self-referential alias (`type X = X`, or a cycle through several aliases) fails with a clear resolution error naming the alias chain instead of hanging or raising `RecursionError`. A generic alias used without its parameters (`BadArity` for `type Id[T] = T`) is rejected the same way.
+
+---
+
+## Pydantic v2 Integration
+
+`SecretStr`, the DSN types, and `DotEnvConfig` subclasses embed directly in
+Pydantic v2 `BaseModel` definitions. Pydantic stays optional: nothing is added
+to the package's runtime dependencies, and importing `dotenvmodel` never
+imports Pydantic. The hooks require Pydantic 2.10.4 or newer; that floor is
+installed as a development dependency for the test suite.
+
+```python
+from pydantic import BaseModel
+
+from dotenvmodel import DotEnvConfig, Field, HttpUrl, SecretStr
+
+
+class Database(DotEnvConfig):
+    url: HttpUrl = Field()
+    password: SecretStr = Field()
+
+
+class Settings(BaseModel):
+    app_name: str
+    api_key: SecretStr
+    database: Database
+
+
+settings = Settings.model_validate(
+    {
+        "app_name": "billing",
+        "api_key": "sk-live-example",
+        "database": {
+            "url": "https://db.example.com",
+            "password": "hunter2",
+        },
+    }
+)
+print(settings.model_dump(mode="json"))
+# {'app_name': 'billing', 'api_key': '**********',
+#  'database': {'url': 'https://db.example.com', 'password': '**********'}}
+```
+
+A field validated from a mapping runs `DotEnvConfig.load(..., overrides=...)`
+with every load knob pinned: no `.env` file is read, `os.environ` supplies no
+values, and `ENV`, `DOTENV_DIR`, and a class's `env_selector_var` are ignored.
+Mapping keys are Python field names, and values follow the
+[override contract](loading.md#layered-overrides) with JSON-boundary
+normalization: a top-level scalar or string-coercible collection accepts a raw
+string and coerces it, JSON-decoded `list` arrays normalize to declared `set`,
+`frozenset`, and `tuple` fields (enforcing fixed-length tuple arity), and plain
+strings inside collections (`list[SecretStr]`, `dict[str, HttpUrl]`, and so on)
+construct the declared `SecretStr` or `BaseDsn` instances safely so
+`model_validate_json(model.model_dump_json())` round-trips cleanly.
+
+Serialization depends on the mode:
+
+- `model_dump(mode="python")` returns a dict of field values, preserving
+  `SecretStr` and `BaseDsn` instances; a nested section becomes a nested dict.
+- `model_dump(mode="json")` and `model_dump_json()` mask `SecretStr` values,
+  any field declared `Field(sensitive=True)`, and a field type the canonical
+  sensitivity check flags as holding a secret (a collection such as
+  `list[SecretStr]`, or a secret-bearing `Enum`), replacing the whole value
+  with `**********`. A scalar DSN is serialized as its raw connection string
+  (not its `repr`-redacted form), so it round-trips through
+  `model_validate_json`. Declare `Field(sensitive=True)` on a DSN field to mask
+  it instead.
+- `model_json_schema()` reports
+  `{"type": "string", "format": "password", "writeOnly": true}` for
+  `SecretStr` and `{"type": "string", "format": "uri"}` for DSNs. A config
+  is an object with `additionalProperties: false` whose properties mirror its
+  fields: validation mode lists required fields and sections in `required`,
+  while serialization mode describes the dumped field types (including string
+  masks for whole-value sensitive fields) with every declared field present.
+
+A `DotEnvModelError` raised while loading the config becomes a
+`pydantic.ValidationError` with a mapping-oriented, already-redacted
+diagnostic naming the Python field key, and Pydantic's echoed `input_value` is
+a value-free placeholder rather than the mapping. An exception dotenvmodel does
+not translate — a programming error inside `post_load()`, for example —
+propagates unchanged.
+
+Every error these hooks raise replaces the input Pydantic would echo with the
+shared mask, so a rejected `SecretStr` or DSN value never appears in
+`input_value`, `errors()[...]["input"]`, or an exception chain. `SecretStr`
+implements `__len__` and `lax_or_strict_schema`, so Pydantic's
+`Field(min_length=...)`, `Field(max_length=...)`, `Field(strict=True)`, and
+`StringConstraints(min_length=..., max_length=..., strict=True)` enforce
+constraints on both raw strings and `SecretStr` instances and raise a
+structured `ValidationError` (`too_short` / `too_long`), matching native
+`pydantic.SecretStr`. String-only Pydantic constraints such as
+`Field(pattern=...)` apply after the type hook against a `str` schema and are
+not supported directly on `SecretStr` (matching native `pydantic.SecretStr`);
+declare `dotenvmodel.Field(regex=...)` on a `DotEnvConfig` field or attach a
+validator on the host model instead. A constraint or validator the host model
+composes *outside* the type — `Field(min_length=...)`, `Annotated[SecretStr,
+AfterValidator(...)]`, `@field_validator`, `@model_validator` — runs after the
+hook has succeeded, and Pydantic reports it against the input the model itself
+received, exactly as it does for Pydantic's own `SecretStr`. Such a model owns
+that echo: declare `ConfigDict(hide_input_in_errors=True)` to keep it out of
+the rendered message, and read `errors()` / `json()` with
+`include_input=False` when the structured form is logged.
 
 ---
 

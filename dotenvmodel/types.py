@@ -163,6 +163,9 @@ class SecretStr:
         """
         return self
 
+    def __len__(self) -> int:
+        return len(self.__secret)
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, SecretStr):
             return self.__secret == other.__secret
@@ -170,6 +173,25 @@ class SecretStr:
 
     def __hash__(self) -> int:
         return hash(self.__secret)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Describe this type to Pydantic v2 without making Pydantic a dependency.
+
+        The builder is imported inside the hook, which Pydantic calls only while
+        assembling a model schema, so importing ``dotenvmodel`` never imports
+        ``pydantic`` or ``pydantic_core``.
+        """
+        from dotenvmodel._pydantic import secret_str_core_schema
+
+        return secret_str_core_schema(cls)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> Any:
+        """Describe the JSON Schema of a ``SecretStr`` field: a write-only password."""
+        from dotenvmodel._pydantic import secret_str_json_schema
+
+        return secret_str_json_schema()
 
 
 def _parse_url_or_none(value: str) -> ParseResult | None:
@@ -315,6 +337,25 @@ class BaseDsn(str):
         cls._validate_authority(parsed)
 
         return str.__new__(cls, value)
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Describe this DSN type to Pydantic v2 without a runtime dependency.
+
+        The builder is imported inside the hook, which Pydantic calls only while
+        assembling a model schema, so importing ``dotenvmodel`` never imports
+        ``pydantic`` or ``pydantic_core``.
+        """
+        from dotenvmodel._pydantic import dsn_core_schema
+
+        return dsn_core_schema(cls)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> Any:
+        """Describe the JSON Schema of a DSN field: a URI string."""
+        from dotenvmodel._pydantic import dsn_json_schema
+
+        return dsn_json_schema()
 
     @classmethod
     def _parse_url(cls, value: str) -> ParseResult:

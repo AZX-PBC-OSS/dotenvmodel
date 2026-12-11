@@ -4145,6 +4145,28 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     yield secret
 
     @classmethod
+    def __get_pydantic_core_schema__(cls, source_type: Any, handler: Any) -> Any:
+        """Embed this config as a Pydantic v2 field without a runtime dependency.
+
+        A field may be validated from a config instance or from a field-name
+        mapping. A mapping is resolved hermetically through
+        ``load(overrides=...)`` with every load knob pinned, so ambient ``ENV``,
+        ``DOTENV_DIR``, ``.env`` files, and class-level selectors never affect
+        validation. The builder is imported inside the hook, which Pydantic
+        calls only while assembling a model schema.
+        """
+        from dotenvmodel._pydantic import config_core_schema
+
+        return config_core_schema(cls, handler)
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> Any:
+        """Describe the validation or serialization JSON Schema of this config."""
+        from dotenvmodel._pydantic import config_json_schema
+
+        return config_json_schema(schema, handler)
+
+    @classmethod
     def describe(
         cls,
         output_format: Literal["table", "markdown", "json", "html", "dotenv"] = "table",
@@ -4153,6 +4175,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         *,
         truncate: bool | None = None,
         recursive: bool = True,
+        heading_level: int = 2,
+        group_by_section: bool = False,
+        include_validators: bool = True,
     ) -> str:
         """
         Generate documentation describing this configuration class.
@@ -4175,12 +4200,25 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `field_name` paths and each renders its own env var, computed
                 with the nested class's own `env_prefix`. `False` preserves
                 the shallow one-row-per-field output.
+            heading_level: Root Markdown heading depth, 1-6 (default 2). Only
+                affects `markdown` output; out-of-range or non-int values are
+                rejected in every format.
+            group_by_section: Group fields by their nested section, emitting a
+                heading per section in `markdown` output and a
+                `# Section: <dotted>` banner in `dotenv` output. Only changes
+                output with `recursive=True`. Only supported for those two formats.
+            include_validators: Whether `validator=<name>` entries appear in
+                the constraints column. `False` hides internal hook names.
 
         Returns:
             Formatted string describing the configuration
 
         Raises:
-            ValueError: If output_format is not recognized
+            TypeError: If `heading_level` is not an `int`
+            ValueError: If output_format is not recognized, `heading_level` is
+                outside 1-6, `group_by_section` is requested for a format
+                without section headings, or Markdown grouping would exceed
+                level 6
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded
 
@@ -4195,6 +4233,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
             # Save markdown to file
             AppConfig.describe(output_format="markdown", output="docs/config.md")
+
+            # Embed in a larger docs page without competing with its `##` headings
+            AppConfig.describe(output_format="markdown", heading_level=3)
 
             # Generate .env.example
             AppConfig.describe(output_format="dotenv", output=".env.example")
@@ -4218,6 +4259,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             line_ending=line_ending,
             truncate=truncate,
             recursive=recursive,
+            heading_level=heading_level,
+            group_by_section=group_by_section,
+            include_validators=include_validators,
         )
 
     @classmethod
@@ -4226,6 +4270,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         output: str | Path | None = None,
         *,
         recursive: bool = True,
+        line_ending: str | None = None,
+        comment_required: bool = False,
+        include_header: bool = True,
+        include_validators: bool = True,
+        group_by_section: bool = False,
     ) -> str:
         """
         Generate a .env.example file for onboarding new developers.
@@ -4240,6 +4289,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             output: Optional file path to save the .env.example to (e.g., ".env.example")
             recursive: Whether to descend into nested `DotEnvConfig` fields
                 (default `True`) and emit each nested leaf's real env var.
+            line_ending: Line ending to use. If None, uses platform default.
+            comment_required: Render required fields' value lines commented out
+                (`# VAR=`) instead of active (`VAR=`).
+            include_header: Whether to emit the `# Configuration for ...` banner.
+            include_validators: Whether `validator=<name>` entries appear in the
+                constraints comment.
+            group_by_section: Emit a `# Section: <dotted>` banner before each
+                nested section. Only has an effect with `recursive=True`.
 
         Returns:
             .env.example file content
@@ -4261,21 +4318,32 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # Or print to console
             print(AppConfig.generate_env_example())
 
+            # Keep required variables unset until real values are supplied
+            AppConfig.generate_env_example(comment_required=True)
+
             # Output:
             # # Configuration for AppConfig
             #
             # # Server port
             # # Type: int | Constraints: ge=1, le=65535
-            # # Example: PORT=8000
             # # PORT=8000
             #
             # # API key for external service
             # # Type: str
             # # Example: API_KEY=your_value_here
-            # API_KEY=
+            # # API_KEY=
             # ...
             ```
         """
         from dotenvmodel.describe import generate_env_example
 
-        return generate_env_example(cls, output=output, recursive=recursive)
+        return generate_env_example(
+            cls,
+            output=output,
+            recursive=recursive,
+            line_ending=line_ending,
+            comment_required=comment_required,
+            include_header=include_header,
+            include_validators=include_validators,
+            group_by_section=group_by_section,
+        )
