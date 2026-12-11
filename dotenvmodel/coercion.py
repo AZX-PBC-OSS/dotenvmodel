@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, Union, cast, get_args, get_origin
 from uuid import UUID
 
 from typing_extensions import TypeForm
@@ -280,6 +280,16 @@ def _is_sensitive_field(field_info: "FieldInfo", field_type: TypeForm[Any]) -> b
     predicate so every masking site makes the same decision.
     """
     return is_field_sensitive(sensitive=field_info.sensitive, field_type=field_type)
+
+
+def _is_empty_tuple_annotation(field_type: Any) -> bool:
+    """True only for explicit ``tuple[()]`` / ``typing.Tuple[()]``, never bare ``Tuple``.
+
+    On Python 3.12+, both unparameterized ``typing.Tuple`` and ``tuple[()]``
+    report ``get_origin(...) is tuple`` and ``get_args(...) == ()``, but only
+    the parameterized empty-tuple form defines an explicit ``__args__ == ()``.
+    """
+    return get_origin(field_type) is tuple and getattr(field_type, "__args__", None) == ()
 
 
 def _declared_type_name(field_type: TypeForm[Any]) -> str:
@@ -590,13 +600,9 @@ def _adopt_sequence_override(
             _override_mismatch_message(value, declared),
         )
     args = get_args(declared)
-    if (
-        container is tuple
-        and get_origin(declared) is tuple
-        and (not args or args[-1] is not Ellipsis)
+    if container is tuple and (
+        _is_empty_tuple_annotation(declared) or (bool(args) and args[-1] is not Ellipsis)
     ):
-        # `tuple[()]` also has no args, but its origin distinguishes it from a
-        # bare tuple: it declares exactly zero elements.
         if len(value) != len(args):
             _override_type_error(
                 field_name,
@@ -804,10 +810,12 @@ def coerce_value(
     Returns:
         Coerced value of the target type. An empty value yields `""` for `str`,
         `False` for `bool`, `None` for Optional and other scalar types, and an
-        empty collection for collection types (including `Json[list]` / `Json[dict]`).
-        Enum rejects an empty value that matches no member (a declared `""`
-        member still matches); Literal accepts one only when `""` is an
-        allowed member.
+        empty collection for collection types (including `Json[list]` / `Json[dict]`,
+        variadic `tuple[T, ...]`, and `tuple[()]`) — except fixed-length tuples
+        (`tuple[T1, T2, ...]`), which enforce their exact element count and
+        reject `""` with `TypeCoercionError`. Enum rejects an empty value that
+        matches no member (a declared `""` member still matches); Literal
+        accepts one only when `""` is an allowed member.
 
     Raises:
         TypeCoercionError: If coercion fails (with helpful error message)
@@ -1262,6 +1270,7 @@ def _coerce_generic(
             env_var_name,
             separator,
             field_info,
+            field_type=field_type,
         )
 
     if value is None or value == "":
@@ -1383,20 +1392,27 @@ def _coerce_tuple(
     env_var_name: str,
     separator: str = ",",
     field_info: "FieldInfo | None" = None,
+    *,
+    field_type: TypeForm[Any] | None = None,
 ) -> tuple[Any, ...]:
-    """Coerce a separated string to a variadic or fixed-length tuple.
+    """Coerce a separated string to a variadic, arbitrary, or fixed-length tuple.
 
     - ``tuple[T, ...]`` (``args == (T, Ellipsis)``): homogeneous variadic tuple,
       matching `_coerce_list()` semantics.
-    - ``tuple[()]`` (``args == ()``): fixed empty tuple — accepts only ``""``.
+    - Unparameterized ``typing.Tuple`` (no explicit ``__args__``): arbitrary
+      tuple of strings, matching `_coerce_list()` with no element type.
+    - ``tuple[()]`` / ``typing.Tuple[()]``: fixed empty tuple — accepts only
+      ``""``.
     - ``tuple[T1, T2, ...]``: fixed-length positional tuple — enforces exact
       element count and coerces each element against its positional type.
     """
-    if len(args) == 2 and args[1] is Ellipsis:
+    if (len(args) == 2 and args[1] is Ellipsis) or (
+        not args and not _is_empty_tuple_annotation(field_type)
+    ):
         list_result = _coerce_list(
             field_name,
             value,
-            (args[0],),
+            (args[0],) if args else (),
             env_var_name,
             separator,
             field_info,
@@ -1405,8 +1421,14 @@ def _coerce_tuple(
         return tuple(list_result)
 
     items = [item.strip() for item in value.split(separator)] if value else []
-    sensitive = bool(field_info and field_info.sensitive) or any(
-        contains_sensitive_type(arg) for arg in args
+    effective_type: TypeForm[Any] = (
+        field_type
+        if field_type is not None
+        else cast("TypeForm[Any]", types.GenericAlias(tuple, args) if args else tuple)
+    )
+    sensitive = is_field_sensitive(
+        sensitive=bool(field_info and field_info.sensitive),
+        field_type=effective_type,
     )
 
     if len(items) != len(args):
@@ -1444,7 +1466,10 @@ def _coerce_tuple(
                 raise TypeCoercionError(
                     field_name=field_name,
                     value=_REDACTED_VALUE if sensitive else value,
-                    error_msg=f"Failed to coerce tuple element '{reported_item}': {e.error_msg}",
+                    error_msg=(
+                        f"Failed to coerce tuple element at index {index} "
+                        f"'{reported_item}': {e.error_msg}"
+                    ),
                     field_type=tuple,
                     env_var_name=env_var_name,
                 ) from e

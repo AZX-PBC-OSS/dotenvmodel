@@ -2659,10 +2659,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             The copy is independent for its declared fields and for every nested
             section, including mutable field containers that a `post_load()` hook
             changes in place. Custom attributes set outside the field schema are
-            shared shallowly, exactly as `reload()` shares them with its staging
-            clone. A hook that mutates such an attribute in place therefore also
-            changes the source; assign a new attribute value instead when the
-            source must keep its own.
+            shared shallowly. A hook that mutates such an attribute in place
+            therefore also changes the source; assign a new attribute value
+            instead when the source must keep its own. Unlike `reload()`'s
+            discarded temporary staging clone, a derived copy returned by
+            `with_overrides()` remains live alongside the source (both at the
+            root and on any retained nested sections), so avoid attaching
+            resources owned by `__del__` or `weakref.finalize` to configs you
+            derive via `with_overrides()` — collecting either instance can
+            invoke the finalizer on the shared resource while the other is
+            still in use.
 
             The copy also records the applied overrides (and each changed nested
             section records its own subtree), layered over any the source
@@ -2701,7 +2707,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 positionally and as a keyword argument.
             ValueError: If an override key is not a field name (an unknown
                 field, a dotted path such as `"db.port"`, or an environment
-                variable name).
+                variable name), or if a targeted nested section was deleted,
+                replaced with a non-section object, or left unloaded.
             TypeCoercionError: If an overridden value cannot be coerced or
                 adopted, or fails a hook that returns `None` for a
                 non-optional field.
@@ -2727,7 +2734,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - [`load_from_dict`][dotenvmodel.config.DotEnvConfig.load_from_dict]: Build from scratch.
             - [`cached_override`][dotenvmodel.config.DotEnvConfig.cached_override]: Install a copy for a scoped block.
         """
-        if not self.is_loaded:
+        if not self._loaded:
             raise RuntimeError(
                 f"{type(self).__name__} is not loaded; with_overrides() requires an "
                 "instance produced by load(), load_from_dict(), reload(), or a loaded "
@@ -2847,17 +2854,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # those fields are handled by the recursion below.
             sources[key] = cast(FieldSource, processed.source)
 
+        # Always install a fresh provenance dict on the clone so the source and
+        # derived copy never share `_field_sources`, even on nested-only or
+        # no-op overrides.
+        self._field_sources = sources
         changed = bool(leaf_keys)
         if changed:
-            # Replace the mapping wholesale: a clone may still share the
-            # source's dict, and mutating it in place would leak the override
-            # into `self`'s provenance.
-            self._field_sources = sources
             self._loaded = True
 
         for key, child_overrides in nested.items():
             child_cls = cast("type[DotEnvConfig]", nested_section_class(fields[key][0]))
-            child = getattr(self, key, None)
+            child = _bound_field_value(self, key)
             section_path = f"{_path_prefix}{key}"
             if not isinstance(child, child_cls):
                 raise ValueError(
@@ -2865,7 +2872,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     f"{cls.__name__}: expected a loaded {child_cls.__name__} instance, "
                     f"got {type(child).__name__}"
                 )
-            if not child.is_loaded:
+            if not child._loaded:
                 raise ValueError(
                     f"cannot apply overrides to nested section {section_path!r} on "
                     f"{cls.__name__}: section is not loaded"

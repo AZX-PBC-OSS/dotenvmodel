@@ -198,18 +198,30 @@ def validated_overrides(
     return overrides
 
 
-def _snapshot_override_value(value: object) -> object:
+def _snapshot_override_value(
+    value: object,
+    memo: dict[int, Any],
+) -> object:
     """Copy one override value so later caller mutation cannot reach a snapshot.
 
     Mappings become plain dicts — including a read-only `MappingProxyType`,
     which `copy.deepcopy` cannot handle — which is the shape the nested-section
     contract validates against. Everything else uses `smart_deepcopy`, so
     lists, sets, tuples, and custom containers are isolated while exact-type
-    immutable values (`SecretStr`, DSNs, scalars) are shared unchanged.
+    immutable values (`SecretStr`, DSNs, scalars) are shared unchanged. A
+    shared memo breaks self-referential container cycles instead of raising
+    `RecursionError`.
     """
+    value_id = id(value)
+    if value_id in memo:
+        return memo[value_id]
     if isinstance(value, Mapping):
-        return {key: _snapshot_override_value(item) for key, item in value.items()}
-    return smart_deepcopy(value)
+        copied: dict[object, object] = {}
+        memo[value_id] = copied
+        for key, item in value.items():
+            copied[key] = _snapshot_override_value(item, memo)
+        return copied
+    return smart_deepcopy(value, memo)
 
 
 def _override_leaf_paths(
@@ -317,8 +329,9 @@ class _RecordedOverrides:
     __slots__ = ("_field_paths", "_values")
 
     def __init__(self, cls: type[DotEnvConfig], overrides: Mapping[str, object]) -> None:
+        memo: dict[int, Any] = {}
         self._values: Mapping[str, object] = MappingProxyType(
-            {key: _snapshot_override_value(value) for key, value in overrides.items()}
+            {key: _snapshot_override_value(value, memo) for key, value in overrides.items()}
         )
         self._field_paths = _override_leaf_paths(cls, self._values)
 

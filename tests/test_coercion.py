@@ -1,5 +1,6 @@
 """Tests for type coercion logic."""
 
+import typing
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, IntFlag, StrEnum
@@ -615,10 +616,20 @@ class TestCoerceTuple:
         assert result == ()
 
     def test_coerce_tuple_empty_annotation(self) -> None:
-        """tuple[()] accepts only an empty string and rejects non-empty input."""
-        assert coerce_value("field", "", tuple[()], "ENV_VAR") == ()
-        with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
-            coerce_value("field", "a", tuple[()], "ENV_VAR")
+        """tuple[()] and typing.Tuple[()] accept only an empty string and reject non-empty input."""
+        for empty_tuple_type in (
+            tuple[()],
+            typing.Tuple[()],  # noqa: UP006  # tests legacy typing.Tuple[()] runtime shape
+        ):
+            assert coerce_value("field", "", empty_tuple_type, "ENV_VAR") == ()
+            with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
+                coerce_value("field", "a", empty_tuple_type, "ENV_VAR")
+
+    def test_coerce_tuple_unparameterized_typing_tuple(self) -> None:
+        """Unparameterized typing.Tuple stays an arbitrary string tuple, distinct from tuple[()]."""
+        bare_typing_tuple = _type_form(typing.Tuple)  # noqa: UP006  # tests legacy bare typing.Tuple runtime shape
+        assert coerce_value("field", "a,b,c", bare_typing_tuple, "ENV_VAR") == ("a", "b", "c")
+        assert coerce_value("field", "", bare_typing_tuple, "ENV_VAR") == ()
 
     def test_coerce_tuple_fixed_heterogeneous_positions(self) -> None:
         """Fixed-length tuple[int, str] coerces each position against its declared type."""
@@ -642,8 +653,10 @@ class TestCoerceTuple:
 
     def test_coerce_tuple_fixed_element_error_and_sensitive_redaction(self) -> None:
         """Fixed-length tuple errors mask sensitive values and detach non-sensitive swaps."""
-        # Plain fixed tuple reports the failing element value.
-        with pytest.raises(TypeCoercionError, match="Failed to coerce tuple element 'nope'"):
+        # Plain fixed tuple reports the failing index and element value.
+        with pytest.raises(
+            TypeCoercionError, match="Failed to coerce tuple element at index 0 'nope'"
+        ):
             coerce_value("pair", "nope,ok", tuple[int, str], "PAIR")
 
         # Valid mixed sensitive fixed tuple coerces cleanly.
@@ -665,8 +678,10 @@ class TestCoerceTuple:
         assert swap_exc.value.__cause__ is None
         assert swap_exc.value.__context__ is None
 
-        # Sensitive DSN element failure keeps scheme/host diagnostic without leaking password.
-        with pytest.raises(TypeCoercionError, match="Failed to coerce tuple element") as dsn_exc:
+        # Sensitive DSN element failure identifies the failing index without leaking password.
+        with pytest.raises(
+            TypeCoercionError, match="Failed to coerce tuple element at index 1"
+        ) as dsn_exc:
             coerce_value(
                 "creds",
                 "5,mysql://user:s3cr3t@localhost/db",

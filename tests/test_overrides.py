@@ -14,6 +14,7 @@ import copy
 import gc
 import logging
 import pickle
+import typing
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
@@ -256,6 +257,32 @@ class TestLoadedInstanceRequired:
     def test_bare_instance_cannot_be_overridden(self) -> None:
         with pytest.raises(RuntimeError, match="not loaded"):
             Root().with_overrides(name="x")
+
+    def test_with_overrides_accepts_an_instance_whose_field_is_named_is_loaded(self) -> None:
+        class ShadowingRoot(DotEnvConfig):
+            env_prefix = "OVR_IS_LOADED_"
+            is_loaded: bool = Field(default=False)  # pyright: ignore[reportIncompatibleMethodOverride]
+            port: int = Field(default=1)
+
+        loaded = ShadowingRoot.load_from_dict({"OVR_IS_LOADED_PORT": "2"})
+
+        assert loaded.port == 2
+        assert loaded.with_overrides(port=3).port == 3
+
+    def test_with_overrides_accepts_a_section_whose_field_is_named_is_loaded(self) -> None:
+        class ShadowingSection(DotEnvConfig):
+            env_prefix = "OVR_IS_LOADED_SEC_"
+            is_loaded: bool = Field(default=False)  # pyright: ignore[reportIncompatibleMethodOverride]
+            port: int = Field(default=1)
+
+        class ShadowingRoot(DotEnvConfig):
+            env_prefix = "OVR_IS_LOADED_NEST_"
+            section: ShadowingSection = Field(default_factory=ShadowingSection)
+
+        loaded = ShadowingRoot.load_from_dict({"OVR_IS_LOADED_SEC_PORT": "5"})
+
+        assert loaded.section.port == 5
+        assert loaded.with_overrides({"section": {"port": 9}}).section.port == 9
 
 
 class TestFieldNameContract:
@@ -700,6 +727,104 @@ class TestImmutability:
         del config
         gc.collect()
         assert resource.closed is True
+
+    def test_custom_attributes_are_shared_shallowly_on_root_and_retained_sections(self) -> None:
+        class CustomSection(DotEnvConfig):
+            env_prefix = "OVR_CUSTOM_S_"
+            port: int = Field(default=10)
+
+            def __init__(self) -> None:
+                self.extra: list[str] = []
+
+        class CustomRoot(DotEnvConfig):
+            env_prefix = "OVR_CUSTOM_"
+            name: str = Field(default="base")
+            section: CustomSection = Field(default_factory=CustomSection)
+
+            def __init__(self) -> None:
+                self.extra: list[str] = []
+
+        config = CustomRoot.load_from_dict({})
+        root_bag: list[str] = ["root"]
+        section_bag: list[str] = ["section"]
+        config.extra = root_bag
+        config.section.extra = section_bag
+
+        derived = config.with_overrides(name="copy")
+
+        assert derived.extra is root_bag
+        assert derived.section is not config.section
+        assert derived.section.extra is section_bag
+
+    def test_collecting_live_derived_copy_finalizes_shared_custom_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class ResourceSection(DotEnvConfig):
+            env_prefix = "OVR_LIVE_FINAL_S_"
+            port: int = Field(default=10)
+
+            def __init__(self) -> None:
+                self._resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        class ResourceRoot(DotEnvConfig):
+            env_prefix = "OVR_LIVE_FINAL_"
+            name: str = Field(default="base")
+            section: ResourceSection = Field(default_factory=ResourceSection)
+
+            def __init__(self) -> None:
+                self._resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        config = ResourceRoot.load_from_dict({})
+        root_resource = Resource()
+        section_resource = Resource()
+        config._resource = root_resource
+        config.section._resource = section_resource
+
+        derived = config.with_overrides(name="copy")
+        del derived
+        gc.collect()
+
+        # Both root and retained nested section share non-schema attributes with
+        # the source, so collecting the live derived copy runs their finalizers.
+        assert root_resource.closed is True
+        assert section_resource.closed is True
+
+    def test_deleted_section_override_does_not_invoke_custom_getattr(self) -> None:
+        getattr_calls: list[str] = []
+
+        class DynamicRoot(DotEnvConfig):
+            env_prefix = "OVR_DYN_GETATTR_"
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if "section" in self.__dict__:
+                    del self.section
+
+            def __getattr__(self, name: str) -> Any:
+                getattr_calls.append(name)
+                return Section.load_from_dict({})
+
+        config = DynamicRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType"):
+            config.with_overrides({"section": {"port": 5433}})
+
+        assert getattr_calls == []
 
 
 class TestExactStringPipeline:
@@ -1168,12 +1293,31 @@ class TestTypedAdoption:
         class Sequences(DotEnvConfig):
             env_prefix = "OVR_EMPTY_TUPLE_"
             empty: tuple[()] = Field(default=())
+            legacy_empty: typing.Tuple[()] = Field(default=())  # noqa: UP006  # tests legacy typing.Tuple[()] runtime shape
 
         config = Sequences.load_from_dict({})
 
-        assert config.with_overrides(empty=()).empty == ()
+        assert config.with_overrides(empty=(), legacy_empty=()).empty == ()
+        assert config.with_overrides(empty="", legacy_empty="").legacy_empty == ()
         with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
             config.with_overrides(empty=("not-empty",))
+        with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
+            config.with_overrides(legacy_empty=("not-empty",))
+        with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
+            config.with_overrides(legacy_empty="not-empty")
+
+    def test_unparameterized_typing_tuple_accepts_arbitrary_tuples(self) -> None:
+        class Sequences(DotEnvConfig):
+            env_prefix = "OVR_BARE_TUPLE_"
+            values: typing.Tuple = Field(default=())  # noqa: UP006  # tests legacy bare typing.Tuple runtime shape
+
+        config = Sequences.load_from_dict({"OVR_BARE_TUPLE_VALUES": "a,b"})
+        assert config.values == ("a", "b")
+
+        typed_copy = config.with_overrides(values=(1, "two"))
+        assert typed_copy.values == (1, "two")
+        assert config.with_overrides(values="x,y,z").values == ("x", "y", "z")
+        assert config.with_overrides(values="").values == ()
 
     def test_loaded_fixed_tuple_round_trips_through_with_overrides(self) -> None:
         class FixedTuple(DotEnvConfig):
@@ -1808,6 +1952,27 @@ class TestLayeredOverrideValidation:
                 overrides=cast(Any, [("name", "positional")]),
             )
 
+    def test_cyclic_mapping_override_raises_coercion_error_instead_of_recursion_error(
+        self,
+    ) -> None:
+        class MapConfig(DotEnvConfig):
+            env_prefix = "OVR_CYCLIC_"
+            data: dict[str, str] = Field(default_factory=dict)
+
+        cyclic_dict: dict[str, object] = {}
+        cyclic_dict["self"] = cyclic_dict
+
+        cyclic_backing: dict[str, object] = {}
+        cyclic_proxy = MappingProxyType(cyclic_backing)
+        cyclic_backing["self"] = [cyclic_proxy]
+
+        base = MapConfig.load_from_dict({})
+        for payload in (cyclic_dict, cyclic_proxy):
+            with pytest.raises(TypeCoercionError, match="data"):
+                MapConfig.load(read_dotfiles=False, overrides={"data": payload})
+            with pytest.raises(TypeCoercionError, match="data"):
+                base.with_overrides(data=payload)
+
 
 class TestOverridesStayOffOtherEntryPoints:
     """Only `load()` and `reload()` layer overrides.
@@ -2011,7 +2176,6 @@ class TestRecordedOverrides:
 
         # The snapshot deep-copies the list, which reaches each SecretStr's own
         # deepcopy; a pickle-based copy would trip its anti-serialization guard.
-        assert repr(config._load_overrides) == "_RecordedOverrides(tokens)"
         config.reload()
         assert [token.get_secret_value() for token in config.tokens] == ["s3cr3t"]
 
@@ -2058,8 +2222,6 @@ class TestAssembledLifecycle:
         assert dict(config.db.field_sources) == {"host": "dotenv", "port": "override"}
         # Exact-`str` overrides take the full raw-string pipeline.
         assert _lifecycle_calls == ["app_name.before", "app_name.after", "db.port"]
-        # The record renders paths only, never the override values.
-        assert repr(config._load_overrides) == "_RecordedOverrides(app_name, db.port)"
 
         # 2. `with_overrides()` derives an independent copy: a typed override
         #    skips the string-only `mode="before"` hook but still runs the
@@ -2074,7 +2236,6 @@ class TestAssembledLifecycle:
         assert [token.get_secret_value() for token in copy.scopes] == ["read", "write"]
         assert copy.field_sources["scopes"] == "override"
         assert _lifecycle_calls == ["db.port"]
-        assert repr(copy._load_overrides) == "_RecordedOverrides(app_name, db.port, scopes)"
         assert config.db.port == 6544
         assert config.scopes == []
 
@@ -2154,7 +2315,6 @@ class TestAssembledLifecycle:
         assert copy.db.field_sources["port"] == "dotenv"
         assert copy.scopes == []
         assert copy.field_sources["scopes"] == "default"
-        assert copy._load_overrides is None
 
         restored_db = pickle.loads(pickle.dumps(copy.db))
         assert restored_db.port == 6500

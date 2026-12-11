@@ -135,6 +135,15 @@ Because the result is a normal loaded instance, it composes with the scoped
 singleton override below — produce the variant with `with_overrides()` and
 install it with `cached_override()`.
 
+Declared fields and nested sections on the returned copy are independent of the
+source, including mutable field containers. Non-schema custom attributes are
+shared shallowly: unlike `reload()`'s discarded temporary staging clone, a
+derived copy returned by `with_overrides()` remains live alongside the source
+(both at the root and on any retained nested sections). Avoid attaching
+resources owned by `__del__` or `weakref.finalize` to configs you derive via
+`with_overrides()` — collecting either object can invoke the finalizer on the
+shared resource while the other is still using it.
+
 ## Scoped singleton overrides
 
 If the application calls `Settings.cached()`, a test that changes values must

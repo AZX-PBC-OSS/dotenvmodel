@@ -362,7 +362,7 @@ _IMMUTABLE_DEFAULT_TYPES: frozenset[type[Any]] = frozenset(
 )
 
 
-def smart_deepcopy(value: Any) -> Any:
+def smart_deepcopy(value: Any, memo: dict[int, Any] | None = None) -> Any:
     """Return a value safe to hand out as a per-load default.
 
     Values whose exact type is immutable (``None``, ``bool``, ``int``,
@@ -382,6 +382,9 @@ def smart_deepcopy(value: Any) -> Any:
 
     Args:
         value: The literal default value to copy.
+        memo: Optional deepcopy memo mapping ``id(obj)`` to its copy so
+            callers walking cyclic graphs can share cycle tracking with
+            ``copy.deepcopy``.
 
     Returns:
         The same object for exact-type immutable values, otherwise an
@@ -391,7 +394,7 @@ def smart_deepcopy(value: Any) -> Any:
         return value
     if type(value) in (list, dict, set) and not value:
         return value.copy()
-    return copy.deepcopy(value)
+    return copy.deepcopy(value, memo)
 
 
 class FieldInfo:
