@@ -17,7 +17,7 @@
 - **File Export**: Save documentation directly to files for integration with build tools and wikis
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
-- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names
+- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names and `extra_ignored_prefixes` exempting whole shared namespaces
 - **Validation**: Numeric constraints (ge, le, gt, lt), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
@@ -1307,6 +1307,19 @@ class AppConfig(DotEnvConfig):
 
 A nested config's `extra_ignored_vars` joins the root load's recognised names, subclasses inherit it through normal class override rules, and an invalid declaration (a non-`frozenset`, a non-`str` entry, or a blank entry) fails at class-definition time. The setting never appears in `get_fields()`, `describe()`, or `generate_env_example()`.
 
+When a whole namespace belongs to another subsystem — an SDK's `APP_OTEL_*`, a feature-flag service's `APP_FEATURE_*` — exempt the prefix instead of listing every variable:
+
+```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    extra_ignored_prefixes = frozenset({"APP_OTEL_", "APP_FEATURE_"})
+
+    port: int = Field(default=8000)
+```
+
+`extra_ignored_prefixes` follows the same inheritance, nesting, validation, and display rules as `extra_ignored_vars`, and matching is a literal, case-sensitive prefix test. It only narrows the scan: it never supplies the prefix scope a strict policy requires.
+
 ### Multiple Config Classes with Different Prefixes
 
 ```python
@@ -1412,7 +1425,7 @@ except ConstraintViolationError as e:
 
 ### Unknown Environment Variable
 
-Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches neither a field nor an `extra_ignored_vars` entry. The message and the error carry the key name only — never its value:
+Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
 
 ```python
 try:
@@ -1422,7 +1435,7 @@ except UnknownFieldError as e:
     # UnknownFieldError: Unknown environment variable 'APP_PROT'.
     #
     # Environment variable: APP_PROT
-    # Hint: Remove it, add a matching field, list it in extra_ignored_vars, or set extra_policy='ignore' to allow variables that no field reads
+    # Hint: Remove it, add a matching field, list it in extra_ignored_vars or extra_ignored_prefixes, or set extra_policy='ignore' to allow variables that no field reads
 ```
 
 ## Advanced Examples

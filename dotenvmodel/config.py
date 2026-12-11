@@ -20,9 +20,11 @@ from dotenvmodel._schema import (
     FieldSpec,
     SectionPolicies,
     env_schema,
+    filter_unknown_env_vars,
     is_nested_config_type,
     leaf_fields,
     resolve_section_policies,
+    validate_strict_policy_scope,
 )
 from dotenvmodel._sensitive_values import iter_secret_strings
 from dotenvmodel._typing import (
@@ -685,9 +687,13 @@ def _unknown_env_var_names(
 ) -> list[str]:
     """Candidate keys in scope that no field in the tree recognises, sorted.
 
-    A dict load's candidates are exactly its keys, before prefix-scope
-    filtering. An environment load inspects both value layers —
-    `os.environ` (only when `read_environ`) and
+    Gathers this load's candidate keys, then hands them to the shared
+    `filter_unknown_env_vars()` engine, so `extra_policy` applies exactly the
+    scope, recognition, and exemption rules every other namespace inspection
+    uses. A dict load's candidates are exactly its keys, before prefix-scope
+    filtering; each leaf's Python name is also recognised there, matching
+    `load_from_dict()`'s documented field-name fallback. An environment load
+    inspects both value layers — `os.environ` (only when `read_environ`) and
     the merged dotfile values — even though `override` picks only one as the
     value source: a key that would be ignored today is still a typo worth
     reporting.
@@ -696,28 +702,15 @@ def _unknown_env_var_names(
     candidate is in scope. In production that is reachable for the
     application's own dotfiles with `read_environ=False` and for validating
     dict loads (whose candidates the caller's dict bounds); loads that read
-    the process environment are gated by `_check_strict_policy_scope`, which
-    requires a non-empty root `env_prefix`, or an empty-prefix root container
-    with at least one prefixed nested section where every leaf sits under a
-    prefixed section or declares a non-empty `alias`.
-
-    A key named in any class's `extra_ignored_vars` is recognised even though
-    no field reads it, so applications sharing a prefix can exempt their own
-    known variables without disabling the policy. Matching is exact, full,
-    and case-sensitive: entries are not prefixed, globbed, or case-folded.
+    the process environment are gated by `_check_strict_policy_scope`.
     """
     if env_source is not None:
-        candidates: set[str] = set(env_source)
+        candidates = set(env_source) - schema.dict_field_names
     else:
         candidates = set(os.environ) if read_environ else set()
         if dotenv_layer is not None:
             candidates.update(dotenv_layer.values)
-    if schema.prefixes:
-        candidates = {name for name in candidates if name.startswith(schema.prefixes)}
-    recognized = schema.env_names | schema.ignored_vars
-    if env_source is not None:
-        recognized = recognized | schema.dict_field_names
-    return sorted(candidates - recognized)
+    return filter_unknown_env_vars(candidates, schema)
 
 
 def _check_unknown_env_vars(
@@ -736,9 +729,9 @@ def _check_unknown_env_vars(
     nested loads never run it again — no duplicate warnings or errors.
     `warn` logs one names-only warning listing every unknown key, sorted;
     `forbid` appends one `UnknownFieldError` per key to *errors* so they
-    aggregate with field errors like any other validation failure. Names
-    allowlisted through any class's `extra_ignored_vars` are recognised and
-    never reported.
+    aggregate with field errors like any other validation failure. Names and
+    prefixes allowlisted through any class's `extra_ignored_vars` /
+    `extra_ignored_prefixes` are recognised and never reported.
 
     Args:
         cls: The root config class whose policy governs this load.
@@ -776,7 +769,8 @@ def _check_unknown_env_vars(
         logger.warning(
             f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
             f"scope: {', '.join(unknown)}. Remove them, add matching fields, list them "
-            "in extra_ignored_vars, or set extra_policy='forbid' to raise instead."
+            "in extra_ignored_vars or extra_ignored_prefixes, or set "
+            "extra_policy='forbid' to raise instead."
         )
         return
     errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
@@ -793,12 +787,6 @@ def _check_strict_policy_scope(
     unknown. A dotfile-only load is config-owned and needs no prefix, and a
     dict load's candidates are bounded by the caller's dict.
 
-    The scope may come from the root class's own `env_prefix`, or from the
-    nested sections that hold its leaves: an empty-prefix container is valid
-    when at least one nested section declares an `env_prefix` and no leaf
-    anywhere in the tree would read an unprefixed variable (every leaf sits
-    under a prefixed section or declares a non-empty alias).
-
     Args:
         cls: The root config class being loaded.
         read_environ: Whether this load reads the process environment.
@@ -806,16 +794,15 @@ def _check_strict_policy_scope(
     Returns:
         The tree's `ConfigEnvSchema` when strict validation ran and passed, so
         the caller can reuse it for unknown-key scanning without a second tree
-        walk. `None` when no validation ran — an ignored policy, a
-        `read_environ=False` load, or a non-empty root `env_prefix`.
+        walk. `None` when no validation ran — an ignored policy or a
+        `read_environ=False` load.
 
     Raises:
         ValueError: If *cls* sets `extra_policy` to `warn`/`forbid`, the load
-            reads the process environment, the root class has no `env_prefix`,
-            and the tree declares either no `env_prefix` at all or an
-            unprefixed, unaliased leaf field.
+            reads the process environment, and the tree has no prefix scope
+            covering every leaf (see `validate_strict_policy_scope`).
     """
-    if cls.extra_policy == "ignore" or not read_environ or cls.env_prefix:
+    if cls.extra_policy == "ignore" or not read_environ:
         return None
     # Cyclic configs raise their existing ValueError from this walk, before
     # any dotfile I/O — the same fail-fast point as the scope check itself.
@@ -825,24 +812,7 @@ def _check_strict_policy_scope(
         # _load_fields() reports the bad annotation through _process_field(),
         # preserving the public TypeCoercionError and redacted field value.
         return None
-    if not schema.prefixes:
-        raise ValueError(
-            f"{cls.__name__} sets extra_policy={cls.extra_policy!r} but has no env_prefix. "
-            "Strict unknown-key handling requires a non-empty env_prefix somewhere in "
-            f"the config tree whenever read_environ=True: set it on {cls.__name__} "
-            "itself (for example env_prefix='APP_') or on the nested config sections "
-            "that hold its fields, or set extra_policy='ignore'."
-        )
-    if schema.unprefixed_field_names:
-        unprefixed = ", ".join(schema.unprefixed_field_names)
-        raise ValueError(
-            f"{cls.__name__} sets extra_policy={cls.extra_policy!r} with an empty "
-            "env_prefix and read_environ=True, but these fields would read unprefixed "
-            f"environment variables, so the load has no prefix scope for them: "
-            f"{unprefixed}. Give each one an explicit alias, move them into a nested "
-            "config section with its own env_prefix, set a root env_prefix, or set "
-            "extra_policy='ignore'."
-        )
+    validate_strict_policy_scope(cls, schema, subject=f"sets extra_policy={cls.extra_policy!r}")
     return schema
 
 
@@ -1003,6 +973,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
             never becomes a field and never appears in `describe()` output;
             a non-`frozenset` container, a non-`str` entry, or an
             empty/whitespace-only entry fails at class-definition time.
+        extra_ignored_prefixes: Environment variable name prefixes to exempt
+            from the `extra_policy` scan (default `frozenset()`, no
+            exemptions), for variables an application shares its namespace
+            with but does not model — a runtime toggle namespace such as
+            `APP_FEATURE_` or an observability SDK's `APP_OTEL_`. A candidate
+            is exempt when it starts with any entry, compared literally and
+            case-sensitively: no globbing, case folding, or composition with
+            `env_prefix`, and a nested section's entries accumulate into the
+            root scan. Because a prefix exemption is not a namespace
+            declaration, it never appears in `env_prefixes()`, `describe()`, or
+            `generate_env_example()`, and it never supplies the prefix scope a
+            strict `extra_policy` requires. Validation matches
+            `extra_ignored_vars`: a `frozenset` of non-empty, non-whitespace
+            strings, checked at class-definition time.
 
     Example:
         ```python
@@ -1072,6 +1056,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # (full, exact, case-sensitive) and accumulated across the nested tree;
     # the metaclass validates the declaration at class-definition time.
     extra_ignored_vars: frozenset[str] = frozenset()
+    # Env var name prefixes exempted from the extra_policy scan. Matching is a
+    # literal, case-sensitive `startswith` accumulated across the nested tree;
+    # an exemption only — it never supplies prefix scope and never advertises
+    # a namespace through env_prefixes()/describe().
+    extra_ignored_prefixes: frozenset[str] = frozenset()
 
     def _process_field(
         self,
