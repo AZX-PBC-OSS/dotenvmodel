@@ -9,7 +9,22 @@ from pathlib import Path
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, DotenvLayer, Field, read_env_file, resolve_env_value
+from dotenvmodel import (
+    DotEnvConfig,
+    DotenvLayer,
+    Field,
+    MissingFieldError,
+    get_env_var_names,
+    read_env_file,
+    resolve_env_value,
+)
+from dotenvmodel.fields import FieldInfo
+from dotenvmodel.loading import (
+    get_env_var,
+    get_env_var_name,
+    get_field_env_var_names,
+    resolve_env_value_by_names,
+)
 
 
 class TestEnvFileLoading:
@@ -246,6 +261,241 @@ class TestEnvVarName:
         # Using env var name (UPPER_CASE)
         config2 = Config.load_from_dict({"DATABASE_URL": "test2"})
         assert config2.database_url == "test2"
+
+
+class TestGetEnvVarNames:
+    """Every name a field reads, in the order `load()` tries them."""
+
+    def test_unaliased_field_uses_the_prefixed_upper_case_name(self) -> None:
+        assert get_env_var_names("database_url") == ("DATABASE_URL",)
+        assert get_env_var_names("host", prefix="DB_") == ("DB_HOST",)
+
+    def test_alias_is_absolute_and_ignores_the_prefix(self) -> None:
+        assert get_env_var_names("dsn", alias="DATABASE", prefix="APP_") == ("DATABASE",)
+
+    def test_ordered_aliases_keep_declaration_order(self) -> None:
+        assert get_env_var_names("api_key", alias=["NEW_KEY", "OLD_KEY"], prefix="APP_") == (
+            "NEW_KEY",
+            "OLD_KEY",
+        )
+
+    def test_primary_name_helper_matches_the_first_entry(self) -> None:
+        aliases = ["NEW_KEY", "OLD_KEY"]
+
+        assert get_env_var_name("api_key", aliases) == get_env_var_names("api_key", aliases)[0]
+        assert get_env_var_name("api_key", aliases) == "NEW_KEY"
+
+    def test_legacy_empty_alias_falls_back_to_the_prefixed_field_name(self) -> None:
+        assert get_env_var_names("legacy", alias="", prefix="APP_") == ("APP_LEGACY",)
+
+    @pytest.mark.parametrize(
+        ("alias", "expected"),
+        [
+            (None, ("APP_API_KEY",)),
+            ("", ("APP_API_KEY",)),
+            ("OLD_KEY", ("OLD_KEY",)),
+            (["NEW_KEY", "OLD_KEY"], ("NEW_KEY", "OLD_KEY")),
+        ],
+        ids=["unaliased", "legacy-empty", "single", "multi"],
+    )
+    def test_field_info_form_uses_the_declared_alias_snapshot(
+        self, alias: str | list[str] | None, expected: tuple[str, ...]
+    ) -> None:
+        assert get_field_env_var_names("api_key", FieldInfo(alias=alias), "APP_") == expected
+
+    @pytest.mark.parametrize(
+        ("alias", "error"),
+        [
+            (b"NEW_KEY", TypeError),
+            ({"NEW_KEY", "OLD_KEY"}, TypeError),
+            ([], ValueError),
+            (["NEW_KEY", ""], ValueError),
+            (["NEW_KEY", "NEW_KEY"], ValueError),
+        ],
+        ids=["bytes", "set", "empty", "blank", "duplicate"],
+    )
+    def test_invalid_aliases_are_rejected(self, alias: object, error: type[Exception]) -> None:
+        with pytest.raises(error):
+            get_env_var_names("api_key", alias)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    def test_get_env_var_reads_the_first_alias_present(self, monkeypatch) -> None:
+        monkeypatch.delenv("DOTENVMODEL_TEST_NEW_KEY", raising=False)
+        monkeypatch.setenv("DOTENVMODEL_TEST_OLD_KEY", "fallback")
+
+        assert get_env_var("api_key", ["DOTENVMODEL_TEST_NEW_KEY", "DOTENVMODEL_TEST_OLD_KEY"]) == (
+            "fallback"
+        )
+
+        monkeypatch.setenv("DOTENVMODEL_TEST_NEW_KEY", "primary")
+        assert get_env_var("api_key", ["DOTENVMODEL_TEST_NEW_KEY", "DOTENVMODEL_TEST_OLD_KEY"]) == (
+            "primary"
+        )
+
+        monkeypatch.setenv("DOTENVMODEL_TEST_NEW_KEY", "")
+        assert (
+            get_env_var("api_key", ["DOTENVMODEL_TEST_NEW_KEY", "DOTENVMODEL_TEST_OLD_KEY"]) == ""
+        )
+
+
+class TestResolveEnvValueByNames:
+    """Source-layer priority first, alias declaration order second."""
+
+    def test_higher_priority_layer_wins_across_aliases(self) -> None:
+        layer = DotenvLayer(values={"NEW_KEY": "from-file"}, base_dir=Path("/srv"), files=())
+
+        name, value = resolve_env_value_by_names(
+            ("NEW_KEY", "OLD_KEY"), dotenv_layer=layer, environ={"OLD_KEY": "from-environ"}
+        )
+
+        assert (name, value) == ("OLD_KEY", "from-environ")
+
+    def test_dotfile_layer_wins_across_aliases_under_override(self) -> None:
+        layer = DotenvLayer(values={"OLD_KEY": "from-file"}, base_dir=Path("/srv"), files=())
+
+        name, value = resolve_env_value_by_names(
+            ("NEW_KEY", "OLD_KEY"),
+            dotenv_layer=layer,
+            environ={"NEW_KEY": "from-environ"},
+            override=True,
+        )
+
+        assert (name, value) == ("OLD_KEY", "from-file")
+
+    def test_alias_order_decides_within_one_layer(self) -> None:
+        name, value = resolve_env_value_by_names(
+            ("NEW_KEY", "OLD_KEY"), environ={"NEW_KEY": "new", "OLD_KEY": "old"}
+        )
+
+        assert (name, value) == ("NEW_KEY", "new")
+
+    def test_present_empty_value_stops_the_search(self) -> None:
+        layer = DotenvLayer(values={"OLD_KEY": "from-file"}, base_dir=Path("/srv"), files=())
+
+        name, value = resolve_env_value_by_names(
+            ("NEW_KEY", "OLD_KEY"), dotenv_layer=layer, environ={"NEW_KEY": ""}
+        )
+
+        assert (name, value) == ("NEW_KEY", "")
+
+    def test_unset_reports_the_primary_name_and_no_value(self) -> None:
+        name, value = resolve_env_value_by_names(("NEW_KEY", "OLD_KEY"), environ={})
+
+        assert (name, value) == ("NEW_KEY", None)
+
+    @pytest.mark.parametrize(
+        ("names", "error"),
+        [("NEW_KEY", TypeError), (42, TypeError), ((), ValueError)],
+        ids=["single-string", "non-sequence", "empty"],
+    )
+    def test_invalid_name_collections_are_rejected(
+        self, names: object, error: type[Exception]
+    ) -> None:
+        with pytest.raises(error):
+            resolve_env_value_by_names(names, environ={})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+
+class TestMultiAliasResolution:
+    """`load()` and `load_from_dict()` resolve a field's aliases in priority order."""
+
+    def test_process_environment_fallback_outranks_the_dotfile_primary(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("NEW_API_KEY", raising=False)
+        monkeypatch.setenv("OLD_API_KEY", "from-environ")
+        (tmp_path / ".env").write_text("NEW_API_KEY=from-dotenv\n")
+
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+        assert Config.load(env_dir=tmp_path).api_key == "from-environ"
+
+    def test_dotfile_fallback_outranks_the_process_environment_primary_under_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NEW_API_KEY", "from-environ")
+        (tmp_path / ".env").write_text("OLD_API_KEY=from-dotenv\n")
+
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+        assert Config.load(env_dir=tmp_path, override=True).api_key == "from-dotenv"
+
+    def test_declaration_order_decides_within_one_layer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NEW_API_KEY", "primary")
+        monkeypatch.setenv("OLD_API_KEY", "fallback")
+
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+        assert Config.load(read_dotfiles=False).api_key == "primary"
+
+    def test_empty_earlier_alias_masks_a_later_alias(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("NEW_PORT", "")
+        monkeypatch.setenv("OLD_PORT", "9000")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, alias=["NEW_PORT", "OLD_PORT"])
+
+        assert Config.load(read_dotfiles=False).port == 8000
+
+    def test_empty_higher_layer_value_masks_a_lower_layer_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NEW_PORT", "")
+        (tmp_path / ".env").write_text("OLD_PORT=9000\n")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, alias=["NEW_PORT", "OLD_PORT"])
+
+        assert Config.load(env_dir=tmp_path).port == 8000
+
+    def test_empty_dotfile_alias_masks_the_process_environment_under_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("OLD_PORT", "9000")
+        (tmp_path / ".env").write_text("NEW_PORT=\n")
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, alias=["NEW_PORT", "OLD_PORT"])
+
+        assert Config.load(env_dir=tmp_path, override=True).port == 8000
+
+    def test_empty_winning_value_keeps_a_required_field_missing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("NEW_PORT", "")
+        monkeypatch.setenv("OLD_PORT", "9000")
+
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(MissingFieldError):
+            Config.load(read_dotfiles=False)
+
+    def test_dict_load_tries_aliases_in_order_before_the_field_name(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+        assert Config.load_from_dict({"OLD_API_KEY": "legacy"}).api_key == "legacy"
+        assert (
+            Config.load_from_dict({"NEW_API_KEY": "primary", "OLD_API_KEY": "legacy"}).api_key
+            == "primary"
+        )
+        assert Config.load_from_dict({"api_key": "field-name"}).api_key == "field-name"
+        assert (
+            Config.load_from_dict({"OLD_API_KEY": "legacy", "api_key": "field-name"}).api_key
+            == "legacy"
+        )
+
+    def test_dict_empty_alias_masks_later_aliases_and_the_field_name(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, alias=["NEW_PORT", "OLD_PORT"])
+
+        config = Config.load_from_dict({"NEW_PORT": "", "OLD_PORT": "9000", "port": "7000"})
+
+        assert config.port == 8000
 
 
 def _make_symlink(target: Path, link: Path, *, target_is_directory: bool = False) -> None:

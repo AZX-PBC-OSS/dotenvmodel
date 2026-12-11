@@ -34,7 +34,6 @@ from dotenvmodel import (
     find_unknown_env_vars,
 )
 from dotenvmodel.exceptions import UnknownFieldError
-from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import DotenvLayer
 
 
@@ -66,6 +65,26 @@ class _UnprefixedConfig(DotEnvConfig):
     """A config with no prefix at all, reading an unprefixed variable."""
 
     name: str = Field(default="app")
+
+
+# PEP 695 aliases keep these cross-references lazy, so the cycle is declared
+# the way a user would declare it.
+type _CyclicChild = _CyclicSection | None
+type _CyclicParent = _CyclicConfigRoot | None
+
+
+class _CyclicConfigRoot(DotEnvConfig):
+    """Root of a schema whose section points back at it."""
+
+    env_prefix = "CYCLIC_"
+    child: _CyclicChild = Field(default=None)
+
+
+class _CyclicSection(DotEnvConfig):
+    """Section closing the cycle by pointing back at the root."""
+
+    env_prefix = "CYCLIC_SECTION_"
+    parent: _CyclicParent = Field(default=None)
 
 
 def _names(reports: Sequence[UnknownEnvVar]) -> list[str]:
@@ -155,6 +174,17 @@ class TestSiblingRecognition:
 
         assert reports == []
 
+    def test_every_declared_fallback_alias_is_recognised(self) -> None:
+        class AliasedConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+
+        reports = find_unknown_env_vars(
+            [AliasedConfig], environ={"APP_OLD_KEY": "legacy"}, read_dotfiles=False
+        )
+
+        assert reports == []
+
     def test_nested_section_variables_are_recognised(self) -> None:
         reports = find_unknown_env_vars(
             [_AppConfig], environ={"DB_HOST": "db.internal", "DB_PORT": "5433"}, read_dotfiles=False
@@ -232,15 +262,19 @@ class TestSiblingRecognition:
 
         assert _names(reports) == ["APP_PROT", "OTHER_KEY"]
 
-    def test_optional_nested_section_is_a_scalar_leaf_like_extra_policy(self) -> None:
+    def test_optional_nested_section_leaves_are_recognised(self) -> None:
         class OptionalHolder(DotEnvConfig):
+            env_prefix = "APP_"
             section: _DatabaseSection | None = Field(default=None)
 
         reports = find_unknown_env_vars(
-            [OptionalHolder], environ={"DB_HOST": "db.internal"}, read_dotfiles=False
+            [OptionalHolder],
+            environ={"DB_HOST": "db.internal", "DB_PROT": "5432"},
+            read_dotfiles=False,
         )
 
-        assert _names(reports) == ["DB_HOST"]
+        # `DB_HOST` is a leaf of the optional section, so only the typo remains.
+        assert _names(reports) == ["DB_PROT"]
 
     def test_duplicate_configs_do_not_change_the_report(self) -> None:
         single = find_unknown_env_vars([_AppConfig], environ={"APP_PROT": "1"}, read_dotfiles=False)
@@ -550,23 +584,9 @@ class TestInputValidation:
 
         assert reports == []
 
-    def test_cyclic_config_is_rejected_before_io(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A class-level cycle cannot be written declaratively, so the cyclic
-        # schema is injected (auto-reverting) to prove the walk fails loudly
-        # before any dotfile is read rather than recursing.
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_cyclic_config_is_rejected_before_io(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="cyclic nested configuration"):
-            find_unknown_env_vars([NodeA], env_dir=tmp_path / "missing")
+            find_unknown_env_vars([_CyclicConfigRoot], env_dir=tmp_path / "missing")
 
     def test_conflicting_selectors_need_an_explicit_env(self, tmp_path: Path) -> None:
         class First(DotEnvConfig):
@@ -1139,9 +1159,11 @@ class TestAssembledMultiConfigJourney:
             "APP_TELEMETRY_OTLP_URL",
             "APP_TELEMETRY_LABELS",
         }
-        # Parity between the two schema views: one env var per leaf, and the
-        # selector is never reported as one of them.
-        assert app_env_vars == {spec.env_var for spec in _ServiceAppConfig.iter_fields()}
+        # Parity between the two schema views: every declared name is reported,
+        # and the selector is never reported as one of them.
+        assert app_env_vars == {
+            name for spec in _ServiceAppConfig.iter_fields() for name in spec.env_vars
+        }
         assert "APP_ENVIRONMENT" not in app_env_vars
         assert _ServiceWorkerConfig.env_var_names() == {"WORKER_QUEUE_URL", "WORKER_CONCURRENCY"}
 
@@ -1275,3 +1297,48 @@ class TestAssembledMultiConfigJourney:
         assert _names(reports) == ["APP_TOKEN_REF"]
         assert "referenced-hunter2" not in repr(reports)
         assert all("referenced-hunter2" not in report.name for report in reports)
+
+
+class TestOptionalNestedAliasesAndSecrets:
+    """The diagnostics and secret-extraction surfaces treat a fallback alias
+    of an optional section's leaf exactly like the leaf's primary name."""
+
+    def test_scan_recognizes_fallback_aliases_of_optional_section_leaves(self) -> None:
+        class Service(DotEnvConfig):
+            env_prefix = "APP_SERVICE_"
+            tier: str = Field(
+                default="dev",
+                alias=["APP_SERVICE_NEW_TIER", "APP_SERVICE_OLD_TIER"],
+                choices=["Dev", "Prod"],
+                case_sensitive=False,
+            )
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            service: Service | None = Field(default=None)
+
+        scan = find_unknown_env_vars(
+            [Root],
+            environ={"APP_SERVICE_OLD_TIER": "prod", "APP_SERVICE_TIRE": "prod"},
+            read_dotfiles=False,
+        )
+
+        assert _names(scan) == ["APP_SERVICE_TIRE"]
+
+    def test_secret_delivered_through_a_fallback_alias_is_extracted(self) -> None:
+        class Service(DotEnvConfig):
+            env_prefix = "APP_SERVICE_"
+            token: SecretStr = Field(
+                default=SecretStr("unset"),
+                alias=["APP_SERVICE_NEW_TOKEN", "APP_SERVICE_OLD_TOKEN"],
+            )
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            service: Service | None = Field(default=None)
+
+        inactive = Root.load_from_dict({})
+        assert list(inactive.iter_sensitive_values()) == []
+
+        active = Root.load_from_dict({"APP_SERVICE_OLD_TOKEN": "fallback-s3cret"})
+        assert list(active.iter_sensitive_values()) == ["fallback-s3cret"]

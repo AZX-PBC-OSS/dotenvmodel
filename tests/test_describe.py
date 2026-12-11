@@ -2,8 +2,9 @@
 
 import json
 from collections.abc import Callable
+from decimal import Decimal
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import pytest
 
@@ -205,12 +206,47 @@ class TestFormatConstraints:
         field_info = FieldInfo(default="test")
         assert format_constraints(field_info) == "-"
 
+    def test_fallback_aliases_are_listed_after_the_primary_name(self) -> None:
+        field_info = FieldInfo(alias=["NEW_KEY", "OLD_KEY", "LEGACY_KEY"])
+
+        assert format_constraints(field_info) == "fallback_aliases=OLD_KEY, LEGACY_KEY"
+
+    def test_single_alias_adds_no_fallback_constraint(self) -> None:
+        assert format_constraints(FieldInfo(alias="DATABASE_URL")) == "-"
+
     def test_gt_lt_constraints(self) -> None:
         """Test gt/lt constraint formatting."""
         field_info = FieldInfo(gt=0, lt=100)
         result = format_constraints(field_info)
         assert "gt=0" in result
         assert "lt=100" in result
+
+    def test_temporal_bounds_render_in_wire_form(self) -> None:
+        """Temporal bounds render as the values an environment variable carries."""
+        from datetime import UTC, date, datetime, timedelta
+
+        duration = format_constraints(FieldInfo(ge=timedelta(minutes=30), lt=timedelta(days=1)))
+        assert duration == "ge=PT30M, lt=P1D"
+
+        calendar = format_constraints(FieldInfo(ge=date(2025, 1, 1), le=date(2025, 12, 31)))
+        assert calendar == "ge=2025-01-01, le=2025-12-31"
+
+        moment = format_constraints(FieldInfo(ge=datetime(2025, 1, 1, 10, 30, tzinfo=UTC)))
+        assert moment == "ge=2025-01-01T10:30:00+00:00"
+
+    def test_describe_renders_temporal_bounds_for_each_format(self) -> None:
+        from datetime import UTC, date, datetime, timedelta
+
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(ge=timedelta(minutes=5))
+            released: date = Field(ge=date(2025, 1, 1))
+            starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
+
+        for output_format in ("table", "json", "dotenv"):
+            rendered = Config.describe(output_format=output_format)
+            assert "ge=PT5M" in rendered, output_format
+            assert "ge=2025-01-01" in rendered, output_format
+            assert "gt=2025-01-01T00:00:00+00:00" in rendered, output_format
 
     def test_custom_separator(self) -> None:
         """Test custom separator constraint formatting."""
@@ -1765,6 +1801,15 @@ class TestTypeParsingHints:
         assert ";" in hint
         assert "separated" in hint
 
+    def test_get_type_parsing_hint_date(self) -> None:
+        """Test parsing hint for date."""
+        from datetime import date
+
+        from dotenvmodel.describe.formatters import get_type_parsing_hint
+
+        hint = get_type_parsing_hint(date, None)
+        assert hint == "ISO 8601 date string"
+
     def test_get_type_parsing_hint_timedelta(self) -> None:
         """Test parsing hint for timedelta."""
         from datetime import timedelta
@@ -2986,6 +3031,30 @@ class TestDescribeInheritedStrip:
         # Should NOT show bare "strip" (which would mean True/whitespace mode)
         assert constraints.count("strip") == 1
 
+    def test_date_field_shows_its_effective_strip_mode(self) -> None:
+        """Date stripping is part of loading and belongs in generated documentation."""
+        from datetime import date
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            released: date = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "strip"
+
+    def test_datetime_field_does_not_show_strip_constraint(self) -> None:
+        """`datetime` subclasses `date`, so `describe()` must not advertise `strip` for it."""
+        from datetime import datetime
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            created: datetime = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "-"
+
 
 class TestDescribeValueFidelityOptions:
     """Effective interpolation and URL-unquote opt-outs are rendered."""
@@ -3137,3 +3206,158 @@ class TestDescribeValueFidelityOptions:
         assert len(fields) == 1
         assert "interpolate=False" in fields[0].constraints
         assert "url_unquote=False" in fields[0].constraints
+
+
+class TestDescribeFinitenessOption:
+    """The effective finiteness policy is rendered as a constraint."""
+
+    def test_strict_class_policy_shows_finite_for_float(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    def test_strict_class_policy_shows_finite_for_decimal(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            amount: Decimal = Field(default=Decimal("1"))
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    def test_strict_class_policy_shows_finite_for_optional_float(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | None = Field(default=None)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [Json[float], Json[Decimal], Json, Json[Any], Json[int], Json[str]],
+        ids=["float", "decimal", "untyped", "any", "int", "str"],
+    )
+    def test_strict_class_policy_shows_finite_for_scalar_json(self, field_type: Any) -> None:
+        """Document the constraint enforced on a coerced JSON numeric value."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(default=1.0),
+                "allow_non_finite": False,
+            },
+        )
+
+        _, _, fields = describe_class(config_cls, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    @pytest.mark.parametrize(
+        ("field_type", "default"),
+        [(int, 0), (str, "x"), (Json[list[float]], [1.0])],
+        ids=["int", "str", "json-list"],
+    )
+    def test_finiteness_is_not_advertised_for_types_it_cannot_constrain(
+        self, field_type: Any, default: Any
+    ) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(default=default),
+                "allow_non_finite": False,
+            },
+        )
+
+        _, _, fields = describe_class(config_cls, truncate=False)
+
+        assert "finite" not in fields[0].constraints
+
+    def test_field_finite_true_shows_finite_under_the_default_policy(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0, finite=True)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    def test_field_finite_false_opt_out_under_a_strict_policy_is_not_shown(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0, finite=False)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" not in fields[0].constraints
+
+    def test_default_policy_does_not_show_finite(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" not in fields[0].constraints
+
+    def test_a_bounded_field_renders_only_its_bound_under_the_default_policy(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0, ge=0)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "ge=0"
+
+
+class TestCaseInsensitiveDescribe:
+    """`case_sensitive=False` is surfaced in the constraints column."""
+
+    def test_format_constraints_renders_case_insensitive_next_to_choices(self) -> None:
+        field_info = FieldInfo(choices=["dev", "prod"], case_sensitive=False)
+
+        assert format_constraints(field_info, field_type=str) == (
+            "choices=[dev, prod], case_insensitive"
+        )
+
+    def test_default_case_sensitive_declaration_renders_nothing_extra(self) -> None:
+        field_info = FieldInfo(choices=["dev", "prod"])
+
+        assert format_constraints(field_info, field_type=str) == "choices=[dev, prod]"
+
+    def test_case_insensitive_literal_renders_the_flag_without_choices(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(default="INFO", case_sensitive=False)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "case_insensitive"
+
+    def test_json_and_env_example_surface_the_flag(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False)
+
+        assert "case_insensitive" in Config.describe(output_format="json")
+        assert "case_insensitive" in Config.generate_env_example()
+
+    def test_describe_json_keeps_the_eight_key_schema(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False)
+
+        field = json.loads(Config.describe(output_format="json"))["fields"][0]
+
+        assert set(field) == {
+            "env_var",
+            "field_name",
+            "type_name",
+            "required",
+            "default",
+            "description",
+            "constraints",
+            "separator",
+        }

@@ -346,6 +346,21 @@ class TestSensitiveDsnCarveOut:
         assert err.value == "**********"
         assert "inf" not in str(err).lower()
 
+    def test_sensitive_unbounded_numeric_under_a_strict_policy_masks_value(self) -> None:
+        """The policy-driven finiteness check masks a sensitive field's value too."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            threshold: float = Field(default=1.0, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"THRESHOLD": "nan"})
+
+        err = exc_info.value
+        assert err.constraint == "finite"
+        assert err.value == "**********"
+        assert "nan" not in str(err).lower()
+
     def test_sensitive_flag_survives_class_default_resolution(self) -> None:
         """`FieldInfo.with_class_defaults()` preserves `sensitive=True` on copied fields."""
 

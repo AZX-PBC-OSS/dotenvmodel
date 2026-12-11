@@ -4,7 +4,7 @@ import inspect
 import logging
 import re
 import types
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -13,6 +13,7 @@ from uuid import UUID
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._redaction import redact_url_password
 
@@ -67,7 +68,7 @@ _BUILTIN_DSN_TYPES: Final[frozenset[type[Any]]] = frozenset((HttpUrl, PostgresDs
 # IntEnum is an int) and a custom str subclass keep their own coercion of a
 # blank string.
 _NON_STRING_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
-    (bool, int, float, Decimal, UUID, datetime, timedelta, Path)
+    (bool, int, float, Decimal, UUID, datetime, date, timedelta, Path)
 )
 
 
@@ -148,13 +149,62 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     return (get_origin(inner_type) or inner_type) not in (list, dict)
 
 
+def is_date_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type is exactly ``datetime.date``.
+
+    ``datetime`` is a ``date`` subclass, so the check is by exact type: a
+    ``datetime`` field must keep its own coercion and must not be treated as a
+    calendar date. Optional forms are unwrapped and aliases expanded first; a
+    type whose aliases cannot be resolved is reported as not a date.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``date`` field type (and never for ``datetime``)
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    return unwrap_optional(resolved) is date
+
+
+def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type can hold a non-finite numeric value.
+
+    Only ``float`` and ``Decimal`` values can be ``NaN`` or a signed infinity;
+    ``int``, ``bool``, and every non-numeric type cannot. The finiteness policy
+    therefore applies to exactly these annotations, including the ``Optional``
+    forms and unions whose every non-``None`` member is one of them. Aliases are
+    expanded first; a type whose aliases cannot be resolved is reported as not
+    finiteness-capable so class definition and describe never crash on it.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``float``/``Decimal`` field type or an optional form of one
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    origin = get_origin(resolved)
+    if origin is types.UnionType or origin is Union:
+        members = [member for member in get_args(resolved) if member is not type(None)]
+    else:
+        members = [resolved]
+    return bool(members) and all(member in (float, Decimal) for member in members)
+
+
 def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
     """Check whether a field type is a ``Literal[...]`` or an ``Enum`` subclass.
 
     Both match the external string against their declared members, so a value
     they cannot match is reported as a coercion error instead of normalizing
-    onto the blank-value path. Aliases are expanded first; a type whose aliases
-    cannot be resolved is reported as neither.
+    onto the blank-value path. Optional forms are unwrapped, and aliases are
+    expanded first; a type whose aliases cannot be resolved is reported as neither.
 
     Args:
         field_type: The field's type annotation
@@ -166,6 +216,7 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    resolved = unwrap_optional(resolved)
     if get_origin(resolved) is Literal:
         return True
     return inspect.isclass(resolved) and issubclass(resolved, Enum)
@@ -757,6 +808,10 @@ def _adopt_declared_scalar(
         if isinstance(value, datetime):
             return value
         reject(_override_mismatch_message(value, declared))
+    if declared is date:
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        reject(_override_mismatch_message(value, declared))
     if declared is timedelta:
         if isinstance(value, timedelta):
             return value
@@ -789,13 +844,15 @@ def coerce_value(
     Supported types:
         - Basic: `str`, `int`, `float`, `bool`, `Path`
         - Collections: `list[T]`, `set[T]`, `tuple[T, ...]`, `tuple[T1, T2, ...]`, `dict[K, V]`
-        - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
+        - Advanced: `UUID`, `Decimal`, `datetime`, `date`, `timedelta`
         - Special: `SecretStr`, `BaseDsn` subclasses (including `HttpUrl`,
           `PostgresDsn`, and `RedisDsn`), `Json[T]`
         - Optional: `T | None`, `Optional[T]`
         - Literal: `Literal["a", "b"]` plus non-string members matched by
           exact type (`Literal[1, 2]`, `Literal[True, False]`,
-          `Literal[MyEnum.A]`, `Literal[b"x"]`)
+          `Literal[MyEnum.A]`, `Literal[b"x"]`). A field declared with
+          `Field(case_sensitive=False)` also matches its plain-string members
+          through `str.casefold()` and returns the declared spelling.
         - Aliases: `type Port = int` (and `typing_extensions.TypeAliasType`)
           behave exactly like the annotation they stand for, including inside
           collections, unions, and `Json[...]` payloads
@@ -805,7 +862,8 @@ def coerce_value(
         value: String value from environment variable (or None)
         field_type: Target type to coerce to
         env_var_name: Name of the environment variable (for error messages)
-        field_info: Optional field metadata (used for separator, url_unquote, etc.)
+        field_info: Optional field metadata (used for separator, url_unquote,
+            case-insensitive member matching, etc.)
 
     Returns:
         Coerced value of the target type. An empty value yields `""` for `str`,
@@ -840,7 +898,13 @@ def coerce_value(
 
     # Handle Literal types first
     if origin is Literal:
-        return _coerce_literal(field_name, value, field_type, env_var_name)
+        return _coerce_literal(
+            field_name,
+            value,
+            field_type,
+            env_var_name,
+            case_sensitive=field_info is None or field_info.case_sensitive,
+        )
 
     # Handle non-optional Enum types directly
     # Note: Optional[Enum] is handled by Union handler first, which then recursively calls this
@@ -959,6 +1023,9 @@ def coerce_value(
 
         case type() if field_type is datetime:
             return dotenv_types.coerce_datetime(value, field_name, env_var_name)
+
+        case type() if field_type is date:
+            return dotenv_types.coerce_date(value, field_name, env_var_name)
 
         case type() if field_type is timedelta:
             return dotenv_types.coerce_timedelta(value, field_name, env_var_name)
@@ -1181,16 +1248,23 @@ def _match_non_string_literal_members(allowed_values: tuple[Any, ...], value: st
     return list(matches.values())
 
 
-def _match_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[Any]:
+def _match_literal_members(
+    allowed_values: tuple[Any, ...], value: str, *, case_sensitive: bool = True
+) -> list[Any]:
     """Return every distinct declared ``Literal`` member ``value`` matches.
 
     An exact plain ``str`` member wins outright, so ``Literal[1, "1"]`` with
-    ``"1"`` matches only ``"1"``. Otherwise the non-string members are matched
-    by their own exact type (see :func:`_match_non_string_literal_members`).
+    ``"1"`` matches only ``"1"``. With *case_sensitive* False, a plain-string
+    member then matches through ``str.casefold()`` and is returned as its
+    canonical declared spelling; declaration-time collision rejection
+    guarantees at most one such member. Only after both plain-string passes do
+    the non-string members match by their own exact type (see
+    :func:`_match_non_string_literal_members`).
 
     Args:
         allowed_values: The ``Literal`` arguments, in declaration order
         value: The raw external string
+        case_sensitive: Whether plain-string members must be spelled exactly
 
     Returns:
         The matching members, in declaration order
@@ -1198,20 +1272,32 @@ def _match_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[
     for member in allowed_values:
         if type(member) is str and member == value:
             return [member]
+    if not case_sensitive:
+        folded_match = canonical_spelling(plain_str_members(allowed_values), value)
+        if folded_match is not None:
+            return [folded_match]
     return _match_non_string_literal_members(allowed_values, value)
 
 
 def _coerce_literal(
-    field_name: str, value: str | None, field_type: TypeForm[Any], env_var_name: str
+    field_name: str,
+    value: str | None,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    *,
+    case_sensitive: bool = True,
 ) -> Any:
     """Coerce a value to a ``Literal`` type.
 
     An exact plain ``str`` member wins first, so ``Literal[1, "1"]`` with
-    ``"1"`` returns ``"1"``. Non-string members are then matched by their own
-    exact type (see :func:`_match_literal_members`); more than one distinct
-    match is ambiguous and fails closed rather than picking by declaration
-    order. ``Literal[None]`` has no external spelling, so a blank value never
-    becomes ``None`` here.
+    ``"1"`` returns ``"1"``. When *case_sensitive* is False, a plain-string
+    member then matches through ``str.casefold()`` and the canonical declared
+    spelling is returned (mixed forms such as ``Literal[1, "auto"]`` keep
+    their non-string members matched exactly). Non-string members are matched
+    by their own exact type (see :func:`_match_literal_members`); more than one
+    distinct match is ambiguous and fails closed rather than picking by
+    declaration order. ``Literal[None]`` has no external spelling, so a blank
+    value never becomes ``None`` here.
     """
     if value is None:
         raise TypeCoercionError(
@@ -1223,7 +1309,7 @@ def _coerce_literal(
         )
 
     allowed_values = get_args(field_type)
-    matches = _match_literal_members(allowed_values, value)
+    matches = _match_literal_members(allowed_values, value, case_sensitive=case_sensitive)
     if len(matches) == 1:
         return matches[0]
 

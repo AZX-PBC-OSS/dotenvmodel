@@ -1,6 +1,6 @@
 """Tests for empty and whitespace-only external value handling."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -178,6 +178,7 @@ _NON_STRING_SCALAR_TYPES = [
     pytest.param(Decimal, id="decimal"),
     pytest.param(UUID, id="uuid"),
     pytest.param(datetime, id="datetime"),
+    pytest.param(date, id="date"),
     pytest.param(timedelta, id="timedelta"),
     pytest.param(Path, id="path"),
 ]
@@ -189,6 +190,7 @@ _OPTIONAL_NON_STRING_SCALAR_TYPES = [
     pytest.param(Decimal | None, id="decimal"),
     pytest.param(UUID | None, id="uuid"),
     pytest.param(datetime | None, id="datetime"),
+    pytest.param(date | None, id="date"),
     pytest.param(timedelta | None, id="timedelta"),
     pytest.param(Path | None, id="path"),
 ]
@@ -220,6 +222,7 @@ class TestWhitespaceOnlyExternalValue:
         """Each supported non-string scalar type resolves its typed default."""
         default_identifier = UUID("12345678-1234-5678-1234-567812345678")
         default_started = datetime(2024, 1, 15, 10, 30, tzinfo=UTC)
+        default_released = date(2024, 1, 15)
         strip_default = strip_strings
 
         class Config(DotEnvConfig):
@@ -231,6 +234,7 @@ class TestWhitespaceOnlyExternalValue:
             amount: Decimal = Field(default=Decimal("1.25"))
             identifier: UUID = Field(default=default_identifier)
             started: datetime = Field(default=default_started)
+            released: date = Field(default=default_released)
             ttl: timedelta = Field(default=timedelta(minutes=5))
             log_dir: Path = Field(default=Path("/var/log"))
 
@@ -242,6 +246,7 @@ class TestWhitespaceOnlyExternalValue:
                 "AMOUNT": raw,
                 "IDENTIFIER": raw,
                 "STARTED": raw,
+                "RELEASED": raw,
                 "TTL": raw,
                 "LOG_DIR": raw,
             }
@@ -253,6 +258,7 @@ class TestWhitespaceOnlyExternalValue:
         assert config.amount == Decimal("1.25")
         assert config.identifier == default_identifier
         assert config.started == default_started
+        assert config.released == default_released
         assert config.ttl == timedelta(minutes=5)
         assert config.log_dir == Path("/var/log")
 

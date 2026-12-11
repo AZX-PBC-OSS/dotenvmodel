@@ -13,6 +13,7 @@ from dotenvmodel import (
     MissingFieldError,
     MultipleValidationErrors,
     Required,
+    SecretStr,
     TypeCoercionError,
     ValidationError,
 )
@@ -103,6 +104,26 @@ class TestErrorMessages:
         assert "bad_value" in error_msg
         assert "Something went wrong" in error_msg
         assert "TEST_FIELD" in error_msg
+
+    def test_optional_field_type_rendering_preserves_inner_type_and_redacts_literal(self) -> None:
+        """typing.Optional[T] and T | None render T | None, never bare Optional or Literal values."""
+        import typing
+
+        legacy_optional = typing.Optional[int]  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+        pipe_optional = int | None
+        secret_literal = typing.Optional[typing.Literal["top-secret-token"]]  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+
+        for field_type in (legacy_optional, pipe_optional):
+            missing = MissingFieldError("port", field_type=field_type, env_var_name="PORT")
+            coercion = TypeCoercionError("port", "bad", "not an int", field_type=field_type)
+            validation = ValidationError("port", "bad", "invalid", field_type=field_type)
+            assert "Field type: int | None" in str(missing)
+            assert "to type int | None." in str(coercion)
+            assert "Expected type: int | None" in str(validation)
+
+        literal_err = TypeCoercionError("token", "**********", "invalid", field_type=secret_literal)
+        assert "to type Literal | None." in str(literal_err)
+        assert "top-secret-token" not in str(literal_err)
 
 
 class TestSafeMessageFlag:
@@ -292,6 +313,25 @@ class TestMetaclassEdgeCases:
             class Bad(DotEnvConfig):
                 strip_strings: Any = "true"
                 name: str = Field()
+
+    def test_non_bool_allow_non_finite_rejected_at_class_definition(self) -> None:
+        """A truthy string would otherwise silently enable the policy."""
+        with pytest.raises(TypeError, match="allow_non_finite must be a bool"):
+
+            class Bad(DotEnvConfig):
+                allow_non_finite: Any = "false"
+                ratio: float = Field()
+
+    def test_non_bool_allow_non_finite_from_a_mixin_is_rejected(self) -> None:
+        """A policy mixin must not bypass the boolean declaration check."""
+
+        class InvalidPolicy:
+            allow_non_finite = "false"
+
+        with pytest.raises(TypeError, match="allow_non_finite must be a bool"):
+
+            class Bad(InvalidPolicy, DotEnvConfig):
+                ratio: float = Field()
 
 
 class TestConfigHelperMethods:
@@ -609,3 +649,72 @@ class TestPydanticDecoratorGuard:
         assert caught == []
         assert caplog.records == []
         assert Config.load_from_dict({"NAME": "ada"}).name == "ada"
+
+
+class TestMultiAliasErrorAttribution:
+    """Value errors name the matched alias; missing errors keep the primary."""
+
+    def test_type_coercion_error_reports_the_matched_fallback_alias(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"OLD_PORT": "not-a-number"})
+
+        assert exc_info.value.env_var_name == "OLD_PORT"
+        assert "Environment variable: OLD_PORT" in str(exc_info.value)
+
+    def test_constraint_violation_reports_the_matched_fallback_alias(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(ge=1, alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"OLD_PORT": "0"})
+
+        assert exc_info.value.env_var_name == "OLD_PORT"
+        assert "Hint: Set OLD_PORT" in str(exc_info.value)
+
+    def test_missing_field_reports_the_primary_name_and_lists_fallbacks(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY", "LEGACY_API_KEY"])
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            Config.load_from_dict({})
+
+        error = exc_info.value
+        assert error.env_var_name == "NEW_API_KEY"
+        assert error.fallback_env_var_names == ("OLD_API_KEY", "LEGACY_API_KEY")
+        assert "Environment variable name: NEW_API_KEY" in str(error)
+        assert "or a fallback alias: OLD_API_KEY, LEGACY_API_KEY" in str(error)
+
+    def test_empty_fallback_keeps_the_primary_name_on_a_missing_field_error(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            Config.load_from_dict({"OLD_PORT": ""})
+
+        error = exc_info.value
+        assert error.env_var_name == "NEW_PORT"
+        assert error.fallback_env_var_names == ("OLD_PORT",)
+
+    def test_python_field_name_fallback_keeps_the_primary_env_var_on_errors(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"port": "not-a-number"})
+
+        assert exc_info.value.env_var_name == "NEW_PORT"
+
+    def test_sensitive_field_masks_a_fallback_alias_value(self) -> None:
+        class Config(DotEnvConfig):
+            secret: SecretStr = Field(min_length=8, alias=["NEW_SECRET", "OLD_SECRET"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"OLD_SECRET": "short"})
+
+        error = exc_info.value
+        assert error.env_var_name == "OLD_SECRET"
+        assert "short" not in str(error)
+        assert "**********" in str(error)

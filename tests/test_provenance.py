@@ -15,7 +15,7 @@ from typing import Any, Literal, get_args
 import pytest
 
 import dotenvmodel
-from dotenvmodel import DotEnvConfig, Field, FieldSource
+from dotenvmodel import DotEnvConfig, Field, FieldSource, ValidatorContext
 from dotenvmodel.exceptions import ConstraintViolationError
 
 
@@ -448,3 +448,104 @@ class TestAssembledCascadeProvenance:
         # The source instance never moved.
         assert config.retries == 5
         assert config.metrics.interval == 60
+
+
+class TestMultiAliasAndOptionalSectionProvenance:
+    """Provenance stays exact for fallback aliases and optional nested sections."""
+
+    def test_multi_alias_fallback_reports_winning_layer_and_matched_env_var(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        observed: list[str] = []
+
+        def record_ctx(value: str, ctx: ValidatorContext) -> str:
+            observed.append(ctx.env_var_name)
+            return value
+
+        class AliasApp(DotEnvConfig):
+            api_key: str = Field(
+                default="default-key",
+                alias=["NEW_API_KEY", "OLD_API_KEY"],
+                validator=record_ctx,
+            )
+            workers: int = Field(default=4, alias=["NEW_WORKERS", "OLD_WORKERS"])
+
+        # Fallback alias in os.environ wins over primary alias in .env under override=False.
+        monkeypatch.delenv("NEW_API_KEY", raising=False)
+        monkeypatch.delenv("NEW_WORKERS", raising=False)
+        (tmp_path / ".env").write_text("NEW_API_KEY=from-dotenv\nNEW_WORKERS=8\n")
+        monkeypatch.setenv("OLD_API_KEY", "from-environ")
+        monkeypatch.setenv("OLD_WORKERS", "")
+
+        cfg = AliasApp.load(env_dir=tmp_path, load_local=False)
+        assert cfg.api_key == "from-environ"
+        assert cfg.field_sources["api_key"] == "environ"
+        assert "api_key" in cfg.fields_set
+        assert observed[-1] == "OLD_API_KEY"
+        # Blank fallback in higher layer suppresses .env primary and resolves default.
+        assert cfg.workers == 4
+        assert cfg.field_sources["workers"] == "default"
+        assert "workers" not in cfg.fields_set
+
+        # override=True flips layer priority: .env fallback beats os.environ primary.
+        monkeypatch.delenv("OLD_API_KEY")
+        monkeypatch.setenv("NEW_API_KEY", "from-environ-primary")
+        (tmp_path / ".env").write_text("OLD_API_KEY=from-dotenv-fallback\n")
+
+        cfg_override = AliasApp.load(env_dir=tmp_path, override=True, load_local=False)
+        assert cfg_override.api_key == "from-dotenv-fallback"
+        assert cfg_override.field_sources["api_key"] == "dotenv"
+        assert observed[-1] == "OLD_API_KEY"
+
+        # load_from_dict() fallback alias records "dict" and reports matched alias.
+        cfg_dict = AliasApp.load_from_dict({"OLD_API_KEY": "from-dict"})
+        assert cfg_dict.api_key == "from-dict"
+        assert cfg_dict.field_sources["api_key"] == "dict"
+        assert observed[-1] == "OLD_API_KEY"
+
+        # Explicit override records "override" and reports primary alias.
+        cfg_layered = AliasApp.load(
+            env_dir=tmp_path, load_local=False, overrides={"api_key": "from-override"}
+        )
+        assert cfg_layered.api_key == "from-override"
+        assert cfg_layered.field_sources["api_key"] == "override"
+        assert observed[-1] == "NEW_API_KEY"
+
+    def test_optional_nested_section_provenance_is_leaf_local_and_never_phantoms_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "PROV_CACHE_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=6379)
+
+        class OptRoot(DotEnvConfig):
+            env_prefix = "PROV_ROOT_"
+            name: str = Field(default="svc")
+            cache: OptCache | None = Field(default=None)
+            defaulted_cache: OptCache | None = Field(default_factory=OptCache)
+
+        # Inactive None leaves no phantom entry; default_factory hydrates as loaded defaults.
+        inactive = OptRoot.load(read_dotfiles=False)
+        assert inactive.cache is None
+        assert dict(inactive.field_sources) == {"name": "default"}
+        assert inactive.fields_set == frozenset()
+        assert inactive.defaulted_cache is not None
+        assert inactive.defaulted_cache.is_loaded is True
+        assert dict(inactive.defaulted_cache.field_sources) == {
+            "host": "default",
+            "port": "default",
+        }
+        assert inactive.defaulted_cache.fields_set == frozenset()
+
+        # Active optional section publishes its own leaf-local provenance; parent omits it.
+        (tmp_path / ".env").write_text("PROV_CACHE_PORT=6380\n")
+        monkeypatch.setenv("PROV_CACHE_HOST", "redis.internal")
+
+        active = OptRoot.load(env_dir=tmp_path, load_local=False)
+        assert active.cache is not None
+        assert active.cache.is_loaded is True
+        assert dict(active.cache.field_sources) == {"host": "environ", "port": "dotenv"}
+        assert active.cache.fields_set == frozenset({"host", "port"})
+        assert "cache" not in active.field_sources
+        assert "cache" not in active.fields_set

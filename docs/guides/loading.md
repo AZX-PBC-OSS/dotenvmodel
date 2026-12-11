@@ -20,7 +20,32 @@ By default (`override=False`), the process environment wins: a real `DATABASE_UR
 
 The `.env` cascade is merged once per load (later, more specific files win within the file layer), and the override policy is applied once against the whole merged layer — the same model Vite and Next.js use.
 
-Precedence is **presence-based**: if a key is present in the winning layer — even with an empty value (`KEY=`) — it masks the losing layer rather than falling through to it. For non-`Optional` scalar fields (such as `int`, `bool`, or `UUID`), that empty winning value then falls back to the field default, or raises `MissingFieldError` if the field is required (see [Empty vs missing values](validation.md)).
+Precedence is **presence-based**: if a key is present in the winning layer — even with an empty value (`KEY=`) — it masks the losing layer rather than falling through to it. For non-`Optional` scalar fields (such as `int`, `bool`, or `UUID`), that empty winning value then falls back to the field default, or raises `MissingFieldError` if the field is required; an explicitly required `Optional[T]` (`Field(...)`, `Required`, or bare `...`) likewise raises `MissingFieldError` on an empty value (or on whitespace normalized to empty for a non-string scalar) instead of resolving `None` (see [Empty vs missing values](validation.md)).
+
+A field can declare several aliases — `Field(alias=["NEW_API_KEY", "OLD_API_KEY"])` — to rename an environment variable without downtime (see [Fallback aliases](fields.md#fallback-aliases)). Layer priority is settled before alias priority: every alias is tried in the higher-priority layer, in declaration order, before the lower layer is consulted. A committed `.env` value for the fallback alias therefore never outranks a primary alias set in the process environment, and `override=True` flips that for alias lookups exactly as it does for every other key. Presence still stops the search, so an explicit `""` for an earlier alias or in a higher layer masks the aliases and layers after it.
+
+### Conditional Sections
+
+A nested section declared `Nested | None` (or `Optional[Nested]`) is loaded only when at least one of its leaves resolves a usable value — by the same resolution order above, and through every one of the leaf's aliases:
+
+```python
+class Metrics(DotEnvConfig):
+    env_prefix = "METRICS_"
+    endpoint: str = Field()
+    interval_seconds: int = Field(default=60)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    metrics: Metrics | None = Field(default=None)
+```
+
+- A leaf value that is missing, an explicit empty value, or whitespace-only for a type where the loader treats whitespace as unset (non-string scalars such as `int` or `bool`, and defaulted non-`Optional` `Literal`/`Enum` leaves that match no declared member) leaves the section off. Unmatched whitespace on a required or `Optional` `Literal`/`Enum` leaf instead activates the section so `TypeCoercionError` surfaces identically to a plain section. Because precedence is presence-based, `METRICS_INTERVAL_SECONDS=""` in the process environment suppresses a `.env` value and keeps the section off under `override=False`.
+- The section's own env var (`APP_METRICS`) is never read — a section is not a value.
+- An inactive section resolves to `None`, or to the field's declared `default` / `default_factory`. A `default_factory` that only constructs the section is hydrated with the section's own defaults rather than left as an empty instance.
+- An active section is a full load: required leaves, constraints, validators, inherited policies, and `post_load()` all run, and `reload()` switches between `None` and a loaded section as the environment changes.
+
+`Field(...)`, `Required`, or bare `...` on an optional section means “must be populated”: with no leaf value the load raises `MissingFieldError` (whereas `Field()` with no arguments defaults to `None`). A union mixing a section with any other non-`None` type (for example `Metrics | dict`) is rejected with a `TypeError`.
 
 !!! info "`load()` never mutates `os.environ`"
 
@@ -52,7 +77,7 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
 config = AppConfig.load(overrides={"debug": True, "db": {"port": 5433}})
 ```
 
-Precedence becomes `overrides > process environment / .env cascade > field default`, whatever `override` and `read_environ` resolve to. Keys are **Python field names** — never environment variable names, and never dotted paths. A nested section takes a nested mapping, and only the fields it names are overridden, so its siblings keep resolving from the cascade with their own provenance:
+Precedence becomes `overrides > process environment / .env cascade > field default`, whatever `override` and `read_environ` resolve to. Keys are **Python field names** — never environment variable names, and never dotted paths. A nested section takes a nested mapping, and only the fields it names are overridden, so its siblings keep resolving from the cascade with their own provenance; an optional nested section (`Nested | None`) is activated by a mapping override even when no environment variables are set, or explicitly deactivated to `None` with `{"section": None}` (whereas `None` on a non-optional section raises `TypeError`):
 
 ```python
 class Database(DotEnvConfig):
@@ -583,13 +608,14 @@ db_port = AppConfig.load_field("db.port")
 
 The argument is a **Python field path**, never an environment variable name: a top-level leaf is its own name (`"log_level"`), and a nested leaf is its exact dotted path from the class (`"db.port"`, `"cluster.primary.host"`). Only leaves resolve — a nested section container (`"db"`) is not a value, so ask for one of its fields. The path is checked against the schema before any dotfile is read, so a typo raises `ValueError` even when `env_dir` does not exist; its message names the offending path and, where it can, the mistake (a section container, or an environment variable name) plus the leaf paths that are available. `iter_fields()` enumerates them.
 
-Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments, before any `post_load()` hook rewrites it.
+Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments when the enclosing section is active, before any `post_load()` hook rewrites it.
 
 Only that field is touched. Nothing else is resolved or validated, so:
 
 - A missing unrelated required field does not matter.
 - `extra_policy` (`"warn"` or `"forbid"`) never runs: it governs a whole load's namespace.
 - No `post_load()` hook runs, on the root class or on a nested section — cross-field invariants are outside what a single field can prove.
+- Optional-section activation (`Optional[NestedConfig]`) is **not** evaluated: resolving a leaf inside an optional nested section resolves that leaf as if its enclosing section were active (returning its default or raising `MissingFieldError`), even when full `load()` would leave the section `None`.
 
 `validate=False` skips the built-in constraints (`ge`/`le`, `choices`, `min_length`, …) exactly as it does in `load()`, while coercion and the custom hooks still run — they may transform the value, and transformation is part of loading. A hook declared on a nested section binds to an instance of that section class, not to the root class. That instance is bare, because no sibling field was loaded, so its sibling attributes are `None`: a hook must judge the value it is handed rather than other fields.
 
@@ -819,7 +845,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 ## See Also
 
-- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
+- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`, `get_env_var_names()`
 - [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
 - [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton

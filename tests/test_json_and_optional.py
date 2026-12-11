@@ -1,7 +1,7 @@
 """Tests for Json type, Optional types, and Literal types."""
 
 import typing
-from enum import IntEnum, StrEnum
+from enum import Enum, IntEnum, StrEnum
 from typing import Literal
 
 import pytest
@@ -13,6 +13,7 @@ from dotenvmodel import (
     MissingFieldError,
     PostgresDsn,
     RedisDsn,
+    Required,
     TypeCoercionError,
 )
 from dotenvmodel.types import Json
@@ -140,6 +141,104 @@ class TestOptionalTypes:
 
         config = Config.load_from_dict({})
         assert config.name == "default-name"
+
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
+    def test_explicit_required_markers_keep_optional_scalars_required(
+        self, build_marker: typing.Callable[[], typing.Any]
+    ) -> None:
+        """Field(...), Required, and bare ... keep Optional[T] / T | None required."""
+
+        class Config(DotEnvConfig):
+            pipe_int: int | None = build_marker()
+            typing_int: typing.Optional[int] = build_marker()  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+            implicit_none: int | None = Field()
+
+        fields = Config.get_fields()
+        assert fields["pipe_int"][1].required is True
+        assert fields["typing_int"][1].required is True
+        assert fields["implicit_none"][1].required is False
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"TYPING_INT": "7"})
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"PIPE_INT": "7"})
+
+        config = Config.load_from_dict({"PIPE_INT": "7", "TYPING_INT": "9"})
+        assert config.pipe_int == 7
+        assert config.typing_int == 9
+        assert config.implicit_none is None
+
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
+    def test_explicit_required_optional_fields_reject_blank_values(
+        self, build_marker: typing.Callable[[], typing.Any]
+    ) -> None:
+        """Explicitly required Optional fields reject blank values instead of resolving None."""
+
+        class Mode(Enum):
+            LIVE = "live"
+            BATCH = "batch"
+
+        class Config(DotEnvConfig):
+            req_int: int | None = build_marker()
+            req_enum: Mode | None = build_marker()
+            req_literal: Literal["live", "batch"] | None = build_marker()
+            opt_int: int | None = Field()
+            opt_enum: Mode | None = Field()
+            opt_literal: Literal["live", "batch"] | None = Field()
+
+        valid = {"REQ_INT": "42", "REQ_ENUM": "live", "REQ_LITERAL": "batch"}
+
+        # Empty values map to None for Field() Optionals, never for explicitly required ones.
+        loaded = Config.load_from_dict({**valid, "OPT_INT": "", "OPT_ENUM": "", "OPT_LITERAL": ""})
+        assert loaded.opt_int is None
+        assert loaded.opt_enum is None
+        assert loaded.opt_literal is None
+
+        # Non-string scalar whitespace normalizes to empty -> None on Field(), MissingFieldError on required.
+        assert Config.load_from_dict({**valid, "OPT_INT": "   "}).opt_int is None
+
+        for key in ("REQ_INT", "REQ_ENUM", "REQ_LITERAL"):
+            with pytest.raises(MissingFieldError):
+                Config.load_from_dict({**valid, key: ""})
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({**valid, "REQ_INT": "   "})
+
+        # Unmatched whitespace on Optional Enum/Literal raises TypeCoercionError whether required or not.
+        for key in ("REQ_ENUM", "REQ_LITERAL", "OPT_ENUM", "OPT_LITERAL"):
+            with pytest.raises(TypeCoercionError):
+                Config.load_from_dict({**valid, key: "   "})
+
+    def test_field_ellipsis_with_constraints_keeps_optional_required(self) -> None:
+        """Field(..., ge=1) on an Optional annotation stays required and validates."""
+
+        class Config(DotEnvConfig):
+            port: int | None = Field(..., ge=1, le=65535)
+
+        assert Config.get_fields()["port"][1].required is True
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({})
+
+        assert Config.load_from_dict({"PORT": "8080"}).port == 8080
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"PORT": "0"})
 
     def test_optional_empty_string(self) -> None:
         """Test optional field with empty string."""

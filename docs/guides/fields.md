@@ -29,15 +29,15 @@ class Config(DotEnvConfig):
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
-| `default` | `Any` | Default value if the env var is not set. Use `...` (ellipsis) or omit for required fields. |
+| `default` | `Any` | Default value if the env var is not set. Omit for required non-`Optional` fields (`Optional[T]` defaults to `None`), or pass `...` (ellipsis) to mark any field — including `Optional[T]` — explicitly required. |
 | `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
-| `alias` | `str \| None` | Alternative environment variable name. Overrides `env_prefix`. |
+| `alias` | `str \| Sequence[str] \| None` | Alternative environment variable name, or an ordered list of fallback names. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
 | `metadata` | `Mapping[str, Any] \| None` | Read-only, user-defined tags (for example ownership or classification). Keys must be `str`. Never rendered in `describe()`, `.env.example`, or any `repr()`. |
-| `ge` | `int \| float \| Decimal \| None` | Greater-than-or-equal (`>=`) constraint. |
-| `le` | `int \| float \| Decimal \| None` | Less-than-or-equal (`<=`) constraint. |
-| `gt` | `int \| float \| Decimal \| None` | Greater-than (`>`) constraint. |
-| `lt` | `int \| float \| Decimal \| None` | Less-than (`<`) constraint. |
+| `ge` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than-or-equal (`>=`) constraint. The bound's value family must match the field type. |
+| `le` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than-or-equal (`<=`) constraint. The bound's value family must match the field type. |
+| `gt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than (`>`) constraint. The bound's value family must match the field type. |
+| `lt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than (`<`) constraint. The bound's value family must match the field type. |
 | `min_length` | `int \| None` | Minimum string length (inclusive). For `str` and `SecretStr`. |
 | `max_length` | `int \| None` | Maximum string length (inclusive). For `str` and `SecretStr`. |
 | `regex` | `str \| None` | Regular expression pattern the string must match. |
@@ -45,6 +45,7 @@ class Config(DotEnvConfig):
 | `ends_with` | `str \| None` | Required string suffix. For `str` and `SecretStr`. |
 | `strip` | `bool \| str \| re.Pattern \| None` | Strip mode applied to the raw string before coercion. `None` inherits the class-level `strip_strings`; `True` strips whitespace; `False` disables; a non-empty `str` is a char set (`value.strip(chars)`); a compiled pattern removes every match. |
 | `choices` | `list[Any] \| None` | List of allowed values (validated after type coercion). |
+| `case_sensitive` | `bool` | Whether plain-string matching for `choices` and `Literal[...]` is case-sensitive. `False` matches inputs with `str.casefold()` and normalizes them to the declared spelling. Default: `True`. See [Case-Insensitive Matching](#case-insensitive-matching). |
 | `validator` | `Callable[[Any, ValidatorContext], Any] \| None` | Custom hook receiving the coerced, validated value plus context; its return value becomes the final value. |
 | `min_items` | `int \| None` | Minimum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `max_items` | `int \| None` | Maximum items in a collection (`list`, `set`, `tuple`, `dict`). |
@@ -52,12 +53,13 @@ class Config(DotEnvConfig):
 | `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
 | `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
+| `finite` | `bool \| None` | Whether this `float`/`Decimal` field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |
 | `resolve_path` | `bool` | Whether to resolve `Path` values (`expanduser` + `resolve`). Default: `True`. |
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
-    The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
+    The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
 
 ---
 
@@ -102,7 +104,7 @@ To feed a log scrubber or redaction filter, `config.iter_sensitive_values()` yie
 
 ## Required Fields
 
-There are three equivalent ways to mark a field as required. All produce identical runtime behavior and have no type checker issues.
+There are three ways to mark a field as required. All produce identical runtime behavior on non-`Optional` fields and have no type checker issues. On an `Optional[T]` (or `T | None`) annotation — including optional nested sections — `Field(...)`, `Required`, and bare `...` keep the field explicitly required, whereas `Field()` with no arguments defaults to `None`.
 
 === "`Field(...)` — Recommended"
 
@@ -209,6 +211,22 @@ class Config(DotEnvConfig):
 !!! note "Aliases override prefixes"
     When you set an `alias`, the `env_prefix` on the class is **not** applied to that field. See the [Environment Prefixes guide](prefixes.md) for full details on prefix and alias interaction.
 
+### Fallback aliases
+
+Pass an ordered sequence to read a renamed variable without downtime: the field resolves the first name that is present, in declaration order, and falls back to the next one when it is unset.
+
+```python
+class Config(DotEnvConfig):
+    # Reads NEW_API_KEY first, then OLD_API_KEY.
+    api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+```
+
+Lookup is source-layer first, then alias order. Under the default `override=False`, the process environment wins across *every* alias before the `.env` layer is consulted, so a committed `.env` value for `OLD_API_KEY` never silently overrides a production `NEW_API_KEY`. With `override=True`, the `.env` layer wins across every alias instead. Within one layer, an explicit empty value (`NEW_API_KEY=`) counts as present and stops the search, just like any other present key.
+
+Errors and `ValidatorContext.env_var_name` name the alias that actually supplied the value. A `MissingFieldError` reports the primary (first) name and lists the fallback aliases in its hint. `describe()` and generated `.env.example` files keep the primary name in the `env_var` column and document the fallbacks in the constraints comment. Use [`get_env_var_names()`][dotenvmodel.loading.get_env_var_names] to compute the full ordered list.
+
+An alias list must be an ordered `Sequence[str]` — a list or tuple. Empty sequences, `bytes`/`bytearray`, unordered sets, blank or non-`str` entries, and duplicate names are rejected at `Field()` construction.
+
 ---
 
 ## Descriptions
@@ -267,7 +285,7 @@ the base declaration).
 
 ## String Stripping
 
-The `strip` parameter cleans raw string values **before** coercion and validation. It applies to string-like fields: `str`, `SecretStr`, their `Optional` forms, `str` subclasses (`HttpUrl`, `PostgresDsn`, `RedisDsn`), and `Literal["a", "b"]` fields whose every member is `str`.
+The `strip` parameter cleans raw string values **before** coercion and validation. It applies to string-like fields: `str`, `SecretStr`, their `Optional` forms, `str` subclasses (`HttpUrl`, `PostgresDsn`, `RedisDsn`), and `Literal["a", "b"]` fields whose every member is `str`. It also applies to `date` and `date | None` fields, where padding is removed before ISO-8601 parsing.
 
 ```python
 import re
@@ -284,7 +302,7 @@ class Config(DotEnvConfig):
     key: SecretStr = Field(strip=re.compile(r"^['\"]+|['\"]+$"))
 ```
 
-Set the `strip_strings` class attribute to strip every string-like field by default; per-field `strip` overrides it:
+Set the `strip_strings` class attribute to strip every string-like or `date` field by default; per-field `strip` overrides it:
 
 ```python
 class Config(DotEnvConfig):
@@ -344,6 +362,73 @@ Both settings resolve at load time against the class actually being loaded: a su
 
 !!! note "URL-unquoting follows the value into collections"
     `list[SecretStr]`, `set[SecretStr]`, `tuple[SecretStr, ...]`, and `dict[str, SecretStr]` elements all use the effective `url_unquote` setting — field-level or class-level.
+
+---
+
+## Numeric Finiteness
+
+`float` and `Decimal` fields accept `NaN`, `+inf`, and `-inf` by default. Set `allow_non_finite = False` on the class to reject them, or override per field with the tri-state `finite` option:
+
+```python
+from decimal import Decimal
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    allow_non_finite = False
+
+    ratio: float = Field(default=1.0)  # inherits the strict class policy
+    raw_metric: float = Field(default=1.0, finite=False)  # unbounded opt-out
+    budget: Decimal = Field(default=Decimal("0"))  # rejects NaN, sNaN, and ±inf
+```
+
+A rejected value raises `ConstraintViolationError` with `Constraint: finite`; `None` on an `Optional[float]`/`Optional[Decimal]` field still passes. A bounded numeric field always requires a finite value and rejects `finite=False` at `Field()` construction. A nested config section inherits `allow_non_finite` from its enclosing section unless it declares its own, the same rule [String Stripping](#string-stripping) and [Secret Value Fidelity](#secret-value-fidelity) follow. The full runtime and declaration rules are in the [Validation guide](validation.md#non-finite-numbers).
+
+---
+
+## Case-Insensitive Matching
+
+`Field(case_sensitive=False)` matches plain-string inputs against `choices` and `Literal[...]` members with `str.casefold()`, then returns the declared spelling. It suits values operators type by hand or by template — log levels, environment names, feature flags — without losing the canonical spelling your code compares against. `describe()` and generated `.env.example` comments render it as `case_insensitive` in the constraints.
+
+```python
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    log_level: Literal["DEBUG", "INFO", "WARNING"] = Field(default="INFO", case_sensitive=False)
+    environment: str = Field(
+        default="dev", choices=["dev", "staging", "prod"], case_sensitive=False
+    )
+
+
+config = Config.load_from_dict({"LOG_LEVEL": "debug", "ENVIRONMENT": "PROD"})
+config.log_level  # 'DEBUG' — the declared Literal member
+config.environment  # 'prod' — the declared choice
+```
+
+Normalization is part of loading, not validation: `load_from_dict(..., validate=False)` returns the same canonical value for a matching input, while a non-matching input is simply not normalized. `str.casefold()` is the Unicode case-insensitive comparison, so `"STRASSE"` matches `"Straße"`.
+
+```python
+config = Config.load_from_dict({"ENVIRONMENT": "qa"}, validate=False)
+config.environment  # 'qa' — no choice matched, so nothing to normalize
+```
+
+A non-matching `Literal` value still raises `TypeCoercionError`: `validate=False` skips constraint validation, not type coercion.
+
+!!! warning "Declarations fail fast"
+    `case_sensitive=False` is rejected at declaration time where it cannot apply or would be ambiguous:
+
+    - on `SecretStr`, `BaseDsn` types, and `Enum` fields (their existing matching and identity semantics stay unchanged),
+    - on fields with no plain-string member to match (for example a plain `str` field without `choices`, an `int` field, or `Literal[1, 2]`),
+    - on member lists with a `casefold()` collision — `choices=["Dev", "dev"]` at `Field()` construction and `Literal["Dev", "dev"]` at class definition — because the canonical spelling would depend on declaration order.
+
+    Colliding values are redacted when the field is `sensitive=True`, so a declaration-time error never leaks a secret.
+
+!!! note "Mixed Literals keep their non-string members"
+    `Literal[1, "auto"]` matches `"AUTO"` to `"auto"` while `"1"` still matches the `int` member `1`. A `Literal[...]` and `choices` on the same field both apply: the `Literal` member is canonicalized first, then `choices` validates the result case-insensitively without replacing its declared `Literal` spelling.
 
 ---
 

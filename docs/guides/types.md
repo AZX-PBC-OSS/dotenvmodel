@@ -284,6 +284,31 @@ Collection types are parsed from comma-separated strings by default. Use the `se
     assert config.created_at == datetime(2025, 1, 15, 10, 30, 0)
     ```
 
+=== "Date"
+
+    `date` fields accept an ISO 8601 calendar date (`YYYY-MM-DD`). A timestamp
+    is not a calendar date and is rejected, so a `date` field can never
+    silently drop its time component. Strip padding with `strip=True` or the
+    class-level `strip_strings` when the source pads its values.
+
+    ```python
+    from datetime import date
+
+
+    class Config(DotEnvConfig):
+        released_on: date = Field()
+    ```
+
+    ```bash
+    # .env
+    RELEASED_ON=2025-01-15
+    ```
+
+    ```python
+    config = Config.load()
+    assert config.released_on == date(2025, 1, 15)
+    ```
+
 === "Timedelta"
 
     `timedelta` accepts human-readable duration strings and ISO-8601 durations.
@@ -623,7 +648,7 @@ assert config.raw_config == {"nested": {"value": 42}}
 
 ## Optional Types
 
-Optional types automatically default to `None` if no explicit default is provided. Both modern union syntax (`str | None`) and `Optional[str]` from `typing` work.
+Optional types automatically default to `None` when declared with `Field()` or a bare annotation (no explicit default). Both modern union syntax (`str | None`) and `Optional[str]` from `typing` work. To keep an `Optional` field required instead, mark it explicitly with `Field(...)`, `Required`, or bare `...`:
 
 ```python
 from typing import Optional
@@ -639,6 +664,10 @@ class Config(DotEnvConfig):
 
     # You can still provide explicit defaults
     optional_with_default: str | None = Field(default="custom")
+
+    # Explicit required markers keep an Optional field required
+    # (Field(...), Required, and bare ... behave identically)
+    # required_optional: str | None = Field(...)
 ```
 
 ```python
@@ -697,7 +726,7 @@ class Config(DotEnvConfig):
 ```
 
 !!! note "Blank values and defaults"
-    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Enum` field raises `TypeCoercionError` instead, and an `Optional` one keeps the `Optional` blank contract (`LOG_LEVEL=` → `None`). A member whose value is `""` — or whitespace, for an `Enum` or `StrEnum` — still matches before blank handling and before [stripping](fields.md#string-stripping), so enums that deliberately declare a blank value remain loadable.
+    A **defaulted, non-`Optional`** `Enum` field treats a blank value (`LOG_LEVEL=` or `LOG_LEVEL="   "`) as unset and resolves its default, which is then validated like any other value. A **required** non-`Optional` `Enum` field raises `TypeCoercionError` instead. An `Optional` `Enum` maps `LOG_LEVEL=` to `None` when not explicitly required — an explicitly required `Optional` (`Field(...)`, `Required`, or bare `...`) raises `MissingFieldError` on `""`, and unmatched whitespace (`LOG_LEVEL="   "`) raises `TypeCoercionError` on any `Optional` `Enum`. A member whose value is `""` — or whitespace, for an `Enum` or `StrEnum` — still matches before blank handling and before [stripping](fields.md#string-stripping), so enums that deliberately declare a blank value remain loadable.
 
 ---
 
@@ -746,7 +775,7 @@ When a value matches members of more than one type — `Literal[1, True]` or `Li
 A value matching no member raises `TypeCoercionError` as well — including `""`, which is never reinterpreted as `False` for `Literal[True, False]` or as `None` for `Literal[None, ...]`.
 
 !!! tip "Blank values and defaults"
-    A **defaulted, non-`Optional`** `Literal` field treats a blank value (`MODE=` or `MODE="   "`) as unset and resolves its default, which is then validated like any other value. A **required** `Literal` field raises `TypeCoercionError`, and an `Optional` one keeps the `Optional` blank contract (`MODE=` → `None`).
+    A **defaulted, non-`Optional`** `Literal` field treats a blank value (`MODE=` or `MODE="   "`) as unset and resolves its default, which is then validated like any other value. A **required** non-`Optional` `Literal` field raises `TypeCoercionError`. An `Optional` `Literal` maps `MODE=` to `None` when not explicitly required — an explicitly required `Optional` (`Field(...)`, `Required`, or bare `...`) raises `MissingFieldError` on `""`, and unmatched whitespace (`MODE="   "`) raises `TypeCoercionError` on any `Optional` `Literal` (unless stripping reduces it to `""` or the whitespace string is a declared member).
 
 `Literal` works inside collections too — `list[Literal[2, 3]]` with `REPLICAS=2,3` → `[2, 3]`.
 
@@ -790,7 +819,7 @@ class Config(DotEnvConfig):
     db: DatabaseSection = Field(default_factory=Database)
 ```
 
-The section loads from its own `DB_` prefix, `describe()` expands it like any other nested section, and it takes part in nested policy inheritance — the section inherits the enclosing section's `strip_strings`, `url_unquote_secrets`, and `interpolate_values` unless it declares its own, as described in [String Stripping](fields.md#string-stripping).
+The section loads from its own `DB_` prefix, `describe()` expands it like any other nested section, and it takes part in nested policy inheritance — the section inherits the enclosing section's `strip_strings`, `url_unquote_secrets`, `interpolate_values`, and `allow_non_finite` unless it declares its own, as described in [String Stripping](fields.md#string-stripping) and [Numeric Finiteness](fields.md#numeric-finiteness).
 
 A self-referential alias (`type X = X`, or a cycle through several aliases) fails with a clear resolution error naming the alias chain instead of hanging or raising `RecursionError`. A generic alias used without its parameters (`BadArity` for `type Id[T] = T`) is rejected the same way.
 

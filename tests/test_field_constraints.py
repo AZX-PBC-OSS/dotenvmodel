@@ -1,10 +1,32 @@
-"""Tests for Field constraint parameter validation."""
+"""Tests for Field constraint declaration and ge/le/gt/lt enforcement."""
 
+import math
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from enum import Enum, IntEnum
+from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 
-from dotenvmodel import Field
+from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, HttpUrl, Json, SecretStr
+from dotenvmodel.fields import FieldInfo
+
+type ReleaseDate = date
+type RatioSetting = float
+type PortSetting = int
+type LevelSetting = Literal["Dev", "dev"]
+type EnvNameSetting = str
+
+
+def _config_class(field_type: Any, field_info: FieldInfo) -> type[DotEnvConfig]:
+    """Build a one-field config class for the constraint parametrizations."""
+    namespace: dict[str, Any] = {
+        "__annotations__": {"value": field_type},
+        "value": field_info,
+    }
+    return type("Config", (DotEnvConfig,), namespace)
 
 
 class TestFieldConstraintValidation:
@@ -46,13 +68,18 @@ class TestFieldConstraintValidation:
         assert "max_items" in str(exc_info.value)
         assert "cannot be greater than" in str(exc_info.value).lower()
 
-    def test_invalid_numeric_constraint_type(self) -> None:
-        """Test that non-numeric ge/le/gt/lt values raise TypeError."""
+    def test_invalid_constraint_type(self) -> None:
+        """Test that unsupported ge/le/gt/lt values raise TypeError."""
         with pytest.raises(TypeError) as exc_info:
             Field(ge="10")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
         assert "ge" in str(exc_info.value)
-        assert "int, float, or Decimal" in str(exc_info.value)
+        assert "int, float, Decimal, timedelta, datetime, or date" in str(exc_info.value)
+
+    def test_bool_bound_rejected(self) -> None:
+        """bool is an int subclass, but it is never a meaningful bound."""
+        with pytest.raises(TypeError, match="ge must be int, float, Decimal"):
+            Field(ge=True)
 
     def test_negative_min_length(self) -> None:
         """Test that negative min_length raises ValueError."""
@@ -117,6 +144,47 @@ class TestFieldConstraintValidation:
         Field(ge=Decimal("0"), le=Decimal("1"))
         Field(gt=Decimal("0"), lt=Decimal("1"))
 
+    def test_temporal_constraints_accepted(self) -> None:
+        """timedelta, datetime, and date bounds are all valid declarations."""
+        Field(ge=timedelta(minutes=1), le=timedelta(hours=1))
+        Field(ge=datetime(2025, 1, 1, tzinfo=UTC), lt=datetime(2026, 1, 1, tzinfo=UTC))
+        Field(ge=date(2025, 1, 1), lt=date(2026, 1, 1))
+
+    def test_mixed_bound_families_rejected(self) -> None:
+        """One field has one value family, so mixed-family bounds cannot compare."""
+        with pytest.raises(ValueError, match="same value family"):
+            Field(ge=date(2025, 1, 1), le=datetime(2025, 2, 1, tzinfo=UTC))
+        with pytest.raises(ValueError, match="same value family"):
+            Field(ge=1, le=timedelta(seconds=1))
+        with pytest.raises(ValueError, match="same value family"):
+            Field(gt=timedelta(0), lt=date(2025, 1, 1))
+
+    def test_mixed_naive_and_aware_datetime_bounds_rejected(self) -> None:
+        """A naive and an aware datetime can never be ordered against each other."""
+        with pytest.raises(ValueError, match="all timezone-aware or all naive"):
+            Field(ge=datetime(2025, 1, 1), le=datetime(2025, 2, 1, tzinfo=UTC))  # noqa: DTZ001 — the naive bound is what the test mixes
+
+    def test_aware_datetime_bounds_accepted(self) -> None:
+        Field(ge=datetime(2025, 1, 1, tzinfo=UTC), lt=datetime(2025, 2, 1, tzinfo=UTC))
+
+    def test_impossible_temporal_intervals_rejected(self) -> None:
+        """All four interval contradictions fail at declaration for each family."""
+        with pytest.raises(ValueError, match="cannot be greater than"):
+            Field(ge=timedelta(hours=2), le=timedelta(hours=1))
+        with pytest.raises(ValueError, match="must be less than"):
+            Field(gt=timedelta(hours=1), lt=timedelta(hours=1))
+        with pytest.raises(ValueError, match="cannot be greater than or equal to"):
+            Field(ge=date(2025, 1, 1), lt=date(2025, 1, 1))
+        with pytest.raises(ValueError, match="cannot be greater than or equal to"):
+            Field(gt=datetime(2025, 1, 1, tzinfo=UTC), le=datetime(2025, 1, 1, tzinfo=UTC))
+
+    def test_impossible_exclusive_intervals_rejected_for_numbers(self) -> None:
+        """The `ge >= lt` and `gt >= le` contradictions also hold for numbers."""
+        with pytest.raises(ValueError, match="ge \\(5\\)"):
+            Field(ge=5, lt=5)
+        with pytest.raises(ValueError, match="gt \\(5\\)"):
+            Field(gt=5, le=5)
+
     def test_nan_numeric_bounds_rejected(self) -> None:
         """A NaN bound would compare false against every value; reject it."""
         with pytest.raises(ValueError, match="ge cannot be NaN"):
@@ -132,3 +200,770 @@ class TestFieldConstraintValidation:
         """A signaling-NaN bound must not escape as decimal.InvalidOperation."""
         with pytest.raises(ValueError, match="ge cannot be NaN"):
             Field(ge=Decimal("sNaN"), le=Decimal("1"))
+
+
+class TestBoundAnnotationCompatibility:
+    """A bound must match the value family of the field it constrains."""
+
+    def test_date_bound_on_datetime_field_rejected(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry date bounds"):
+
+            class Config(DotEnvConfig):
+                moment: datetime = Field(ge=date(2025, 1, 1))
+
+    def test_datetime_bound_on_date_field_rejected(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry datetime bounds"):
+
+            class Config(DotEnvConfig):
+                released: date = Field(ge=datetime(2025, 1, 1, tzinfo=UTC))
+
+    def test_timedelta_bound_on_int_field_rejected(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry timedelta bounds"):
+
+            class Config(DotEnvConfig):
+                timeout: int = Field(ge=timedelta(seconds=1))
+
+    def test_numeric_bound_on_temporal_field_rejected(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry numeric bounds"):
+
+            class Config(DotEnvConfig):
+                timeout: timedelta = Field(ge=0)
+
+    def test_numeric_bound_on_str_field_rejected(self) -> None:
+        """A bound on a text field would never be compared; reject it early."""
+        with pytest.raises(TypeError, match="cannot carry numeric bounds"):
+
+            class Config(DotEnvConfig):
+                name: str = Field(ge=1)
+
+    def test_bound_on_collection_field_rejected(self) -> None:
+        """A bound on a collection could never apply to the whole value."""
+        with pytest.raises(TypeError, match="cannot carry numeric bounds"):
+
+            class Config(DotEnvConfig):
+                ports: list[int] = Field(min_items=1, ge=1)
+
+    def test_optional_and_aliased_annotations_are_accepted(self) -> None:
+        class Config(DotEnvConfig):
+            timeout: timedelta | None = Field(default=None, ge=timedelta(0))
+            released: ReleaseDate | None = Field(default=None, ge=date(2025, 1, 1))
+            port: int | None = Field(default=None, ge=1)
+
+        loaded = Config.load_from_dict({})
+
+        assert loaded.timeout is None
+        assert loaded.released is None
+
+    def test_forward_reference_annotation_is_checked_after_resolution(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry date bounds"):
+
+            class Config(DotEnvConfig):
+                moment: "datetime" = Field(ge=date(2025, 1, 1))
+
+    def test_inherited_field_keeps_its_own_declaration(self) -> None:
+        """A subclass inheriting a valid field does not re-check its base's annotation."""
+
+        class Base(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta(minutes=5), ge=timedelta(0))
+
+        class Child(Base):
+            pass
+
+        assert Child.load_from_dict({"TTL": "PT10M"}).ttl == timedelta(minutes=10)
+
+    def test_int_enum_field_keeps_its_numeric_bounds(self) -> None:
+        """Bounds follow the value's runtime family, so an IntEnum stays numeric."""
+
+        class Level(IntEnum):
+            LOW = 1
+            HIGH = 5
+
+        class Config(DotEnvConfig):
+            level: Level = Field(le=3)
+
+        assert Config.load_from_dict({"LEVEL": "LOW"}).level is Level.LOW
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"LEVEL": "HIGH"})
+
+    def test_integer_literal_field_keeps_its_numeric_bounds(self) -> None:
+        """Integer Literal members load as ints and remain numerically bounded."""
+
+        class Config(DotEnvConfig):
+            replicas: Literal[2, 3] = Field(ge=3)
+
+        assert Config.load_from_dict({"REPLICAS": "3"}).replicas == 3
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"REPLICAS": "2"})
+
+        assert exc_info.value.constraint == "ge=3"
+
+    def test_boolean_literal_field_keeps_its_numeric_bounds(self) -> None:
+        """Boolean field values remain numeric even though bool bounds are invalid."""
+
+        class Config(DotEnvConfig):
+            enabled: Literal[True, False] = Field(ge=1)
+
+        assert Config.load_from_dict({"ENABLED": "true"}).enabled is True
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"ENABLED": "false"})
+
+        assert exc_info.value.constraint == "ge=1"
+
+    def test_scalar_json_field_keeps_its_numeric_bounds(self) -> None:
+        """Numeric JSON values retain the bounds enforced before annotation checks."""
+
+        class Config(DotEnvConfig):
+            retries: Json[int] = Field(ge=3)
+
+        assert Config.load_from_dict({"RETRIES": "3"}).retries == 3
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RETRIES": "2"})
+
+        assert exc_info.value.constraint == "ge=3"
+
+    def test_temporal_enum_literal_field_accepts_matching_bounds(self) -> None:
+        """A temporal Enum member keeps its runtime family inside Literal too."""
+
+        class Window(timedelta, Enum):
+            SHORT = (0, 5)
+            LONG = (0, 10)
+
+        class Config(DotEnvConfig):
+            timeout: Literal[Window.SHORT, Window.LONG] = Field(gt=Window.SHORT)
+
+        assert Config.load_from_dict({"TIMEOUT": "0:00:10"}).timeout is Window.LONG
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TIMEOUT": "0:00:05"})
+
+        # Enum coercion reads str(member.value), so that is the bound's wire form.
+        assert exc_info.value.constraint == "gt=0:00:05"
+
+
+class TestTemporalBoundEnforcement:
+    """ge/le/gt/lt enforce over timedelta, datetime, and date field values."""
+
+    @pytest.mark.parametrize(
+        ("build_field", "value", "constraint"),
+        [
+            pytest.param(lambda: Field(ge=timedelta(hours=1)), "30m", "ge=PT1H", id="ge"),
+            pytest.param(lambda: Field(le=timedelta(hours=1)), "2h", "le=PT1H", id="le"),
+            pytest.param(lambda: Field(gt=timedelta(hours=1)), "1h", "gt=PT1H", id="gt"),
+            pytest.param(lambda: Field(lt=timedelta(hours=1)), "1h", "lt=PT1H", id="lt"),
+        ],
+    )
+    def test_timedelta_field_rejects_out_of_range_value(
+        self, build_field: Callable[[], FieldInfo], value: str, constraint: str
+    ) -> None:
+        config_cls = _config_class(timedelta, build_field())
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": value})
+
+        assert exc_info.value.constraint == constraint
+
+    def test_timedelta_bound_is_inclusive_and_exclusive_as_declared(self) -> None:
+        class Config(DotEnvConfig):
+            at_least: timedelta = Field(ge=timedelta(minutes=5))
+            below: timedelta = Field(lt=timedelta(minutes=5))
+
+        loaded = Config.load_from_dict({"AT_LEAST": "5m", "BELOW": "299s"})
+
+        assert loaded.at_least == timedelta(minutes=5)
+        assert loaded.below == timedelta(seconds=299)
+
+    @pytest.mark.parametrize(
+        ("build_field", "value", "constraint"),
+        [
+            pytest.param(
+                lambda: Field(ge=date(2025, 1, 1)), "2024-12-31", "ge=2025-01-01", id="ge"
+            ),
+            pytest.param(
+                lambda: Field(le=date(2025, 1, 1)), "2025-01-02", "le=2025-01-01", id="le"
+            ),
+            pytest.param(
+                lambda: Field(gt=date(2025, 1, 1)), "2025-01-01", "gt=2025-01-01", id="gt"
+            ),
+            pytest.param(
+                lambda: Field(lt=date(2025, 1, 1)), "2025-01-01", "lt=2025-01-01", id="lt"
+            ),
+        ],
+    )
+    def test_date_field_rejects_out_of_range_value(
+        self, build_field: Callable[[], FieldInfo], value: str, constraint: str
+    ) -> None:
+        config_cls = _config_class(date, build_field())
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": value})
+
+        assert exc_info.value.constraint == constraint
+
+    def test_datetime_field_rejects_out_of_range_value(self) -> None:
+        class Config(DotEnvConfig):
+            starts_at: datetime = Field(ge=datetime(2025, 1, 1, tzinfo=UTC))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"STARTS_AT": "2024-12-31T23:59:59Z"})
+
+        assert exc_info.value.constraint == "ge=2025-01-01T00:00:00+00:00"
+        assert exc_info.value.error_msg == (
+            "Value must be greater than or equal to 2025-01-01T00:00:00+00:00"
+        )
+
+    def test_datetime_bound_is_inclusive_and_exclusive_as_declared(self) -> None:
+        class Config(DotEnvConfig):
+            at_least: datetime = Field(ge=datetime(2025, 1, 1, tzinfo=UTC))
+            below: datetime = Field(lt=datetime(2025, 1, 1, tzinfo=UTC))
+
+        loaded = Config.load_from_dict(
+            {
+                "AT_LEAST": "2025-01-01T00:00:00Z",
+                "BELOW": "2024-12-31T23:59:59Z",
+            }
+        )
+
+        assert loaded.at_least == datetime(2025, 1, 1, tzinfo=UTC)
+        assert loaded.below == datetime(2024, 12, 31, 23, 59, 59, tzinfo=UTC)
+
+    def test_naive_value_against_aware_bound_is_a_constraint_violation(self) -> None:
+        """The comparison itself raises TypeError; report it as this library's error."""
+
+        class Config(DotEnvConfig):
+            starts_at: datetime = Field(ge=datetime(2025, 1, 1, tzinfo=UTC))
+
+        with pytest.raises(ConstraintViolationError, match="naive datetime cannot be compared"):
+            Config.load_from_dict({"STARTS_AT": "2025-01-15T10:30:00"})
+
+    def test_aware_value_against_naive_bound_is_a_constraint_violation(self) -> None:
+        class Config(DotEnvConfig):
+            starts_at: datetime = Field(lt=datetime(2025, 1, 1))  # noqa: DTZ001 — the naive bound is what the test checks
+
+        with pytest.raises(
+            ConstraintViolationError, match="timezone-aware datetime cannot be compared"
+        ):
+            Config.load_from_dict({"STARTS_AT": "2024-12-31T10:30:00Z"})
+
+    def test_bounds_apply_to_a_resolved_default(self) -> None:
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=timedelta(minutes=1), ge=timedelta(hours=1))
+
+        with pytest.raises(ConstraintViolationError, match="greater than or equal to PT1H"):
+            Config.load_from_dict({})
+
+    def test_environment_load_enforces_a_temporal_bound(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The real environment path enforces bounds exactly like a dict load."""
+
+        class Config(DotEnvConfig):
+            released: date = Field(ge=date(2025, 1, 1))
+
+        monkeypatch.setenv("RELEASED", "2024-12-31")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "RELEASED"
+        assert exc_info.value.constraint == "ge=2025-01-01"
+
+    def test_mismatched_default_reports_a_constraint_violation(self) -> None:
+        """A default of the wrong type cannot be ordered; never leak a raw TypeError."""
+
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(default=3600, ge=timedelta(0))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.constraint == "bounds"
+        assert "A value of type int cannot be compared" in exc_info.value.error_msg
+
+
+class TestFiniteDeclarationValidation:
+    """`Field(finite=...)` is validated at declaration time."""
+
+    @pytest.mark.parametrize(
+        "build_field",
+        [
+            pytest.param(lambda: Field(finite=False, ge=0), id="ge"),
+            pytest.param(lambda: Field(finite=False, le=0), id="le"),
+            pytest.param(lambda: Field(finite=False, gt=0), id="gt"),
+            pytest.param(lambda: Field(finite=False, lt=0), id="lt"),
+            pytest.param(lambda: Field(finite=False, ge=date(2025, 1, 1)), id="ge-date"),
+            pytest.param(
+                lambda: Field(finite=False, le=datetime(2025, 1, 1, tzinfo=UTC)),
+                id="le-datetime",
+            ),
+            pytest.param(lambda: Field(finite=False, gt=timedelta(0)), id="gt-timedelta"),
+        ],
+    )
+    def test_finite_false_with_a_bound_is_rejected(
+        self, build_field: Callable[[], FieldInfo]
+    ) -> None:
+        """A bounded numeric field always requires a finite value, whatever
+        family the bound belongs to."""
+
+        with pytest.raises(ValueError, match="finite=False cannot be combined"):
+            build_field()
+
+    @pytest.mark.parametrize("finite", [1, 0, "true", Decimal("1")], ids=repr)
+    def test_non_bool_finite_is_rejected(self, finite: Any) -> None:
+        with pytest.raises(TypeError, match="finite must be bool or None"):
+            Field(finite=finite)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            int,
+            str,
+            bool,
+            list[float],
+            int | None,
+            dict[str, float],
+            Json[float],
+            date,
+            datetime,
+            timedelta,
+        ],
+        ids=[
+            "int",
+            "str",
+            "bool",
+            "list-float",
+            "optional-int",
+            "dict",
+            "json-float",
+            "date",
+            "datetime",
+            "timedelta",
+        ],
+    )
+    @pytest.mark.parametrize("finite", [True, False])
+    def test_explicit_finite_on_an_incompatible_annotation_is_rejected(
+        self, field_type: Any, finite: bool
+    ) -> None:
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ) as exc_info:
+            _config_class(field_type, Field(finite=finite))
+        assert "cannot hold a non-finite value" not in str(exc_info.value)
+
+    def test_explicit_finite_on_a_nested_section_is_rejected(self) -> None:
+        class Section(DotEnvConfig):
+            pass
+
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
+            _config_class(Section, Field(finite=True))
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [float, Decimal, float | None, Decimal | None],
+        ids=["float", "decimal", "optional-float", "optional-decimal"],
+    )
+    @pytest.mark.parametrize("finite", [True, False])
+    def test_explicit_finite_is_accepted_on_supported_annotations(
+        self, field_type: Any, finite: bool
+    ) -> None:
+        config_cls = _config_class(field_type, Field(finite=finite))
+
+        assert config_cls.get_fields()["value"][1].finite is finite
+
+    def test_finite_on_a_pep695_alias_of_float_is_accepted(self) -> None:
+        config_cls = _config_class(RatioSetting, Field(default=1.0, finite=True))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "nan"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_finite_on_a_pep695_alias_of_int_is_rejected(self) -> None:
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
+            _config_class(PortSetting, Field(finite=True))
+
+    def test_forward_reference_annotation_is_checked_after_resolution(self) -> None:
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
+
+            class Config(DotEnvConfig):
+                ratio: "int" = Field(finite=True)
+
+    def test_allow_non_finite_false_checks_json_scalar_root_but_not_nested_containers(self) -> None:
+        """Class-level allow_non_finite=False rejects non-finite JSON scalar roots, not container elements."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            scalar_json: Json[float] = Field(default=1.0)
+            list_json: Json[list[float]] = Field(default_factory=list)
+            dict_json: Json[dict[str, float]] = Field(default_factory=dict)
+
+        for raw in ("NaN", "Infinity", "-Infinity"):
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_from_dict({"SCALAR_JSON": raw})
+            assert exc_info.value.constraint == "finite"
+
+        loaded = Config.load_from_dict(
+            {
+                "SCALAR_JSON": "[NaN]",
+                "LIST_JSON": "[NaN]",
+                "DICT_JSON": '{"a": NaN}',
+            }
+        )
+        assert isinstance(loaded.scalar_json, list) and math.isnan(loaded.scalar_json[0])
+        assert math.isnan(loaded.list_json[0])
+        assert math.isnan(loaded.dict_json["a"])
+
+    def test_field_info_repr_renders_explicit_finite_false_and_true(self) -> None:
+        """Explicit finite=False is visible in FieldInfo repr, while unset finite=None stays omitted."""
+        assert "finite=False" in repr(FieldInfo(finite=False))
+        assert "finite=True" in repr(FieldInfo(finite=True))
+        assert "finite" not in repr(FieldInfo())
+
+
+class TestCaseSensitiveDeclaration:
+    """`Field(case_sensitive=...)` is validated at declaration time."""
+
+    @pytest.mark.parametrize("case_sensitive", [1, 0, "false", None], ids=repr)
+    def test_non_bool_case_sensitive_is_rejected(self, case_sensitive: Any) -> None:
+        with pytest.raises(TypeError, match="case_sensitive must be bool"):
+            Field(case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+
+    def test_choices_that_collide_under_casefold_are_rejected(self) -> None:
+        """Two choices casefolding to one spelling report their positions without echoing values."""
+        with pytest.raises(ValueError, match="same casefolded spelling") as exc_info:
+            Field(choices=["Dev", "dev"], case_sensitive=False)
+
+        message = str(exc_info.value)
+        assert "indices 0 and 1" in message
+        assert "Dev" not in message
+        assert "dev" not in message
+
+    def test_choices_collision_reports_original_sequence_indices_past_non_strings(self) -> None:
+        """Reported positions match the caller's choices list even with non-str entries before them."""
+        with pytest.raises(ValueError, match="indices 1 and 3"):
+            Field(choices=[1, "Dev", 2, "dev"], case_sensitive=False)
+
+    def test_unicode_casefold_collision_is_rejected(self) -> None:
+        """Collision detection uses ``str.casefold()``, not a simple lowercase."""
+        with pytest.raises(ValueError, match="same casefolded spelling"):
+            Field(choices=["Straße", "STRASSE"], case_sensitive=False)
+
+    def test_colliding_sensitive_choices_are_redacted(self) -> None:
+        """A declaration-time collision error never leaks sensitive choices."""
+        with pytest.raises(ValueError, match="indices 0 and 1") as exc_info:
+            Field(
+                choices=["Alpha-token", "alpha-token"],
+                case_sensitive=False,
+                sensitive=True,
+            )
+
+        assert "Alpha-token" not in str(exc_info.value)
+        assert "alpha-token" not in str(exc_info.value)
+
+    def test_colliding_plain_choices_on_secretstr_never_leak_plaintext(self) -> None:
+        """Field() runs before the metaclass sees SecretStr, so choices must never be echoed."""
+        with pytest.raises(ValueError, match="indices 0 and 1") as exc_info:
+
+            class Config(DotEnvConfig):
+                api_key: SecretStr = Field(
+                    choices=["SecretToken-42", "secrettoken-42"],
+                    case_sensitive=False,
+                )
+
+        message = str(exc_info.value)
+        assert "secrettoken" not in message.lower()
+        assert "42" not in message
+
+    def test_colliding_choices_redact_url_credentials(self) -> None:
+        """Value-free position reporting never leaks URL credentials or hosts."""
+        with pytest.raises(ValueError, match="indices 0 and 1") as exc_info:
+            Field(
+                choices=[
+                    "https://user:pw-secret@api.example.com",
+                    "HTTPS://USER:PW-SECRET@API.EXAMPLE.COM",
+                ],
+                case_sensitive=False,
+            )
+
+        message = str(exc_info.value)
+        assert "pw-secret" not in message.lower()
+        assert "api.example.com" not in message.lower()
+
+    def test_distinct_casefolded_choices_are_accepted(self) -> None:
+        field_info = Field(choices=["dev", "test"], case_sensitive=False)
+
+        assert field_info.case_sensitive is False
+        assert field_info.choices == ["dev", "test"]
+
+    @pytest.mark.parametrize(
+        ("field_type", "build_field"),
+        [
+            pytest.param(SecretStr, lambda: Field(case_sensitive=False), id="secretstr"),
+            pytest.param(
+                SecretStr | None, lambda: Field(case_sensitive=False), id="optional-secretstr"
+            ),
+            pytest.param(HttpUrl, lambda: Field(case_sensitive=False), id="dsn"),
+            pytest.param(HttpUrl | None, lambda: Field(case_sensitive=False), id="optional-dsn"),
+            pytest.param(
+                Literal[1, 2], lambda: Field(case_sensitive=False), id="non-string-literal"
+            ),
+            pytest.param(
+                str,
+                lambda: Field(case_sensitive=False),
+                id="str-without-choices",
+            ),
+            pytest.param(
+                int,
+                lambda: Field(choices=["1", "2"], case_sensitive=False),
+                id="non-string-field-with-string-choices",
+            ),
+        ],
+    )
+    def test_annotations_with_nothing_to_match_are_rejected(
+        self, field_type: Any, build_field: Callable[[], FieldInfo]
+    ) -> None:
+        with pytest.raises(TypeError, match="case_sensitive=False"):
+            _config_class(field_type, build_field())
+
+    @pytest.mark.parametrize("optional", [False, True], ids=["enum", "optional-enum"])
+    def test_enum_field_is_rejected(self, optional: bool) -> None:
+        class Mode(Enum):
+            DEV = "dev"
+
+        field_type = Mode | None if optional else Mode
+        with pytest.raises(TypeError, match="is an Enum"):
+            _config_class(field_type, Field(case_sensitive=False))
+
+    def test_literal_members_that_collide_under_casefold_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="same casefolded spelling") as exc_info:
+            _config_class(Literal["Dev", "dev"], Field(case_sensitive=False))
+
+        assert "Config.value" in str(exc_info.value)
+
+    def test_colliding_sensitive_literal_members_are_redacted(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            _config_class(
+                Literal["Alpha-token", "alpha-token"],
+                Field(case_sensitive=False, sensitive=True),
+            )
+
+        message = str(exc_info.value)
+        assert "Alpha-token" not in message
+        assert "alpha-token" not in message
+        assert "<secret>" in message
+
+    def test_colliding_literal_members_redact_url_credentials(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            _config_class(
+                Literal[
+                    "https://user:pw-secret@api.example.com",
+                    "HTTPS://USER:PW-SECRET@API.EXAMPLE.COM",
+                ],
+                Field(case_sensitive=False),
+            )
+
+        message = str(exc_info.value)
+        assert "pw-secret" not in message.lower()
+        assert "https://user:***@api.example.com" in message
+
+    def test_pep695_alias_literal_collision_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="same casefolded spelling"):
+            _config_class(LevelSetting, Field(case_sensitive=False))
+
+    @pytest.mark.parametrize(
+        ("field_type", "build_field"),
+        [
+            pytest.param(
+                str,
+                lambda: Field(choices=["a", "b"], case_sensitive=False),
+                id="str-with-choices",
+            ),
+            pytest.param(
+                str | None,
+                lambda: Field(choices=["A", "B"], case_sensitive=False),
+                id="optional-str-with-choices",
+            ),
+            pytest.param(
+                EnvNameSetting,
+                lambda: Field(choices=["A", "B"], case_sensitive=False),
+                id="pep695-alias-of-str-with-choices",
+            ),
+            pytest.param(
+                Literal["DEBUG", "INFO"],
+                lambda: Field(case_sensitive=False),
+                id="string-literal",
+            ),
+            pytest.param(
+                Literal[1, "auto"],
+                lambda: Field(case_sensitive=False),
+                id="mixed-literal",
+            ),
+            pytest.param(
+                Literal["DEBUG"] | None,
+                lambda: Field(case_sensitive=False),
+                id="optional-literal",
+            ),
+        ],
+    )
+    def test_annotations_with_casefoldable_members_are_accepted(
+        self, field_type: Any, build_field: Callable[[], FieldInfo]
+    ) -> None:
+        config_cls = _config_class(field_type, build_field())
+
+        assert config_cls.get_fields()["value"][1].case_sensitive is False
+
+
+class TestFinitenessPolicyEnforcement:
+    """The class-level `allow_non_finite` policy and per-field `finite` override."""
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "Infinity", "-Infinity"])
+    def test_strict_class_policy_rejects_non_finite_float(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        error = exc_info.value
+        assert error.constraint == "finite"
+        assert error.env_var_name == "RATIO"
+        assert error.error_msg == "Value must be finite"
+
+    @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "sNaN"])
+    def test_strict_class_policy_rejects_non_finite_decimal(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            amount: Decimal = Field(default=Decimal("1"))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"AMOUNT": raw})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_strict_policy_still_allows_none_on_optional_numeric_fields(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | None = Field(default=None)
+            amount: Decimal | None = Field(default=None)
+
+        missing = Config.load_from_dict({})
+        blank = Config.load_from_dict({"RATIO": "", "AMOUNT": ""})
+
+        assert missing.ratio is None
+        assert missing.amount is None
+        assert blank.ratio is None
+        assert blank.amount is None
+
+    def test_strict_policy_rejects_non_finite_on_optional_numeric_fields(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | None = Field(default=None)
+            amount: Decimal | None = Field(default=None)
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"RATIO": "nan"})
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"AMOUNT": "Infinity"})
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_field_finite_true_opts_in_under_the_default_policy(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0, finite=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        assert exc_info.value.constraint == "finite"
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_field_finite_false_opts_out_of_a_strict_class_policy(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0, finite=False)
+
+        config = Config.load_from_dict({"RATIO": raw})
+
+        assert not math.isfinite(config.ratio)
+
+    def test_field_finite_false_opts_a_decimal_out_of_a_strict_class_policy(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            amount: Decimal = Field(default=Decimal("1"), finite=False)
+
+        config = Config.load_from_dict({"AMOUNT": "sNaN"})
+
+        assert config.amount.is_snan()
+
+    def test_strict_policy_leaves_non_numeric_fields_unaffected(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            count: int = Field(default=0)
+            label: str = Field(default="x")
+            enabled: bool = Field(default=False)
+
+        config = Config.load_from_dict({"COUNT": "3", "LABEL": "y", "ENABLED": "true"})
+
+        assert (config.count, config.label, config.enabled) == (3, "y", True)
+
+    def test_strict_policy_validates_a_resolved_non_finite_default(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=float("inf"))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_environment_load_enforces_the_strict_policy(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The real environment path applies the policy exactly like a dict load."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0)
+
+        monkeypatch.setenv("RATIO", "inf")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "RATIO"
+        assert exc_info.value.constraint == "finite"
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [Json[float], Json, Json[Any], Json[int]],
+        ids=["float", "untyped", "any", "int"],
+    )
+    def test_strict_policy_rejects_a_non_finite_json_number(self, field_type: Any) -> None:
+        """The policy applies to a numeric value produced by scalar JSON coercion."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(default=1.0),
+                "allow_non_finite": False,
+            },
+        )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "NaN"})
+
+        assert exc_info.value.constraint == "finite"

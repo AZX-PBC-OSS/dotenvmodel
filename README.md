@@ -8,7 +8,7 @@
 
 - **Minimal Dependencies**: Two dependency-free runtime libraries (`python-dotenv`, `typing-extensions`)
 - **Type Safety**: Full type hint support with automatic type coercion
-- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
+- **Rich Type Support**: UUID, Decimal, datetime, date, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
 - **Developer Experience**: Intuitive Pydantic-style API
 - **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
@@ -19,7 +19,7 @@
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
 - **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names and `extra_ignored_prefixes` exempting whole shared namespaces
 - **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions
-- **Validation**: Numeric constraints (ge, le, gt, lt), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
+- **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
 - **Optional Logging**: Built-in logging support to debug configuration loading
@@ -243,15 +243,19 @@ class Config(DotEnvConfig):
     # Result: config.price == Decimal('19.99')
 ```
 
-**Datetime and Timedelta**
+**Datetime, Date, and Timedelta**
 ```python
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 
 class Config(DotEnvConfig):
     created_at: datetime = Field()
     # Environment: CREATED_AT=2025-01-15T10:30:00
     # Result: config.created_at == datetime(2025, 1, 15, 10, 30, 0)
+
+    released_on: date = Field()
+    # Environment: RELEASED_ON=2025-01-15
+    # Result: config.released_on == date(2025, 1, 15)
 
     cache_ttl: timedelta = Field()
     # Environment: CACHE_TTL=1h30m  (or: 5400 for seconds)
@@ -329,7 +333,7 @@ assert config.feature_flags == {"new_ui": True, "beta_api": False}
 
 ### Optional Types
 
-Optional types automatically default to `None` if no explicit default is provided:
+Optional types automatically default to `None` when declared with `Field()` or a bare annotation (no explicit default). Pass `Field(...)`, `Required`, or bare `...` to keep an `Optional` field required instead:
 
 ```python
 from typing import Optional
@@ -345,6 +349,9 @@ class Config(DotEnvConfig):
 
     # You can still provide explicit defaults if needed
     optional_with_default: str | None = Field(default="custom")
+
+    # Explicitly required Optional field — raises MissingFieldError when absent
+    required_optional: str | None = Field(...)
 ```
 
 ### Type Aliases
@@ -381,7 +388,7 @@ class Config(DotEnvConfig):
     secret: str = Required
 ```
 
-All three methods work identically at runtime and have no type checker issues. We recommend **`Field(...)`** as it's consistent with Pydantic's API and makes it explicit that you're defining a field.
+All three methods work identically for non-`Optional` fields and have no type checker issues. On an `Optional[T]` (or `T | None`) annotation, `Field(...)`, `Required`, and bare `...` keep the field required, whereas `Field()` with no arguments defaults to `None`. We recommend **`Field(...)`** as it's consistent with Pydantic's API and makes requiredness explicit for every annotation.
 
 ### Optional Fields with Defaults
 
@@ -476,11 +483,14 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields that are not explicitly required map missing **and** empty values to `None` and skip constraints (whereas an explicitly required `Optional[T]` declared with `Field(...)`, `Required`, or bare `...` raises `MissingFieldError` on an empty value — or on whitespace normalized to empty for a non-string scalar), while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `date`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves a non-required `Optional` one to `None` (or raises `MissingFieldError` when explicitly required), independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required non-`Optional` one raises `TypeCoercionError`, an `Optional` one maps `""` to `None` when not explicitly required (raising `MissingFieldError` on `""` when explicitly required) and raises `TypeCoercionError` on unmatched whitespace, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
-### Numeric Validation
+### Numeric and Temporal Validation
 
 ```python
+from datetime import UTC, date, datetime, timedelta
+
+
 class Config(DotEnvConfig):
     # Greater than or equal (>=)
     min_connections: int = Field(ge=1)
@@ -497,7 +507,24 @@ class Config(DotEnvConfig):
     # Combined constraints
     port: int = Field(default=8000, ge=1, le=65535)
     pool_size: int = Field(default=10, ge=1, le=100)
+
+    # Temporal bounds: the bound family must match the field type
+    cache_ttl: timedelta = Field(ge=timedelta(minutes=5))
+    released_on: date = Field(ge=date(2025, 1, 1))
+    starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
 ```
+
+`float` and `Decimal` fields accept `NaN`, `+inf`, and `-inf` by default. Set `allow_non_finite = False` on the class to require finite values across a config, or override one field with the tri-state `Field(finite=...)`:
+
+```python
+class Config(DotEnvConfig):
+    allow_non_finite = False
+
+    sampling_ratio: float = Field(default=1.0)  # NaN and ±inf rejected
+    raw_metric: float = Field(default=1.0, finite=False)  # unbounded opt-out
+```
+
+A rejected value raises `ConstraintViolationError` with `Constraint: finite`; `None` on an `Optional[float]`/`Optional[Decimal]` field still passes, and a bounded numeric field always requires a finite value. See [Non-Finite Numbers](docs/guides/validation.md#non-finite-numbers).
 
 ### String Validation
 
@@ -1275,6 +1302,13 @@ config = DatabaseConfig.load_from_dict(
       api_key: str = Field()  # Reads APP_API_KEY (with prefix)
   ```
 
+  Pass an ordered list to rename a variable without downtime: the first
+  present alias wins, and layer priority is settled before alias order.
+
+  ```python
+  api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+  ```
+
 - **No Prefix by Default**: If `env_prefix` is not set, no prefix is applied
 
   ```python
@@ -1402,9 +1436,39 @@ settings.oidc.session_max_age_seconds  # 3600 (overridden)
 settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 ```
 
-Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)). See [Known Limitations](#known-limitations) for `Optional[NestedConfig]`.
+Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)).
 
-The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) if you have nested sections under a root config that sets non-default policies.
+The class-level processing and validation policies — `strip_strings`, `url_unquote_secrets`, `interpolate_values`, and `allow_non_finite` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) for how nested-section inheritance of the original three settings changed.
+
+#### Conditional Sections
+
+An optional nested section (`NestedConfig | None` / `Optional[NestedConfig]`) is loaded only when at least one of its own leaf variables has a usable value:
+
+```python
+class FeatureFlags(DotEnvConfig):
+    env_prefix = "WARDEN_FLAGS_"
+    new_checkout: bool = Field(default=False)
+    rollout_percent: int = Field(default=0, ge=0, le=100)
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "WARDEN_"
+    service_name: str = Field(default="warden")
+    flags: FeatureFlags | None = Field(default=None)
+
+
+Settings.load_from_dict({}).flags  # None — nothing to load
+Settings.load_from_dict({"WARDEN_FLAGS_ROLLOUT_PERCENT": "10"}).flags.rollout_percent  # 10
+```
+
+- **Activation is value-based, not presence-based.** A missing leaf value, an explicit empty value (`WARDEN_FLAGS_ROLLOUT_PERCENT=`), or a whitespace-only value for a type where whitespace means unset (`int`, `bool`, `Literal`, …) all leave the section off, so a template that emits optional keys as empty does not switch it on.
+- **The usual precedence decides.** Each leaf's winning value comes from the same process-environment / `.env` rule as any other field, so `os.environ["WARDEN_FLAGS_ROLLOUT_PERCENT"]=""` suppresses a `.env` value and keeps the section off under `override=False`.
+- **An inactive section is `None`**, or the field's declared `default` / `default_factory`. A `default_factory` that only constructs the section is hydrated through a normal empty load, so its own field defaults are populated rather than leaking an all-`None` instance.
+- **An active section is a real load**: required leaves, constraints, validators, inherited policies, and `post_load()` all run exactly as for a plain nested section, and `reload()` switches cleanly between `None` and a loaded section as the environment changes.
+- **`Required` means “must be populated”**: an optional nested field declared with the `Required` sentinel raises `MissingFieldError` when no leaf has a value.
+- **Everything schema-aware follows the same tree**: `describe()`, `generate_env_example()`, `iter_fields()`, `env_var_names()`, `env_prefixes()`, `iter_sensitive_values()`, `extra_policy`, and `find_unknown_env_vars()` treat the optional section's leaves as real fields. In `describe()`/`iter_fields()` those leaves are never reported as required, because the section itself may be absent.
+
+A union that mixes a nested section with any other non-`None` type (for example `OIDCSettings | dict`) is not a loadable nested field and is rejected with a `TypeError` naming the supported spellings.
 
 ## Error Handling
 
@@ -1718,23 +1782,7 @@ config = Config.load()
 value_as_int = int(config.value) if config.value.isdigit() else config.value
 ```
 
-### Optional Nested Configuration
-
-`Optional[NestedConfig]` / `NestedConfig | None` fields are **not** supported the way a plain `nested: NestedConfig = Field(default_factory=NestedConfig)` field is — an Optional-typed nested field falls through to ordinary Optional-scalar handling and silently resolves to `None`, discarding any env vars set at the nested prefix:
-
-```python
-class Config(DotEnvConfig):
-    env_prefix = "APP_"
-    nested: NestedConfig | None = Field(default=None)
-
-
-config = Config.load_from_dict({"APP_NESTED_PORT": "8080"})
-config.nested  # None — the override above is silently ignored
-```
-
-**Workaround**: give the nested field a non-Optional type with `default_factory`, as in [Nested Configuration](#nested-configuration) above. If the nested config is conditionally absent in your app, model that with a `bool`/enum field inside the nested config itself rather than making the field Optional.
-
-Because the field is a Union rather than a nested section, `describe()` renders it as a single scalar row instead of expanding the nested class's fields, and the unknown-key schema walk treats it as a leaf too: `extra_policy = "warn"`/`"forbid"` does not recognise the Optional nested class's own variables, so they are reported as unknown when they fall inside a prefix the tree scans.
+A nested `DotEnvConfig` section follows the same rule: it must be declared as `Section` or `Optional[Section]`. Combining it with another type (for example `Section | dict`) is rejected with a `TypeError` at load and schema-walk time rather than silently resolving the field's default.
 
 ### Strict `extra_policy` and Interpolation Helpers
 

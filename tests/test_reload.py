@@ -1,6 +1,8 @@
 """Tests for config reload functionality."""
 
 import gc
+import json
+import math
 import pickle
 from pathlib import Path
 from typing import Any, cast
@@ -1539,3 +1541,160 @@ class TestReloadOverrides:
         restored_section = pickle.loads(pickle.dumps(config.section))
         assert restored_section.port == 10
         assert restored_section.host == "localhost"
+
+
+class TestReloadOptionalSectionPolicies:
+    """The inherited finiteness policy of an optional nested section is a
+    schema property, so it governs every reload of the section — rejecting,
+    deactivating, and re-activating it — and describe() keeps reporting it."""
+
+    def test_strict_finiteness_policy_governs_an_optional_section_across_reload(
+        self, tmp_path: Path
+    ) -> None:
+        class Ratios(DotEnvConfig):
+            env_prefix = "APP_RATIO_"
+            ratio: float = Field(default=1.0)
+
+        class StrictApp(DotEnvConfig):
+            env_prefix = "APP_"
+            allow_non_finite = False
+            ratios: Ratios | None = Field(default=None)
+
+        (tmp_path / ".env").write_text("APP_RATIO_RATIO=2.5\n")
+        config = StrictApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert config.ratios is not None
+        assert config.ratios.ratio == 2.5
+
+        # The inherited policy still reaches the section's leaf on display.
+        fields = json.loads(StrictApp.describe(output_format="json"))["fields"]
+        ratio_row = next(f for f in fields if f["field_name"] == "ratios.ratio")
+        assert "finite" in ratio_row["constraints"]
+
+        (tmp_path / ".env").write_text("APP_RATIO_RATIO=nan\n")
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config.reload()
+        assert exc_info.value.constraint == "finite"
+        assert exc_info.value.env_var_name == "APP_RATIO_RATIO"
+        # The failed reload leaves the last good section loaded.
+        assert config.ratios is not None
+        assert config.ratios.ratio == 2.5
+
+        # A blank value deactivates the section again, and a valid one
+        # re-activates it, under the same inherited policy.
+        (tmp_path / ".env").write_text("APP_RATIO_RATIO=\n")
+        config.reload()
+        assert config.ratios is None
+
+        (tmp_path / ".env").write_text("APP_RATIO_RATIO=3.5\n")
+        config.reload()
+        assert config.ratios is not None
+        assert config.ratios.ratio == 3.5
+
+    def test_child_finiteness_override_survives_reload(self, tmp_path: Path) -> None:
+        class LooseRatios(DotEnvConfig):
+            env_prefix = "APP_LOOSE_"
+            allow_non_finite = True
+            ratio: float = Field(default=1.0)
+
+        class StrictApp(DotEnvConfig):
+            env_prefix = "APP_"
+            allow_non_finite = False
+            loose: LooseRatios | None = Field(default=None)
+
+        (tmp_path / ".env").write_text("APP_LOOSE_RATIO=inf\n")
+        config = StrictApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert config.loose is not None
+        assert config.loose.ratio == math.inf
+
+        (tmp_path / ".env").write_text("APP_LOOSE_RATIO=-inf\n")
+        config.reload()
+        assert config.loose is not None
+        assert config.loose.ratio == -math.inf
+
+    def test_field_finiteness_override_survives_reload(self, tmp_path: Path) -> None:
+        class Ratios(DotEnvConfig):
+            env_prefix = "APP_FIELD_RATIO_"
+            ratio: float = Field(default=1.0, finite=False)
+
+        class StrictApp(DotEnvConfig):
+            env_prefix = "APP_"
+            allow_non_finite = False
+            ratios: Ratios | None = Field(default=None)
+
+        (tmp_path / ".env").write_text("APP_FIELD_RATIO_RATIO=nan\n")
+        config = StrictApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert config.ratios is not None
+        assert math.isnan(config.ratios.ratio)
+
+        fields = json.loads(StrictApp.describe(output_format="json"))["fields"]
+        ratio_row = next(f for f in fields if f["field_name"] == "ratios.ratio")
+        assert ratio_row["constraints"] == "-"
+
+        (tmp_path / ".env").write_text("APP_FIELD_RATIO_RATIO=inf\n")
+        config.reload()
+        assert config.ratios is not None
+        assert config.ratios.ratio == math.inf
+
+
+class TestReloadOptionalSectionOverrides:
+    """`reload()` replays both activation and `None` deactivation overrides on
+    `Optional[NestedConfig]` sections, and `reload(overrides={})` restores
+    environment-driven activation."""
+
+    def test_reload_replays_activation_and_deactivation_overrides_and_clears_them(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class OptCache(DotEnvConfig):
+            env_prefix = "RLD_OPT_CACHE_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=6379)
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_OPT_APP_"
+            cache: OptCache | None = Field(default=None)
+
+        # 1. Activation override survives bare reload() and picks up new sibling env values.
+        cfg = App.load(env_dir=tmp_path, load_local=False, overrides={"cache": {"host": "ovr"}})
+        assert cfg.cache is not None
+        assert cfg.cache.host == "ovr"
+        assert cfg.cache.port == 6379
+
+        (tmp_path / ".env").write_text("RLD_OPT_CACHE_PORT=6380\n")
+        cfg.reload()
+        assert cfg.cache is not None
+        assert cfg.cache.host == "ovr"
+        assert cfg.cache.port == 6380
+        assert dict(cfg.cache.field_sources) == {"host": "override", "port": "dotenv"}
+
+        # Clearing overrides lets the environment govern activation again.
+        (tmp_path / ".env").write_text("")
+        cfg.reload(overrides={})
+        assert cfg.cache is None
+
+        # 2. Deactivation override (None) suppresses env activation across bare reload().
+        monkeypatch.setenv("RLD_OPT_CACHE_HOST", "env-redis")
+        cfg.reload(overrides={"cache": None})
+        assert cfg.cache is None
+
+        cfg.reload()
+        assert cfg.cache is None
+
+        # Clearing the None override restores env-driven activation.
+        cfg.reload(overrides={})
+        assert cfg.cache is not None
+        assert cfg.cache.host == "env-redis"
+        assert cfg.cache.field_sources["host"] == "environ"
+
+        # 3. Activation via with_overrides() from None replays on bare reload().
+        monkeypatch.delenv("RLD_OPT_CACHE_HOST")
+        inactive = App.load(read_dotfiles=False)
+        assert inactive.cache is None
+        activated = inactive.with_overrides({"cache": {"host": "from-with-overrides"}})
+        assert activated.cache is not None
+        assert activated.cache.host == "from-with-overrides"
+
+        activated.reload()
+        assert activated.cache is not None
+        assert activated.cache.host == "from-with-overrides"
+        assert activated.cache.field_sources["host"] == "override"
+        assert inactive.cache is None

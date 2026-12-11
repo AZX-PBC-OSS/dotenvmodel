@@ -1,8 +1,8 @@
-"""Tests for advanced type coercion (Path, UUID, Decimal, datetime, timedelta)
-and the declared-type sensitive-value predicates."""
+"""Tests for advanced type coercion (Path, UUID, Decimal, datetime, date,
+timedelta) and the declared-type sensitive-value predicates."""
 
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -292,6 +292,56 @@ class TestDatetimeType:
             Config.load_from_dict({"WHEN": "not-a-datetime"})
 
         assert "Invalid datetime format" in str(exc_info.value)
+
+
+class TestDateType:
+    """Test datetime.date coercion."""
+
+    def test_date_iso8601(self) -> None:
+        """An ISO 8601 calendar date loads as a date, not a datetime."""
+
+        class Config(DotEnvConfig):
+            released: date = Field()
+
+        config = Config.load_from_dict({"RELEASED": "2025-01-15"})
+
+        assert config.released == date(2025, 1, 15)
+        assert type(config.released) is date
+
+    def test_date_leap_day(self) -> None:
+        class Config(DotEnvConfig):
+            released: date = Field()
+
+        assert Config.load_from_dict({"RELEASED": "2024-02-29"}).released == date(2024, 2, 29)
+
+    def test_invalid_date(self) -> None:
+        class Config(DotEnvConfig):
+            released: date = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"RELEASED": "2024-02-30"})
+
+        assert "Invalid date format" in str(exc_info.value)
+        assert exc_info.value.env_var_name == "RELEASED"
+
+    def test_date_collection(self) -> None:
+        class Config(DotEnvConfig):
+            releases: list[date] = Field()
+
+        config = Config.load_from_dict({"RELEASES": "2025-01-15,2025-02-28"})
+
+        assert config.releases == [date(2025, 1, 15), date(2025, 2, 28)]
+
+    def test_datetime_field_keeps_timestamp(self) -> None:
+        """The date branch must not steal a datetime field's value."""
+
+        class Config(DotEnvConfig):
+            moment: datetime = Field()
+
+        loaded = Config.load_from_dict({"MOMENT": "2025-01-15T10:30:00"}).moment
+
+        assert type(loaded) is datetime
+        assert loaded.hour == 10
 
 
 class TestTimedeltaType:

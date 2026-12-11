@@ -5,7 +5,7 @@ import ipaddress
 import json
 import re
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from itertools import zip_longest
@@ -1750,6 +1750,44 @@ def parse_timedelta(value: str) -> timedelta:
         raise ValueError(f"Duration out of range: {value}") from e
 
 
+def _format_timedelta_iso8601(value: timedelta) -> str:
+    """Render a ``timedelta`` as the ISO-8601 duration ``parse_timedelta`` reads back.
+
+    Decomposes the value with integer divmod on total microseconds, never
+    ``total_seconds()``: that returns a float and rounds away the microsecond
+    at the ``timedelta.max`` boundary. ``timedelta`` normalises itself to whole
+    days, seconds, and microseconds, so a negative value is a leading ``-`` on
+    the absolute total, which the ISO parser negates after parsing. Days are
+    the largest unit emitted — the value is already normalised to days, so
+    weeks would add nothing — and the ``T`` section is omitted when it would be
+    empty (``P2D``).
+    """
+    total_us = ((value.days * 86_400) + value.seconds) * 1_000_000 + value.microseconds
+    if total_us == 0:
+        return "PT0S"
+
+    sign = "-" if total_us < 0 else ""
+    days, remainder = divmod(abs(total_us), 86_400_000_000)
+    hours, remainder = divmod(remainder, 3_600_000_000)
+    minutes, remainder = divmod(remainder, 60_000_000)
+    seconds, microseconds = divmod(remainder, 1_000_000)
+
+    time_parts: list[str] = []
+    if hours:
+        time_parts.append(f"{hours}H")
+    if minutes:
+        time_parts.append(f"{minutes}M")
+    if seconds or microseconds:
+        # Trailing zeros in the fractional part carry no information, and the
+        # parser accepts any number of fraction digits.
+        fraction = f".{microseconds:06d}".rstrip("0") if microseconds else ""
+        time_parts.append(f"{seconds}{fraction}S")
+
+    date_part = f"{days}D" if days else ""
+    time_part = f"T{''.join(time_parts)}" if time_parts else ""
+    return f"{sign}P{date_part}{time_part}"
+
+
 def coerce_datetime(value: str, field_name: str, env_var_name: str) -> datetime:
     """Coerce a string to datetime using ISO 8601 format.
 
@@ -1776,6 +1814,40 @@ def coerce_datetime(value: str, field_name: str, env_var_name: str) -> datetime:
             value=value,
             error_msg=f"Invalid datetime format. Expected ISO 8601 format (e.g., '2025-01-15T10:30:00'). Error: {e}",
             field_type=datetime,
+            env_var_name=env_var_name,
+        ) from e
+
+
+def coerce_date(value: str, field_name: str, env_var_name: str) -> date:
+    """Coerce a string to date using ISO 8601 format.
+
+    When to use:
+        - Called automatically when a field is typed as `date`
+        - Can be called directly for parsing outside of config
+
+    The whole string must be an ISO 8601 calendar date (`2025-01-15`). No
+    implicit padding is stripped: a raw value keeps its whitespace unless the
+    field opts into stripping through `strip_strings` / `Field(strip=True)`.
+
+    Args:
+        value: ISO 8601 date string
+        field_name: Field name for error messages
+        env_var_name: Environment variable name for error messages
+
+    Returns:
+        date object
+
+    Raises:
+        TypeCoercionError: If parsing fails
+    """
+    try:
+        return date.fromisoformat(value)
+    except ValueError as e:
+        raise TypeCoercionError(
+            field_name=field_name,
+            value=value,
+            error_msg=f"Invalid date format. Expected ISO 8601 format (e.g., '2025-01-15'). Error: {e}",
+            field_type=date,
             env_var_name=env_var_name,
         ) from e
 

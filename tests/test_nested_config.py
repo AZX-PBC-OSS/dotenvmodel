@@ -10,15 +10,18 @@ bare-constructs the nested class without ever calling _load_fields() on it,
 so every one of its fields stayed at that reset-to-None class attribute.
 """
 
+import math
+from datetime import date
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Optional
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, SecretStr
+from dotenvmodel import DotEnvConfig, Field, Required, SecretStr
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
+    MissingFieldError,
     MultipleValidationErrors,
     TypeCoercionError,
 )
@@ -35,6 +38,25 @@ class Outer(DotEnvConfig):
     env_prefix = "APP_"
     top: str = Field(default="top-default")
     nested: Nested = Field(default_factory=Nested)
+
+
+type MaybeNestedSection = Nested | None
+
+
+class OuterOptional(DotEnvConfig):
+    """A root holding `Nested` as an optional section."""
+
+    env_prefix = "APP_"
+    nested: Nested | None = Field(default=None)
+
+
+_NESTED_LEAVES = ("APP_NESTED_PORT", "APP_NESTED_NAME", "APP_NESTED_ENABLED")
+
+
+def _clear_ambient_nested_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove ambient `Nested` variables so an environment load sees only the test's."""
+    for env_var in _NESTED_LEAVES:
+        monkeypatch.delenv(env_var, raising=False)
 
 
 class TestNestedConfigDefaults:
@@ -198,25 +220,647 @@ class TestNestedConfigValidation:
         assert field_names == {"a", "b"}
 
 
-class TestOptionalNestedConfigLimitation:
-    """Pins a KNOWN, UNFIXED gap: `Optional[Nested]` / `Nested | None` does
-    not take the nested-loading branch (it's a Union, not a plain `type`),
-    so it falls through to Optional scalar handling and silently discards
-    the nested config instead of resolving it. This behavior is identical
-    before and after the nested-config-defaults fix — not a regression,
-    but a documented limitation so it isn't rediscovered as a surprise.
+class TestOptionalNestedConfigActivation:
+    """An `Optional[Nested]` section loads only when one of its leaves has a value.
+
+    The section is not an environment variable itself: its own recursion decides
+    presence, so a leaf set anywhere below it — under any alias, at any depth —
+    activates the whole section, and an absent/blank section deactivates to its
+    declared default or `None` instead of silently discarding values.
     """
 
-    def test_optional_nested_config_silently_resolves_to_none(self) -> None:
-        class OuterOptional(DotEnvConfig):
-            env_prefix = "APP_"
-            nested: Nested | None = Field(default=None)
-
+    def test_activates_when_a_leaf_is_set_in_the_dict_source(self) -> None:
         config = OuterOptional.load_from_dict({"APP_NESTED_PORT": "55"})
 
-        # Known limitation: the override is silently discarded rather than
-        # applied — `nested` stays None even though APP_NESTED_PORT was set.
+        assert isinstance(config.nested, Nested)
+        assert config.nested.port == 55
+        # Sibling leaves of the now-active section keep their own defaults.
+        assert config.nested.name == "nested-default"
+
+    def test_stays_none_when_no_leaf_is_set(self) -> None:
+        assert OuterOptional.load_from_dict({}).nested is None
+
+    def test_the_sections_own_variable_does_not_activate_it(self) -> None:
+        config = OuterOptional.load_from_dict({"APP_NESTED": "not-a-section-value"})
+
         assert config.nested is None
+
+    @pytest.mark.parametrize("raw", ["", "   ", "\t\n"], ids=["empty", "spaces", "control"])
+    def test_blank_scalar_leaf_values_do_not_activate_the_section(self, raw: str) -> None:
+        # `port` is an int, so "" and whitespace-only mean "unset".
+        assert OuterOptional.load_from_dict({"APP_NESTED_PORT": raw}).nested is None
+
+    @pytest.mark.parametrize("env_var", ["APP_BLANK_MODE", "APP_BLANK_LITERAL"])
+    def test_empty_optional_enum_and_literal_leaves_do_not_activate_the_section(
+        self, env_var: str
+    ) -> None:
+        class Mode(Enum):
+            ACTIVE = "active"
+
+        class BlankSection(DotEnvConfig):
+            env_prefix = "APP_BLANK_"
+            mode: Mode | None = Field(default=None)
+            literal: Literal["on", "off"] | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            section: BlankSection | None = Field(default=None)
+
+        assert Root.load_from_dict({env_var: ""}).section is None
+
+    @pytest.mark.parametrize("env_var", ["APP_DEF_BLANK_MODE", "APP_DEF_BLANK_LITERAL"])
+    def test_whitespace_defaulted_non_optional_enum_and_literal_leaves_stay_inactive(
+        self, env_var: str
+    ) -> None:
+        class Mode(Enum):
+            ACTIVE = "active"
+
+        class DefaultedSection(DotEnvConfig):
+            env_prefix = "APP_DEF_BLANK_"
+            mode: Mode = Field(default=Mode.ACTIVE)
+            literal: Literal["on", "off"] = Field(default="on")
+
+        class Root(DotEnvConfig):
+            section: DefaultedSection | None = Field(default=None)
+
+        assert Root.load_from_dict({env_var: "   "}).section is None
+
+    @pytest.mark.parametrize("env_var", ["APP_WS_OPT_MODE", "APP_WS_OPT_LITERAL"])
+    def test_unmatched_whitespace_optional_enum_and_literal_leaves_activate_and_raise(
+        self, env_var: str
+    ) -> None:
+        class Mode(Enum):
+            LIVE = "live"
+            BATCH = "batch"
+
+        class OptSection(DotEnvConfig):
+            env_prefix = "APP_WS_OPT_"
+            mode: Mode | None = Field(default=None)
+            literal: Literal["live", "batch"] | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            section: OptSection | None = Field(default=None)
+
+        # Plain section and optional section both surface TypeCoercionError on unmatched whitespace.
+        with pytest.raises(TypeCoercionError):
+            OptSection.load_from_dict({env_var: "   "})
+
+        with pytest.raises(TypeCoercionError):
+            Root.load_from_dict({env_var: "   "})
+
+    @pytest.mark.parametrize("kind", ["enum", "literal"])
+    def test_unmatched_whitespace_required_enum_and_literal_leaves_activate_and_raise(
+        self, kind: str
+    ) -> None:
+        class Mode(Enum):
+            LIVE = "live"
+            BATCH = "batch"
+
+        class EnumSection(DotEnvConfig):
+            env_prefix = "APP_WS_REQ_"
+            value: Mode = Field()
+
+        class LiteralSection(DotEnvConfig):
+            env_prefix = "APP_WS_REQ_"
+            value: Literal["live", "batch"] = Field()
+
+        class EnumRoot(DotEnvConfig):
+            section: EnumSection | None = Field(default=None)
+
+        class LiteralRoot(DotEnvConfig):
+            section: LiteralSection | None = Field(default=None)
+
+        section_cls: type[DotEnvConfig]
+        root_cls: type[DotEnvConfig]
+        if kind == "enum":
+            section_cls, root_cls = EnumSection, EnumRoot
+        else:
+            section_cls, root_cls = LiteralSection, LiteralRoot
+
+        with pytest.raises(TypeCoercionError):
+            section_cls.load_from_dict({"APP_WS_REQ_VALUE": "   "})
+
+        with pytest.raises(TypeCoercionError):
+            root_cls.load_from_dict({"APP_WS_REQ_VALUE": "   "})
+
+    def test_a_declared_whitespace_enum_member_activates_the_section(self) -> None:
+        class Mode(Enum):
+            BLANK = "   "
+
+        class Section(DotEnvConfig):
+            env_prefix = "APP_MEMBER_"
+            mode: Mode | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            section: Section | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_MEMBER_MODE": "   "})
+
+        assert config.section is not None
+        assert config.section.mode is Mode.BLANK
+
+    def test_a_whitespace_string_leaf_does_activate_the_section(self) -> None:
+        config = OuterOptional.load_from_dict({"APP_NESTED_NAME": "   "})
+
+        # `name` is a str, where whitespace is a real value.
+        assert config.nested is not None
+        assert config.nested.name == "   "
+
+    def test_activates_from_the_process_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _clear_ambient_nested_env(monkeypatch)
+        monkeypatch.setenv("APP_NESTED_PORT", "20")
+
+        config = OuterOptional.load(read_dotfiles=False)
+
+        assert config.nested is not None
+        assert config.nested.port == 20
+
+    def test_deactivates_again_when_the_environment_leaf_is_removed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_ambient_nested_env(monkeypatch)
+
+        assert OuterOptional.load(read_dotfiles=False).nested is None
+
+    @pytest.mark.parametrize("override", [False, True], ids=["environ-wins", "dotfile-wins"])
+    def test_a_higher_precedence_empty_value_suppresses_a_dotfile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: bool
+    ) -> None:
+        _clear_ambient_nested_env(monkeypatch)
+        dotenv_value, environ_value = ("", "55") if override else ("55", "")
+        (tmp_path / ".env").write_text(f"APP_NESTED_PORT={dotenv_value}\n")
+        monkeypatch.setenv("APP_NESTED_PORT", environ_value)
+
+        config = OuterOptional.load(env_dir=tmp_path, override=override)
+
+        # Presence, not truthiness: the empty higher-layer value wins and is unset.
+        assert config.nested is None
+
+    def test_activates_from_the_dotfile_when_the_environment_is_empty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_ambient_nested_env(monkeypatch)
+        (tmp_path / ".env").write_text("APP_NESTED_PORT=55\n")
+
+        config = OuterOptional.load(env_dir=tmp_path)
+
+        assert config.nested is not None
+        assert config.nested.port == 55
+
+    def test_a_fallback_alias_activates_the_section(self) -> None:
+        class AliasedSection(DotEnvConfig):
+            env_prefix = "ALIASED_"
+            host: str = Field(alias=["ALIASED_HOST", "LEGACY_HOST"])
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: AliasedSection | None = Field(default=None)
+
+        config = Root.load_from_dict({"LEGACY_HOST": "db.internal"})
+
+        assert config.section is not None
+        assert config.section.host == "db.internal"
+
+    def test_a_leaf_below_a_plain_section_activates_the_optional_section(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "OUTER_INNER_"
+            value: int = Field(default=7)
+
+        class Middle(DotEnvConfig):
+            env_prefix = "OUTER_"
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            middle: Middle | None = Field(default=None)
+
+        config = Root.load_from_dict({"OUTER_INNER_VALUE": "42"})
+
+        assert config.middle is not None
+        assert config.middle.inner.value == 42
+
+    def test_a_leaf_below_a_nested_optional_section_activates_every_enclosing_section(
+        self,
+    ) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "APP_MID_INNER_"
+            value: int = Field(default=7)
+
+        class Mid(DotEnvConfig):
+            env_prefix = "APP_MID_"
+            inner: Inner | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            mid: Mid | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_MID_INNER_VALUE": "42"})
+
+        assert config.mid is not None
+        assert config.mid.inner is not None
+        assert config.mid.inner.value == 42
+
+    def test_a_bare_field_name_activates_the_section_in_a_dict_load(self) -> None:
+        # `load_from_dict()` accepts a bare field name as a documented fallback.
+        config = OuterOptional.load_from_dict({"port": "55"})
+
+        assert config.nested is not None
+        assert config.nested.port == 55
+
+    def test_pep695_alias_of_an_optional_section_is_a_section(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: MaybeNestedSection = Field(default=None)
+
+        config = Root.load_from_dict({"APP_NESTED_PORT": "55"})
+
+        assert config.nested is not None
+        assert config.nested.port == 55
+
+    def test_typing_optional_section_loads_and_deactivates(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Optional[Nested] = Field(default=None)  # noqa: UP045  # Supported spelling.
+
+        assert Root.load_from_dict({}).nested is None
+
+        config = Root.load_from_dict({"APP_NESTED_PORT": "55"})
+
+        assert config.nested is not None
+        assert config.nested.port == 55
+
+    def test_a_section_in_a_multi_member_union_is_rejected_clearly(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Nested | int = Field(default=None)
+
+        with pytest.raises(TypeError, match="cannot be combined with other types in a union"):
+            Root.load_from_dict({"APP_NESTED_PORT": "55"})
+
+    def test_optional_self_reference_raises_instead_of_recursing(self) -> None:
+        # PEP 695's lazy alias body makes `Node -> Node | None` declarable;
+        # loading it must fail loudly, exactly like a plain `Node -> Node`.
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type NodeAlias = Node | None\n"
+            "class Node(DotEnvConfig):\n"
+            "    env_prefix = 'N_'\n"
+            "    label: str = Field(default='x')\n"
+            "    child: NodeAlias = Field(default=None)\n",
+            namespace,
+        )
+
+        with pytest.raises(ValueError, match="cyclic nested configuration: Node -> Node"):
+            namespace["Node"].load_from_dict({"N_LABEL": "root"})
+
+
+class TestOptionalNestedConfigValidation:
+    """An active optional section loads and validates exactly like a plain one."""
+
+    def test_active_section_enforces_its_required_leaves(self) -> None:
+        class RequiredSection(DotEnvConfig):
+            env_prefix = "APP_REQ_"
+            host: str = Field()
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: RequiredSection | None = Field(default=None)
+
+        # `port` activates the section; `host` then has no value.
+        with pytest.raises(MissingFieldError, match="host"):
+            Root.load_from_dict({"APP_REQ_PORT": "2"})
+
+    def test_active_section_enforces_its_constraints(self) -> None:
+        with pytest.raises(ConstraintViolationError):
+            OuterOptional.load_from_dict({"APP_NESTED_PORT": "999"})
+
+    def test_active_section_runs_its_post_load(self) -> None:
+        class HookSection(DotEnvConfig):
+            env_prefix = "APP_HOOK_"
+            host: str = Field(default="localhost")
+
+            def post_load(self) -> None:
+                self.url = f"https://{self.host}"
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: HookSection | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_HOOK_HOST": "db.internal"})
+
+        assert config.section is not None
+        assert config.section.url == "https://db.internal"
+
+    def test_active_section_inherits_the_parent_policies(self) -> None:
+        class PiggybackSection(DotEnvConfig):
+            env_prefix = "APP_INHERIT_"
+            label: str = Field(default="x")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            strip_strings = True
+            section: PiggybackSection | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_INHERIT_LABEL": "  padded  "})
+
+        assert config.section is not None
+        assert config.section.label == "padded"
+
+    def test_activation_uses_the_inherited_interpolation_policy(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class LiteralSection(DotEnvConfig):
+            env_prefix = "APP_LITERAL_"
+            label: str = Field(default="fallback")
+
+        class Root(DotEnvConfig):
+            interpolate_values = False
+            section: LiteralSection | None = Field(default=None)
+
+        monkeypatch.delenv("APP_LITERAL_LABEL", raising=False)
+        monkeypatch.delenv("OPTIONAL_SECTION_MISSING", raising=False)
+        (tmp_path / ".env").write_text("APP_LITERAL_LABEL=${OPTIONAL_SECTION_MISSING}\n")
+
+        config = Root.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert config.section is not None
+        assert config.section.label == "${OPTIONAL_SECTION_MISSING}"
+
+    def test_validate_false_skips_the_section_validation(self) -> None:
+        config = OuterOptional.load_from_dict({"APP_NESTED_PORT": "999"}, validate=False)
+
+        assert config.nested is not None
+        assert config.nested.port == 999
+
+
+class TestNestedFinitenessPolicy:
+    """A nested section inherits `allow_non_finite` unless it declares its own."""
+
+    def test_plain_section_inherits_a_strict_parent_policy(self) -> None:
+        class RatioSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            value: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: RatioSection = Field(default_factory=RatioSection)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Root.load_from_dict({"RATIO_VALUE": "nan"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_optional_section_inherits_a_strict_parent_policy(self) -> None:
+        class RatioSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            value: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: RatioSection | None = Field(default=None)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Root.load_from_dict({"RATIO_VALUE": "inf"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_a_nested_section_can_override_the_parent_policy(self) -> None:
+        class PermissiveSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            allow_non_finite = True
+            value: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: PermissiveSection = Field(default_factory=PermissiveSection)
+
+        config = Root.load_from_dict({"RATIO_VALUE": "nan"})
+
+        assert math.isnan(config.ratio.value)
+
+    def test_a_per_field_opt_out_applies_inside_the_nested_section(self) -> None:
+        class RatioSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            value: float = Field(default=1.0, finite=False)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: RatioSection = Field(default_factory=RatioSection)
+
+        config = Root.load_from_dict({"RATIO_VALUE": "nan"})
+
+        assert math.isnan(config.ratio.value)
+
+
+class TestOptionalNestedConfigInactiveDefaults:
+    """What an inactive optional section resolves to."""
+
+    def test_required_optional_section_raises_instead_of_resolving_none(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Nested | None = Required
+
+        with pytest.raises(
+            MissingFieldError, match="Required field 'nested' is not set"
+        ) as exc_info:
+            Root.load_from_dict({})
+
+        # The section's own env var is never read, and sibling leaves are NOT
+        # fallback aliases for one another: the error names the section leaves
+        # in a section-specific hint and keeps fallback_env_var_names empty.
+        error = exc_info.value
+        message = str(error)
+        assert error.env_var_name == "APP_NESTED_PORT"
+        assert error.fallback_env_var_names == ()
+        assert "fallback alias" not in message.lower()
+        assert "Field type: Nested | None" in message
+        assert "APP_NESTED_PORT" in message
+        assert "APP_NESTED_NAME" in message
+        assert "APP_NESTED_ENABLED" in message
+
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
+    def test_required_optional_section_markers_behave_identically(self, build_marker: Any) -> None:
+        """Field(...), Required, and bare ... keep Optional[Nested] required while Field() defaults to None."""
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            req_section: Nested | None = build_marker()
+            opt_section: Nested | None = Field()
+
+        assert Root.get_fields()["req_section"][1].required is True
+        assert Root.get_fields()["opt_section"][1].required is False
+
+        with pytest.raises(MissingFieldError, match="Required field 'req_section' is not set"):
+            Root.load_from_dict({})
+
+        loaded = Root.load_from_dict({"APP_NESTED_PORT": "25"})
+        assert loaded.req_section is not None
+        assert loaded.req_section.port == 25
+        assert loaded.opt_section is not None
+
+    def test_required_optional_section_with_required_leaf_gives_non_circular_hint(self) -> None:
+        """Both Optional[Sec] and Sec | None render Sec and direct the operator to required leaves."""
+        import typing
+
+        class Sec(DotEnvConfig):
+            port: int = Field(default=5432)
+            host: str = Field()
+
+        class PipeRoot(DotEnvConfig):
+            sec: Sec | None = Field(...)
+
+        class TypingOptionalRoot(DotEnvConfig):
+            sec: typing.Optional[Sec] = Field(...)  # noqa: UP045  # Explicitly testing legacy Optional spelling.
+
+        for root_cls in (PipeRoot, TypingOptionalRoot):
+            with pytest.raises(MissingFieldError) as exc_info:
+                root_cls.load_from_dict({})
+
+            err = exc_info.value
+            message = str(err)
+            assert err.env_var_name == "HOST"
+            assert err.fallback_env_var_names == ()
+            assert "fallback alias" not in message.lower()
+            assert "Field type: Sec | None" in message
+            assert "Field type: Optional\n" not in message
+            assert "required variable(s) (HOST)" in message
+            assert "PORT, HOST" in message
+
+            # Following the hint (setting required HOST) succeeds on the first try.
+            loaded = root_cls.load_from_dict({"HOST": "db.internal"})
+            assert loaded.sec is not None
+            assert loaded.sec.host == "db.internal"
+            assert loaded.sec.port == 5432
+
+            # Setting only defaulted PORT activates the section and fails on HOST.
+            with pytest.raises(MissingFieldError) as leaf_exc:
+                root_cls.load_from_dict({"PORT": "5433"})
+            assert leaf_exc.value.env_var_name == "HOST"
+
+    def test_required_optional_section_loads_when_active(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Nested | None = Required
+
+        config = Root.load_from_dict({"APP_NESTED_PORT": "20"})
+
+        assert config.nested is not None
+        assert config.nested.port == 20
+
+    @pytest.mark.parametrize(
+        "build_marker",
+        [
+            pytest.param(lambda: Field(...), id="field-ellipsis"),
+            pytest.param(lambda: Required, id="required-sentinel"),
+            pytest.param(lambda: ..., id="bare-ellipsis"),
+        ],
+    )
+    def test_explicitly_required_optional_section_survives_forward_reference_resolution(
+        self, build_marker: Any
+    ) -> None:
+        class Root(DotEnvConfig):
+            nested: "Nested | None" = build_marker()
+
+        with pytest.raises(MissingFieldError):
+            Root.load_from_dict({})
+
+    def test_fieldless_required_optional_section_fails_instead_of_resolving_none(self) -> None:
+        class Fieldless(DotEnvConfig):
+            env_prefix = "APP_FIELDLESS_"
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Fieldless | None = Required
+
+        # Nothing can ever activate a section with no leaves, so the required
+        # field fails immediately rather than resolving None.
+        with pytest.raises(
+            MissingFieldError, match="Required field 'section' is not set"
+        ) as exc_info:
+            Root.load_from_dict({})
+        assert "no leaf fields" in str(exc_info.value)
+        assert "fallback alias" not in str(exc_info.value).lower()
+
+    def test_default_factory_section_is_hydrated_from_its_own_defaults(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Nested | None = Field(default_factory=Nested)
+
+        config = Root.load_from_dict({})
+
+        assert isinstance(config.nested, Nested)
+        assert config.nested.port == 10
+        assert config.nested.name == "nested-default"
+
+    def test_factory_hydration_populates_the_returned_instance(self) -> None:
+        class Section(DotEnvConfig):
+            label: str = Field(default="section-default")
+
+        created = Section()
+
+        class Root(DotEnvConfig):
+            section: Section | None = Field(default_factory=lambda: created)
+
+        config = Root.load_from_dict({})
+
+        assert config.section is not None
+        assert config.section is created
+        assert config.section.label == "section-default"
+
+    def test_factory_hydration_ignores_blank_values_that_left_the_section_inactive(self) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_FACTORY_DEFAULTS_"
+            label: str = Field(default="section-default")
+
+        class Root(DotEnvConfig):
+            section: Section | None = Field(default_factory=Section)
+
+        config = Root.load_from_dict({"APP_FACTORY_DEFAULTS_LABEL": ""})
+
+        assert config.section is not None
+        assert config.section.label == "section-default"
+
+    def test_a_declared_section_default_is_used_when_inactive(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Nested | None = Field(default=Nested.load_from_dict({"APP_NESTED_PORT": "42"}))
+
+        config = Root.load_from_dict({})
+
+        assert config.nested is not None
+        assert config.nested.port == 42
+
+    def test_a_loaded_all_none_factory_result_is_not_replaced(self) -> None:
+        class Section(DotEnvConfig):
+            value: str | None = Field(default=None)
+
+        loaded = Section.load_from_dict({})
+
+        class Root(DotEnvConfig):
+            section: Section | None = Field(default_factory=lambda: loaded)
+
+        config = Root.load_from_dict({})
+
+        # A factory's already-populated result is the declared default, even
+        # when every legitimate field value happens to be None.
+        assert config.section is loaded
+
+    def test_a_set_leaf_wins_over_the_default_factory(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            nested: Nested | None = Field(default_factory=Nested)
+
+        config = Root.load_from_dict({"APP_NESTED_PORT": "20"})
+
+        assert config.nested is not None
+        assert config.nested.port == 20
 
 
 class TestRequiredNestedConfigField:
@@ -247,6 +891,31 @@ class TestNestedConfigReload:
         monkeypatch.setenv("APP_NESTED_PORT", "30")
         config.reload()
         assert config.nested.port == 30
+
+    def test_reload_transitions_an_optional_section_between_none_and_loaded(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        monkeypatch.setenv("APP_OPTIONAL_PORT", "20")
+        config = Root.load(read_dotfiles=False)
+        assert config.section is not None
+        assert config.section.port == 20
+
+        monkeypatch.delenv("APP_OPTIONAL_PORT")
+        config.reload()
+        assert config.section is None
+
+        monkeypatch.setenv("APP_OPTIONAL_PORT", "30")
+        config.reload()
+        assert config.section is not None
+        assert config.section.port == 30
 
     def test_failed_nested_reload_leaves_parent_and_nested_untouched(
         self, monkeypatch: pytest.MonkeyPatch
@@ -464,3 +1133,158 @@ class TestAssembledAliasedSections:
 
         with pytest.raises(TypeCoercionError, match="must be one of"):
             AssemblyApp.load(env_dir=tmp_path)
+
+
+class ReleaseSection(DotEnvConfig):
+    """A section whose only leaf is a bounded `datetime.date`."""
+
+    env_prefix = "APP_RELEASE_"
+    since: date = Field(default=date(2025, 1, 1), ge=date(2020, 1, 1), le=date(2030, 1, 1))
+
+
+class ReleaseOuter(DotEnvConfig):
+    """A root holding that date section as optional."""
+
+    env_prefix = "APP_"
+    release: ReleaseSection | None = Field(default=None)
+
+
+class TestOptionalNestedTemporalLeaves:
+    """An optional section's activation rule treats a `date` leaf like the
+    other non-string scalars (whitespace means unset), while an active section
+    enforces the leaf's temporal bounds exactly like a top-level field."""
+
+    @pytest.mark.parametrize("raw", ["", "   ", "\t\n"], ids=["empty", "spaces", "tabs"])
+    def test_a_blank_date_leaf_does_not_activate_the_section(self, raw: str) -> None:
+        config = ReleaseOuter.load_from_dict({"APP_RELEASE_SINCE": raw})
+
+        assert config.release is None
+
+    def test_a_valid_date_leaf_activates_the_section(self) -> None:
+        config = ReleaseOuter.load_from_dict({"APP_RELEASE_SINCE": "2025-06-15"})
+
+        assert config.release is not None
+        assert config.release.since == date(2025, 6, 15)
+
+    def test_an_empty_environment_value_suppresses_the_dotfile_date(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The activation rule resolves the winning value through the same
+        precedence engine as the load, so `os.environ["..."]=""` disables a
+        section a `.env` file would otherwise activate."""
+        (tmp_path / ".env").write_text("APP_RELEASE_SINCE=2025-06-15\n")
+
+        assert ReleaseOuter.load(env_dir=tmp_path).release is not None
+
+        monkeypatch.setenv("APP_RELEASE_SINCE", "")
+        assert ReleaseOuter.load(env_dir=tmp_path).release is None
+
+    @pytest.mark.parametrize(
+        ("raw", "constraint"),
+        [
+            ("2019-12-31", "ge=2020-01-01"),
+            ("2030-01-02", "le=2030-01-01"),
+        ],
+        ids=["below-ge", "above-le"],
+    )
+    def test_an_active_section_enforces_its_temporal_bounds(
+        self, raw: str, constraint: str
+    ) -> None:
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            ReleaseOuter.load_from_dict({"APP_RELEASE_SINCE": raw})
+
+        assert exc_info.value.constraint == constraint
+        assert exc_info.value.env_var_name == "APP_RELEASE_SINCE"
+
+    def test_exclusive_temporal_bounds_are_enforced_in_the_section(self) -> None:
+        class Window(DotEnvConfig):
+            env_prefix = "APP_WINDOW_"
+            first_day: date = Field(ge=date(2025, 1, 1), gt=date(2025, 1, 1), lt=date(2025, 1, 31))
+
+        class WindowOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            window: Window | None = Field(default=None)
+
+        config = WindowOuter.load_from_dict({"APP_WINDOW_FIRST_DAY": "2025-01-02"})
+        assert config.window is not None
+        assert config.window.first_day == date(2025, 1, 2)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            WindowOuter.load_from_dict({"APP_WINDOW_FIRST_DAY": "2025-01-01"})
+        assert exc_info.value.constraint == "gt=2025-01-01"
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            WindowOuter.load_from_dict({"APP_WINDOW_FIRST_DAY": "2025-01-31"})
+        assert exc_info.value.constraint == "lt=2025-01-31"
+
+
+class TierSection(DotEnvConfig):
+    """A section whose leaves read multi-alias, case-insensitive names."""
+
+    env_prefix = "APP_TIER_"
+    tier: Literal["Dev", "Prod"] = Field(
+        default="dev",
+        alias=["APP_TIER_NEW", "APP_TIER_OLD"],
+        case_sensitive=False,
+    )
+
+
+class TierOuter(DotEnvConfig):
+    """A root holding that section as optional."""
+
+    env_prefix = "APP_"
+    service: TierSection | None = Field(default=None)
+
+
+class TestOptionalNestedCaseInsensitiveAliases:
+    """A fallback alias holding differently-cased text activates an optional
+    section and the value is canonicalized to the declared spelling, with
+    coercion errors attributed to the alias that actually matched."""
+
+    def test_a_differently_cased_fallback_alias_activates_and_canonicalizes(self) -> None:
+        config = TierOuter.load_from_dict({"APP_TIER_OLD": "prod"})
+
+        assert config.service is not None
+        assert config.service.tier == "Prod"
+
+    def test_a_blank_primary_alias_suppresses_a_fallback_in_the_other_layer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Layer precedence and presence-based suppression also govern activation."""
+        (tmp_path / ".env").write_text("APP_TIER_OLD=prod\n")
+        monkeypatch.setenv("APP_TIER_NEW", "")
+
+        config = TierOuter.load(env_dir=tmp_path)
+
+        assert config.service is None
+
+    def test_a_choices_leaf_canonicalizes_through_a_fallback_alias(self) -> None:
+        class ChoicesSection(DotEnvConfig):
+            env_prefix = "APP_CHOICES_"
+            tier: str = Field(
+                default="dev",
+                alias=["APP_CHOICES_NEW", "APP_CHOICES_OLD"],
+                choices=["Dev", "Prod"],
+                case_sensitive=False,
+            )
+
+        class ChoicesOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            service: ChoicesSection | None = Field(default=None)
+
+        config = ChoicesOuter.load_from_dict({"APP_CHOICES_OLD": "DEV"})
+
+        assert config.service is not None
+        assert config.service.tier == "Dev"
+
+    @pytest.mark.parametrize(
+        "env_var",
+        ["APP_TIER_NEW", "APP_TIER_OLD"],
+        ids=["primary-alias", "fallback-alias"],
+    )
+    def test_a_coercion_failure_names_the_matched_alias(self, env_var: str) -> None:
+        with pytest.raises(TypeCoercionError) as exc_info:
+            TierOuter.load_from_dict({env_var: "staging"})
+
+        assert exc_info.value.env_var_name == env_var
+        assert "staging" in str(exc_info.value)

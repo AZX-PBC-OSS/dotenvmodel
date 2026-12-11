@@ -31,7 +31,26 @@ from dotenvmodel import (
     ValidationError,
 )
 from dotenvmodel.exceptions import ConstraintViolationError
-from dotenvmodel.fields import FieldInfo
+
+# PEP 695 aliases keep these cross-references lazy, so the cycle is declared
+# the way a user would declare it.
+type _CyclicChild = _CyclicSection | None
+type _CyclicParent = _UnprefixedCyclicRoot | None
+
+
+class _UnprefixedCyclicRoot(DotEnvConfig):
+    """Root of a cyclic schema that also owns the unprefixed namespace."""
+
+    env_prefix = ""
+    extra_policy = "forbid"
+    child: _CyclicChild = Field(default=None)
+
+
+class _CyclicSection(DotEnvConfig):
+    """Section closing the cycle by pointing back at the root."""
+
+    env_prefix = "DB_"
+    parent: _CyclicParent = Field(default=None)
 
 
 def _simple_config(
@@ -189,6 +208,20 @@ class TestWarnPolicy:
         assert config.db_url == "postgres://db"
         assert caplog.records == []
 
+    def test_no_warning_for_a_fallback_alias(self, tmp_path: Path, caplog) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "warn"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+
+        (tmp_path / ".env").write_text("APP_OLD_KEY=legacy\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.api_key == "legacy"
+        assert caplog.records == []
+
 
 class TestForbidPolicy:
     def test_unknown_key_raises_a_values_free_error(self) -> None:
@@ -327,8 +360,25 @@ class TestNestedTree:
 
         assert config.mid.inner.value == 42
 
-    def test_optional_nested_field_is_a_leaf_for_the_scan(self) -> None:
-        """Mirrors the loader: `Optional[Nested]` never loads, so its names are unknown."""
+    def test_optional_nested_section_is_recognised_by_the_scan(self) -> None:
+        """An optional section's leaves are part of the tree the loader reads."""
+
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_NESTED_"
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            nested: Nested | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_NESTED_PORT": "2"})
+
+        assert config.nested is not None
+        assert config.nested.port == 2
+
+    def test_a_typo_in_an_optional_section_is_reported(self) -> None:
+        """The optional section's own prefix joins the scanned scope."""
 
         class Nested(DotEnvConfig):
             env_prefix = "APP_NESTED_"
@@ -340,9 +390,37 @@ class TestNestedTree:
             nested: Nested | None = Field(default=None)
 
         with pytest.raises(UnknownFieldError) as exc_info:
-            Root.load_from_dict({"APP_NESTED_PORT": "2"})
+            Root.load_from_dict({"APP_NESTED_PORT": "2", "APP_NESTED_PROT": "3"})
 
-        assert exc_info.value.env_var_name == "APP_NESTED_PORT"
+        assert exc_info.value.env_var_name == "APP_NESTED_PROT"
+
+    def test_optional_section_fallback_aliases_are_recognised(self) -> None:
+        """Every alias of an optional section's leaf is a known key, so a load
+        that supplies only a fallback alias passes the strict scan while a
+        near-miss of that alias is still reported."""
+
+        class Service(DotEnvConfig):
+            env_prefix = "APP_SERVICE_"
+            tier: Literal["Dev", "Prod"] = Field(
+                default="dev",
+                alias=["APP_SERVICE_NEW_TIER", "APP_SERVICE_OLD_TIER"],
+                case_sensitive=False,
+            )
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            service: Service | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_SERVICE_OLD_TIER": "prod"})
+
+        assert config.service is not None
+        assert config.service.tier == "Prod"
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load_from_dict({"APP_SERVICE_NEW_TIER": "prod", "APP_SERVICE_TIER_TYPO": "prod"})
+
+        assert exc_info.value.env_var_name == "APP_SERVICE_TIER_TYPO"
 
 
 class TestCandidateScope:
@@ -382,6 +460,19 @@ class TestCandidateScope:
         assert Config.load_from_dict({"APP_DATABASE_URL": "postgres://db"}).db_url == (
             "postgres://db"
         )
+
+    def test_every_declared_fallback_alias_is_recognized(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+
+        assert Config.load_from_dict({"APP_OLD_KEY": "legacy"}).api_key == "legacy"
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_OTHER_KEY": "unrecognised"})
+
+        assert exc_info.value.env_var_name == "APP_OTHER_KEY"
 
     def test_selector_variable_is_exempt(self, monkeypatch) -> None:
         class Config(DotEnvConfig):
@@ -775,17 +866,23 @@ class TestEmptyPrefixUnprefixedLeaves:
 
         assert "legacy" in str(exc_info.value)
 
-    def test_optional_prefixed_child_is_an_unprefixed_leaf(self) -> None:
+    def test_optional_prefixed_child_supplies_the_scope(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         class Root(DotEnvConfig):
             env_prefix = ""
             extra_policy = "forbid"
             db: _DatabaseSection | None = Field(default=None)
             cache: _CacheSection = Field(default_factory=_CacheSection)
 
-        with pytest.raises(ValueError, match="prefix scope") as exc_info:
-            Root.load(read_dotfiles=False)
+        monkeypatch.delenv("DB_HOST", raising=False)
+        monkeypatch.delenv("DB_PORT", raising=False)
+        config = Root.load(read_dotfiles=False)
 
-        assert "db" in str(exc_info.value)
+        # Both leaves live under a prefixed section, so the empty-prefix root
+        # has a scope and the absent optional section resolves to None.
+        assert config.db is None
+        assert config.cache.ttl == 60
 
 
 class TestEmptyPrefixWithoutAnyScope:
@@ -852,29 +949,40 @@ class TestEmptyPrefixAliasedLeaves:
 
         assert exc_info.value.env_var_name == "DB_TYPO"
 
-
-class TestEmptyPrefixCyclicConfig:
-    def test_cycle_raises_before_dotfile_io(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    def test_fallback_alias_lists_scope_a_leaf_like_a_single_alias(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A class-level cycle cannot resolve, so the schema is injected directly."""
-
-        class NodeA(DotEnvConfig):
+        class Root(DotEnvConfig):
             env_prefix = ""
             extra_policy = "forbid"
+            api_key: str = Field(default="", alias=["NEW_KEY", "OLD_KEY"])
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
 
-        class NodeB(DotEnvConfig):
-            env_prefix = "DB_"
+        monkeypatch.delenv("NEW_KEY", raising=False)
+        monkeypatch.setenv("OLD_KEY", "legacy")
+        config = Root.load(read_dotfiles=False)
 
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
+        assert config.api_key == "legacy"
 
+        monkeypatch.setenv("DB_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+
+class TestEmptyPrefixCyclicConfig:
+    def test_cycle_raises_before_dotfile_io(self, tmp_path: Path) -> None:
         # A missing env_dir would raise FileNotFoundError if any dotfile I/O
         # ran first; the cyclic ValueError proves the scope check fails fast.
         with pytest.raises(
-            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_UnprefixedCyclicRoot -> _CyclicSection -> _UnprefixedCyclicRoot"
+            ),
         ):
-            NodeA.load(env_dir=tmp_path / "missing")
+            _UnprefixedCyclicRoot.load(env_dir=tmp_path / "missing")
 
 
 class TestEmptyPrefixSelector:
@@ -1316,8 +1424,8 @@ class TestIgnoredVarsNestedTree:
 
         assert config.db.host == "db"
 
-    def test_optional_nested_allowlist_is_not_collected(self) -> None:
-        """Mirrors the walk: `Optional[Nested]` is a leaf, so its allowlist is inert."""
+    def test_optional_nested_allowlist_joins_the_root_scan(self) -> None:
+        """An optional section is walked, so its allowlist reaches the root scan."""
 
         class Nested(DotEnvConfig):
             env_prefix = "APP_NESTED_"
@@ -1329,10 +1437,10 @@ class TestIgnoredVarsNestedTree:
             extra_policy = "forbid"
             nested: Nested | None = Field(default=None)
 
-        with pytest.raises(UnknownFieldError) as exc_info:
-            Root.load_from_dict({"APP_NESTED_RUNTIME_FLAG": "on"})
+        config = Root.load_from_dict({"APP_NESTED_PORT": "2", "APP_NESTED_RUNTIME_FLAG": "on"})
 
-        assert exc_info.value.env_var_name == "APP_NESTED_RUNTIME_FLAG"
+        assert config.nested is not None
+        assert config.nested.port == 2
 
 
 class TestIgnoredVarsDeclaration:
@@ -1550,8 +1658,8 @@ class TestIgnoredPrefixesAllowlist:
 
         assert Nested.load_from_dict({"APP_DB_OTEL_TRACE": "on"}).host == "localhost"
 
-    def test_optional_nested_prefixes_are_not_collected(self) -> None:
-        """Mirrors the walk: `Optional[Nested]` is a leaf, so its prefixes are inert."""
+    def test_optional_nested_prefixes_join_the_root_scan(self) -> None:
+        """An optional section is walked, so its prefix exemptions reach the root scan."""
 
         class Nested(DotEnvConfig):
             env_prefix = "APP_NESTED_"
@@ -1563,10 +1671,10 @@ class TestIgnoredPrefixesAllowlist:
             extra_policy = "forbid"
             nested: Nested | None = Field(default=None)
 
-        with pytest.raises(UnknownFieldError) as exc_info:
-            Root.load_from_dict({"APP_NESTED_OTEL_TRACE": "on"})
+        config = Root.load_from_dict({"APP_NESTED_PORT": "2", "APP_NESTED_OTEL_TRACE": "on"})
 
-        assert exc_info.value.env_var_name == "APP_NESTED_OTEL_TRACE"
+        assert config.nested is not None
+        assert config.nested.port == 2
 
     def test_prefixes_do_not_supply_prefix_scope(self) -> None:
         """An exemption narrows the scan; it never declares a namespace to scan."""

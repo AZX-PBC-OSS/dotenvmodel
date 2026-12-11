@@ -19,10 +19,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn
 
-from dotenvmodel._schema import is_nested_config_type
-from dotenvmodel._typing import resolve_type_aliases
+from dotenvmodel._schema import resolve_nested_section
 from dotenvmodel.exceptions import _raise_without_context
 from dotenvmodel.fields import smart_deepcopy
 
@@ -85,29 +84,35 @@ def _unknown_override_key_message(cls: type[DotEnvConfig], key: object) -> str:
     )
 
 
-def _non_mapping_section_message(cls: type[DotEnvConfig], key: object, value: object) -> str:
-    """Diagnostic for a nested section overridden with a non-mapping value."""
+def _non_mapping_section_message(
+    cls: type[DotEnvConfig], key: object, value: object, *, optional: bool = False
+) -> str:
+    """Diagnostic for a nested section overridden with an invalid value."""
+    if optional:
+        return (
+            f"override for optional nested section {key!r} on {cls.__name__} must be "
+            f"a mapping of field names or None, got {type(value).__name__}"
+        )
     return (
         f"override for nested section {key!r} on {cls.__name__} must be "
         f"a mapping of field names, got {type(value).__name__}"
     )
 
 
-def nested_section_class(field_type: object) -> type[DotEnvConfig] | None:
+def nested_section_class(field_type: Any) -> type[DotEnvConfig] | None:
     """The section class a nested-section annotation names, else None.
 
-    `is_nested_config_type()` already expands type aliases to decide whether a
-    field is a section. Expanding again here hands the override walk a class to
-    read `_fields` from, rather than the alias object the annotation holds.
+    Delegates to `resolve_nested_section()`, which expands type aliases and
+    recognises both plain (`Section`) and optional (`Section | None`) nested
+    sections.
     """
-    if not is_nested_config_type(field_type):
-        return None
-    return cast("type[DotEnvConfig]", resolve_type_aliases(field_type))
+    section = resolve_nested_section(field_type)
+    return section[0] if section is not None else None
 
 
 def partition_override_mapping(
     cls: type[DotEnvConfig], overrides: Mapping[str, object]
-) -> tuple[list[str], dict[str, Mapping[str, object]]]:
+) -> tuple[list[str], dict[str, Mapping[str, object] | None]]:
     """Validate one section's override keys and split leaves from sections.
 
     The single classification step shared by `with_overrides()` (which then
@@ -120,44 +125,60 @@ def partition_override_mapping(
 
     Returns:
         The leaf field names in mapping order, and the nested section field
-        names mapped to their own override mappings.
+        names mapped to their own override mappings (or ``None`` when
+        deactivating an optional nested section).
 
     Raises:
         ValueError: If a key names no field of *cls*.
         TypeError: If a nested section is overridden with a non-mapping
-            (including a whole `DotEnvConfig` instance).
+            (including a whole `DotEnvConfig` instance, or ``None`` for a
+            non-optional section).
     """
     leaf_keys: list[str] = []
-    nested: dict[str, Mapping[str, object]] = {}
+    nested: dict[str, Mapping[str, object] | None] = {}
     for key, value in overrides.items():
         if key not in cls._fields:
             raise ValueError(_unknown_override_key_message(cls, key))
-        if nested_section_class(cls._fields[key][0]) is not None:
-            if not isinstance(value, Mapping):
-                raise TypeError(_non_mapping_section_message(cls, key, value))
-            nested[key] = value
+        section = resolve_nested_section(cls._fields[key][0])
+        if section is not None:
+            _section_cls, optional = section
+            if value is None and optional:
+                nested[key] = None
+            elif isinstance(value, Mapping):
+                nested[key] = value
+            else:
+                raise TypeError(_non_mapping_section_message(cls, key, value, optional=optional))
         else:
             leaf_keys.append(key)
     return leaf_keys, nested
 
 
 def _validate_override_tree(cls: type[DotEnvConfig], overrides: Mapping[str, object]) -> bool:
-    """Reject an invalid override tree and report whether it names any leaves.
+    """Reject an invalid override tree and report whether it has any effect.
 
     Walks the mapping against the class schema recursively, so an unknown key,
     a dotted path, an environment variable name, or a non-mapping nested value
     surfaces as `ValueError` / `TypeError` even when the load would otherwise
     fail on an unreadable directory or a missing file. Values themselves are
     not adopted here: coercion needs the loaded layers for a blank-value
-    default fallback. Empty nested mappings are valid no-ops and do not count
-    as overrides to record.
+    default fallback. Empty nested mappings for non-optional sections are valid
+    no-ops and do not count as overrides to record; an explicit mapping or
+    ``None`` for an optional section activates or deactivates it and is
+    recorded.
     """
     leaf_keys, nested = partition_override_mapping(cls, overrides)
     has_overrides = bool(leaf_keys)
     for key, child_overrides in nested.items():
         # Partitioning only routes a key here when the annotation is a section.
-        child_cls = cast("type[DotEnvConfig]", nested_section_class(cls._fields[key][0]))
-        if _validate_override_tree(child_cls, child_overrides):
+        section = resolve_nested_section(cls._fields[key][0])
+        if section is None:  # pragma: no cover - invariant guaranteed by partitioning
+            continue
+        child_cls, optional = section
+        if (
+            child_overrides is None
+            or _validate_override_tree(child_cls, child_overrides)
+            or optional
+        ):
             has_overrides = True
     return has_overrides
 
@@ -239,9 +260,14 @@ def _override_leaf_paths(
     paths: list[str] = []
     for key, value in overrides.items():
         path = f"{prefix}{key}"
-        child_cls = nested_section_class(cls._fields[key][0])
-        if child_cls is not None and isinstance(value, Mapping):
-            paths.extend(_override_leaf_paths(child_cls, value, f"{path}."))
+        section = resolve_nested_section(cls._fields[key][0])
+        if section is not None and isinstance(value, Mapping):
+            child_cls, optional = section
+            child_paths = _override_leaf_paths(child_cls, value, f"{path}.")
+            if child_paths:
+                paths.extend(child_paths)
+            elif optional:
+                paths.append(path)
         else:
             paths.append(path)
     return tuple(paths)
@@ -251,11 +277,12 @@ def _has_override_leaves(
     cls: type[DotEnvConfig],
     overrides: Mapping[str, object],
 ) -> bool:
-    """Whether a validated override mapping names at least one leaf field."""
+    """Whether a validated override mapping has any effective override."""
     for key, value in overrides.items():
-        child_cls = nested_section_class(cls._fields[key][0])
-        if child_cls is not None and isinstance(value, Mapping):
-            if _has_override_leaves(child_cls, value):
+        section = resolve_nested_section(cls._fields[key][0])
+        if section is not None and isinstance(value, Mapping):
+            child_cls, optional = section
+            if optional or _has_override_leaves(child_cls, value):
                 return True
         else:
             return True
@@ -289,10 +316,13 @@ def record_overrides(
     cls: type[DotEnvConfig],
     overrides: Mapping[str, object] | None,
 ) -> _RecordedOverrides | None:
-    """Build a `_RecordedOverrides` snapshot when *overrides* names at least one leaf.
+    """Build a `_RecordedOverrides` snapshot when *overrides* has any effective entry.
 
-    Returns ``None`` for absent or leaf-free mappings (including empty nested
-    subtrees), so sections with no effective overrides stay picklable.
+    Returns ``None`` for absent or no-op mappings (including empty nested
+    subtrees on non-optional sections), so override-free instances stay
+    picklable. Optional-section mappings (including ``{}``, which activates the
+    section with defaults) and ``None`` deactivations are recorded so a later
+    ``reload()`` replays them faithfully.
     """
     if not overrides or not _has_override_leaves(cls, overrides):
         return None

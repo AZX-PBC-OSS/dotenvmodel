@@ -8,7 +8,10 @@ import copy
 import inspect
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from enum import Enum
 from typing import (
     Annotated,
     Any,
@@ -23,15 +26,27 @@ from typing import (
     get_type_hints,
 )
 
-from dotenvmodel._typing import is_optional_type
+from dotenvmodel._casefold import casefold_collision, plain_str_members
+from dotenvmodel._redaction import redact_url_password
+from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
+from dotenvmodel.coercion import _is_unusable_json, is_non_finite_capable_type
+from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import (
     _MISSING,
     _VALIDATOR_SPECS_ATTR,
     FieldInfo,
+    _bound_family,
+    _format_bound,
     _hook_bind,
     _RequiredSentinel,
     _ValidatorHook,
     _ValidatorSpec,
+)
+from dotenvmodel.types import (
+    _NOT_JSON,
+    _SECRET_PLACEHOLDER,
+    _json_inner_type,
+    contains_sensitive_type,
 )
 
 # A pydantic validator decorator left in a class namespace is a silently inert
@@ -83,10 +98,11 @@ def _reject_pydantic_validators(namespace: dict[str, Any]) -> None:
 
 
 def _apply_optional_default(field_info: FieldInfo, field_type: Any) -> None:
-    """Default an Optional field with no explicit default or factory to ``None``."""
+    """Default an Optional field with no explicit default, factory, or required marker to ``None``."""
     if (
         field_info.default is _MISSING
         and field_info.default_factory is None
+        and not field_info._explicit_required
         and is_optional_type(field_type)
     ):
         field_info.default = None
@@ -189,7 +205,12 @@ def _restore_shadowed_annotation(
 # Annotations that configure field processing for the whole class instead of
 # defining fields. They are skipped by field discovery and keep their value as
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
-_BOOL_CLASS_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
+_BOOL_CLASS_SETTINGS = (
+    "strip_strings",
+    "url_unquote_secrets",
+    "interpolate_values",
+    "allow_non_finite",
+)
 _CLASS_SETTINGS = frozenset(
     (
         "env_prefix",
@@ -230,6 +251,268 @@ def _validate_extra_ignored_entries(setting_name: str, raw: object) -> None:
             )
         if not item.strip():
             raise ValueError(f"{setting_name} entries must be non-empty strings, got {item!r}")
+
+
+# The field types each bound family can constrain, phrased for a declaration
+# error message.
+_BOUND_FAMILY_FIELD_TYPES: Final[Mapping[str, str]] = {
+    "numeric": "int, float, or Decimal",
+    "timedelta": "timedelta",
+    "datetime": "datetime",
+    "date": "date",
+}
+
+
+def _field_bound_family(field_type: Any) -> str | None:
+    """The bound family an alias-resolved field annotation can carry.
+
+    Optional forms unwrap first. Classification follows the runtime value
+    families: numbers for `int`/`float`/`Decimal` (including `bool`, as Python
+    classes it), timestamps for `datetime`, calendar dates for `date`, and
+    durations for `timedelta`. Supported subclasses and wrappers keep their
+    runtime family's bounds — an `IntEnum` field, an integer `Literal`, or a
+    numeric scalar `Json[T]`, for example, is bounded numerically. `datetime`
+    is checked before `date` because a timestamp is also a date; a type outside
+    these families (`str`, a collection, a nested section) returns None.
+    """
+    resolved = unwrap_optional(field_type)
+    json_inner = _json_inner_type(resolved)
+    if json_inner is not _NOT_JSON:
+        # JSON decoding produces Python numeric values for a numeric declared
+        # payload, and those values received numeric bounds before this check.
+        # It never produces datetime/date/timedelta objects, so temporal bounds
+        # remain invalid on Json annotations.
+        if json_inner is None:
+            return None
+        return "numeric" if _field_bound_family(json_inner) == "numeric" else None
+    if get_origin(resolved) is Literal:
+        # Literal members are runtime values, so classify them with the same
+        # helper as declared bounds. This covers numeric members and temporal
+        # Enum mixins without duplicating their subclass rules here. A bool is
+        # a numeric field value even though it is not a meaningful bound.
+        families = {
+            "numeric" if isinstance(member, bool) else _bound_family(member)
+            for member in get_args(resolved)
+            if member is not None
+        }
+        return families.pop() if len(families) == 1 else None
+    if not inspect.isclass(resolved):
+        return None
+    if issubclass(resolved, (int, float, Decimal)):
+        return "numeric"
+    if issubclass(resolved, timedelta):
+        return "timedelta"
+    if issubclass(resolved, datetime):
+        return "datetime"
+    if issubclass(resolved, date):
+        return "date"
+    return None
+
+
+def _reject_mismatched_bound_families(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when a bound cannot constrain its field's type.
+
+    A bound is only meaningful for the value family it was declared in, so a
+    `timedelta` bound on an `int` field or a `date` bound on a `datetime` field
+    would otherwise either raise a raw `TypeError` at load time or silently
+    never apply. Both would only surface once the config was loaded, so the
+    mismatch is rejected at class definition instead. Runs after forward
+    references resolve, so the annotation checked is the live type `load()`
+    uses. Fields are examined in declaration order.
+
+    Raises:
+        TypeError: If a field declares a bound from a family its type is not.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields:
+            # An inherited field was already checked against the annotation it
+            # was declared with.
+            continue
+        family = field_info.bound_family
+        if family is None:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+            if _is_unusable_json(unwrap_optional(resolved_type)):
+                # Loading owns the field-scoped diagnostic for an unresolvable
+                # Json payload; do not replace it with a bound-family error.
+                continue
+            field_family = _field_bound_family(resolved_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand, including
+            # one in a Json payload, and load reports the real problem; there
+            # is no live type to compare.
+            continue
+        if field_family == family:
+            continue
+        declared_bounds = ", ".join(
+            f"{param_name}={_format_bound(bound)}"
+            for param_name, bound in (
+                ("ge", field_info.ge),
+                ("le", field_info.le),
+                ("gt", field_info.gt),
+                ("lt", field_info.lt),
+            )
+            if bound is not None
+        )
+        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        raise TypeError(
+            f"{class_name}.{field_name} declares {declared_bounds}, but its type "
+            f"{rendered_type} cannot carry {family} bounds (which require "
+            f"{_BOUND_FAMILY_FIELD_TYPES[family]} fields)"
+        )
+
+
+def _is_enum_field(field_type: Any) -> bool:
+    """True when the alias-resolved annotation is an ``Enum`` (or ``Optional`` of one).
+
+    Enum members keep their identity and existing value/name matching, so a
+    case-insensitive declaration cannot apply to the field itself. A
+    ``Literal[...]`` that happens to contain an ``Enum`` member is not an Enum
+    field: its plain-string members remain casefoldable alongside it.
+    """
+    unwrapped = unwrap_optional(field_type)
+    return inspect.isclass(unwrapped) and issubclass(unwrapped, Enum)
+
+
+def _casefoldable_members(field_type: Any, field_info: FieldInfo) -> tuple[str, ...]:
+    """The declared spellings a case-insensitive match can select for a field.
+
+    A plain ``str`` field takes its spellings from ``choices``; a
+    ``Literal[...]`` field from its plain-string members (including mixed forms
+    such as ``Literal[1, "auto"]``). Every other annotation has nothing a
+    casefolded match could return a canonical spelling for. The annotation is
+    alias-resolved by the caller; ``Optional[...]`` is unwrapped here.
+    """
+    unwrapped = unwrap_optional(field_type)
+    if get_origin(unwrapped) is Literal:
+        return plain_str_members(get_args(unwrapped))
+    if unwrapped is str and field_info.choices is not None:
+        return plain_str_members(field_info.choices)
+    return ()
+
+
+def _render_colliding_literal_member(member: str, *, sensitive: bool) -> str:
+    """Render one member of a Literal casefold-collision error without leaking secrets."""
+    if sensitive:
+        return _SECRET_PLACEHOLDER
+    return redact_url_password(member)
+
+
+def _reject_unsupported_case_insensitive_fields(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``case_sensitive=False`` cannot apply to a field.
+
+    Case-insensitive matching normalizes a plain-string input to one declared
+    spelling, so the flag is only meaningful for a plain ``str`` field with
+    ``choices`` or a ``Literal[...]`` carrying at least one plain-string
+    member. Declaring it on a sensitive type (``SecretStr``, a DSN, a
+    collection holding either), on an ``Enum``, or on a field with no
+    plain-string member to match would silently never apply, so the
+    declaration fails at class definition instead. Runs after forward
+    references resolve and PEP 695 aliases are expanded, so the annotation
+    checked is the live type ``load()`` uses; inherited fields were already
+    checked against the annotation they were declared with.
+
+    ``choices`` collisions are rejected at ``Field()`` construction, where no
+    annotation is available; ``Literal[...]`` collisions need the resolved
+    annotation, so they are rejected here. Sensitive member values are
+    redacted before they can reach the error text.
+
+    Raises:
+        TypeError: If ``case_sensitive=False`` is declared where a
+            case-insensitive match cannot apply.
+        ValueError: If two plain-string ``Literal`` members collide under
+            ``str.casefold()``.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or field_info.case_sensitive:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        if contains_sensitive_type(resolved_type):
+            raise TypeError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
+                f"{rendered_type} is sensitive and always matches exactly; "
+                "case-insensitive matching applies to plain str choices and Literal "
+                "string members"
+            )
+        if _is_enum_field(resolved_type):
+            raise TypeError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
+                f"{rendered_type} is an Enum; Enum members keep their existing "
+                "value/name matching and identity"
+            )
+        members = _casefoldable_members(resolved_type, field_info)
+        if not members:
+            raise TypeError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
+                f"{rendered_type} has nothing to match case-insensitively; declare a "
+                "plain str field with plain-string choices or a Literal with "
+                "plain-string members"
+            )
+        colliding_members = casefold_collision(members)
+        if colliding_members is not None:
+            first, second = (
+                _render_colliding_literal_member(member, sensitive=field_info.sensitive)
+                for member in colliding_members
+            )
+            raise ValueError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its "
+                f"Literal members {first!r} and {second!r} have the same casefolded "
+                "spelling"
+            )
+
+
+def _reject_finite_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when explicit `Field(finite=...)` is declared on an unsupported type.
+
+    Explicit per-field `Field(finite=True/False)` is limited to direct `float`,
+    `Decimal`, and their `Optional` forms (after forward-reference and PEP 695
+    alias resolution). Other annotations — `int`, `str`, collections, `Json[T]`,
+    temporal scalars, and nested sections — cannot carry an explicit `finite`
+    override. Class-level `allow_non_finite = False` still validates any decoded
+    `float`/`Decimal` root value at runtime (including a scalar root produced by
+    `Json[T]`) without recursively walking JSON containers. Inherited fields
+    were already checked against the annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares explicit `Field(finite=...)` on an
+            annotation other than `float`, `Decimal`, or their `Optional` forms.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or field_info.finite is None:
+            continue
+        try:
+            resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if is_non_finite_capable_type(field_type):
+            continue
+        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        raise TypeError(
+            f"{class_name}.{field_name} declares finite={field_info.finite!r}, which is "
+            f"not supported for type {rendered_type}; explicit Field(finite=...) applies "
+            "only to float, Decimal, and their Optional forms"
+        )
 
 
 def _get_annotations_from_namespace(
@@ -485,7 +768,11 @@ def _resolve_own_field_hints(
 
     Each unresolved field resolves against a one-field holder class, so a
     failure is attributed to the field that caused it rather than collapsing
-    the whole class's annotations. Class-body names (nested classes, Enums,
+    the whole class's annotations. Fields explicitly marked with `Field(...)`,
+    `Required`, or a bare ellipsis carry `_explicit_required=True` and keep
+    that required declaration instead of gaining an implicit `None` default
+    when their resolved annotation is Optional.
+    Class-body names (nested classes, Enums,
     aliases) are in scope; this class's own field names are not, because
     their class attributes are placeholders and a field named after a builtin
     (``int: int``) must not shadow the builtin. An inherited field is never
@@ -683,9 +970,10 @@ class ConfigMeta(type):
 
     Collects type annotations, associates them with FieldInfo metadata,
     inherits fields from parent classes, skips `ClassVar` class state, handles
-    Optional defaults, and resolves forward-reference annotations once per
+    Optional defaults, resolves forward-reference annotations once per
     field, failing class creation when a field's type is unavailable at
-    runtime.
+    runtime, and rejects a `ge`/`le`/`gt`/`lt` bound whose value family the
+    field's resolved type cannot constrain.
     """
 
     # Installed per-class in __new__ (namespace["_fields"]); declared here so
@@ -698,20 +986,6 @@ class ConfigMeta(type):
             if hasattr(base, "_fields"):
                 base_fields = cast("dict[str, tuple[Any, FieldInfo]]", base._fields)
                 fields.update(base_fields)
-
-        # Eagerly validate the class-level boolean settings: a non-bool value
-        # is rejected at class-definition time so it can never silently
-        # produce char-set stripping (e.g. "true" -> strips t/r/u/e chars),
-        # be treated as truthy (e.g. 1), or switch a fidelity option the wrong
-        # way. Only a value present in THIS class's namespace is checked;
-        # inherited values were validated at their own definition time.
-        for setting in _BOOL_CLASS_SETTINGS:
-            if setting in namespace and not isinstance(namespace[setting], bool):
-                raise TypeError(
-                    f"{setting} must be a bool, got "
-                    f"{type(namespace[setting]).__name__}: "
-                    f"{namespace[setting]!r}"
-                )
 
         # A pydantic validator decorator in the class body would never run;
         # fail fast instead of silently dropping a validation hook.
@@ -790,14 +1064,14 @@ class ConfigMeta(type):
                 field_info = field_value
                 _apply_optional_default(field_info, field_type)
             elif isinstance(field_value, _RequiredSentinel):
-                field_info = FieldInfo()
+                field_info = FieldInfo(...)
             elif field_value is _MISSING:
                 if is_optional_type(field_type):
                     field_info = FieldInfo(default=None)
                 else:
                     field_info = FieldInfo()
             elif field_value is ...:
-                field_info = FieldInfo()
+                field_info = FieldInfo(...)
             else:
                 field_info = FieldInfo(default=field_value)
 
@@ -825,6 +1099,20 @@ class ConfigMeta(type):
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
+        # Validate the effective class-level boolean settings after MRO
+        # assembly. A plain policy mixin's value is inherited without passing
+        # through ConfigMeta itself, so checking only this class's namespace
+        # would let a truthy string silently bypass the declaration contract.
+        for setting in _BOOL_CLASS_SETTINGS:
+            if setting not in namespace and not any(hasattr(base, setting) for base in bases):
+                continue
+            value = getattr(cls, setting)
+            if not isinstance(value, bool):
+                raise TypeError(f"{setting} must be a bool, got {type(value).__name__}: {value!r}")
+
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
+        _reject_mismatched_bound_families(name, fields, own_fields)
+        _reject_finite_on_unsupported_types(name, fields, own_fields)
+        _reject_unsupported_case_insensitive_fields(name, fields, own_fields)
 
         return cls

@@ -3,16 +3,19 @@
 import copy
 import inspect
 import math
+import operator
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 from uuid import UUID
 
-from dotenvmodel.types import BaseDsn, SecretStr
+from dotenvmodel._casefold import casefold_collision_indices
+from dotenvmodel.types import BaseDsn, SecretStr, _format_timedelta_iso8601
 
 # Type variable for generic field types
 T = TypeVar("T")
@@ -43,9 +46,11 @@ class _RequiredSentinel:
 Required: Any = _RequiredSentinel()
 """Sentinel value marking a field as required.
 
-Use this as a class attribute value instead of `Field()` when you want
+Use this as a class attribute value instead of `Field(...)` when you want
 to be explicit that a field is required. Functionally identical to
-`Field()` with no arguments.
+`Field(...)` (and to `Field()` on non-`Optional` fields; on `Optional[T]`
+annotations, `Required`, `Field(...)`, and bare `...` keep the field
+required, whereas `Field()` defaults to `None`).
 
 When to use:
     - When you prefer the explicit `Required` syntax over `Field()`
@@ -74,8 +79,9 @@ class ValidatorContext:
 
     Attributes:
         field_name: The Python field name (e.g. ``"api_key"``)
-        env_var_name: The resolved environment variable name, including any
-            ``env_prefix`` or ``alias`` (e.g. ``"APP_API_KEY"``)
+        env_var_name: The env var name that supplied the value, including any
+            ``env_prefix`` or the matched ``alias`` (e.g. ``"APP_API_KEY"`` or
+            the fallback alias that was present)
 
     Example:
         ```python
@@ -94,6 +100,65 @@ class ValidatorContext:
 
     field_name: str
     env_var_name: str
+
+
+def normalize_aliases(alias: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Return the ordered, immutable env-var alias tuple a declaration names.
+
+    The single validator and snapshot for `Field(alias=...)` and
+    `get_env_var_names()`: both accept the same argument and must agree on
+    what it means. A single string is one alias; an ordered sequence is an
+    ordered fallback list. The legacy empty string `alias=""` keeps its
+    meaning as "no alias" and yields an empty tuple, so an existing
+    unaliased field is unaffected.
+
+    Args:
+        alias: A single env var name, an ordered sequence of names, or None.
+
+    Returns:
+        The declared aliases in priority order, as an immutable tuple. Empty
+        when no alias was declared.
+
+    Raises:
+        TypeError: If *alias* is not a `str`, an ordered sequence of `str`,
+            or None. `bytes`/`bytearray` and unordered sets are rejected
+            explicitly, as is a non-`str` sequence entry.
+        ValueError: If a sequence is empty, an entry is blank, or a name is
+            repeated — each is a declaration mistake that would otherwise
+            make lookup order or error attribution ambiguous.
+    """
+    if alias is None:
+        return ()
+    if isinstance(alias, str):
+        # Preserve the legacy scalar spelling: "" is no alias, anything else
+        # (including whitespace) is used verbatim as an absolute name.
+        return (alias,) if alias else ()
+    if isinstance(alias, (bytes, bytearray)):
+        raise TypeError(
+            f"alias must be str, an ordered sequence of str, or None, got {type(alias).__name__}"
+        )
+    if isinstance(alias, (set, frozenset)):
+        raise TypeError(
+            "alias must be an ordered sequence of str (a list or tuple), not an "
+            f"unordered {type(alias).__name__}; declaration order is the fallback priority"
+        )
+    if not isinstance(alias, Sequence):
+        raise TypeError(
+            f"alias must be str, an ordered sequence of str, or None, got {type(alias).__name__}"
+        )
+    names = tuple(alias)
+    if not names:
+        raise ValueError("alias sequence must not be empty; omit alias or pass at least one name")
+    seen: set[str] = set()
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"alias entries must be str, got {type(name).__name__}: {name!r}")
+        if not name.strip():
+            raise ValueError(f"alias entries must be non-empty strings, got {name!r}")
+        if name in seen:
+            raise ValueError(f"alias names must be unique, got duplicate: {name!r}")
+        seen.add(name)
+    return names
 
 
 def _validator_name(fn: Callable[..., Any]) -> str:
@@ -397,6 +462,70 @@ def smart_deepcopy(value: Any, memo: dict[int, Any] | None = None) -> Any:
     return copy.deepcopy(value, memo)
 
 
+# Every value a `ge`/`le`/`gt`/`lt` bound may compare against: the numeric
+# family plus the temporal scalars. `bool` is excluded on purpose (it is an
+# `int` subclass but never a meaningful bound).
+type BoundValue = int | float | Decimal | timedelta | datetime | date
+
+
+def _bound_family(value: object) -> Literal["numeric", "timedelta", "datetime", "date"] | None:
+    """Classify a `ge`/`le`/`gt`/`lt` bound by the value family it constrains.
+
+    ``datetime`` is checked before ``date`` because every ``datetime`` is also
+    a ``date``; checking the subclass first keeps a timestamp bound in its own
+    family. `bool` is rejected rather than reported as numeric, even though
+    Python classes it as an ``int``.
+
+    Args:
+        value: The declared bound value.
+
+    Returns:
+        The family name, or None when the value cannot be a bound.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        return "numeric"
+    if isinstance(value, timedelta):
+        return "timedelta"
+    if isinstance(value, datetime):
+        return "datetime"
+    if isinstance(value, date):
+        return "date"
+    return None
+
+
+def _format_bound(value: BoundValue) -> str:
+    """Render a bound in the wire form ``coerce_value`` reads back.
+
+    Temporal bounds render as ISO 8601 (``2025-01-15``, ``2025-01-15T10:30:00``,
+    ``PT1H30M``) so a reported bound is unambiguous and can be pasted into an
+    environment value. An Enum bound uses its member value's spelling, which is
+    what Enum coercion matches. Numeric bounds keep their natural spelling.
+    """
+    if isinstance(value, Enum):
+        return str(value.value)
+    if isinstance(value, timedelta):
+        return _format_timedelta_iso8601(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+def _bounds_conflict(lower: BoundValue, upper: BoundValue, *, inclusive: bool) -> bool:
+    """Whether *lower* leaves no room below *upper*.
+
+    Both bounds already share one value family (mixed families are rejected
+    first), so the comparison is well defined; ``operator`` keeps the shared
+    union signature type-safe.
+    """
+    if operator.gt(lower, upper):
+        return True
+    return inclusive and operator.eq(lower, upper)
+
+
 class FieldInfo:
     """Information about a configuration field.
 
@@ -411,22 +540,32 @@ class FieldInfo:
     Attributes:
         default: Default value if env var not set (or `_MISSING` if required)
         default_factory: Callable that returns a default value (for mutable defaults)
-        alias: Alternative environment variable name (overrides prefix)
+        alias: Primary alternative environment variable name (overrides prefix),
+            or None when the field reads its prefixed field name
+        aliases: Every declared alias in priority order, as an immutable
+            tuple. Empty when no alias is declared (including the legacy
+            `alias=""`); `alias` is always `aliases[0]` when aliases exist.
         description: Human-readable description for documentation
         metadata: Read-only, user-defined mapping (for example ownership or
             classification tags). Never rendered by `describe()`,
             `generate_env_example()`, or any `repr()`
-        ge: Greater-than-or-equal constraint (>=)
-        le: Less-than-or-equal constraint (<=)
-        gt: Greater-than constraint (>)
-        lt: Less-than constraint (<)
+        ge: Greater-than-or-equal constraint (>=). A numeric bound for
+            `int`/`float`/`Decimal` fields, or a `timedelta`, `datetime`, or
+            `date` bound for the matching temporal field.
+        le: Less-than-or-equal constraint (<=), same accepted value families.
+        gt: Greater-than constraint (>), same accepted value families.
+        lt: Less-than constraint (<), same accepted value families.
         min_length: Minimum string length
         max_length: Maximum string length
         regex: Regular expression pattern to match
         starts_with: Required string prefix
         ends_with: Required string suffix
-        strip: Strip mode for string values (bool, char-set str, or re.Pattern)
+        strip: Strip mode for raw string and date values (bool, char-set str, or re.Pattern)
         choices: List of allowed values
+        case_sensitive: Whether plain-string matching (``Literal[...]`` members
+            and ``choices`` entries) is case-sensitive (default True). When
+            False, inputs match via ``str.casefold()`` and normalize to the
+            canonical declared spelling
         validator: Custom validation/transformation hook
         before_validators: `field_validator(mode="before")` hooks attached to
             this field (wired by the metaclass, not settable via `Field()`)
@@ -443,6 +582,12 @@ class FieldInfo:
             literal string defaults; `Field(interpolate=None)` stores the
             fallback `True` and inherits the class-level `interpolate_values`
             setting at load time
+        finite: Tri-state finiteness override for `float`/`Decimal` values.
+            `True` rejects `NaN` and `+inf`/`-inf`, `False` accepts them on an
+            unbounded field, and `None` inherits the owning section's
+            `allow_non_finite` policy at
+            load/introspection time (resolved to a `bool` by
+            `with_class_defaults()`)
         sensitive: Whether the field's value is masked in errors, ``repr()``,
             ``describe()``, and generated `.env.example` output (default False)
         required: Whether the field is required (computed from default)
@@ -455,12 +600,13 @@ class FieldInfo:
     default: Any
     default_factory: Callable[[], Any] | None
     alias: str | None
+    aliases: tuple[str, ...]
     description: str | None
     metadata: Mapping[str, Any]
-    ge: int | float | Decimal | None
-    le: int | float | Decimal | None
-    gt: int | float | Decimal | None
-    lt: int | float | Decimal | None
+    ge: BoundValue | None
+    le: BoundValue | None
+    gt: BoundValue | None
+    lt: BoundValue | None
     min_length: int | None
     max_length: int | None
     regex: str | None
@@ -469,6 +615,7 @@ class FieldInfo:
     ends_with: str | None
     strip: bool | str | re.Pattern[str] | None
     choices: list[Any] | None
+    case_sensitive: bool
     validator: Callable[[Any, ValidatorContext], Any] | None
     before_validators: list[_ValidatorHook]
     after_validators: list[_ValidatorHook]
@@ -480,25 +627,27 @@ class FieldInfo:
     _url_unquote_inherited: bool
     _interpolate: bool
     _interpolate_inherited: bool
+    finite: bool | None
     resolve_path: bool
     require_exists: bool
     sensitive: bool
     required: bool
+    _explicit_required: bool
 
     def __init__(
         self,
         default: Any = _MISSING,
         *,
         default_factory: Callable[[], Any] | None = None,
-        alias: str | None = None,
+        alias: str | Sequence[str] | None = None,
         description: str | None = None,
         # User-defined metadata
         metadata: Mapping[str, Any] | None = None,
-        # Numeric validation
-        ge: int | float | Decimal | None = None,
-        le: int | float | Decimal | None = None,
-        gt: int | float | Decimal | None = None,
-        lt: int | float | Decimal | None = None,
+        # Bound validation
+        ge: BoundValue | None = None,
+        le: BoundValue | None = None,
+        gt: BoundValue | None = None,
+        lt: BoundValue | None = None,
         # String validation
         min_length: int | None = None,
         max_length: int | None = None,
@@ -509,6 +658,8 @@ class FieldInfo:
         strip: bool | str | re.Pattern[str] | None = None,
         # General validation
         choices: list[Any] | None = None,
+        # Case-insensitive plain-string member matching
+        case_sensitive: bool = True,
         # Custom validation
         validator: Callable[[Any, ValidatorContext], Any] | None = None,
         # Collection validation
@@ -522,6 +673,8 @@ class FieldInfo:
         url_unquote: bool | None = None,
         # Value fidelity options
         interpolate: bool | None = None,
+        # Numeric finiteness override
+        finite: bool | None = None,
         # Path options
         resolve_path: bool = True,
         require_exists: bool = False,
@@ -532,24 +685,59 @@ class FieldInfo:
         if default is not _MISSING and default is not ... and default_factory is not None:
             raise ValueError("Cannot specify both 'default' and 'default_factory'")
 
-        # Treat ellipsis as _MISSING (Pydantic-style required indicator)
+        # Preserve explicit ellipsis (`Field(...)`) before normalizing it to
+        # `_MISSING` so `Optional[T] = Field(...)` stays required (matching
+        # `Required` and bare `...`), while `Optional[T] = Field()` still
+        # defaults to `None`.
+        explicit_required = default is ... and default_factory is None
         if default is ...:
             default = _MISSING
 
-        # Validate numeric constraint types
-        for param_name, param_value in [("ge", ge), ("le", le), ("gt", gt), ("lt", lt)]:
+        # Validate ge/le/gt/lt bound types and the value family they constrain.
+        bounds: list[tuple[str, BoundValue, str]] = []
+        for param_name, param_value in (("ge", ge), ("le", le), ("gt", gt), ("lt", lt)):
             if param_value is None:
                 continue
-            if not isinstance(param_value, (int, float, Decimal)):
+            family = _bound_family(param_value)
+            if family is None:
                 raise TypeError(
-                    f"{param_name} must be int, float, or Decimal, got {type(param_value).__name__}"
+                    f"{param_name} must be int, float, Decimal, timedelta, datetime, or date, "
+                    f"got {type(param_value).__name__}"
                 )
-            # A NaN bound never compares true, so it would silently disable the
-            # constraint (and hide itself from the contradiction checks below).
-            if isinstance(param_value, float) and math.isnan(param_value):
-                raise ValueError(f"{param_name} cannot be NaN")
-            if isinstance(param_value, Decimal) and param_value.is_nan():
-                raise ValueError(f"{param_name} cannot be NaN")
+            if family == "numeric":
+                # A NaN bound never compares true, so it would silently disable
+                # the constraint (and hide itself from the contradiction checks
+                # below). Infinite bounds remain valid.
+                if isinstance(param_value, float) and math.isnan(param_value):
+                    raise ValueError(f"{param_name} cannot be NaN")
+                if isinstance(param_value, Decimal) and param_value.is_nan():
+                    raise ValueError(f"{param_name} cannot be NaN")
+            bounds.append((param_name, param_value, family))
+
+        # One field holds one scalar family, so every bound must name the same
+        # one: a date bound can never order a timedelta value.
+        if len({family for _, _, family in bounds}) > 1:
+            declared_bounds = ", ".join(
+                f"{param_name}={_format_bound(param_value)} ({family})"
+                for param_name, param_value, family in bounds
+            )
+            raise ValueError(
+                f"ge, le, gt, and lt bounds must all constrain the same value family; "
+                f"got {declared_bounds}"
+            )
+
+        # A naive and a timezone-aware datetime raise TypeError when compared,
+        # so a field that mixes them could never satisfy its own bounds. A
+        # ``tzinfo`` whose ``utcoffset()`` is ``None`` is naive, exactly as
+        # ``datetime`` itself treats it.
+        aware_bounds = {
+            bound.utcoffset() is not None for _, bound, _ in bounds if isinstance(bound, datetime)
+        }
+        if len(aware_bounds) > 1:
+            raise ValueError(
+                "datetime bounds must be either all timezone-aware or all naive; "
+                "a naive and an aware datetime cannot be compared"
+            )
 
         # Validate length/size constraint types
         for param_name, param_value in [
@@ -591,21 +779,50 @@ class FieldInfo:
         if validator is not None and not callable(validator):
             raise TypeError(f"validator must be callable, got {type(validator).__name__}")
 
-        # Validate the tri-state value-fidelity options: None inherits the
+        # Validate the tri-state class-policy overrides: None inherits the
         # class-level setting, anything else must be a real bool so a
         # misspelled string such as "false" cannot silently read as truthy.
         for option_name, option_value in (
             ("url_unquote", url_unquote),
             ("interpolate", interpolate),
+            ("finite", finite),
         ):
             if option_value is not None and not isinstance(option_value, bool):
                 raise TypeError(
                     f"{option_name} must be bool or None, got {type(option_value).__name__}"
                 )
 
+        # A bounded numeric field always requires a finite value (NaN compares
+        # false against every bound), so permitting non-finite values on one
+        # would declare a constraint the loader can never honour.
+        if finite is False and bounds:
+            raise ValueError(
+                "finite=False cannot be combined with ge, le, gt, or lt bounds; "
+                "a bounded field always requires a finite value"
+            )
+
         # Validate the sensitive display flag
         if not isinstance(sensitive, bool):
             raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
+
+        if not isinstance(case_sensitive, bool):
+            raise TypeError(f"case_sensitive must be bool, got {type(case_sensitive).__name__}")
+
+        # A case-insensitive match normalizes a matching input to one declared
+        # spelling, so two plain-str choices indistinguishable under casefold
+        # would make that canonical spelling depend on declaration order.
+        # Report only the colliding positions (never the values): `Field()`
+        # runs before the metaclass sees the field annotation, so a SecretStr
+        # or other sensitive field can never leak a secret through this error.
+        if not case_sensitive and choices is not None:
+            colliding_indices = casefold_collision_indices(choices)
+            if colliding_indices is not None:
+                first_idx, second_idx = colliding_indices
+                raise ValueError(
+                    "case_sensitive=False requires choices to be unique under "
+                    f"str.casefold(); choices entries at indices {first_idx} and "
+                    f"{second_idx} have the same casefolded spelling"
+                )
 
         # Validate user metadata. A shallow snapshot isolates the stored mapping
         # from later mutation of the caller's dict, and the read-only proxy makes
@@ -621,10 +838,20 @@ class FieldInfo:
             normalized_metadata = MappingProxyType(dict(metadata))
 
         # Validate contradictory constraints
-        if ge is not None and le is not None and ge > le:
-            raise ValueError(f"ge ({ge}) cannot be greater than le ({le})")
-        if gt is not None and lt is not None and gt >= lt:
-            raise ValueError(f"gt ({gt}) must be less than lt ({lt})")
+        if ge is not None and le is not None and _bounds_conflict(ge, le, inclusive=False):
+            raise ValueError(
+                f"ge ({_format_bound(ge)}) cannot be greater than le ({_format_bound(le)})"
+            )
+        if gt is not None and lt is not None and _bounds_conflict(gt, lt, inclusive=True):
+            raise ValueError(f"gt ({_format_bound(gt)}) must be less than lt ({_format_bound(lt)})")
+        if ge is not None and lt is not None and _bounds_conflict(ge, lt, inclusive=True):
+            raise ValueError(
+                f"ge ({_format_bound(ge)}) cannot be greater than or equal to lt ({_format_bound(lt)})"
+            )
+        if gt is not None and le is not None and _bounds_conflict(gt, le, inclusive=True):
+            raise ValueError(
+                f"gt ({_format_bound(gt)}) cannot be greater than or equal to le ({_format_bound(le)})"
+            )
         if min_length is not None and max_length is not None and min_length > max_length:
             raise ValueError(
                 f"min_length ({min_length}) cannot be greater than max_length ({max_length})"
@@ -636,11 +863,16 @@ class FieldInfo:
 
         self.default = default
         self.default_factory = default_factory
-        self.alias = alias
+        # `aliases` is the ordered source of truth; `alias` keeps the legacy
+        # scalar contract, including the preserved `alias=""` spelling.
+        self.aliases = normalize_aliases(alias)
+        self.alias = (
+            alias if isinstance(alias, str) else (self.aliases[0] if self.aliases else None)
+        )
         self.description = description
         self.metadata = normalized_metadata
 
-        # Numeric constraints
+        # Bound constraints
         self.ge = ge
         self.le = le
         self.gt = gt
@@ -666,6 +898,7 @@ class FieldInfo:
 
         # General constraints
         self.choices = choices
+        self.case_sensitive = case_sensitive
 
         # Custom validation hook
         self.validator = validator
@@ -695,6 +928,10 @@ class FieldInfo:
         self._interpolate = True if interpolate is None else interpolate
         self._interpolate_inherited = interpolate is None
 
+        # Numeric finiteness stays tri-state until `with_class_defaults()`
+        # resolves it against the owning section's `allow_non_finite` policy.
+        self.finite = finite
+
         # Path options
         self.resolve_path = resolve_path
         self.require_exists = require_exists
@@ -704,6 +941,25 @@ class FieldInfo:
 
         # Mark if field is required
         self.required = default is _MISSING and default_factory is None
+        self._explicit_required = explicit_required
+
+    @property
+    def fallback_aliases(self) -> tuple[str, ...]:
+        """The declared aliases after the primary one, in priority order."""
+        return self.aliases[1:]
+
+    @property
+    def bound_family(self) -> Literal["numeric", "timedelta", "datetime", "date"] | None:
+        """The value family the declared `ge`/`le`/`gt`/`lt` bounds constrain.
+
+        `None` when the field declares no bound. Every non-`None` bound shares
+        one family (mixed families are rejected at construction), so the first
+        declared bound names it.
+        """
+        for bound in (self.ge, self.le, self.gt, self.lt):
+            if bound is not None:
+                return _bound_family(bound)
+        return None
 
     @property
     def url_unquote(self) -> bool:
@@ -734,21 +990,26 @@ class FieldInfo:
         *,
         url_unquote: bool,
         interpolate: bool,
+        allow_non_finite: bool = True,
         always_copy: bool = False,
     ) -> "FieldInfo":
         """Resolve inherited field options against the section's effective settings.
 
-        `url_unquote` and `interpolate` are tri-state at the `Field()` level:
-        unset inherits the section's resolved policy, while an explicit value
-        wins. Resolving here — once per field per load, against the section
-        policies in force (which a nested section inherits from its enclosing
-        section unless overridden by the nested class or an intermediate
-        base/mixin) — hands the coercion pipeline a snapshot whose
-        `url_unquote` and `interpolate` already hold their effective values.
+        `url_unquote`, `interpolate`, and `finite` are tri-state at the
+        `Field()` level: unset inherits the section's resolved policy, while an
+        explicit value wins. Resolving here — once per field per load, against
+        the section policies in force (which a nested section inherits from its
+        enclosing section unless overridden by the nested class or an
+        intermediate base/mixin) — hands the coercion pipeline a snapshot whose
+        `url_unquote`, `interpolate`, and `finite` already hold their effective
+        values.
 
         Args:
             url_unquote: The section's effective `url_unquote_secrets` policy.
             interpolate: The section's effective `interpolate_values` policy.
+            allow_non_finite: The section's effective `allow_non_finite`
+                policy; an unset `finite` resolves to its negation. Defaults
+                to the backward-compatible permissive policy.
             always_copy: When True, always return an independent shallow
                 snapshot (with copied `choices` and validator-hook lists) so
                 public introspection callers cannot mutate the class's live
@@ -756,15 +1017,17 @@ class FieldInfo:
 
         Returns:
             This same object when *always_copy* is False and every option
-            already holds its effective value (the common load-path case),
-            else a copy carrying the resolved values.
+            already holds its effective value, else a copy carrying the
+            resolved values.
         """
         effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
         effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
+        effective_finite = self.finite if self.finite is not None else not allow_non_finite
         if (
             not always_copy
             and self.url_unquote == effective_url_unquote
             and self.interpolate == effective_interpolate
+            and self.finite == effective_finite
         ):
             return self
         resolved = copy.copy(self)
@@ -772,6 +1035,7 @@ class FieldInfo:
         resolved._interpolate = effective_interpolate
         resolved._url_unquote_inherited = False
         resolved._interpolate_inherited = False
+        resolved.finite = effective_finite
         if always_copy:
             if resolved.choices is not None:
                 resolved.choices = list(resolved.choices)
@@ -786,6 +1050,7 @@ class FieldInfo:
             (self.default is other.default or self.default == other.default)
             and self.default_factory == other.default_factory
             and self.alias == other.alias
+            and self.aliases == other.aliases
             and self.description == other.description
             and self.metadata == other.metadata
             and self.ge == other.ge
@@ -799,6 +1064,7 @@ class FieldInfo:
             and self.ends_with == other.ends_with
             and self.strip == other.strip
             and self.choices == other.choices
+            and self.case_sensitive == other.case_sensitive
             and self.validator == other.validator
             and self.before_validators == other.before_validators
             and self.after_validators == other.after_validators
@@ -810,10 +1076,12 @@ class FieldInfo:
             and self._url_unquote_inherited == other._url_unquote_inherited
             and self._interpolate == other._interpolate
             and self._interpolate_inherited == other._interpolate_inherited
+            and self.finite == other.finite
             and self.resolve_path == other.resolve_path
             and self.require_exists == other.require_exists
             and self.sensitive == other.sensitive
             and self.required == other.required
+            and self._explicit_required == other._explicit_required
         )
 
     def get_default(self) -> Any:
@@ -850,6 +1118,8 @@ class FieldInfo:
             parts.append(f"default_factory={self.default_factory!r}")
         if self.alias:
             parts.append(f"alias={self.alias!r}")
+        if self.fallback_aliases:
+            parts.append(f"fallback_aliases={self.fallback_aliases!r}")
         if self.description:
             parts.append(f"description={self.description!r}")
 
@@ -880,6 +1150,8 @@ class FieldInfo:
                 if self.sensitive and self.choices
                 else f"choices={self.choices!r}"
             )
+        if not self.case_sensitive:
+            parts.append("case_sensitive=False")
         if self.validator is not None:
             parts.append(f"validator={_validator_name(self.validator)}")
         if self.min_items is not None:
@@ -894,6 +1166,8 @@ class FieldInfo:
             parts.append(f"url_unquote={self.url_unquote!r}")
         if self.interpolate is not True:
             parts.append(f"interpolate={self.interpolate!r}")
+        if self.finite is not None:
+            parts.append(f"finite={self.finite!r}")
         if self.sensitive:
             parts.append("sensitive=True")
 
@@ -904,13 +1178,13 @@ def Field(
     default: Any = _MISSING,
     *,
     default_factory: Callable[[], Any] | None = None,
-    alias: str | None = None,
+    alias: str | Sequence[str] | None = None,
     description: str | None = None,
     metadata: Mapping[str, Any] | None = None,
-    ge: int | float | Decimal | None = None,
-    le: int | float | Decimal | None = None,
-    gt: int | float | Decimal | None = None,
-    lt: int | float | Decimal | None = None,
+    ge: BoundValue | None = None,
+    le: BoundValue | None = None,
+    gt: BoundValue | None = None,
+    lt: BoundValue | None = None,
     min_length: int | None = None,
     max_length: int | None = None,
     regex: str | None = None,
@@ -918,6 +1192,7 @@ def Field(
     ends_with: str | None = None,
     strip: bool | str | re.Pattern[str] | None = None,
     choices: list[Any] | None = None,
+    case_sensitive: bool = True,
     validator: Callable[[Any, ValidatorContext], Any] | None = None,
     min_items: int | None = None,
     max_items: int | None = None,
@@ -925,6 +1200,7 @@ def Field(
     separator: str = ",",
     url_unquote: bool | None = None,
     interpolate: bool | None = None,
+    finite: bool | None = None,
     resolve_path: bool = True,
     require_exists: bool = False,
     sensitive: bool = False,
@@ -949,18 +1225,32 @@ def Field(
           the factory; a factory returning a shared object keeps it shared
 
     Args:
-        default: Default value if environment variable not set. Use `...` (ellipsis)
-            or omit for required fields. Use a value for optional fields. Literal
-            defaults must be deep-copyable (deep-copied per load); use
-            `default_factory` for values that are not (locks, sockets).
+        default: Default value if environment variable not set. Omit for
+            required non-`Optional` fields (`Optional[T]` defaults to `None`).
+            Pass `...` (ellipsis) to mark any field explicitly required,
+            including `Optional[T]` and `Optional[NestedConfig]` annotations
+            (equivalent to `Required` and bare `...`). Use a value for optional
+            fields with a default. Literal defaults must be deep-copyable
+            (deep-copied per load); use `default_factory` for values that are
+            not (locks, sockets).
         default_factory: Callable that returns a default value. Prefer this over a
             mutable `default` (e.g. a list or dict) to avoid the per-load deep-copy
             cost; the factory is invoked on every load and its result is handed
             out as-is, never copied — construct new values inside the factory.
             Example: `default_factory=list`
-        alias: Alternative environment variable name to read from. When set, the
-            field name is not used for env var lookup, and `env_prefix` is NOT applied.
-            Example: `alias="DATABASE_URL"` reads from `DATABASE_URL` regardless of prefix.
+        alias: Alternative environment variable name(s) to read from. A `str`
+            declares one alias; an ordered `Sequence[str]` (list or tuple)
+            declares a fallback list tried in order. When set, the field name
+            is not used for env var lookup and `env_prefix` is NOT applied.
+            Lookup prefers the higher-priority source across every alias
+            before falling back to the other source, so a committed `.env`
+            value cannot silently override a fallback alias set in the
+            process environment (or vice versa under `override=True`).
+            Rejects `bytes`/`bytearray`, unordered `set`/`frozenset`, empty
+            sequences, blank or non-`str` entries, and duplicate names.
+            Example: `alias="DATABASE_URL"` reads from `DATABASE_URL`
+            regardless of prefix; `alias=["NEW_KEY", "OLD_KEY"]` reads
+            `NEW_KEY` first and falls back to `OLD_KEY`.
         description: Human-readable description shown in `describe()` output and
             `generate_env_example()` files. Useful for team documentation.
         metadata: Read-only, user-defined mapping attached to the field, for
@@ -971,13 +1261,19 @@ def Field(
             not change it, and redeclaring the field replaces it. It is never
             rendered by `describe()`, `generate_env_example()`, or any
             `repr()`. Example: `metadata={"owner": "platform"}`
-        ge: Greater than or equal to (>=). For int, float, and Decimal fields.
-            Example: `ge=1` ensures value >= 1
-        le: Less than or equal to (<=). For int, float, and Decimal fields.
+        ge: Greater than or equal to (>=). For int, float, Decimal, timedelta,
+            datetime, and date fields; the bound's value family must match the
+            field's declared type.
+            Example: `ge=1` ensures value >= 1, `ge=timedelta(minutes=5)`
+            ensures a duration is at least five minutes
+        le: Less than or equal to (<=). For int, float, Decimal, timedelta,
+            datetime, and date fields.
             Example: `le=65535` ensures value <= 65535
-        gt: Greater than (>). For int, float, and Decimal fields.
+        gt: Greater than (>). For int, float, Decimal, timedelta, datetime,
+            and date fields.
             Example: `gt=0` ensures value > 0
-        lt: Less than (<). For int, float, and Decimal fields.
+        lt: Less than (<). For int, float, Decimal, timedelta, datetime, and
+            date fields.
             Example: `lt=100` ensures value < 100
         min_length: Minimum string length (inclusive). For str and SecretStr fields.
             Example: `min_length=8` ensures string is at least 8 characters
@@ -992,7 +1288,7 @@ def Field(
             SecretStr and DSN types like HttpUrl, PostgresDsn, RedisDsn).
             Example: `ends_with=".sig"` ensures the value ends with ".sig"
         strip: Strip mode applied to the raw string before coercion. Applies to
-            str, SecretStr, their Optional forms, and str subclasses (e.g. HttpUrl):
+            str, SecretStr, date, their Optional forms, and str subclasses (e.g. HttpUrl):
 
             - `None` (default): inherit the class-level `strip_strings` setting
             - `True`: strip leading/trailing whitespace (`value.strip()`)
@@ -1003,6 +1299,21 @@ def Field(
             Example: `strip=True` or `strip=",'\""`
         choices: List of allowed values. The env var value must be in this list
             (after type coercion). Example: `choices=["dev", "test", "prod"]`
+        case_sensitive: Whether plain-string matching is case-sensitive.
+            Default True: a `Literal[...]` member or `choices` entry must be
+            spelled exactly. `False` matches plain-string inputs via
+            `str.casefold()` and normalizes them to the canonical declared
+            spelling, so `LOG_LEVEL=debug` loads as `"DEBUG"` for
+            `Literal["DEBUG", "INFO"]`. It requires a plain `str` (or
+            `str | None`) field carrying `choices` with at least one
+            plain-string entry, or a `Literal[...]` with at least one
+            plain-string member (mixed forms such as `Literal[1, "auto"]`
+            are supported). `SecretStr`/DSN types, `Enum` fields, fields with
+            nothing casefoldable to match, and member lists with a casefold
+            collision (`choices=["Dev", "dev"]`, `Literal["Dev", "dev"]`)
+            are rejected at declaration time, since the canonical spelling
+            would be ambiguous or the flag inert. Example:
+            `case_sensitive=False, choices=["DEBUG", "INFO"]`
         validator: Custom hook called with the coerced, built-in-constraint-validated
             value and a `ValidatorContext`; its return value becomes the final field
             value (built-in constraints are NOT re-run on a transformed value).
@@ -1036,6 +1347,13 @@ def Field(
             is opaque — a token, password, or JSON blob containing `$` — and
             `$` text must survive byte-for-byte. Values from the process
             environment and `load_from_dict()` are never interpolated.
+        finite: Whether to reject `NaN`, `+inf`, and `-inf` on this `float` or
+            `Decimal` field (including their `Optional` forms). `None` (default)
+            inherits the class-level `allow_non_finite` policy; `True` requires
+            a finite value; `False` accepts non-finite values. Declaring
+            `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises
+            `ValueError`, and an explicit `finite` on any other field type
+            raises `TypeError` when the class is defined.
         resolve_path: Whether to resolve Path values (expanduser + resolve).
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.
@@ -1055,14 +1373,23 @@ def Field(
 
     Raises:
         ValueError: If both `default` and `default_factory` are specified,
-            if constraint values are invalid (e.g., `ge > le`, or a NaN
-            numeric bound), if `min_length > max_length`, if `uuid_version`
-            is not 1/3/4/5, or if `strip` is an empty string
-        TypeError: If numeric constraints (`ge`, `le`, `gt`, `lt`) are not
-            int, float, or Decimal, if `starts_with`/`ends_with` are not str,
+            if constraint values are invalid (e.g., `ge > le`, `gt >= lt`,
+            `ge >= lt`, `gt >= le`, a NaN numeric bound, bounds from different
+            value families, or mixed naive and timezone-aware datetime
+            bounds), if `min_length > max_length`, if `uuid_version`
+            is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
+            or repeated name, if `finite=False` is combined with any bound,
+            if `case_sensitive=False` names `choices` entries that collide
+            under `str.casefold()`, or if `strip` is an empty string
+        TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
+            Decimal, timedelta, datetime, or date (bool is rejected), if
+            `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
-            a bytes pattern is also rejected), if `url_unquote` / `interpolate`
-            are neither a bool nor None, if `sensitive` is not a bool, or if
+            a bytes pattern is also rejected), if `alias` is not a str, an
+            ordered sequence of str, or None (bytes, bytearray, and sets are
+            rejected), if `url_unquote` / `interpolate` / `finite`
+            are neither a bool nor None, if `case_sensitive` or `sensitive` is
+            not a bool, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
@@ -1080,8 +1407,14 @@ def Field(
             # With validation
             port: int = Field(default=8000, ge=1, le=65535)
 
+            # Temporal bounds: the bound's value family must match the field type
+            cache_ttl: timedelta = Field(default=timedelta(minutes=5), ge=timedelta(minutes=1))
+
             # With alias (overrides env_prefix)
             postgres_dsn: str = Field(alias="DATABASE_URL")
+
+            # With ordered fallback aliases (rename without downtime)
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
 
             # Mutable default with default_factory
             hosts: list[str] = Field(default_factory=list)
@@ -1097,6 +1430,11 @@ def Field(
 
             # Choice validation
             env: str = Field(default="dev", choices=["dev", "test", "prod"])
+
+            # Case-insensitive matching, normalized to the declared spelling
+            log_level: str = Field(
+                default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False
+            )
 
             # SecretStr with length constraint
             api_key: SecretStr = Field(min_length=32)
@@ -1139,6 +1477,7 @@ def Field(
         ends_with=ends_with,
         strip=strip,
         choices=choices,
+        case_sensitive=case_sensitive,
         validator=validator,
         min_items=min_items,
         max_items=max_items,
@@ -1146,6 +1485,7 @@ def Field(
         separator=separator,
         url_unquote=url_unquote,
         interpolate=interpolate,
+        finite=finite,
         resolve_path=resolve_path,
         require_exists=require_exists,
         sensitive=sensitive,

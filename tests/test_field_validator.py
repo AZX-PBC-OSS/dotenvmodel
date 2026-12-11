@@ -2,6 +2,7 @@
 
 import functools
 import logging
+from datetime import UTC, date, datetime
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
@@ -334,6 +335,31 @@ class TestFieldValidatorTypedBeforeResults:
 
         with pytest.raises(TypeCoercionError, match="non-str value of type bool"):
             Config.load_from_dict({"RETRIES": "1"})
+
+    def test_date_result_loads_unchanged(self) -> None:
+        released = date(2025, 1, 15)
+
+        class Config(DotEnvConfig):
+            released_on: date = Field()
+
+            @field_validator("released_on", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> date:
+                return released
+
+        assert Config.load_from_dict({"RELEASED_ON": "ignored"}).released_on is released
+
+    def test_datetime_result_rejected_for_date_field(self) -> None:
+        """datetime subclasses date, so a date field must refuse a timestamp."""
+
+        class Config(DotEnvConfig):
+            released_on: date = Field()
+
+            @field_validator("released_on", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> date:
+                return datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+
+        with pytest.raises(TypeCoercionError, match="non-str value of type datetime"):
+            Config.load_from_dict({"RELEASED_ON": "ignored"})
 
     def test_list_result_loads_with_elements_untouched(self) -> None:
         class Config(DotEnvConfig):
@@ -1094,6 +1120,23 @@ class TestFieldValidatorContext:
         assert len(after_contexts) == 1
         assert after_contexts[0].field_name == "token"
         assert after_contexts[0].env_var_name == "SECRET_TOKEN"
+
+    def test_context_names_the_matched_fallback_alias(self) -> None:
+        contexts: list[ValidatorContext] = []
+
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+            @field_validator("api_key")
+            def spy(self, value: str, ctx: ValidatorContext) -> str:
+                contexts.append(ctx)
+                return value
+
+        Config.load_from_dict({"OLD_API_KEY": "legacy"})
+
+        assert len(contexts) == 1
+        assert contexts[0].field_name == "api_key"
+        assert contexts[0].env_var_name == "OLD_API_KEY"
 
 
 class TestFieldValidatorWiring:

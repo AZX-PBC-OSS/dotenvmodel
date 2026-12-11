@@ -1,8 +1,8 @@
 """Rendering of parseable example values for scalars, collections and factories.
 
 ``format_default`` renders values in the format dotenvmodel itself parses:
-``timedelta``, ``datetime``, ``Decimal`` and ``UUID`` defaults take their
-``.env`` wire form in ``.env.example`` output, factories are invoked once,
+``timedelta``, ``datetime``, ``date``, ``Decimal`` and ``UUID`` defaults take
+their ``.env`` wire form in ``.env.example`` output, factories are invoked once,
 collections are joined with the field's separator, dicts as ``key=value``
 pairs, and ``Json`` fields as JSON. Collection items and ``dict`` keys take
 the same scalar wire form, ``Enum`` unwrapping, and ``BaseDsn``/``SecretStr``
@@ -560,6 +560,23 @@ class TestParseableRendering:
         unrep_example = UnrepresentableConfig.generate_env_example()
         assert _generated_value(unrep_example, "CONTROL") == "<<set per environment>>"
         assert _generated_value(unrep_example, "CONTROL_BYTES") == "<<set per environment>>"
+
+    def test_case_insensitive_literal_default_round_trips_to_its_canonical_member(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(default="debug", case_sensitive=False)
+            mode: Literal[1, "auto"] = Field(default="AUTO", case_sensitive=False)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "LOG_LEVEL") == '"debug"'
+        assert _generated_value(example, "MODE") == "AUTO"
+        _write_generated_env_file(tmp_path, example)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        defaults = Config.load_from_dict({})
+        assert loaded.log_level == defaults.log_level == "DEBUG"
+        assert loaded.mode == defaults.mode == "auto"
 
     def test_json_list_default_rendered_as_json(self) -> None:
         class Config(DotEnvConfig):
@@ -1659,13 +1676,27 @@ class TestScalarDefaultGuards:
         assert full.startswith(truncated.removesuffix("..."))
         assert len(truncated) < len(full)
 
-    def test_bare_date_default_keeps_repr_fallback(self) -> None:
+    def test_date_default_renders_iso_date_and_round_trips(self, tmp_path: Path) -> None:
         class Config(DotEnvConfig):
             released: date = Field(default=date(2025, 1, 15))
 
-        value = _generated_value(Config.generate_env_example(), "RELEASED")
+        example = Config.generate_env_example()
+        assert _generated_value(example, "RELEASED") == "2025-01-15"
+        assert _write_generated_env_file(tmp_path, example)["RELEASED"] == "2025-01-15"
 
-        assert value == "datetime.date(2025, 1, 15)"
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.released == date(2025, 1, 15)
+
+    def test_date_collection_default_renders_iso_dates(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            releases: list[date] = Field(default=[date(2025, 1, 15), date(2025, 2, 28)])
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "RELEASES") == "2025-01-15,2025-02-28"
+
+        assert _write_generated_env_file(tmp_path, example)["RELEASES"] == "2025-01-15,2025-02-28"
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.releases == [date(2025, 1, 15), date(2025, 2, 28)]
 
     def test_scalar_render_failure_uses_placeholder(self, caplog) -> None:
         class BrokenDecimal(Decimal):
@@ -1776,3 +1807,161 @@ class TestAssembledRoundTrip:
         )
         assert price_repr in output
         assert "PT1H30M" not in output
+
+
+class TestMultiAliasExampleRendering:
+    """A field's primary name is the emitted variable; fallbacks are documented."""
+
+    def test_fallback_aliases_are_named_in_the_type_comment(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(default="", alias=["NEW_API_KEY", "OLD_API_KEY", "LEGACY_API_KEY"])
+
+        lines = Config.generate_env_example().splitlines()
+
+        assert "# Type: str | Constraints: fallback_aliases=OLD_API_KEY, LEGACY_API_KEY" in lines
+        assert any(line.startswith("# NEW_API_KEY=") for line in lines)
+        assert not any(line.startswith("OLD_API_KEY=") for line in lines)
+
+    def test_single_alias_emits_no_fallback_comment(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(default="", alias="DATABASE_URL")
+
+        output = Config.generate_env_example()
+
+        assert "fallback_aliases" not in output
+        assert any(line.startswith("# DATABASE_URL=") for line in output.splitlines())
+
+
+class TestOptionalNestedExampleRendering:
+    """An optional section renders its real leaves, and one uncomment activates it."""
+
+    def test_optional_section_leaves_are_rendered_with_their_defaults(self) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            port: int = Field(default=10)
+            label: str = Field(default="section-label")
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "APP_SECTION_PORT") == "10"
+        assert _generated_value(example, "APP_SECTION_LABEL") == '"section-label"'
+        # The section's own env var is never read, so it is not rendered as one.
+        assert not any(line.startswith("# APP_SECTION=") for line in example.splitlines())
+
+    def test_generated_leaves_round_trip_into_an_active_section(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            port: int = Field(default=10)
+            label: str = Field(default="section-label")
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        assert Config.load(env_dir=tmp_path, read_environ=False, load_local=False).section is None
+
+        _write_generated_env_file(tmp_path, Config.generate_env_example())
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.section is not None
+        assert loaded.section.port == 10
+        assert loaded.section.label == "section-label"
+
+
+class _TierSection(DotEnvConfig):
+    env_prefix = "APP_TIER_"
+    tier: Literal["Dev", "Prod"] = Field(
+        default="dev",
+        alias=["APP_TIER_NEW", "APP_TIER_OLD"],
+        case_sensitive=False,
+    )
+    token: SecretStr = Field(
+        default=SecretStr("unset"), alias=["APP_TIER_NEW_TOKEN", "APP_TIER_OLD_TOKEN"]
+    )
+
+
+class _MetricsSection(DotEnvConfig):
+    env_prefix = "APP_METRICS_"
+    launch: date = Field(default=date(2025, 6, 1), ge=date(2020, 1, 1), le=date(2030, 1, 1))
+    ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class FeatureRoundTripApp(DotEnvConfig):
+    """A root combining every assembled field feature for the `.env.example`
+    round trip."""
+
+    env_prefix = "APP_"
+    allow_non_finite = False
+    service: _TierSection | None = Field(default=None)
+    metrics: _MetricsSection = Field(default_factory=_MetricsSection)
+
+
+class TestAssembledTypeFeaturesRoundTrip:
+    """The generated `.env.example` of the fully assembled feature
+    combination is a loadable `.env`: uncommenting any optional section's leaf
+    activates it, every wire value re-coerces to its typed default, and a
+    reload through a fallback alias re-canonicalizes."""
+
+    def test_example_renders_every_feature_in_wire_form(self) -> None:
+        example = FeatureRoundTripApp.generate_env_example()
+
+        assert _generated_value(example, "APP_TIER_NEW") == '"dev"'
+        assert _generated_value(example, "APP_METRICS_LAUNCH") == "2025-06-01"
+        assert _generated_value(example, "APP_METRICS_RATIO") == "0.5"
+        # The sensitive default stays a commented placeholder...
+        assert "# APP_TIER_NEW_TOKEN=your_secret_here" in example
+        # ...and the feature markers reach the type comments.
+        assert (
+            "# Type: Literal[Dev, Prod] | Constraints: case_insensitive, "
+            "fallback_aliases=APP_TIER_OLD" in example
+        )
+        assert "# Type: date | Constraints: ge=2020-01-01, le=2030-01-01" in example
+        assert "# Type: float | Constraints: ge=0.0, le=1.0, finite" in example
+
+    def test_uncommented_example_activates_the_optional_section_and_round_trips(
+        self, tmp_path: Path
+    ) -> None:
+        example = FeatureRoundTripApp.generate_env_example()
+        _write_generated_env_file(tmp_path, example, skip_values=frozenset({"your_secret_here"}))
+
+        loaded = FeatureRoundTripApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.service is not None
+        # The declared default "dev" canonicalizes to the declared member
+        # spelling once it round-trips through the wire.
+        assert loaded.service.tier == "Dev"
+        assert loaded.service.token.get_secret_value() == "unset"
+        assert loaded.metrics.launch == date(2025, 6, 1)
+        assert loaded.metrics.ratio == 0.5
+
+    def test_reload_through_a_fallback_alias_re_canonicalizes(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text(
+            "APP_TIER_OLD=prod\nAPP_METRICS_LAUNCH=2026-03-01\nAPP_METRICS_RATIO=0.75\n"
+        )
+
+        config = FeatureRoundTripApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert config.service is not None
+        assert config.service.tier == "Prod"
+
+        (tmp_path / ".env").write_text(
+            "APP_TIER_NEW=DEV\nAPP_METRICS_LAUNCH=2026-03-01\nAPP_METRICS_RATIO=0.75\n"
+        )
+        config.reload()
+
+        assert config.service is not None
+        assert config.service.tier == "Dev"
+        assert config.metrics.launch == date(2026, 3, 1)
+
+    def test_a_metrics_only_env_file_leaves_the_optional_section_inactive(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("APP_METRICS_LAUNCH=2026-03-01\nAPP_METRICS_RATIO=0.75\n")
+
+        config = FeatureRoundTripApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert config.service is None
+        assert config.metrics.launch == date(2026, 3, 1)

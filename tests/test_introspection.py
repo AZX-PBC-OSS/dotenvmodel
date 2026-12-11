@@ -9,6 +9,7 @@ secrets those leaves hold.
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -27,7 +28,6 @@ from dotenvmodel import (
     RedisDsn,
     SecretStr,
 )
-from dotenvmodel.fields import FieldInfo
 
 
 class _Section(DotEnvConfig):
@@ -44,6 +44,30 @@ class _Outer(DotEnvConfig):
     env_prefix = "APP_"
     name: str = Field(default="outer")
     section: _Section = Field(default_factory=_Section)
+
+
+# PEP 695 aliases keep the self- and mutual-references lazy, so these cyclic
+# trees are declared the way a user would declare them.
+type _IndirectCycleChild = _IndirectCycleSection | None
+type _IndirectCycleParent = _IndirectCycleRoot | None
+
+
+class _IndirectCycleRoot(DotEnvConfig):
+    env_prefix = "CYCLE_ROOT_"
+    child: _IndirectCycleChild = Field(default=None)
+
+
+class _IndirectCycleSection(DotEnvConfig):
+    env_prefix = "CYCLE_SECTION_"
+    parent: _IndirectCycleParent = Field(default=None)
+
+
+type _SelfCycleChild = _SelfCycle | None
+
+
+class _SelfCycle(DotEnvConfig):
+    env_prefix = "SELF_CYCLE_"
+    child: _SelfCycleChild = Field(default=None)
 
 
 class TestFieldSpecProperties:
@@ -102,7 +126,20 @@ class TestFieldSpecProperties:
         (spec,) = Config.iter_fields()
 
         with pytest.raises(AttributeError):
-            spec.env_var = "OTHER"  # type: ignore[misc]  # ty: ignore[invalid-assignment]
+            spec.env_vars = ("OTHER",)  # type: ignore[misc]  # ty: ignore[invalid-assignment]
+
+    def test_primary_name_is_the_first_declared_name(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["NEW_KEY", "OLD_KEY"])
+            plain: str = Field(default="")
+
+        api_key, plain = Config.iter_fields()
+
+        assert api_key.env_vars == ("NEW_KEY", "OLD_KEY")
+        assert api_key.env_var == "NEW_KEY"
+        assert plain.env_vars == ("APP_PLAIN",)
+        assert plain.env_var == "APP_PLAIN"
 
     def test_spec_equality_is_stable_across_class_policies(self) -> None:
         class DefaultPolicy(DotEnvConfig):
@@ -226,6 +263,25 @@ class TestIterFields:
         assert spec.field_info.interpolate is False
         assert spec.section_cls is Section
 
+    def test_field_info_carries_the_owning_sections_resolved_finiteness(self) -> None:
+        class Section(DotEnvConfig):
+            ratio: float = Field(default=1.0)
+            amount: Decimal = Field(default=Decimal("1"))
+
+        class StrictRoot(DotEnvConfig):
+            allow_non_finite = False
+            section: Section = Field(default_factory=Section)
+            permissive: float = Field(default=1.0, finite=False)
+
+        specs = {spec.dotted_name: spec for spec in StrictRoot.iter_fields()}
+        standalone = {spec.dotted_name: spec for spec in Section.iter_fields()}
+
+        assert specs["section.ratio"].field_info.finite is True
+        assert specs["section.amount"].field_info.finite is True
+        assert specs["permissive"].field_info.finite is False
+        assert standalone["ratio"].field_info.finite is False
+        assert standalone["amount"].field_info.finite is False
+
     def test_shared_section_resolution_is_isolated_between_parent_policies(self) -> None:
         class Section(DotEnvConfig):
             token: SecretStr = Field(default=SecretStr("x"))
@@ -262,29 +318,94 @@ class TestIterFields:
     )
     def test_cyclic_config_raises_instead_of_recursing(
         self,
-        monkeypatch: pytest.MonkeyPatch,
         introspect: Callable[[type[DotEnvConfig]], object],
     ) -> None:
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
         with pytest.raises(
-            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_IndirectCycleRoot -> _IndirectCycleSection -> _IndirectCycleRoot"
+            ),
         ):
-            introspect(NodeA)
+            introspect(_IndirectCycleRoot)
+
+    def test_optional_section_leaves_are_walked_and_flagged_optional(self) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            token: SecretStr = Field()
+            label: str = Field(default="x")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        specs = list(Root.iter_fields())
+
+        assert [spec.dotted_name for spec in specs] == ["section.token", "section.label"]
+        assert [spec.optional_sections for spec in specs] == [("section",), ("section",)]
+        # The section may legitimately be absent, so its leaves are not required…
+        assert [spec.required for spec in specs] == [False, False]
+        # …while `has_default` still reports each leaf's own declaration.
+        assert [spec.has_default for spec in specs] == [False, True]
+
+    def test_required_optional_section_leaves_reflect_requiredness_and_activation(self) -> None:
+        class MixedSection(DotEnvConfig):
+            env_prefix = "APP_MIXED_"
+            token: SecretStr = Field()
+            label: str = Field(default="x")
+
+        class AllDefaultSection(DotEnvConfig):
+            env_prefix = "APP_ALLDEF_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=5432)
+
+        class OuterWithRequiredInner(DotEnvConfig):
+            env_prefix = "APP_OUTER_"
+            inner: MixedSection | None = Field(...)
+
+        class Root(DotEnvConfig):
+            mixed: MixedSection | None = Field(...)
+            all_default: AllDefaultSection | None = Field(...)
+            absentable_outer: OuterWithRequiredInner | None = Field()
+
+        by_name = {spec.dotted_name: spec for spec in Root.iter_fields()}
+
+        # Required optional section with a required leaf: required leaf stays required.
+        assert by_name["mixed.token"].optional_sections == ()
+        assert by_name["mixed.token"].required is True
+        assert by_name["mixed.token"].required_section_activation == ()
+        assert by_name["mixed.label"].required is False
+        assert by_name["mixed.label"].required_section_activation == ()
+
+        # Required optional section with only defaulted leaves: activation is surfaced.
+        assert by_name["all_default.host"].optional_sections == ()
+        assert by_name["all_default.host"].required is False
+        assert by_name["all_default.host"].required_section_activation == ("all_default",)
+        assert by_name["all_default.port"].required_section_activation == ("all_default",)
+
+        # Required inner section beneath an absentable outer section stays non-required.
+        assert by_name["absentable_outer.inner.token"].optional_sections == ("absentable_outer",)
+        assert by_name["absentable_outer.inner.token"].required is False
+        assert by_name["absentable_outer.inner.token"].required_section_activation == ()
+
+    def test_optional_self_cycle_raises_instead_of_recursing(self) -> None:
+        with pytest.raises(
+            ValueError, match="cyclic nested configuration: _SelfCycle -> _SelfCycle"
+        ):
+            list(_SelfCycle.iter_fields())
 
 
 class TestEnvVarNames:
-    """`env_var_names()` names exactly the leaves `iter_fields()` reports."""
+    """`env_var_names()` reports the names read by `iter_fields()` leaves."""
 
-    def test_names_match_iter_fields_one_to_one(self) -> None:
+    def test_names_match_primary_names_for_single_alias_leaves(self) -> None:
         assert _Outer.env_var_names() == frozenset(spec.env_var for spec in _Outer.iter_fields())
+
+    def test_optional_section_leaf_names_are_reported(self) -> None:
+        class Root(DotEnvConfig):
+            section: _Section | None = Field(default=None)
+
+        assert Root.env_var_names() == frozenset({"APP_SECTION_PORT", "SECTION_LABEL"})
         assert _Outer.env_var_names(recursive=False) == frozenset(
             spec.env_var for spec in _Outer.iter_fields(recursive=False)
         )
@@ -314,6 +435,14 @@ class TestEnvVarNames:
         assert loaded.section.port == 42
         assert loaded.section.label == "loaded-label"
 
+    def test_every_fallback_alias_is_a_reported_name(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+            plain: str = Field(default="")
+
+        assert Config.env_var_names() == frozenset({"APP_NEW_KEY", "APP_OLD_KEY", "APP_PLAIN"})
+
 
 class TestEnvPrefixes:
     """`env_prefixes()` reports the distinct non-empty prefixes in the tree."""
@@ -340,6 +469,14 @@ class TestEnvPrefixes:
         assert _Outer.env_prefixes(recursive=False) == frozenset({"APP_"})
         assert _Outer.env_prefixes() == frozenset({"APP_", "APP_SECTION_"})
 
+    def test_optional_section_prefix_is_reported_while_inactive(self) -> None:
+        class Root(DotEnvConfig):
+            section: _Section | None = Field(default=None)
+
+        # The scope still covers the section's namespace while no leaf value
+        # is set, so a strict unknown-key scan can recognise it.
+        assert Root.env_prefixes() == frozenset({"APP_SECTION_"})
+
 
 def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
     """Build a config class whose single `payload` field holds *default*.
@@ -360,6 +497,33 @@ def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
 
 class TestSensitiveValues:
     """`iter_sensitive_values()` yields the plaintext secrets a config holds."""
+
+    def test_secrets_inside_an_active_optional_section_are_yielded(self) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            token: SecretStr = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_OPTIONAL_TOKEN": "optional-secret"})
+
+        assert list(config.iter_sensitive_values()) == ["optional-secret"]
+
+    def test_an_inactive_optional_section_contributes_no_secrets(self) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            token: SecretStr = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        config = Root.load_from_dict({})
+
+        assert config.section is None
+        assert list(config.iter_sensitive_values()) == []
 
     def test_secretstr_and_sensitive_string_are_yielded(self) -> None:
         class Config(DotEnvConfig):
@@ -795,18 +959,9 @@ class TestSensitiveValues:
         assert config.pair[0] is config.pair[1]
         assert list(config.iter_sensitive_values()) == ["shared-secret"]
 
-    def test_cyclic_config_schema_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_cyclic_config_schema_raises(self) -> None:
         with pytest.raises(ValueError, match=r"cyclic nested configuration"):
-            list(NodeA().iter_sensitive_values())
+            list(_IndirectCycleRoot().iter_sensitive_values())
 
     def test_extraction_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
         class Config(DotEnvConfig):

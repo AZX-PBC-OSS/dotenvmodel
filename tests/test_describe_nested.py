@@ -6,6 +6,7 @@ path. `truncate` controls value-level truncation on every public entry point.
 """
 
 import json
+from datetime import date
 from enum import Enum
 from pathlib import Path
 from typing import Literal
@@ -36,6 +37,26 @@ class Outer(DotEnvConfig):
     env_prefix = "APP_"
     name: str = Field(default="outer")
     section: Section = Field(default_factory=Section)
+
+
+# PEP 695 aliases keep these cross-references lazy, so the cycle is declared
+# the way a user would declare it.
+type _CyclicChild = _CyclicSection | None
+type _CyclicParent = _CyclicRoot | None
+
+
+class _CyclicRoot(DotEnvConfig):
+    """Root of a schema whose section points back at it."""
+
+    env_prefix = "CYCLIC_ROOT_"
+    child: _CyclicChild = Field(default=None)
+
+
+class _CyclicSection(DotEnvConfig):
+    """Section closing the cycle by pointing back at the root."""
+
+    env_prefix = "CYCLIC_SECTION_"
+    parent: _CyclicParent = Field(default=None)
 
 
 class TestRecursiveDescribe:
@@ -149,17 +170,44 @@ class TestRecursiveDescribe:
         assert "# APP_SECTION=" in example
         assert "APP_SECTION_PORT" not in example
 
-    def test_optional_nested_section_stays_a_scalar_leaf(self) -> None:
-        """`Optional[Nested]` is a Union, so it is not a section at runtime either."""
-
+    def test_optional_nested_section_expands_into_its_leaves(self) -> None:
         class MaybeOuter(DotEnvConfig):
             env_prefix = "APP_"
             section: Section | None = Field(default=None)
 
         _, _, fields = describe_class(MaybeOuter)
 
-        assert [f.env_var for f in fields] == ["APP_SECTION"]
-        assert fields[0].type_name == "Section | None"
+        assert [f.env_var for f in fields] == ["APP_SECTION_PORT", "APP_SECTION_LABEL"]
+        assert [f.field_name for f in fields] == ["section.port", "section.label"]
+
+    def test_a_leaf_inside_an_optional_section_is_never_mandatory(self) -> None:
+        class RequiredLeafSection(DotEnvConfig):
+            env_prefix = "APP_REQ_"
+            token: str = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            maybe: RequiredLeafSection | None = Field(default=None)
+            always: RequiredLeafSection = Field(default_factory=RequiredLeafSection)
+
+        _, _, fields = describe_class(Root)
+
+        # `maybe.token` may legitimately never resolve: the section is absent.
+        # `always.token` is required exactly as the declaration says.
+        assert [(f.field_name, f.required) for f in fields] == [
+            ("maybe.token", False),
+            ("always.token", True),
+        ]
+
+    def test_optional_nested_section_is_one_opaque_row_when_shallow(self) -> None:
+        class MaybeOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        _, _, rows = describe_class(MaybeOuter, recursive=False)
+
+        assert [row.field_name for row in rows] == ["section"]
+        assert rows[0].type_name == "Section | None"
 
     def test_nested_leaf_uses_the_owning_classes_strip_default(self) -> None:
         class StrippingSection(DotEnvConfig):
@@ -255,6 +303,41 @@ class TestRecursiveDescribe:
         assert "url_unquote=False" in constraints["leaf.api_key"]
         assert "interpolate=False" in constraints["leaf.from_default"]
 
+    def test_parent_finiteness_policy_reaches_a_nested_section(self) -> None:
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            ratio: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        _, _, fields = describe_class(Root)
+
+        assert [field.field_name for field in fields] == ["leaf.ratio"]
+        assert "finite" in fields[0].constraints
+
+    def test_nested_section_override_leaves_the_parent_finiteness_policy(self) -> None:
+        class InheritingSection(DotEnvConfig):
+            env_prefix = "LEAF_"
+            ratio: float = Field(default=1.0)
+
+        class PermissiveSection(DotEnvConfig):
+            env_prefix = "OWN_"
+            allow_non_finite = True
+            ratio: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            inheriting: InheritingSection = Field(default_factory=InheritingSection)
+            own: PermissiveSection = Field(default_factory=PermissiveSection)
+
+        _, _, fields = describe_class(Root)
+        constraints = {field.field_name: field.constraints for field in fields}
+
+        assert "finite" in constraints["inheriting.ratio"]
+        assert "finite" not in constraints["own.ratio"]
+
     def test_json_output_flattens_nested_fields_with_the_existing_schema(self) -> None:
         data = json.loads(Outer.describe(output_format="json"))
 
@@ -291,29 +374,15 @@ class TestRecursiveDescribe:
         assert "section.port" in {f["field_name"] for f in data[0]["fields"]}
         assert [f["field_name"] for f in shallow[0]["fields"]] == ["name", "section"]
 
-    def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A direct two-class cycle is rejected during schema walking.
-
-        A class-level cycle cannot be resolved when the class is created, so no
-        pair of classes can express `A -> B -> A` through `_fields`. The guard
-        exists for defensive safety; this injects the cyclic schema onto the
-        local test classes (auto-reverting) to pin that it fails loudly rather
-        than recursing.
-        """
-
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_true_cycle_raises_instead_of_recursing(self) -> None:
         with pytest.raises(
-            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_CyclicRoot -> _CyclicSection -> _CyclicRoot"
+            ),
         ):
-            describe_class(NodeA)
+            describe_class(_CyclicRoot)
 
     def test_describe_does_not_emit_get_fields_only_unloadable_rows(self) -> None:
         """Describe must agree with runtime loading and never emit get_fields()-only rows."""
@@ -718,3 +787,193 @@ class TestAssembledAliasedSectionsDescribe:
         )
         # The overriding section keeps its inherited interpolation opt-out.
         assert '# ASSEMBLY_BILLING_TEMPLATE="${BASE}/v1"' in example
+
+
+class _TierSection(DotEnvConfig):
+    env_prefix = "APP_TIER_"
+    tier: Literal["Dev", "Prod"] = Field(
+        default="dev",
+        alias=["APP_TIER_NEW", "APP_TIER_OLD"],
+        case_sensitive=False,
+    )
+    token: SecretStr = Field(alias=["APP_TIER_NEW_TOKEN", "APP_TIER_OLD_TOKEN"])
+
+
+class _MetricsSection(DotEnvConfig):
+    env_prefix = "APP_METRICS_"
+    launch: date = Field(ge=date(2020, 1, 1), le=date(2030, 1, 1))
+    ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class FeatureApp(DotEnvConfig):
+    """A root combining every assembled feature: an optional section holding a
+    multi-alias case-insensitive leaf and a required secret, plus a plain
+    section with a temporally bounded date and a finite float."""
+
+    env_prefix = "APP_"
+    allow_non_finite = False
+    service: _TierSection | None = Field(default=None)
+    metrics: _MetricsSection = Field(default_factory=_MetricsSection)
+
+
+class TestAssembledTypeFeaturesDescribe:
+    """describe() flattens the fully assembled feature combination: optional
+    and plain sections, multi-alias case-insensitive leaves, temporal bounds,
+    and the inherited finiteness policy, all under the pinned 8-key JSON
+    schema."""
+
+    def test_recursive_describe_flattens_every_feature_leaf(self) -> None:
+        _, _, fields = describe_class(FeatureApp)
+
+        assert [f.field_name for f in fields] == [
+            "service.tier",
+            "service.token",
+            "metrics.launch",
+            "metrics.ratio",
+        ]
+        by_name = {f.field_name: f for f in fields}
+
+        assert by_name["service.tier"].env_var == "APP_TIER_NEW"
+        assert by_name["service.tier"].type_name == "Literal[Dev, Prod]"
+        # A Literal names its members in the type column, so only the
+        # case-insensitivity marker and the fallback aliases remain.
+        assert (
+            by_name["service.tier"].constraints == "case_insensitive, fallback_aliases=APP_TIER_OLD"
+        )
+        assert by_name["service.token"].env_var == "APP_TIER_NEW_TOKEN"
+        assert by_name["metrics.launch"].type_name == "date"
+        assert by_name["metrics.launch"].constraints == "ge=2020-01-01, le=2030-01-01"
+        assert by_name["metrics.ratio"].constraints == "ge=0.0, le=1.0, finite"
+
+    def test_required_flag_distinguishes_optional_sections_from_plain_ones(self) -> None:
+        _, _, fields = describe_class(FeatureApp)
+        required = {f.field_name: f.required for f in fields}
+
+        # Leaves of the optional section are never required, even the ones
+        # declared with a bare `Field()`; the plain section's required date
+        # leaf stays required.
+        assert required == {
+            "service.tier": False,
+            "service.token": False,
+            "metrics.launch": True,
+            "metrics.ratio": False,
+        }
+
+    def test_required_optional_section_with_required_leaf_surfaces_requiredness(self) -> None:
+        class Sec(DotEnvConfig):
+            env_prefix = "REQ_SEC_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class AbsentableApp(DotEnvConfig):
+            section: Sec | None = Field()
+
+        class RequiredApp(DotEnvConfig):
+            section: Sec | None = Field(...)
+
+        # Absentable optional section: all leaves non-required and commented in .env.example.
+        absent_json = json.loads(AbsentableApp.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"]) for f in absent_json] == [
+            ("section.host", False),
+            ("section.port", False),
+        ]
+        absent_dotenv = AbsentableApp.generate_env_example()
+        assert "# REQ_SEC_HOST=" in absent_dotenv
+        assert "\nREQ_SEC_HOST=" not in absent_dotenv
+
+        # Explicitly required optional section: required leaf is required and uncommented;
+        # defaulted leaf stays non-required and commented.
+        specs = list(RequiredApp.iter_fields())
+        assert [(s.dotted_name, s.required, s.required_section_activation) for s in specs] == [
+            ("section.host", True, ()),
+            ("section.port", False, ()),
+        ]
+        req_json = json.loads(RequiredApp.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"], f["constraints"]) for f in req_json] == [
+            ("section.host", True, "-"),
+            ("section.port", False, "-"),
+        ]
+        req_dotenv = RequiredApp.generate_env_example()
+        assert "\nREQ_SEC_HOST=\n" in req_dotenv
+        assert "# REQ_SEC_PORT=5432" in req_dotenv
+
+    def test_required_optional_section_with_all_defaulted_leaves_surfaces_activation(self) -> None:
+        class AllDefaultSec(DotEnvConfig):
+            env_prefix = "ALL_DEF_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=5432)
+
+        class App(DotEnvConfig):
+            section: AllDefaultSec | None = Field(...)
+
+        specs = list(App.iter_fields())
+        assert [(s.dotted_name, s.required, s.required_section_activation) for s in specs] == [
+            ("section.host", False, ("section",)),
+            ("section.port", False, ("section",)),
+        ]
+        json_fields = json.loads(App.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"], f["constraints"]) for f in json_fields] == [
+            ("section.host", False, "activates required section 'section'"),
+            ("section.port", False, "activates required section 'section'"),
+        ]
+        dotenv_out = App.generate_env_example()
+        assert "activates required section 'section'" in dotenv_out
+        assert '# ALL_DEF_HOST="localhost"' in dotenv_out
+        assert "# ALL_DEF_PORT=5432" in dotenv_out
+
+    def test_required_inner_section_under_absentable_outer_stays_non_required(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NESTED_INNER_"
+            host: str = Field()
+            port: int = Field(default=5432)
+
+        class Outer(DotEnvConfig):
+            env_prefix = "NESTED_OUTER_"
+            inner: Inner | None = Field(...)
+
+        class App(DotEnvConfig):
+            outer: Outer | None = Field()
+
+        specs = list(App.iter_fields())
+        assert [
+            (s.dotted_name, s.required, s.optional_sections, s.required_section_activation)
+            for s in specs
+        ] == [
+            ("outer.inner.host", False, ("outer",), ()),
+            ("outer.inner.port", False, ("outer",), ()),
+        ]
+        json_fields = json.loads(App.describe(output_format="json"))["fields"]
+        assert [(f["field_name"], f["required"], f["constraints"]) for f in json_fields] == [
+            ("outer.inner.host", False, "-"),
+            ("outer.inner.port", False, "-"),
+        ]
+        dotenv_out = App.generate_env_example()
+        assert "# NESTED_INNER_HOST=" in dotenv_out
+        assert "\nNESTED_INNER_HOST=" not in dotenv_out
+
+    def test_shallow_describe_keeps_both_sections_opaque(self) -> None:
+        _, _, fields = describe_class(FeatureApp, recursive=False)
+
+        assert [f.field_name for f in fields] == ["service", "metrics"]
+        assert all(f.constraints == "-" for f in fields)
+
+    def test_json_output_keeps_the_existing_8_key_schema(self) -> None:
+        data = json.loads(FeatureApp.describe(output_format="json"))
+
+        assert [f["field_name"] for f in data["fields"]] == [
+            "service.tier",
+            "service.token",
+            "metrics.launch",
+            "metrics.ratio",
+        ]
+        for row in data["fields"]:
+            assert set(row) == {
+                "env_var",
+                "field_name",
+                "type_name",
+                "required",
+                "default",
+                "description",
+                "constraints",
+                "separator",
+            }

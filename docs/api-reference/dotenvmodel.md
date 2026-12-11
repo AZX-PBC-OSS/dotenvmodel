@@ -25,7 +25,8 @@ The package exports the following public API:
 - [`FieldSource`][dotenvmodel.config.FieldSource]: The layer that supplied a field's value — `"environ"`, `"dotenv"`, `"dict"`, `"override"`, or `"default"` — as reported by `DotEnvConfig.field_sources`
 - [`UnknownEnvVar`][dotenvmodel.diagnostics.UnknownEnvVar]: One variable no scanned config class reads, as returned by `find_unknown_env_vars()`
 - [`find_unknown_env_vars`][dotenvmodel.diagnostics.find_unknown_env_vars]: Scan the process environment and `.env` cascade across several config classes and report the variables none of them reads
-- [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's env var name, honouring its alias and prefix
+- [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's primary env var name, honouring its alias and prefix
+- [`get_env_var_names`][dotenvmodel.loading.get_env_var_names]: Compute every env var name a field reads, in priority order — all of its aliases, or its prefixed field name
 - [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the merged `.env` cascade without touching `os.environ`, optionally reusing a load's `LoadParams` and skipping dotfiles entirely
 - [`read_env_file`][dotenvmodel.loading.read_env_file]: Read one explicit `.env` file hermetically — no sibling cascade, no `DOTENV_*` knobs, and no process-environment values by default
 - [`DotenvLayer`][dotenvmodel.loading.DotenvLayer]: The layer record (values, base_dir, files, raw_values) returned by `read_env_files()` and `read_env_file()`; its `export_to_environ()` is the explicit opt-in write into an environment mapping
