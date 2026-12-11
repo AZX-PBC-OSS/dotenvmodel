@@ -216,7 +216,7 @@ print(AppConfig.describe(output_format="markdown", heading_level=3, group_by_sec
 ```
 
 ```markdown
-### AppConfig (prefix: `APP\_`)
+### AppConfig (prefix: `APP_`)
 
 | ENV Variable | Type | Required | Default | Description | Constraints |
 |--------------|------|----------|---------|-------------|-------------|
@@ -323,8 +323,11 @@ AppConfig.describe(output_format="html", output="docs/config.html")
 # Save as JSON
 AppConfig.describe(output_format="json", output="config-schema.json")
 
-# Save .env.example
-AppConfig.describe(output_format="dotenv", output=".env.example")
+# Generate a reconciled .env.example template (recommended)
+AppConfig.generate_env_example(output=".env.example")
+
+# Lossless per-declaration dotenv output (does not deduplicate shared keys)
+AppConfig.describe(output_format="dotenv", output="docs/config.env")
 ```
 
 ## Line Endings
@@ -346,7 +349,7 @@ If `line_ending` is `None` (default), the platform default (`os.linesep`) is use
 
 ## Generating `.env.example` Files
 
-The `generate_env_example()` method is a convenience wrapper that calls `describe()` with `output_format="dotenv"`. It produces a template file with type information, constraints, examples, and helpful comments.
+The `generate_env_example()` method renders the dotenv format as a template file with type information, constraints, examples, and helpful comments. Unlike `describe(output_format="dotenv")`, it also reconciles duplicate primary variables and annotates primary keys that double as another field's fallback alias as described below.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, SecretStr
@@ -422,6 +425,8 @@ The `.env.example` file includes:
 | `line_ending` | platform default | Line ending used throughout the file. |
 | `comment_required` | `False` | Write a required field's value line as `# VAR=` instead of active `VAR=`. |
 | `include_header` | `True` | Emit the `# Configuration for ...` / prefix banner. |
+| `include_descriptions` | `True` | Emit each field's description comment above the variable. Type and constraint comments always stay. |
+| `include_examples` | `True` | Emit generic and author-declared `# Example:` hint lines. A sensitive field's masked placeholder value line (e.g. `# API_KEY=your_secret_here`) is kept either way, so disabling examples never reveals secret material. |
 | `include_validators` | `True` | Include `validator=<name>` in the constraints comment. |
 | `group_by_section` | `False` | Emit a `# Section: <dotted>` banner before each nested section. |
 
@@ -465,7 +470,7 @@ print(
 # DB_HOST=
 ```
 
-With `comment_required=True`, a required variable is still documented but commented out, leaving it unset rather than supplying an empty string. Real required values must still be provided before loading. `group_by_section=True` only changes output with `recursive=True`; with `recursive=False` a nested section is already a single opaque row, so there are no leaf sections to group.
+With `comment_required=True`, a required variable is still documented but commented out, leaving it unset rather than supplying an empty string. Real required values must still be provided before loading. `include_descriptions=False` strips the description comments for a compact template; `include_examples=False` strips the `# Example:` hint lines. `group_by_section=True` only changes output with `recursive=True`; with `recursive=False` a nested section is already a single opaque row, so there are no leaf sections to group.
 
 ### Combining Multiple Configurations
 
@@ -494,7 +499,49 @@ generate_env_example(
 )
 ```
 
-Each class keeps its own `# Configuration for ...` header and prefix scope. An empty sequence returns `""`. The same call through `AppConfig.generate_env_example()` remains the single-class form and is identical to `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. A non-class entry, a bare `DotEnvConfig`, a string, or a mapping raises `TypeError` naming only the offending type.
+Each class keeps its own `# Configuration for ...` header and prefix scope. An empty sequence returns `""`. The same call through `AppConfig.generate_env_example()` remains the single-class form and matches `AppConfig.describe(output_format="dotenv")` whenever that class declares each primary variable once and no fallback-alias coupling annotations apply; duplicate primary declarations are merged and primary keys that also act as another field's fallback alias receive a coupling note in the template, while `describe()` stays lossless and documents every declaration without reconciliation notes. Shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. A non-class entry, a bare `DotEnvConfig`, a string, or a mapping raises `TypeError` naming only the offending type.
+
+### Shared Variables Across Configurations
+
+An application often declares the same primary environment variable in more than one place: two roots that nest the same section, two services that both declare `DATABASE_URL`, or two fields of one flattened config whose names collide. `generate_env_example()` writes each primary env var exactly once, at its first occurrence, so copying the template to `.env` produces no duplicate keys, and a `default_factory` reached through the same shared or inherited declaration runs once instead of once per occurrence.
+
+Compatible declarations merge into one entry:
+
+- **Sensitivity tightens.** If any declaration is `Field(sensitive=True)`, the retained entry renders as sensitive whichever class came first: its default, `Enum` and `Literal` members, and `choices` are masked, and the constraints name `sensitive`.
+- **Requiredness promotes.** If any declaration is required, the entry is a required `VAR=` line (`# VAR=` with `comment_required=True`) presented from the first required declaration's type and constraints, so an optional sibling's default is discarded rather than documented as the value.
+- **Ownership is named.** The retained entry keeps the first occurrence's position, description, and example, and an `# Also used by: ...` comment names every other consumer that declares it: the config root when that declaration sits in another root's block — including a root whose own block deduplication pruned entirely — the nested section class when another section lives in the same block, or `ClassName.field_name` when a distinct second field on the same class resolves to the same variable. A later declaration that required the variable is marked as `Other (required)`.
+- **Activated sections are enumerated.** A merged entry whose declarations sit under explicitly required optional sections names every such section path (`activates required section 'db'`), because setting the retained variable activates each of them from its own root.
+
+```python
+from dotenvmodel import DotEnvConfig, Field, PostgresDsn
+
+
+class ServiceConfig(DotEnvConfig):
+    env_prefix = "SVC_"
+    database_url: PostgresDsn = Field(alias="DATABASE_URL", description="Primary database")
+
+
+class HealthConfig(DotEnvConfig):
+    env_prefix = "HEALTH_"
+    database_url: PostgresDsn | None = Field(alias="DATABASE_URL", default=None)
+
+
+generate_env_example([ServiceConfig, HealthConfig], output=".env.example")
+```
+
+```bash
+# Configuration for ServiceConfig
+# Top-level env_prefix: SVC_
+
+# Primary database
+# Type: PostgresDsn
+# Also used by: HealthConfig
+DATABASE_URL=
+```
+
+A name that is another entry's fallback alias stays a separate primary entry, so both variables are documented and each has exactly one assignment; the alias entry names the primary it belongs to (`# Fallback alias for DB_URL in ApiConfig`). Declarations that genuinely disagree — different types, constraints, separators, fallback aliases, or comparable non-secret defaults — fail closed with a `ValueError` naming the variable, the declaring classes (or fields), and the differing dimensions, before `output` is written. That message never includes values, defaults, or examples. Independent nondeterministic `default_factory` declarations therefore conflict and fail closed, whereas a single shared or inherited declaration invokes its factory once.
+
+`describe()` and `describe_configs()` stay lossless: they document every declaration of every class, including a variable two classes share.
 
 ### How default values are rendered
 

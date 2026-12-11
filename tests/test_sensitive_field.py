@@ -699,7 +699,7 @@ class TestSensitiveEmptyDefaultDescribe:
         assert "<secret>" not in table
         assert '`""`' in markdown
         assert "<secret>" not in markdown
-        assert "<span class='default'>\"\"</span>" in html
+        assert "<span class='default'>&quot;&quot;</span>" in html
         assert "&lt;secret&gt;" not in html
         assert '# TOKEN=""' in dotenv
         assert "your_secret_here" not in dotenv

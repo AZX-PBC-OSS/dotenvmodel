@@ -23,7 +23,6 @@ from dotenvmodel import (
 )
 from dotenvmodel.describe import describe_single
 from dotenvmodel.describe.formatters import describe_class
-from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.fields import FieldInfo
 
 
@@ -118,6 +117,25 @@ class TestRecursiveDescribe:
             "right.port",
             "right.label",
         ]
+
+    def test_sibling_reuse_preserves_independent_factory_evaluation(self) -> None:
+        calls: list[int] = []
+
+        def next_value() -> str:
+            calls.append(len(calls) + 1)
+            return f"value-{len(calls)}"
+
+        class Shared(DotEnvConfig):
+            value: str = Field(default_factory=next_value)
+
+        class Siblings(DotEnvConfig):
+            left: Shared = Field(default_factory=Shared)
+            right: Shared = Field(default_factory=Shared)
+
+        _, _, fields = describe_class(Siblings)
+
+        assert calls == [1, 2]
+        assert [field.default for field in fields] == ['"value-1"', '"value-2"']
 
     def test_recursive_false_preserves_the_shallow_section_row(self) -> None:
         _, _, fields = describe_class(Outer, recursive=False)
@@ -482,7 +500,7 @@ class TestGroupedSectionMarkdown:
         output = Outer.describe(output_format="markdown", group_by_section=True, line_ending="\n")
         lines = output.splitlines()
 
-        assert lines[0] == r"## Outer (prefix: `APP\_`)"
+        assert lines[0] == "## Outer (prefix: `APP_`)"
         assert "### Section: section" in lines
         assert output.count("| ENV Variable |") == 2
 
@@ -714,12 +732,12 @@ class TestTruncate:
             )
             data_dir: Path = Field(default=long_path)
 
-        class_name, prefix, fields = describe_class(Config, dotenv=True)
+        _, _, fields = describe_class(Config, dotenv=True)
         _, _, explicit_full = describe_class(Config, truncate=False, dotenv=True)
 
         assert [f.default for f in fields] == [f.default for f in explicit_full]
 
-        dotenv_output = render_dotenv(class_name, prefix, fields, "\n")
+        dotenv_output = Config.describe(output_format="dotenv", line_ending="\n")
         uncommented = [
             line[2:]
             for line in dotenv_output.splitlines()
@@ -1194,9 +1212,9 @@ class TestMarkdownControlsWithOptionalSectionsAndTypeFeatures:
         )
 
         # Heading hierarchy: root at ###, grouped sections at ####.
-        assert "### ServiceA (prefix: `MD\\_A\\_`)" in markdown
+        assert "### ServiceA (prefix: `MD_A_`)" in markdown
         assert "#### Section: opt" in markdown
-        assert "### ServiceB (prefix: `MD\\_B\\_`)" in markdown
+        assert "### ServiceB (prefix: `MD_B_`)" in markdown
         assert "#### Section: activation" in markdown
 
         # Section `opt` declares an example so its table gets the Example column;

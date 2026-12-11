@@ -29,6 +29,7 @@ from dotenvmodel.describe.formatters import (
     generate_constraint_examples,
 )
 from dotenvmodel.describe.renderers import (
+    render_html,
     render_json,
     render_markdown,
     render_table,
@@ -1091,7 +1092,7 @@ class TestExampleColumn:
 
     @pytest.mark.parametrize(
         ("output_format", "empty_cell"),
-        [("markdown", '`""`'), ("html", "<span class='example'>\"\"</span>")],
+        [("markdown", '`""`'), ("html", "<span class='example'>&quot;&quot;</span>")],
     )
     def test_empty_example_is_visible_in_markdown_and_html(
         self, output_format: Literal["markdown", "html"], empty_cell: str
@@ -1412,8 +1413,8 @@ class TestRenderFunctions:
             constraints="-",
         )
         output = render_markdown("AppConfig", "APP_", [field], "\n")
-        # Markdown escapes underscores with backslash
-        assert "prefix: `APP\\_`" in output or "prefix: `APP_`" in output
+        # CommonMark code spans render verbatim: no backslash escapes inside backticks.
+        assert "prefix: `APP_`" in output
 
     def test_markdown_pipe_escaping(self) -> None:
         """Test that pipe characters are escaped in markdown output."""
@@ -1479,6 +1480,89 @@ class TestRenderFunctions:
 
         # Should only have one row for this field
         assert len(table_rows) == 1
+
+    @pytest.mark.parametrize(
+        ("prefix", "parsed_code_text"),
+        [
+            ("APP_", "APP_"),
+            ("A|B", "A|B"),
+            ("a`b", "a`b"),
+            ("a``b", "a``b"),
+            ("A`", "A`"),
+            ("A\\B", "A\\B"),
+            ("A\nB", "A B"),
+            ("A\rB", "AB"),
+            ("A\tB", "A B"),
+        ],
+    )
+    def test_markdown_heading_prefix_parses_verbatim_inside_the_code_span(
+        self, prefix: str, parsed_code_text: str
+    ) -> None:
+        """Heading prefixes survive a CommonMark parse with their exact text.
+
+        Backslash escapes are not interpreted inside code spans, so the prefix
+        must be fenced verbatim (with a longer fence for embedded backticks and
+        control whitespace sanitized) rather than backslash-escaped.
+        """
+        import markdown as md_lib  # type: ignore[import-untyped]
+
+        field = FieldDescription(
+            env_var="APP_PORT",
+            field_name="port",
+            type_name="int",
+            required=False,
+            default="8000",
+            description="Server port",
+            constraints="-",
+        )
+        output = render_markdown("AppConfig", prefix, [field], "\n")
+
+        html = md_lib.markdown(output, extensions=["tables"])
+        assert f"<h2>AppConfig (prefix: <code>{parsed_code_text}</code>)</h2>" in html
+
+    def test_render_html_escapes_class_name_and_prefix_in_title_and_heading(self) -> None:
+        """Test class_name and prefix escape &, <, >, ", and ' in <title> and <h1>."""
+        field = FieldDescription(
+            env_var="APP_PORT",
+            field_name="port",
+            type_name="int",
+            required=False,
+            default="8000",
+            description="Server port",
+            constraints="-",
+        )
+        output = render_html("Beta<a>&\"'", "APP_&<b>\"'", [field], "\n")
+
+        assert "<title>Beta&lt;a&gt;&amp;&quot;&#x27; Configuration</title>" in output
+        assert (
+            "<h1>Beta&lt;a&gt;&amp;&quot;&#x27; "
+            "<span class='subtitle'>(prefix: <code>APP_&amp;&lt;b&gt;&quot;&#x27;</code>)</span></h1>"
+            in output
+        )
+        assert "Beta<a>&" not in output
+        assert "APP_&<b>" not in output
+
+    def test_describe_html_escapes_markup_and_quote_specials_in_fields(self) -> None:
+        """Test HTML output escapes &, <, >, ", and ' across descriptions, defaults, and examples."""
+
+        class Config(DotEnvConfig):
+            level: str = Field(
+                default='a < b & "c"',
+                description="Maximum level; debug < info & 'warning' > \"trace\"",
+                example="<b>'quoted'</b> & \"more\"",
+            )
+
+        output = Config.describe(output_format="html", line_ending="\n")
+
+        assert "<title>Config Configuration</title>" in output
+        assert (
+            "Maximum level; debug &lt; info &amp; &#x27;warning&#x27; &gt; &quot;trace&quot;"
+            in output
+        )
+        assert "&quot;a &lt; b &amp; &quot;c&quot;&quot;" in output
+        assert "&lt;b&gt;&#x27;quoted&#x27;&lt;/b&gt; &amp; &quot;more&quot;" in output
+        assert "debug < info" not in output
+        assert "<b>'quoted'</b>" not in output
 
 
 class TestTableTruncation:
@@ -1982,6 +2066,22 @@ class TestDescribeClass:
 
 class TestNewFormats:
     """Test new output formats (HTML, dotenv)."""
+
+    def test_dotenv_format_invokes_a_default_factory_once(self) -> None:
+        """The dotenv path extracts the schema once, so factory side effects happen once."""
+        calls = 0
+
+        def counting_factory() -> list[str]:
+            nonlocal calls
+            calls += 1
+            return ["h"]
+
+        class Config(DotEnvConfig):
+            hosts: list[str] = Field(default_factory=counting_factory)
+
+        Config.describe(output_format="dotenv")
+
+        assert calls == 1
 
     def test_html_format_basic(self) -> None:
         """Test HTML format output."""
@@ -3076,8 +3176,8 @@ class TestDescribeFormattingEdgeCases:
         data = json.loads(output)
         assert len(data) == 2
 
-    def test_dotenv_format_with_multiple_config_classes(self) -> None:
-        """Test dotenv format with multiple config classes."""
+    def test_dotenv_format_preserves_the_multi_config_separator(self) -> None:
+        """Dotenv blocks keep their historical two-line-ending separator."""
 
         class Config1(DotEnvConfig):
             field1: str = Field(default="value1")
@@ -3085,13 +3185,29 @@ class TestDescribeFormattingEdgeCases:
         class Config2(DotEnvConfig):
             field2: int = Field(default=100)
 
-        output = describe_configs([Config1, Config2], output_format="dotenv")
+        output = describe_configs([Config1, Config2], output_format="dotenv", line_ending="\n")
+        first = Config1.describe(output_format="dotenv", line_ending="\n")
+        second = Config2.describe(output_format="dotenv", line_ending="\n")
 
-        # Should contain both configs
-        assert "Configuration for Config1" in output
-        assert "Configuration for Config2" in output
-        assert "FIELD1=" in output
-        assert "FIELD2=" in output
+        assert output == first + "\n\n" + second
+
+    def test_dotenv_format_stays_lossless_for_a_shared_primary_variable(self) -> None:
+        """Documenting classes lists every declaration; only templates merge them."""
+
+        class ServiceA(DotEnvConfig):
+            db_url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+
+        class ServiceB(DotEnvConfig):
+            db_url: str = Field(alias="DATABASE_URL", default="postgresql://localhost/app")
+
+        output = describe_configs([ServiceA, ServiceB], output_format="dotenv", line_ending="\n")
+
+        assert output.count("# DATABASE_URL=") == 2
+        assert output == (
+            ServiceA.describe(output_format="dotenv", line_ending="\n")
+            + "\n\n"
+            + ServiceB.describe(output_format="dotenv", line_ending="\n")
+        )
 
     def test_describe_str_type_example_in_dotenv(self) -> None:
         """Test that str type gets example in dotenv format."""

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -114,16 +116,22 @@ def _format_table_example(example: str | None) -> str:
     return _sanitize_for_table(_display_example(example))
 
 
-def _format_markdown_code_span(value: str) -> str:
-    """Format *value* as a CommonMark code span safe inside a Markdown table cell.
+def _format_markdown_code_span(value: str, *, escape_pipes: bool) -> str:
+    """Format *value* as a CommonMark code span.
 
     CommonMark does not interpret backslash escapes inside code spans, so
-    ordinary punctuation stays verbatim. Only ``|`` is escaped as ``\\|`` so
-    GFM table parsers do not split the cell, and the backtick fence is strictly
-    longer than any contiguous backtick run in the content (padded with a
-    single space on each side when required by CommonMark §6.1).
+    ordinary punctuation stays verbatim. Control whitespace is sanitized so a
+    multi-line value cannot break the surrounding line, the backtick fence is
+    strictly longer than any contiguous backtick run in the content, and a
+    single space of edge padding is added when required by CommonMark §6.1.
+
+    ``escape_pipes`` selects the escaping rule by context: GFM table cells
+    escape ``|`` as ``\\|`` so table parsers do not split the cell, while
+    headings (outside any table) leave pipes verbatim.
     """
-    content = _sanitize_for_table(value).replace("|", r"\|")
+    content = _sanitize_for_table(value)
+    if escape_pipes:
+        content = content.replace("|", r"\|")
     longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", content)), default=0)
     fence = "`" * (longest_run + 1)
     needs_padding = (
@@ -247,15 +255,21 @@ def _markdown_table_lines(fields: list[FieldDescription]) -> list[str]:
         required_str = "Yes" if f.required else "No"
 
         env_var = escape_markdown(_sanitize_for_table(f.env_var))
-        type_name = _format_markdown_code_span(f.type_name)
-        default = _format_markdown_code_span(f.default) if f.default != "-" else "-"
+        type_name = _format_markdown_code_span(f.type_name, escape_pipes=True)
+        default = (
+            _format_markdown_code_span(f.default, escape_pipes=True) if f.default != "-" else "-"
+        )
         description = escape_markdown(_sanitize_for_table(f.description))
-        constraints = _format_markdown_code_span(f.constraints) if f.constraints != "-" else "-"
+        constraints = (
+            _format_markdown_code_span(f.constraints, escape_pipes=True)
+            if f.constraints != "-"
+            else "-"
+        )
 
         row = f"| {env_var} | {type_name} | {required_str} | {default} | {description} | {constraints} |"
         if show_example:
             example = (
-                _format_markdown_code_span(_display_example(f.example))
+                _format_markdown_code_span(_display_example(f.example), escape_pipes=True)
                 if f.example is not None
                 else "-"
             )
@@ -290,7 +304,7 @@ def render_markdown(
 
     title = class_name
     if prefix:
-        title += f" (prefix: `{escape_markdown(prefix)}`)"
+        title += f" (prefix: {_format_markdown_code_span(prefix, escape_pipes=False)})"
 
     lines: list[str] = [f"{hashes} {title}", ""]
     groups = _section_groups(fields) if group_by_section else [("", fields)]
@@ -330,6 +344,7 @@ def render_dotenv(
     comment_required: bool = False,
     include_header: bool = True,
     group_by_section: bool = False,
+    field_notes: Mapping[str, Sequence[str]] | None = None,
 ) -> str:
     """Render fields as a .env.example file.
 
@@ -347,6 +362,13 @@ def render_dotenv(
     ``include_header=False`` omits the ``# Configuration for ...`` banner.
     ``group_by_section`` emits a ``# Section: <dotted>`` banner before each
     nested section, derived from the already-flattened ``field_name`` paths.
+    ``field_notes`` attaches extra comment lines to named fields, keyed by the
+    fully resolved env var name. `.env.example` generation uses it to record
+    which other config classes share a reconciled variable and which primary
+    variable a name is a fallback alias for. Notes render after the type and
+    example comments and before the value line, so they stay attached to their
+    field through section grouping and are independent of
+    ``include_descriptions``/``include_examples``.
     """
     lines: list[str] = []
 
@@ -371,6 +393,7 @@ def render_dotenv(
                 include_descriptions=include_descriptions,
                 include_examples=include_examples,
                 comment_required=comment_required,
+                notes=field_notes.get(field.env_var, ()) if field_notes else (),
             )
 
     return line_ending.join(lines)
@@ -393,6 +416,7 @@ def _append_dotenv_field_lines(
     include_descriptions: bool,
     include_examples: bool,
     comment_required: bool,
+    notes: Sequence[str] = (),
 ) -> None:
     """Append one field's comment block and value line to *lines*."""
     if include_descriptions and field.description and field.description != "-":
@@ -426,6 +450,9 @@ def _append_dotenv_field_lines(
         elif field.type_name == "str":
             _append_comment_lines(lines, f"Example: {field.env_var}=your_value_here")
 
+    for note in notes:
+        _append_comment_lines(lines, note)
+
     if field.required:
         if comment_required:
             _append_comment_lines(lines, f"{field.env_var}=")
@@ -448,11 +475,6 @@ def _append_dotenv_field_lines(
     lines.append("")
 
 
-def _escape_html(text: str) -> str:
-    """Escape HTML special characters."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 def render_html(
     class_name: str,
     prefix: str,
@@ -463,10 +485,11 @@ def render_html(
     show_example = _shows_example_column(fields)
     lines: list[str] = []
 
+    html_class_name = html.escape(class_name)
     lines.append("<!DOCTYPE html>")
     lines.append("<html>")
     lines.append("<head>")
-    lines.append(f"<title>{class_name} Configuration</title>")
+    lines.append(f"<title>{html_class_name} Configuration</title>")
     lines.append("<style>")
     lines.append(
         "  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif; margin: 40px; }"
@@ -493,9 +516,9 @@ def render_html(
     lines.append("</head>")
     lines.append("<body>")
 
-    title = f"{class_name}"
+    title = html_class_name
     if prefix:
-        title += f" <span class='subtitle'>(prefix: <code>{prefix}</code>)</span>"
+        title += f" <span class='subtitle'>(prefix: <code>{html.escape(prefix)}</code>)</span>"
     lines.append(f"<h1>{title}</h1>")
 
     if not fields:
@@ -514,11 +537,11 @@ def render_html(
         lines.append("  <tbody>")
 
         for field in fields:
-            env_var = _escape_html(field.env_var)
-            type_name = _escape_html(field.type_name)
-            default = _escape_html(field.default)
-            description = _escape_html(field.description)
-            constraints = _escape_html(field.constraints)
+            env_var = html.escape(field.env_var)
+            type_name = html.escape(field.type_name)
+            default = html.escape(field.default)
+            description = html.escape(field.description)
+            constraints = html.escape(field.constraints)
 
             required_class = "required-yes" if field.required else "required-no"
             required_text = "Yes" if field.required else "No"
@@ -535,7 +558,7 @@ def render_html(
             lines.append(f"      <td>{description}</td>")
             lines.append(f"      <td><span class='constraints'>{constraints}</span></td>")
             if show_example:
-                example = _escape_html(_display_example(field.example))
+                example = html.escape(_display_example(field.example))
                 lines.append(f"      <td><span class='example'>{example}</span></td>")
             lines.append("    </tr>")
 

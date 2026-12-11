@@ -12,9 +12,12 @@ the same secret masking on every surface.
 
 import importlib.metadata
 import json
+import logging
 import os
+import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -48,7 +51,7 @@ from dotenvmodel import (
     generate_env_example,
 )
 from dotenvmodel._constants import SENSITIVE_MASK
-from dotenvmodel.loading import LoadParams
+from dotenvmodel.loading import LoadParams, read_env_file
 from dotenvmodel.testing import isolated_env
 from tests.conftest import assert_secret_absent_from_chain
 
@@ -1118,6 +1121,27 @@ class TestDotEnvConfigInterop:
         )
 
 
+class ObservabilitySettings(DotEnvConfig):
+    """Nested section both roots of the deployment share.
+
+    One collector receives every service's spans, so both config roots nest
+    this same class and the generated template publishes its variables once.
+    The descriptions carry markup specials on purpose so the assembled
+    journey exercises output escaping.
+    """
+
+    env_prefix = "OBS_"
+    log_level: str = Field(
+        default="info",
+        choices=["debug", "info", "warning", "error"],
+        description="Maximum level logged; debug < info < warning",
+    )
+    otlp_endpoint: HttpUrl = Field(
+        default=HttpUrl("http://localhost:4318"),
+        description="Collector endpoint for spans & traces",
+    )
+
+
 def _cap_pool_size(value: int, ctx: ValidatorContext) -> int:
     """Cap the pool size: a realistic `Field(validator=...)` normalization hook."""
     return min(value, 64)
@@ -1132,11 +1156,20 @@ class AppDatabase(DotEnvConfig):
 
 
 class AppConfig(DotEnvConfig):
-    """The web application's configuration root."""
+    """The web application's configuration root.
+
+    Shares the release channel, the alert webhook (as the worker's fallback),
+    and the observability section with `WorkerConfig`, the way one product's
+    services do.
+    """
 
     env_prefix = "APP_"
     service_name: str = Field(description="Service identity", example="payments-service")
     secret_key: SecretStr = Field(default=SecretStr("generated-in-prod"))
+    release_channel: str = Field(description="Deployment release channel", alias="RELEASE_CHANNEL")
+    alert_webhook: HttpUrl = Field(
+        default=HttpUrl("https://hooks.example.com/alert"), alias="APP_ALERT_WEBHOOK"
+    )
     dashboard_url: HttpUrl = Field(default=HttpUrl("https://dashboard.example.com"))
     announce_webhook: str = Field(
         default="internal-webhook-token",
@@ -1144,6 +1177,7 @@ class AppConfig(DotEnvConfig):
         example="https://hooks.example.com/announce",
     )
     database: AppDatabase = Field(default_factory=AppDatabase)
+    observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
 
 
 class WorkerConfig(DotEnvConfig):
@@ -1152,9 +1186,16 @@ class WorkerConfig(DotEnvConfig):
     env_prefix = "WORKER_"
     worker_id: str = Field(example="worker-01")
     queue_name: str = Field(default="tasks")
+    release_channel: str | None = Field(default=None, alias="RELEASE_CHANNEL")
+    alert_webhook: HttpUrl | None = Field(
+        default=None, alias=("WORKER_ALERT_WEBHOOK", "APP_ALERT_WEBHOOK")
+    )
+    observability: ObservabilitySettings = Field(default_factory=ObservabilitySettings)
 
 
-# What a real deployment of the app above writes into its `.env`.
+# What a real deployment of the app above writes into its `.env`: the
+# required values the template publishes empty, live secrets for every
+# masked placeholder, and the values this deployment overrides.
 DEPLOYMENT = {
     "APP_SERVICE_NAME": "payments",
     "APP_SECRET_KEY": "live-secret-value",
@@ -1163,6 +1204,7 @@ DEPLOYMENT = {
     "APP_DB_POOL_SIZE": "128",
     "WORKER_WORKER_ID": "worker-07",
     "WORKER_QUEUE_NAME": "events",
+    "RELEASE_CHANNEL": "stable",
 }
 DEPLOYED_DSN = DEPLOYMENT["APP_DB_URL"]
 
@@ -1187,28 +1229,73 @@ class _DeployedApp:
     """What one assembled deployment produced: its docs plus loaded configs."""
 
     template: str
+    compact_template: str
     guides: str
+    read_values: Mapping[str, str]
+    read_warnings: list[logging.LogRecord]
     environ_inside_isolation: frozenset[str]
     app: AppConfig
     worker: WorkerConfig
 
 
+_TEMPLATE_ASSIGNMENT = re.compile(r"# ([A-Z][A-Z0-9_]*)=(.*)")
+
+
+def _populate_env_file(template: str, deployment: Mapping[str, str]) -> str:
+    """Activate the generated template's assignment lines as a real `.env`.
+
+    The act the deduplication contract promises: an operator copies the
+    template to `.env` and fills in the deployment's values. Every published
+    assignment is activated — required lines and masked placeholders take the
+    deployment's value, commented defaults come alive — so any variable the
+    template published twice would land twice here and warn on read-back.
+    An assignment left empty by the template and not in *deployment* stays
+    unset: the file cannot express None.
+    """
+    lines: list[str] = []
+    for line in template.splitlines():
+        assignment = _TEMPLATE_ASSIGNMENT.fullmatch(line)
+        if assignment is None:
+            continue
+        name, placeholder = assignment.groups()
+        value = deployment.get(name, placeholder)
+        if not value and name not in deployment:
+            continue
+        lines.append(f"{name}={value}")
+    return "\n".join(lines) + "\n"
+
+
 @pytest.fixture
-def deployed_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _DeployedApp:
+def deployed_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> _DeployedApp:
     """Document, deploy, and load one multi-config application end to end.
 
     The shared act behind the assembled-journey tests: generate the combined
-    `.env.example` and Markdown guides, write a real `.env` populated from the
-    schema, pollute the shell the way a developer's environment would, and
-    load both config roots inside `isolated_env()`. Nothing here is doubled:
-    real files, real process environment, real loads.
+    `.env.example` (full and compact) and Markdown guides, populate a real
+    `.env` from the generated template, pollute the shell the way a
+    developer's environment would, and load both config roots inside
+    `isolated_env()`. Nothing here is doubled: real files, real process
+    environment, real loads.
     """
-    template = generate_env_example(
+    env_example_path = tmp_path / ".env.example"
+    generate_env_example(
+        [AppConfig, WorkerConfig],
+        output=env_example_path,
+        line_ending="\n",
+        group_by_section=True,
+        comment_required=True,
+        include_validators=False,
+    )
+    template = env_example_path.read_text(encoding="utf-8")
+    compact_template = generate_env_example(
         [AppConfig, WorkerConfig],
         line_ending="\n",
         group_by_section=True,
         comment_required=True,
         include_validators=False,
+        include_descriptions=False,
+        include_examples=False,
     )
     guides = describe_configs(
         [AppConfig, WorkerConfig],
@@ -1219,10 +1306,8 @@ def deployed_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _DeployedAp
         include_validators=False,
     )
 
-    (tmp_path / ".env").write_text(
-        "".join(f"{name}={value}\n" for name, value in DEPLOYMENT.items()),
-        encoding="utf-8",
-    )
+    (tmp_path / ".env").write_text(_populate_env_file(template, DEPLOYMENT), encoding="utf-8")
+
     for name, value in _AMBIENT_POLLUTION.items():
         monkeypatch.setenv(name, value)
 
@@ -1236,7 +1321,23 @@ def deployed_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _DeployedAp
         app = AppConfig.load(env_dir=tmp_path)
         worker = WorkerConfig.load(env_dir=tmp_path)
 
-    return _DeployedApp(template, guides, environ_inside_isolation, app, worker)
+    # Reading back the populated file is the last act, so the captured
+    # window holds only this read's records, not the loads' above.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        read_layer = read_env_file(tmp_path / ".env")
+    read_warnings = [record for record in caplog.records if record.levelno >= logging.WARNING]
+
+    return _DeployedApp(
+        template,
+        compact_template,
+        guides,
+        read_layer.values,
+        read_warnings,
+        environ_inside_isolation,
+        app,
+        worker,
+    )
 
 
 class TestAssembledApplicationJourney:
@@ -1268,12 +1369,69 @@ class TestAssembledApplicationJourney:
         assert "validator=" not in template
         assert "# Section: database" in template
 
+    def test_template_publishes_each_shared_variable_exactly_once(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        template = deployed_app.template
+
+        # Every assignment line the two roots publish together appears once:
+        # the shared release channel, and both observability variables the
+        # worker reaches through the section it nests.
+        assignment_names = [name for name, _ in _TEMPLATE_ASSIGNMENT.findall(template)]
+        assert len(assignment_names) == len(set(assignment_names))
+
+        # The worker's block lost its duplicated observability section...
+        worker_block = template.split("# Configuration for WorkerConfig", 1)[1]
+        assert "OBS_" not in worker_block
+        # ...while the app's block keeps it and names the shared ownership.
+        app_block = template.split("# Configuration for WorkerConfig", 1)[0]
+        assert "# Section: observability" in app_block
+        # Both the shared root-level variable and the shared section entry name
+        # the root that reaches them.
+        assert "# Also used by: WorkerConfig\n# RELEASE_CHANNEL=" in app_block
+        assert "# Also used by: WorkerConfig\n# OBS_LOG_LEVEL=" in app_block
+        # The worker's own webhook stays a separate entry declaring the
+        # fallback; the app's entry names that coupling.
+        assert "fallback_aliases=APP_ALERT_WEBHOOK" in worker_block
+        assert "# Fallback alias for WORKER_ALERT_WEBHOOK in WorkerConfig" in app_block
+
+    def test_compact_template_strips_prose_but_keeps_placeholders_and_assignments(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        compact = deployed_app.compact_template
+
+        # Description prose and example hints are stripped...
+        assert "Service identity" not in compact
+        assert "# Example:" not in compact
+        # ...while masked sensitive placeholders survive either knob.
+        assert "# APP_SECRET_KEY=your_secret_here" in compact
+        assert "# APP_ANNOUNCE_WEBHOOK=https://hooks.example.com/announce" in compact
+        # Assignment lines stay valid, and the reconciliation notes render
+        # independently of both knobs.
+        assert "# APP_DB_POOL_SIZE=10" in compact
+        assert '# OBS_LOG_LEVEL="info"' in compact
+        assert "# Also used by: WorkerConfig" in compact
+        assert "# Fallback alias for WORKER_ALERT_WEBHOOK in WorkerConfig" in compact
+
+    def test_populated_env_file_reads_back_without_duplicate_key_warnings(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        # The .env was populated from the generated template, so a template
+        # that published a shared variable twice would surface here as a
+        # duplicate-key warning from the strict single-file reader.
+        assert deployed_app.read_warnings == []
+        for name, value in DEPLOYMENT.items():
+            assert deployed_app.read_values[name] == value
+        # Commented defaults came alive with their documented values.
+        assert deployed_app.read_values["OBS_LOG_LEVEL"] == "info"
+        assert deployed_app.read_values["APP_ALERT_WEBHOOK"] == "https://hooks.example.com/alert"
+
     def test_markdown_guides_group_sections_and_add_the_example_column_conditionally(
         self, deployed_app: _DeployedApp
     ) -> None:
         guides = deployed_app.guides
 
-        assert guides.startswith("### AppConfig (prefix: `APP\\_`")
+        assert guides.startswith("### AppConfig (prefix: `APP_`")
         assert "#### Section: database" in guides
         example_header = (
             "| ENV Variable | Type | Required | Default | Description | Constraints | Example |"
@@ -1286,6 +1444,24 @@ class TestAssembledApplicationJourney:
         assert "| Example |" in worker_guide
         assert "<secret>" in guides
         assert "live-secret-value" not in guides
+
+    def test_markdown_guides_parse_with_code_span_headings_and_intact_tables(
+        self, deployed_app: _DeployedApp
+    ) -> None:
+        import markdown as md_lib  # type: ignore[import-untyped]
+
+        guides = deployed_app.guides
+        html = md_lib.markdown(guides, extensions=["tables"])
+
+        # The heading's prefix renders as a real code span, so the parser
+        # emits a <code> element rather than escaped-underscore text.
+        assert "<h3>AppConfig (prefix: <code>APP_</code>)</h3>" in html
+        assert "<h3>WorkerConfig (prefix: <code>WORKER_</code>)</h3>" in html
+        assert "\\_" not in html
+        # Every Markdown table parsed as a table, cell text intact.
+        assert html.count("<table>") == guides.count("| ENV Variable |")
+        assert "<td>APP_SERVICE_NAME</td>" in html
+        assert "<td><code>payments-service</code></td>" in html
 
     def test_deployment_loads_hermetically_and_restores_the_ambient_environment(
         self, deployed_app: _DeployedApp
@@ -1303,6 +1479,15 @@ class TestAssembledApplicationJourney:
         assert worker.worker_id == "worker-07"
         # The env= override beat both the scrubbed ambient value and the .env.
         assert worker.queue_name == "from-deploy-override"
+
+        # The one deduplicated release-channel entry reached both roots, the
+        # shared observability section loaded from the same keys for each,
+        # and the worker's unset webhook resolved through its fallback alias.
+        assert app.release_channel == "stable"
+        assert worker.release_channel == "stable"
+        assert app.observability.log_level == "info"
+        assert worker.observability.log_level == "info"
+        assert str(worker.alert_webhook) == "https://hooks.example.com/alert"
 
         # Inside the block the ambient shell values and knob variables were
         # gone, and the dotfile knobs were pinned.
@@ -1354,6 +1539,7 @@ class TestAssembledApplicationJourney:
                     "secret_key": "payload-secret-value",
                     "announce_webhook": "payload-webhook-token",
                     "database": {"url": DEPLOYED_DSN},
+                    "release_channel": "stable",
                 },
                 "worker": {"worker_id": "worker-08"},
             }

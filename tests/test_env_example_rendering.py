@@ -12,10 +12,10 @@ empty collection renders as an empty value; a callable repr like
 ``<<lambda()>>`` never appears.
 """
 
+import html
 import json
 import logging
 import os
-import re
 import subprocess
 import sys
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
@@ -29,51 +29,19 @@ import pytest
 
 from dotenvmodel import DotEnvConfig, Field, generate_env_example
 from dotenvmodel.coercion import coerce_value
-from dotenvmodel.describe.formatters import describe_class, format_default
-from dotenvmodel.describe.renderers import render_dotenv
+from dotenvmodel.describe.formatters import format_default
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json, PostgresDsn, SecretStr
+from tests.conftest import (
+    generated_value as _generated_value,
+)
+from tests.conftest import (
+    write_generated_env_file as _write_generated_env_file,
+)
 
 
 def _raising_factory() -> list[str]:
     raise RuntimeError("no defaults available")
-
-
-# A generated value line, e.g. ``# TTL=PT30M``. Matches nothing else the dotenv
-# renderer emits: description, ``# Type:``, and ``# Example:`` lines carry no
-# uppercase environment variable directly followed by ``=``.
-_GENERATED_VALUE_LINE = re.compile(r"^# (?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
-
-
-def _generated_value(example: str, env_var: str) -> str:
-    """Return the value the single generated line for *env_var* carries."""
-    values = [
-        match["value"]
-        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
-        if match is not None and match["key"] == env_var
-    ]
-    assert len(values) == 1, f"expected one value line for {env_var} in:\n{example}"
-    return values[0]
-
-
-def _write_generated_env_file(
-    tmp_path: Path, example: str, *, skip_values: frozenset[str] = frozenset()
-) -> dict[str, str]:
-    """Uncomment the generated value lines into a real `.env` and return its raw values.
-
-    Reading the file back confirms the raw text supplied the value, not the
-    field's own default of the same value. A value in *skip_values* stays
-    commented: placeholder lines like the secret sentinel must not be
-    uncommented into a loadable value.
-    """
-    lines = [
-        f"{match['key']}={match['value']}"
-        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
-        if match is not None and match["value"] not in skip_values
-    ]
-    assert lines, f"no value lines in:\n{example}"
-    (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values
 
 
 _DISPLAY_TTL = timedelta(hours=1)
@@ -609,7 +577,7 @@ class TestParseableRendering:
         assert "Path('/data')" in Config.describe(output_format="table")
         assert "`Path('/data')`" in Config.describe(output_format="markdown")
         assert "Path('/data')" in Config.describe(output_format="json")
-        assert "Path('/data')" in Config.describe(output_format="html")
+        assert html.escape("Path('/data')") in Config.describe(output_format="html")
 
         config = Config.load_from_dict({"DATA_DIR": "/data"})
         assert config.data_dir == Path("/data")
@@ -1080,7 +1048,8 @@ class TestUnrenderableDefaults:
 
         assert "# BLOB=<<set per environment>>" in example
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("ValueError" in r.message for r in warnings)
+        assert len(warnings) == 1
+        assert "ValueError" in warnings[0].message
         assert all("TOP_SECRET_TOKEN" not in r.message for r in caplog.records)
 
     def test_raising_factory_warning_logs_exception_type_only(self, caplog) -> None:
@@ -1560,9 +1529,9 @@ class TestScalarDisplayParity:
             assert f"`{display}`" in markdown
 
     def test_html_keeps_display_rendering(self) -> None:
-        html = _ScalarDefaults.describe(output_format="html", truncate=False)
+        rendered = _ScalarDefaults.describe(output_format="html", truncate=False)
         for display in _DISPLAY_DEFAULTS.values():
-            assert display in html
+            assert html.escape(display) in rendered
 
     def test_json_keeps_display_rendering(self) -> None:
         data = json.loads(_ScalarDefaults.describe(output_format="json", truncate=False))
@@ -1799,7 +1768,10 @@ class TestAssembledRoundTrip:
         output = ServiceConfig.describe(output_format=output_format, truncate=False)
 
         assert "1:30:00" in output
-        assert "Decimal('19.99')" in output
+        expected_decimal = (
+            html.escape("Decimal('19.99')") if output_format == "html" else "Decimal('19.99')"
+        )
+        assert expected_decimal in output
         assert "PT1H30M" not in output
 
 
@@ -2093,8 +2065,7 @@ class TestAuthorDeclaredExampleRendering:
         class Config(DotEnvConfig):
             api_url: str = Field(example="https://api.example.com")
 
-        _, _, fields = describe_class(Config, dotenv=True)
-        rendered = render_dotenv("Config", "", fields, "\n", include_examples=False)
+        rendered = Config.generate_env_example(line_ending="\n", include_examples=False)
 
         assert "# Example: API_URL" not in rendered
         assert "\nAPI_URL=\n" in rendered
@@ -2135,7 +2106,10 @@ type _RecursiveAlias = list[_RecursiveAlias]
 
 
 class TestEnvExampleFormattingControls:
-    """comment_required, include_header, include_validators and line_ending."""
+    """The generate-only formatting controls: ``comment_required``,
+    ``include_header``, ``include_descriptions``, ``include_examples``,
+    ``include_validators``, ``group_by_section``, and ``line_ending``.
+    """
 
     def test_comment_required_only_comments_the_required_value_lines(self) -> None:
         output = _RequiredAndOptional.generate_env_example(line_ending="\n")
@@ -2184,6 +2158,60 @@ class TestEnvExampleFormattingControls:
         assert "validator=positive" in documented
         assert "validator=" not in hidden
         assert "ge=1" in hidden
+
+    def test_include_descriptions_false_omits_descriptions_but_keeps_type_and_value_lines(
+        self,
+    ) -> None:
+        documented = _RequiredAndOptional.generate_env_example(line_ending="\n")
+        bare = _RequiredAndOptional.generate_env_example(
+            line_ending="\n", include_descriptions=False
+        )
+
+        assert "# API key" in documented
+        assert "# API URL" in documented
+        assert "# API key" not in bare
+        assert "# API URL" not in bare
+        # Type/constraint comments, example hints, and value lines all stay.
+        assert "# Type: str" in bare
+        assert "# Type: int | Constraints: ge=1, le=65535" in bare
+        assert "# Example: APP_API_URL=https://api.example.com" in bare
+        assert "\nAPP_API_KEY=\n" in bare
+        assert "# APP_PORT=8000" in bare
+
+    def test_include_descriptions_false_applies_to_every_config_in_a_sequence(self) -> None:
+        output = generate_env_example(
+            [_RequiredAndOptional, _Billing], line_ending="\n", include_descriptions=False
+        )
+
+        assert "# API key" not in output
+        assert "# Billing public key" not in output
+        assert "# Configuration for _Billing" in output
+        assert "\nBILLING_PUBLIC_KEY=\n" in output
+
+    def test_include_examples_false_suppresses_hint_lines_and_keeps_masked_placeholders(
+        self,
+    ) -> None:
+        class Secrets(DotEnvConfig):
+            env_prefix = "APP_"
+            required_url: str = Field(example="https://api.example.com")
+            generic_port: int
+            generic_token: SecretStr = Field(default=SecretStr("other-real-secret"))
+            token: SecretStr = Field(default=SecretStr("real-secret"), example="sk-placeholder")
+
+        documented = Secrets.generate_env_example(line_ending="\n")
+        assert "# Example: APP_REQUIRED_URL=https://api.example.com" in documented
+        assert "# Example: APP_GENERIC_PORT=8000" in documented
+
+        bare = Secrets.generate_env_example(line_ending="\n", include_examples=False)
+        assert bare == generate_env_example(Secrets, line_ending="\n", include_examples=False)
+        assert "# Example:" not in bare
+        # The masked sensitive placeholder value line survives, and the real
+        # secret never reaches the output.
+        assert "# APP_GENERIC_TOKEN=your_secret_here" in bare
+        assert "# APP_TOKEN=sk-placeholder" in bare
+        assert "other-real-secret" not in bare
+        assert "real-secret" not in bare
+        assert "\nAPP_GENERIC_PORT=\n" in bare
 
     @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
     def test_line_ending_is_honoured_for_a_single_config(self, line_ending: str) -> None:

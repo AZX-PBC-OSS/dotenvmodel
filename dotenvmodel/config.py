@@ -4541,8 +4541,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # Embed in a larger docs page without competing with its `##` headings
             AppConfig.describe(output_format="markdown", heading_level=3)
 
-            # Generate .env.example
-            AppConfig.describe(output_format="dotenv", output=".env.example")
+            # Lossless dotenv view (documents every declaration without deduplicating;
+            # use AppConfig.generate_env_example(output=".env.example") for templates)
+            AppConfig.describe(output_format="dotenv")
 
             # Use Unix line endings regardless of platform
             AppConfig.describe(output_format="markdown", line_ending="\\n")
@@ -4577,6 +4578,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         line_ending: str | None = None,
         comment_required: bool = False,
         include_header: bool = True,
+        include_descriptions: bool = True,
+        include_examples: bool = True,
         include_validators: bool = True,
         group_by_section: bool = False,
     ) -> str:
@@ -4589,6 +4592,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         - Example values
         - Required vs optional fields
 
+        A primary environment variable that several declarations share — a
+        nested section and a root, two fields of one flattened config, or the
+        same section reused twice — is written once. Compatible declarations
+        reconcile into one entry with the safest sensitivity and requiredness,
+        so copying the template to `.env` produces no duplicate keys;
+        incompatible ones raise `ValueError` before anything is written.
+
         Args:
             output: Optional file path to save the .env.example to (e.g., ".env.example")
             recursive: Whether to descend into nested `DotEnvConfig` fields
@@ -4597,6 +4607,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
             comment_required: Render required fields' value lines commented out
                 (`# VAR=`) instead of active (`VAR=`).
             include_header: Whether to emit the `# Configuration for ...` banner.
+            include_descriptions: Whether field description comments appear
+                above each variable. Type and constraint comments are always
+                emitted.
+            include_examples: Whether generic and author-declared `# Example:`
+                hint lines appear. A sensitive field's masked placeholder
+                value line (e.g. `# API_KEY=your_secret_here`) is kept either
+                way, so disabling examples never reveals secret material.
             include_validators: Whether `validator=<name>` entries appear in the
                 constraints comment.
             group_by_section: Emit a `# Section: <dotted>` banner before each
@@ -4606,6 +4623,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             .env.example file content
 
         Raises:
+            ValueError: If two declarations of one env var cannot be reconciled
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded
 
@@ -4648,6 +4666,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             line_ending=line_ending,
             comment_required=comment_required,
             include_header=include_header,
+            include_descriptions=include_descriptions,
+            include_examples=include_examples,
             include_validators=include_validators,
             group_by_section=group_by_section,
         )

@@ -14,8 +14,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from dotenvmodel.describe.env_example import render_env_example
 from dotenvmodel.describe.formatters import FieldDescription as FieldDescription
-from dotenvmodel.describe.formatters import describe_class
+from dotenvmodel.describe.formatters import _describe_class_leaves, describe_class
 from dotenvmodel.describe.renderers import (
     build_json_data,
     render_dotenv,
@@ -163,42 +164,53 @@ def describe_single(
     Example:
         ```python
         AppConfig.describe(output_format="markdown", output="docs/config.md")
-        AppConfig.describe(output_format="dotenv", output=".env.example")
+        # Lossless dotenv view (documents every declaration without deduplicating);
+        # use AppConfig.generate_env_example(output=".env.example") to generate a template.
+        AppConfig.describe(output_format="dotenv")
         ```
     """
     _validate_layout(output_format, heading_level, group_by_section)
     line_ending = line_ending if line_ending is not None else os.linesep
 
     resolved_truncate = _resolve_truncate(output_format, truncate)
-    class_name, prefix, fields = describe_class(
-        config_cls,
-        truncate=resolved_truncate,
-        recursive=recursive,
-        dotenv=output_format == "dotenv",
-        include_validators=include_validators,
-    )
-
-    if output_format == "table":
-        result = render_table(class_name, prefix, fields, line_ending, truncate=resolved_truncate)
-    elif output_format == "markdown":
-        result = render_markdown(
-            class_name,
-            prefix,
-            fields,
-            line_ending,
-            heading_level=heading_level,
+    if output_format == "dotenv":
+        # Dotenv extraction differs from display extraction (wire-form
+        # defaults), so the shared block helper owns it. Extracting here too
+        # would walk the schema twice and repeat factory side effects.
+        result = _render_dotenv_block(
+            config_cls,
+            line_ending=line_ending,
+            truncate=resolved_truncate,
+            recursive=recursive,
+            include_validators=include_validators,
             group_by_section=group_by_section,
         )
-    elif output_format == "json":
-        result = render_json(class_name, prefix, fields, line_ending)
-    elif output_format == "html":
-        result = render_html(class_name, prefix, fields, line_ending)
-    elif output_format == "dotenv":
-        result = render_dotenv(
-            class_name, prefix, fields, line_ending, group_by_section=group_by_section
-        )
     else:
-        raise ValueError(f"Unknown output_format: {output_format}")
+        class_name, prefix, fields = describe_class(
+            config_cls,
+            truncate=resolved_truncate,
+            recursive=recursive,
+            include_validators=include_validators,
+        )
+        if output_format == "table":
+            result = render_table(
+                class_name, prefix, fields, line_ending, truncate=resolved_truncate
+            )
+        elif output_format == "markdown":
+            result = render_markdown(
+                class_name,
+                prefix,
+                fields,
+                line_ending,
+                heading_level=heading_level,
+                group_by_section=group_by_section,
+            )
+        elif output_format == "json":
+            result = render_json(class_name, prefix, fields, line_ending)
+        elif output_format == "html":
+            result = render_html(class_name, prefix, fields, line_ending)
+        else:
+            raise ValueError(f"Unknown output_format: {output_format}")
 
     if output:
         Path(output).write_text(result, encoding="utf-8", newline="")
@@ -308,15 +320,36 @@ def generate_env_example(
     line_ending: str | None = None,
     comment_required: bool = False,
     include_header: bool = True,
+    include_descriptions: bool = True,
+    include_examples: bool = True,
     include_validators: bool = True,
     group_by_section: bool = False,
 ) -> str:
     """Generate a .env.example file for one or more configuration classes.
 
-    A single class renders exactly like ``describe(output_format="dotenv")``
-    with the same defaults, so the two entry points cannot drift. A sequence
-    renders each class's block in order, separated by one blank line, which
-    lets an application with several config roots ship one template.
+    A single class renders like ``describe(output_format="dotenv")`` with the
+    same defaults when every primary env var is declared once and no
+    fallback-alias coupling annotations apply, so the two entry points cannot
+    drift. The deliberate difference is reconciliation: duplicate primary
+    declarations are merged here and primary keys that also act as another
+    field's fallback alias are annotated with that coupling, while
+    ``describe()`` stays lossless and documents every declaration without
+    reconciliation notes. A sequence renders each class's block in order,
+    separated by one blank line, which lets an application with several config
+    roots ship one template.
+
+    A primary environment variable that several declarations share is written
+    once, wherever it first appears: the same nested section reused by two
+    roots, two services that both declare `DATABASE_URL`, or two fields of one
+    flattened config that resolve to the same name. Compatible declarations
+    reconcile into one entry — the safest of their sensitivities and
+    requirednesses wins, and an `# Also used by:` comment names every other
+    class that declares it, a second config root included even when
+    deduplication pruned its block — so copying the template to `.env` produces
+    no duplicate keys. A variable that is another entry's fallback alias stays a
+    separate primary entry and is annotated as that alias. Declarations that
+    disagree on type, constraints, separator, fallback aliases, or a
+    comparable default fail closed instead.
 
     Args:
         config_cls: One `DotEnvConfig` subclass, or a sequence of them.
@@ -329,6 +362,12 @@ def generate_env_example(
         comment_required: Render required fields' value lines commented out
             (`# VAR=`) instead of active (`VAR=`).
         include_header: Whether to emit the `# Configuration for ...` banner.
+        include_descriptions: Whether field description comments appear above
+            each variable. Type and constraint comments are always emitted.
+        include_examples: Whether generic and author-declared `# Example:`
+            hint lines appear. A sensitive field's masked placeholder value
+            line (e.g. `# API_KEY=your_secret_here`) is kept either way, so
+            disabling examples never reveals secret material.
         include_validators: Whether `validator=<name>` entries appear in the
             constraints comment.
         group_by_section: Emit a `# Section: <dotted>` banner before each
@@ -341,6 +380,10 @@ def generate_env_example(
     Raises:
         TypeError: If `config_cls` is not a `DotEnvConfig` subclass or a
             sequence of them, or an entry is not a concrete subclass
+        ValueError: If two compatible-looking declarations of one env var
+            disagree on a dimension that cannot be reconciled. Raised before
+            `output` is written, and the message names only the variable, the
+            declaring classes or fields, and the differing dimensions.
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
@@ -354,21 +397,17 @@ def generate_env_example(
     config_classes = _resolve_config_classes(config_cls)
     resolved_line_ending = line_ending if line_ending is not None else os.linesep
 
-    sections = [
-        _render_dotenv_example(
-            cls,
-            recursive=recursive,
-            line_ending=resolved_line_ending,
-            comment_required=comment_required,
-            include_header=include_header,
-            include_validators=include_validators,
-            group_by_section=group_by_section,
-        )
-        for cls in config_classes
-    ]
-    # A config with no fields renders nothing once the header is suppressed;
-    # filtering those blocks keeps the file free of stray blank lines.
-    result = resolved_line_ending.join(section for section in sections if section)
+    result = render_env_example(
+        config_classes,
+        line_ending=resolved_line_ending,
+        recursive=recursive,
+        comment_required=comment_required,
+        include_header=include_header,
+        include_descriptions=include_descriptions,
+        include_examples=include_examples,
+        include_validators=include_validators,
+        group_by_section=group_by_section,
+    )
 
     if output:
         Path(output).write_text(result, encoding="utf-8", newline="")
@@ -376,20 +415,26 @@ def generate_env_example(
     return result
 
 
-def _render_dotenv_example(
+def _render_dotenv_block(
     config_cls: type[DotEnvConfig],
     *,
-    recursive: bool,
     line_ending: str,
-    comment_required: bool,
-    include_header: bool,
-    include_validators: bool,
-    group_by_section: bool,
+    truncate: bool,
+    recursive: bool,
+    include_validators: bool = True,
+    group_by_section: bool = False,
 ) -> str:
-    """Render one class's .env.example block with the generate-only knobs."""
-    class_name, prefix, fields = describe_class(
+    """Describe one class and render its `.env.example` dotenv block.
+
+    The single extraction-plus-rendering primitive behind
+    ``describe(output_format="dotenv")``, so the describe path renders each
+    class through the same extraction `.env.example` generation uses. The
+    describe path always keeps `render_dotenv()`'s defaults for the formatting
+    controls `.env.example` generation can change.
+    """
+    class_name, prefix, leaves = _describe_class_leaves(
         config_cls,
-        truncate=False,
+        truncate=truncate,
         recursive=recursive,
         dotenv=True,
         include_validators=include_validators,
@@ -397,9 +442,7 @@ def _render_dotenv_example(
     return render_dotenv(
         class_name,
         prefix,
-        fields,
+        [leaf.description for leaf in leaves],
         line_ending,
-        comment_required=comment_required,
-        include_header=include_header,
         group_by_section=group_by_section,
     )

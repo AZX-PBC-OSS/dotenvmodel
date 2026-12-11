@@ -63,8 +63,8 @@ if __name__ == "__main__":
     print(f"✓ Saved to {output_file}")
     print()
 
-    # Method 3: Using describe() with dotenv format
-    print("Method 3: Using describe() with dotenv format (equivalent)")
+    # Method 3: Lossless dotenv view via describe() (non-reconciling)
+    print("Method 3: Using describe() with dotenv format (lossless, non-reconciling)")
     print("-" * 80)
     dotenv_docs = AppConfig.describe(output_format="dotenv")
     print(dotenv_docs)
