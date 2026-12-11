@@ -998,7 +998,7 @@ class FieldInfo:
         *,
         url_unquote: bool,
         interpolate: bool,
-        allow_non_finite: bool,
+        allow_non_finite: bool = True,
         always_copy: bool = False,
     ) -> "FieldInfo":
         """Resolve inherited field options against the section's effective settings.
@@ -1016,7 +1016,8 @@ class FieldInfo:
             url_unquote: The section's effective `url_unquote_secrets` policy.
             interpolate: The section's effective `interpolate_values` policy.
             allow_non_finite: The section's effective `allow_non_finite`
-                policy; an unset `finite` resolves to its negation.
+                policy; an unset `finite` resolves to its negation. Defaults
+                to the backward-compatible permissive policy.
             always_copy: When True, always return an independent shallow
                 snapshot (with copied `choices` and validator-hook lists) so
                 public introspection callers cannot mutate the class's live

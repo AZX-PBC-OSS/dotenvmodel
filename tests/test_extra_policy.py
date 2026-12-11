@@ -31,7 +31,26 @@ from dotenvmodel import (
     ValidationError,
 )
 from dotenvmodel.exceptions import ConstraintViolationError
-from dotenvmodel.fields import FieldInfo
+
+# PEP 695 aliases keep these cross-references lazy, so the cycle is declared
+# the way a user would declare it.
+type _CyclicChild = _CyclicSection | None
+type _CyclicParent = _UnprefixedCyclicRoot | None
+
+
+class _UnprefixedCyclicRoot(DotEnvConfig):
+    """Root of a cyclic schema that also owns the unprefixed namespace."""
+
+    env_prefix = ""
+    extra_policy = "forbid"
+    child: _CyclicChild = Field(default=None)
+
+
+class _CyclicSection(DotEnvConfig):
+    """Section closing the cycle by pointing back at the root."""
+
+    env_prefix = "DB_"
+    parent: _CyclicParent = Field(default=None)
 
 
 def _simple_config(
@@ -953,27 +972,17 @@ class TestEmptyPrefixAliasedLeaves:
 
 
 class TestEmptyPrefixCyclicConfig:
-    def test_cycle_raises_before_dotfile_io(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
-        """A class-level cycle cannot resolve, so the schema is injected directly."""
-
-        class NodeA(DotEnvConfig):
-            env_prefix = ""
-            extra_policy = "forbid"
-
-        class NodeB(DotEnvConfig):
-            env_prefix = "DB_"
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_cycle_raises_before_dotfile_io(self, tmp_path: Path) -> None:
         # A missing env_dir would raise FileNotFoundError if any dotfile I/O
         # ran first; the cyclic ValueError proves the scope check fails fast.
         with pytest.raises(
-            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_UnprefixedCyclicRoot -> _CyclicSection -> _UnprefixedCyclicRoot"
+            ),
         ):
-            NodeA.load(env_dir=tmp_path / "missing")
+            _UnprefixedCyclicRoot.load(env_dir=tmp_path / "missing")
 
 
 class TestEmptyPrefixSelector:

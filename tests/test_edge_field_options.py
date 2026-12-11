@@ -242,6 +242,13 @@ class TestFieldMetadata:
         assert resolved.url_unquote is True
         assert resolved.metadata == {"owner": "security"}
 
+    def test_class_default_resolution_preserves_the_legacy_call_signature(self) -> None:
+        field = FieldInfo()
+
+        resolved = field.with_class_defaults(url_unquote=True, interpolate=True)
+
+        assert resolved.finite is False
+
     def test_redeclaring_a_field_replaces_rather_than_merges_metadata(self) -> None:
         class Base(DotEnvConfig):
             value: str = Field(default="x", metadata={"owner": "platform", "tier": "one"})

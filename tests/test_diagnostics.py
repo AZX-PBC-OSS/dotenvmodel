@@ -34,7 +34,6 @@ from dotenvmodel import (
     find_unknown_env_vars,
 )
 from dotenvmodel.exceptions import UnknownFieldError
-from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import DotenvLayer
 
 
@@ -66,6 +65,26 @@ class _UnprefixedConfig(DotEnvConfig):
     """A config with no prefix at all, reading an unprefixed variable."""
 
     name: str = Field(default="app")
+
+
+# PEP 695 aliases keep these cross-references lazy, so the cycle is declared
+# the way a user would declare it.
+type _CyclicChild = _CyclicSection | None
+type _CyclicParent = _CyclicConfigRoot | None
+
+
+class _CyclicConfigRoot(DotEnvConfig):
+    """Root of a schema whose section points back at it."""
+
+    env_prefix = "CYCLIC_"
+    child: _CyclicChild = Field(default=None)
+
+
+class _CyclicSection(DotEnvConfig):
+    """Section closing the cycle by pointing back at the root."""
+
+    env_prefix = "CYCLIC_SECTION_"
+    parent: _CyclicParent = Field(default=None)
 
 
 def _names(reports: Sequence[UnknownEnvVar]) -> list[str]:
@@ -565,23 +584,9 @@ class TestInputValidation:
 
         assert reports == []
 
-    def test_cyclic_config_is_rejected_before_io(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A class-level cycle cannot be written declaratively, so the cyclic
-        # schema is injected (auto-reverting) to prove the walk fails loudly
-        # before any dotfile is read rather than recursing.
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_cyclic_config_is_rejected_before_io(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="cyclic nested configuration"):
-            find_unknown_env_vars([NodeA], env_dir=tmp_path / "missing")
+            find_unknown_env_vars([_CyclicConfigRoot], env_dir=tmp_path / "missing")
 
     def test_conflicting_selectors_need_an_explicit_env(self, tmp_path: Path) -> None:
         class First(DotEnvConfig):

@@ -39,6 +39,26 @@ class Outer(DotEnvConfig):
     section: Section = Field(default_factory=Section)
 
 
+# PEP 695 aliases keep these cross-references lazy, so the cycle is declared
+# the way a user would declare it.
+type _CyclicChild = _CyclicSection | None
+type _CyclicParent = _CyclicRoot | None
+
+
+class _CyclicRoot(DotEnvConfig):
+    """Root of a schema whose section points back at it."""
+
+    env_prefix = "CYCLIC_ROOT_"
+    child: _CyclicChild = Field(default=None)
+
+
+class _CyclicSection(DotEnvConfig):
+    """Section closing the cycle by pointing back at the root."""
+
+    env_prefix = "CYCLIC_SECTION_"
+    parent: _CyclicParent = Field(default=None)
+
+
 class TestRecursiveDescribe:
     """Nested config sections render as their real, settable env vars."""
 
@@ -354,29 +374,15 @@ class TestRecursiveDescribe:
         assert "section.port" in {f["field_name"] for f in data[0]["fields"]}
         assert [f["field_name"] for f in shallow[0]["fields"]] == ["name", "section"]
 
-    def test_true_cycle_raises_instead_of_recursing(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A direct two-class cycle is rejected during schema walking.
-
-        A class-level cycle cannot be resolved when the class is created, so no
-        pair of classes can express `A -> B -> A` through `_fields`. The guard
-        exists for defensive safety; this injects the cyclic schema onto the
-        local test classes (auto-reverting) to pin that it fails loudly rather
-        than recursing.
-        """
-
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_true_cycle_raises_instead_of_recursing(self) -> None:
         with pytest.raises(
-            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_CyclicRoot -> _CyclicSection -> _CyclicRoot"
+            ),
         ):
-            describe_class(NodeA)
+            describe_class(_CyclicRoot)
 
     def test_describe_does_not_emit_get_fields_only_unloadable_rows(self) -> None:
         """Describe must agree with runtime loading and never emit get_fields()-only rows."""

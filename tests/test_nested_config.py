@@ -608,6 +608,16 @@ class TestOptionalNestedConfigInactiveDefaults:
         assert config.nested is not None
         assert config.nested.port == 20
 
+    @pytest.mark.parametrize("marker", [Required, ...], ids=["sentinel", "ellipsis"])
+    def test_explicitly_required_optional_section_survives_forward_reference_resolution(
+        self, marker: Any
+    ) -> None:
+        class Root(DotEnvConfig):
+            nested: "Nested | None" = marker
+
+        with pytest.raises(MissingFieldError):
+            Root.load_from_dict({})
+
     def test_fieldless_required_optional_section_fails_instead_of_resolving_none(self) -> None:
         class Fieldless(DotEnvConfig):
             env_prefix = "APP_FIELDLESS_"

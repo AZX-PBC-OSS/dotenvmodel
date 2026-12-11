@@ -28,7 +28,6 @@ from dotenvmodel import (
     RedisDsn,
     SecretStr,
 )
-from dotenvmodel.fields import FieldInfo
 
 
 class _Section(DotEnvConfig):
@@ -45,6 +44,30 @@ class _Outer(DotEnvConfig):
     env_prefix = "APP_"
     name: str = Field(default="outer")
     section: _Section = Field(default_factory=_Section)
+
+
+# PEP 695 aliases keep the self- and mutual-references lazy, so these cyclic
+# trees are declared the way a user would declare them.
+type _IndirectCycleChild = _IndirectCycleSection | None
+type _IndirectCycleParent = _IndirectCycleRoot | None
+
+
+class _IndirectCycleRoot(DotEnvConfig):
+    env_prefix = "CYCLE_ROOT_"
+    child: _IndirectCycleChild = Field(default=None)
+
+
+class _IndirectCycleSection(DotEnvConfig):
+    env_prefix = "CYCLE_SECTION_"
+    parent: _IndirectCycleParent = Field(default=None)
+
+
+type _SelfCycleChild = _SelfCycle | None
+
+
+class _SelfCycle(DotEnvConfig):
+    env_prefix = "SELF_CYCLE_"
+    child: _SelfCycleChild = Field(default=None)
 
 
 class TestFieldSpecProperties:
@@ -295,22 +318,16 @@ class TestIterFields:
     )
     def test_cyclic_config_raises_instead_of_recursing(
         self,
-        monkeypatch: pytest.MonkeyPatch,
         introspect: Callable[[type[DotEnvConfig]], object],
     ) -> None:
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
         with pytest.raises(
-            ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_IndirectCycleRoot -> _IndirectCycleSection -> _IndirectCycleRoot"
+            ),
         ):
-            introspect(NodeA)
+            introspect(_IndirectCycleRoot)
 
     def test_optional_section_leaves_are_walked_and_flagged_optional(self) -> None:
         class OptionalSection(DotEnvConfig):
@@ -331,16 +348,11 @@ class TestIterFields:
         # …while `has_default` still reports each leaf's own declaration.
         assert [spec.has_default for spec in specs] == [False, True]
 
-    def test_optional_self_cycle_raises_instead_of_recursing(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        class Node(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(Node, "_fields", {"child": (Node | None, FieldInfo())})
-
-        with pytest.raises(ValueError, match="cyclic nested configuration: Node -> Node"):
-            list(Node.iter_fields())
+    def test_optional_self_cycle_raises_instead_of_recursing(self) -> None:
+        with pytest.raises(
+            ValueError, match="cyclic nested configuration: _SelfCycle -> _SelfCycle"
+        ):
+            list(_SelfCycle.iter_fields())
 
 
 class TestEnvVarNames:
@@ -907,18 +919,9 @@ class TestSensitiveValues:
         assert config.pair[0] is config.pair[1]
         assert list(config.iter_sensitive_values()) == ["shared-secret"]
 
-    def test_cyclic_config_schema_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_cyclic_config_schema_raises(self) -> None:
         with pytest.raises(ValueError, match=r"cyclic nested configuration"):
-            list(NodeA().iter_sensitive_values())
+            list(_IndirectCycleRoot().iter_sensitive_values())
 
     def test_extraction_logs_nothing(self, caplog: pytest.LogCaptureFixture) -> None:
         class Config(DotEnvConfig):

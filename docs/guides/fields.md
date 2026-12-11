@@ -398,9 +398,7 @@ from dotenvmodel import DotEnvConfig, Field
 
 
 class Config(DotEnvConfig):
-    log_level: Literal["DEBUG", "INFO", "WARNING"] = Field(
-        default="INFO", case_sensitive=False
-    )
+    log_level: Literal["DEBUG", "INFO", "WARNING"] = Field(default="INFO", case_sensitive=False)
     environment: str = Field(
         default="dev", choices=["dev", "staging", "prod"], case_sensitive=False
     )

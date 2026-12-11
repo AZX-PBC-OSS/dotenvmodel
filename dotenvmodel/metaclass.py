@@ -753,12 +753,16 @@ def _resolve_own_field_hints(
     own_fields: set[str],
     module_globals: dict[str, Any],
     localns: dict[str, Any],
+    explicitly_required: set[str],
 ) -> None:
     """Resolve forward references in this class's own field annotations.
 
     Each unresolved field resolves against a one-field holder class, so a
     failure is attributed to the field that caused it rather than collapsing
-    the whole class's annotations. Class-body names (nested classes, Enums,
+    the whole class's annotations. Fields explicitly marked with `Required` or
+    a bare ellipsis keep that required declaration instead of gaining an
+    implicit `None` default when their resolved annotation is Optional.
+    Class-body names (nested classes, Enums,
     aliases) are in scope; this class's own field names are not, because
     their class attributes are placeholders and a field named after a builtin
     (``int: int``) must not shadow the builtin. An inherited field is never
@@ -799,7 +803,8 @@ def _resolve_own_field_hints(
             ) from exc
         resolved = hints[field_name]
         field_info = cls._fields[field_name][1]
-        _apply_optional_default(field_info, resolved)
+        if field_name not in explicitly_required:
+            _apply_optional_default(field_info, resolved)
         cls._fields[field_name] = (resolved, field_info)
 
 
@@ -1014,6 +1019,7 @@ class ConfigMeta(type):
         localns = _defining_frame_locals(namespace)
         hints = _get_annotations_from_namespace(namespace, module_globals, localns)
         own_fields: set[str] = set()
+        explicitly_required: set[str] = set()
 
         for field_name, field_type in hints.items():
             if field_name in namespace:
@@ -1051,6 +1057,7 @@ class ConfigMeta(type):
                 _apply_optional_default(field_info, field_type)
             elif isinstance(field_value, _RequiredSentinel):
                 field_info = FieldInfo()
+                explicitly_required.add(field_name)
             elif field_value is _MISSING:
                 if is_optional_type(field_type):
                     field_info = FieldInfo(default=None)
@@ -1058,6 +1065,7 @@ class ConfigMeta(type):
                     field_info = FieldInfo()
             elif field_value is ...:
                 field_info = FieldInfo()
+                explicitly_required.add(field_name)
             else:
                 field_info = FieldInfo(default=field_value)
 
@@ -1096,7 +1104,7 @@ class ConfigMeta(type):
             if not isinstance(value, bool):
                 raise TypeError(f"{setting} must be a bool, got {type(value).__name__}: {value!r}")
 
-        _resolve_own_field_hints(cls, own_fields, module_globals, localns)
+        _resolve_own_field_hints(cls, own_fields, module_globals, localns, explicitly_required)
         _reject_mismatched_bound_families(name, fields, own_fields)
         _reject_finite_on_unsupported_types(name, fields, own_fields)
         _reject_unsupported_case_insensitive_fields(name, fields, own_fields)
