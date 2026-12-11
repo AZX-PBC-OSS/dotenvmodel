@@ -1,6 +1,6 @@
 """Exception types for dotenvmodel."""
 
-from typing import Any
+from typing import Any, NoReturn
 
 from typing_extensions import TypeForm
 
@@ -127,6 +127,25 @@ class ValidationError(DotEnvModelError):
         msg += f"  Error: {self.error_msg}\n"
         msg += f"  Environment variable: {self.env_var_name}"
         return msg
+
+
+def _has_empty_exception_chain(error: BaseException) -> bool:
+    """Whether *error* explicitly opted out of both exception-chain links."""
+    return error.__suppress_context__ and error.__cause__ is None and error.__context__ is None
+
+
+def _raise_without_context(error: BaseException) -> NoReturn:
+    """Raise *error* without a cause or context, including an ambient caller exception.
+
+    ``raise ... from None`` suppresses context display but still attaches an
+    exception already being handled by the caller. Clearing the context in a
+    ``finally`` block runs after Python has installed that ambient exception
+    and before the new error leaves this frame.
+    """
+    try:
+        raise error from None
+    finally:
+        error.__context__ = None
 
 
 class MissingFieldError(ValidationError):

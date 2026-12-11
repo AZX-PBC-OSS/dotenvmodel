@@ -4,6 +4,7 @@ import builtins
 import inspect
 import logging
 import os
+import sys
 from collections import ChainMap
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
@@ -51,6 +52,8 @@ from dotenvmodel.exceptions import (
     TypeCoercionError,
     UnknownFieldError,
     ValidationError,
+    _has_empty_exception_chain,
+    _raise_without_context,
 )
 from dotenvmodel.fields import FieldInfo, ValidatorContext, _validator_name
 from dotenvmodel.loading import (
@@ -139,13 +142,15 @@ def _coerce_field_value(
         failed = True
 
     if failed:
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=SENSITIVE_MASK,
-            error_msg="value was redacted because the field is sensitive",
-            field_type=field_type,
-            env_var_name=env_var_name,
-        ) from None
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=SENSITIVE_MASK,
+                error_msg="value was redacted because the field is sensitive",
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
+        )
     return result
 
 
@@ -254,17 +259,19 @@ def _run_sensitive_validator(
         failed = True
 
     if failed:
-        raise ConstraintViolationError(
-            field_name=field_name,
-            value=SENSITIVE_MASK,
-            constraint=f"validator={name}",
-            error_msg=(
-                curated_error_msg
-                if curated_error_msg is not None
-                else f"validator={name} rejected the value"
-            ),
-            env_var_name=env_var_name,
-        ) from None
+        _raise_without_context(
+            ConstraintViolationError(
+                field_name=field_name,
+                value=SENSITIVE_MASK,
+                constraint=f"validator={name}",
+                error_msg=(
+                    curated_error_msg
+                    if curated_error_msg is not None
+                    else f"validator={name} rejected the value"
+                ),
+                env_var_name=env_var_name,
+            )
+        )
 
     # A None return is only valid for Optional fields.
     if result is None and not is_optional:
@@ -467,6 +474,36 @@ def _typed_before_hook_result(
     )
 
 
+def _iter_exception_graph(errors: list[ValidationError]) -> Generator[BaseException, None, None]:
+    """Yield every distinct error reachable through cause/context links."""
+    pending: list[BaseException] = [*errors]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        yield error
+        if error.__cause__ is not None:
+            pending.append(error.__cause__)
+        if error.__context__ is not None:
+            pending.append(error.__context__)
+
+
+def _requires_detached_raise(error: BaseException) -> bool:
+    """Whether propagation must not acquire the caller's ambient exception."""
+    if _has_empty_exception_chain(error):
+        return True
+    if not isinstance(error, ValidationError):
+        return False
+    # Sensitive constraint/coercion paths already replace the value with a
+    # self-masking object or the shared plain mask. Reuse that boundary signal
+    # rather than reimplementing detachment at every constraint raise site.
+    return is_sensitive_value(error.value) or (
+        type(error.value) is str and error.value == SENSITIVE_MASK
+    )
+
+
 def _raise_collected(errors: list[ValidationError] | None) -> None:
     """Raise collected validation errors, preserving single-error types.
 
@@ -486,8 +523,24 @@ def _raise_collected(errors: list[ValidationError] | None) -> None:
     if not errors:
         return
     if len(errors) == 1:
-        raise errors[0]
-    raise MultipleValidationErrors(errors)
+        error = errors[0]
+        if any(_requires_detached_raise(item) for item in _iter_exception_graph([error])):
+            # Re-raising would otherwise attach an exception active in the
+            # caller, undoing the sensitive diagnostic's empty-chain policy.
+            _raise_without_context(error)
+        raise error
+    aggregate = MultipleValidationErrors(errors)
+    if any(_requires_detached_raise(item) for item in _iter_exception_graph(errors)):
+        ambient = sys.exception()
+        if ambient is not None:
+            for error in _iter_exception_graph(errors):
+                if error.__context__ is ambient:
+                    # Ordinary siblings and their explicit causes can acquire
+                    # the caller's exception. Do not let an aggregate entry
+                    # reintroduce it beside a safe diagnostic.
+                    error.__context__ = None
+        _raise_without_context(aggregate)
+    raise aggregate
 
 
 def _layer_for(params: LoadParams) -> DotenvLayer:
@@ -604,12 +657,14 @@ def _resolve_default_value(
             except TypeCoercionError:
                 coercion_failed = True
             if coercion_failed:
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=template,
-                    field_type=field_type,
-                    env_var_name=env_var_name,
-                    error_msg="resolved template value was redacted because coercion failed",
+                _raise_without_context(
+                    TypeCoercionError(
+                        field_name=field_name,
+                        value=template,
+                        field_type=field_type,
+                        env_var_name=env_var_name,
+                        error_msg="resolved template value was redacted because coercion failed",
+                    )
                 )
     return value, template
 

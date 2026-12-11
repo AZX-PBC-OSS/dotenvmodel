@@ -293,6 +293,69 @@ class TestDsnCoercionErrorRedaction:
         assert err.__context__ is None
         self._assert_password_masked(err)
 
+    def test_custom_dsn_error_drops_preexisting_exception_context(self) -> None:
+        """A caller's active exception cannot carry credentials into the DSN error."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            endpoint: CustomDsn = Field()
+
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({"ENDPOINT": "https://db.example.com/appdb"})
+
+        err = exc_info.value
+        assert err.error_msg == "Invalid CustomDsn value"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_nested_custom_dsn_error_drops_preexisting_exception_context(self) -> None:
+        """Collection wrapping must not reattach the caller's exception around a safe child."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            endpoints: list[CustomDsn] = Field()
+
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({"ENDPOINTS": "https://db.example.com/appdb"})
+
+        self._assert_password_masked(exc_info.value)
+
+    def test_aggregated_nested_custom_dsn_errors_drop_preexisting_context(self) -> None:
+        """Aggregation must recognise a detached diagnostic below collection wrappers."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            primary: list[CustomDsn] = Field()
+            replica: list[CustomDsn] = Field()
+
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(MultipleValidationErrors) as exc_info:
+                Config.load_from_dict(
+                    {
+                        "PRIMARY": "https://primary.example.com/appdb",
+                        "REPLICA": "https://replica.example.com/appdb",
+                    }
+                )
+
+        assert_secret_absent_from_chain(exc_info.value, SECRET)
+        for error in exc_info.value.errors:
+            assert_secret_absent_from_chain(error, SECRET)
+
     @pytest.mark.parametrize(
         ("bad", "expected_message"),
         [

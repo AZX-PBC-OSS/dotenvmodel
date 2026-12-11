@@ -4,7 +4,13 @@ from typing import Any
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, MissingFieldError, TypeCoercionError
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    MissingFieldError,
+    MultipleValidationErrors,
+    TypeCoercionError,
+)
 from dotenvmodel.types import Json
 from tests.conftest import assert_secret_absent_from_chain
 
@@ -292,6 +298,117 @@ class TestJsonErrorRedaction:
         assert err.__context__ is None
         assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
 
+    def test_decode_failure_drops_preexisting_exception_context(self) -> None:
+        """Loading during caller error handling must not attach that exception's payload."""
+
+        class Config(DotEnvConfig):
+            data: Json[dict] = Field()
+
+        try:
+            raise ValueError(self.SECRET_PAYLOAD)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({"DATA": "{invalid}"})
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
+
+    def test_aggregated_decode_failure_drops_preexisting_exception_context(self) -> None:
+        """Aggregation must not reattach a caller exception beside a safe JSON error."""
+
+        class Config(DotEnvConfig):
+            data: Json[dict] = Field()
+            required: str = Field()
+
+        try:
+            raise ValueError(self.SECRET_PAYLOAD)
+        except ValueError:
+            with pytest.raises(MultipleValidationErrors) as exc_info:
+                Config.load_from_dict({"DATA": "{invalid}"})
+
+        err = exc_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert all(error.__context__ is None for error in err.errors)
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
+
+    def test_aggregated_decode_failure_sanitizes_sibling_cause_context(self) -> None:
+        """A sibling's explicit cause must not retain the caller's ambient exception."""
+
+        def reject(value: str, ctx: Any) -> str:
+            raise ValueError("ordinary validator failure")
+
+        class Config(DotEnvConfig):
+            data: Json[dict] = Field()
+            plain: str = Field(validator=reject)
+
+        try:
+            raise ValueError(self.SECRET_PAYLOAD)
+        except ValueError:
+            with pytest.raises(MultipleValidationErrors) as exc_info:
+                Config.load_from_dict({"DATA": "{invalid}", "PLAIN": "value"})
+
+        sibling = next(error for error in exc_info.value.errors if error.field_name == "plain")
+        assert isinstance(sibling.__cause__, ValueError)
+        assert str(sibling.__cause__) == "ordinary validator failure"
+        assert_secret_absent_from_chain(sibling, "hunter2-json-secret", "private_key")
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw"),
+        [
+            pytest.param(list[Json[dict]], '{"private_key": "hunter2-json-secret",}', id="list"),
+            pytest.param(
+                dict[str, Json[dict]],
+                'entry={"private_key": "hunter2-json-secret",}',
+                id="dict",
+            ),
+        ],
+    )
+    def test_collection_decode_failure_does_not_reattach_the_payload(
+        self, field_type: Any, raw: str
+    ) -> None:
+        """A JSON element's collection wrapper must preserve its value-free failure."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {"__annotations__": {"data": field_type}, "data": Field()},
+        )
+
+        try:
+            raise ValueError(self.SECRET_PAYLOAD)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                config_cls.load_from_dict({"DATA": raw})
+
+        err = exc_info.value
+        assert err.value is None
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key", '{"private_key"')
+
+    def test_default_decode_failure_drops_preexisting_exception_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Template-default reconstruction must not retain the caller's exception."""
+        monkeypatch.setenv("JSON_VALUE", "{invalid}")
+
+        class Config(DotEnvConfig):
+            data: Json[dict] = Field(default="${JSON_VALUE}")
+
+        try:
+            raise ValueError(self.SECRET_PAYLOAD)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({})
+
+        err = exc_info.value
+        assert err.value == "${JSON_VALUE}"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
+
     def test_root_shape_mismatch_reports_expected_type_without_the_payload(self) -> None:
         """A valid-but-wrong root container is value-free and names the declared shape."""
 
@@ -324,6 +441,25 @@ class TestJsonErrorRedaction:
         assert err.__cause__ is None
         assert err.__context__ is None
         assert_secret_absent_from_chain(err, "{invalid}")
+
+    def test_sensitive_decode_failure_drops_preexisting_exception_context(self) -> None:
+        """The generic sensitive-field wrapper also drops the caller's active exception."""
+
+        class Config(DotEnvConfig):
+            data: Json[dict] = Field(sensitive=True)
+
+        try:
+            raise ValueError(self.SECRET_PAYLOAD)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({"DATA": "{invalid}"})
+
+        err = exc_info.value
+        assert err.error_msg == "value was redacted because the field is sensitive"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key")
 
 
 class TestJsonEmptyValue:

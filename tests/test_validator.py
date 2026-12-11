@@ -730,6 +730,22 @@ class TestSensitiveValidatorCuratedMessage:
         assert err.__context__ is None
         assert_secret_absent_from_chain(err, "hunter2", "custom-rule", "hook-field", "HOOK_ENV")
 
+    def test_curated_message_drops_preexisting_exception_context(self) -> None:
+        """Caller error handling must not attach its exception to the curated failure."""
+        config_cls = _config_with_validator(SecretStr, _curated_constraint_hook())
+
+        try:
+            raise ValueError("hunter2-secret")
+        except ValueError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-secret")
+
     def test_base_validation_error_opt_in_is_honoured(self) -> None:
         """The base ``ValidationError`` qualifies, not only ``ConstraintViolationError``."""
         config_cls = _config_with_validator(SecretStr, _curated_validation_hook())

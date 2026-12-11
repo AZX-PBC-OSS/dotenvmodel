@@ -24,7 +24,12 @@ from dotenvmodel._typing import (
     resolve_type_aliases,
     unwrap_optional,
 )
-from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
+from dotenvmodel.exceptions import (
+    TypeAliasResolutionError,
+    TypeCoercionError,
+    _has_empty_exception_chain,
+    _raise_without_context,
+)
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
@@ -67,6 +72,11 @@ def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
     if value is not None and contains_sensitive_type(field_type):
         return _REDACTED_VALUE
     return value
+
+
+def _is_value_free_coercion_error(error: TypeCoercionError) -> bool:
+    """Whether *error* deliberately detached its input and exception chain."""
+    return error.value is None and _has_empty_exception_chain(error)
 
 
 def is_string_like_type(field_type: TypeForm[Any]) -> bool:
@@ -473,12 +483,14 @@ def coerce_value(
                     # Built-ins never quote the value; redaction is defence in
                     # depth for their scheme/host diagnostics.
                     error_msg = redact_url_password(str(e))
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=_REDACTED_VALUE,
-                error_msg=error_msg,
-                field_type=field_type,
-                env_var_name=env_var_name,
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE,
+                    error_msg=error_msg,
+                    field_type=field_type,
+                    env_var_name=env_var_name,
+                )
             )
 
         case type() if (json_inner := _json_inner_type(field_type)) is not _NOT_JSON:
@@ -813,6 +825,10 @@ def _coerce_list(
                 continue
             result.append(coerced)
         except TypeCoercionError as e:
+            if _is_value_free_coercion_error(e):
+                # JSON failures own no input; a collection wrapper must not
+                # reattach the payload to its value, message, or caller context.
+                raise
             reported_item = SENSITIVE_MASK if sensitive else item
             raise TypeCoercionError(
                 field_name=field_name,
@@ -896,6 +912,8 @@ def _coerce_dict(
             # For values, we allow None if value_type is Optional
             result[coerced_key] = coerced_val
         except TypeCoercionError as e:
+            if _is_value_free_coercion_error(e):
+                raise
             reported_pair = SENSITIVE_MASK if sensitive else pair
             raise TypeCoercionError(
                 field_name=field_name,

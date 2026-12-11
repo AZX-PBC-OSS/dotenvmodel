@@ -24,7 +24,11 @@ from dotenvmodel._typing import (
     unwrap_optional,
     unwrap_type_alias,
 )
-from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
+from dotenvmodel.exceptions import (
+    TypeAliasResolutionError,
+    TypeCoercionError,
+    _raise_without_context,
+)
 
 # Fixed URL-validation messages. They carry no part of the rejected value, so a
 # credential pasted into a DSN cannot surface through a construction error.
@@ -1719,13 +1723,15 @@ def coerce_json[T](
         json_error = f"{e.msg}: line {e.lineno} column {e.colno} (char {e.pos})"
 
     if json_error is not None:
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=None,
-            error_msg=f"Invalid JSON format. Error: {json_error}",
-            field_type=expected_type,
-            env_var_name=env_var_name,
-        ) from None
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=None,
+                error_msg=f"Invalid JSON format. Error: {json_error}",
+                field_type=expected_type,
+                env_var_name=env_var_name,
+            )
+        )
 
     # Basic shape validation if expected_type provided. A parameterized inner
     # type (Json[dict[str, bool]], Json[list[str]]) is a generic alias, so
@@ -1738,12 +1744,14 @@ def coerce_json[T](
         elif shape is list and not isinstance(parsed, list):
             expected_container = "array (list)"
         if expected_container is not None:
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=None,
-                error_msg=f"Expected JSON {expected_container}, got {type(parsed).__name__}",
-                field_type=expected_type,
-                env_var_name=env_var_name,
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=None,
+                    error_msg=f"Expected JSON {expected_container}, got {type(parsed).__name__}",
+                    field_type=expected_type,
+                    env_var_name=env_var_name,
+                )
             )
 
     return parsed  # type: ignore[return-value]
