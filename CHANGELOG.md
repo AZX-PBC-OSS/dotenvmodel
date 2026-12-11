@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.7.0...v1.8.0) (2026-12-11)
+
+
+### Features
+
+* add Field(example=...), multi-config generate_env_example(), Markdown controls, zero-dep Pydantic v2 hooks, and isolated_env() ([#162](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/162)) ([7659e96](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/7659e96abc6a124d038c04672bb7e2849c461503))
+* add FieldSpec schema introspection, iter_sensitive_values, Field(metadata), extra_ignored_prefixes, and find_unknown_env_vars ([#158](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/158)) ([f8534d4](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/f8534d49e39183667c143b7e6b30d7bc40225ed3))
+* add load provenance (is_loaded, fields_set, field_sources), immutable with_overrides(), layered overrides, and load_field() ([#160](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/160)) ([e9daf48](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/e9daf48ab86d9014d02bfda00d1446a2ac865c30))
+* add Optional[NestedConfig], multi-alias fallback, datetime.date, temporal bounds, finiteness policy, and case-insensitive choices ([#161](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/161)) ([4ff3055](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/4ff30555e4de0a308b542f329446efe5995782eb))
+
 ## [1.7.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.6.0...v1.7.0) (2026-12-11)
 
 
