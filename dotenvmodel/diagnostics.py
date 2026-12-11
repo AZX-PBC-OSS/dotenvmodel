@@ -98,9 +98,13 @@ def find_unknown_env_vars(
     of the scanned trees reads it or exempts it. Recognition is exactly
     `extra_policy`'s: every leaf field's env-var name (aliases included), the
     root classes' `env_selector_var` names, every class's `extra_ignored_vars`
-    and `extra_ignored_prefixes`, plus the *extra* exemptions passed here. The
-    combined scope is the union of every tree's prefixes — unless any tree
-    declares none, in which case the scan is unscoped and sees every candidate.
+    and `extra_ignored_prefixes`, plus the *extra* exemptions passed here. A
+    prefix exemption only counts when it is at least as specific as the longest
+    declared `env_prefix` the variable matches, exactly as in a single load, so
+    a broad entry in one sibling cannot hide a more-specific section in
+    another. The combined scope is the union of every tree's prefixes — unless
+    any tree is unscoped, in which case the scan is unscoped and sees every
+    candidate while still comparing exemptions against every declared prefix.
 
     The process environment and the merged `.env` files are both inspected,
     even when `override` makes only one of them the value source: a key that
@@ -138,7 +142,8 @@ def find_unknown_env_vars(
         extra_ignored_vars: Additional exact names to recognise, on top of the
             trees' own `extra_ignored_vars`.
         extra_ignored_prefixes: Additional literal prefixes to recognise, on
-            top of the trees' own `extra_ignored_prefixes`.
+            top of the trees' own `extra_ignored_prefixes`. They follow the
+            same longest-prefix-wins rule against every declared prefix.
         include_suggestions: Whether to attach typo suggestions (default True).
 
     Returns:

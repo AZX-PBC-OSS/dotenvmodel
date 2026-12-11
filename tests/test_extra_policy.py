@@ -92,6 +92,23 @@ def _prefix_exempt_config(policy: Literal["ignore", "warn", "forbid"]) -> type[A
     return Config
 
 
+def _cloud_tree(policy: Literal["warn", "forbid"], ignored_prefixes: frozenset[str]) -> type[Any]:
+    """A `CLOUD_` root holding a more-specific `CLOUD_AI_` child section."""
+
+    class CloudAi(DotEnvConfig):
+        env_prefix = "CLOUD_AI_"
+        endpoint: str = Field(default="")
+
+    class Cloud(DotEnvConfig):
+        env_prefix = "CLOUD_"
+        extra_policy = policy
+        extra_ignored_prefixes = ignored_prefixes
+        region: str = Field(default="eu")
+        ai: CloudAi = Field(default_factory=CloudAi)
+
+    return Cloud
+
+
 def _nested_configs(
     root_policy: Literal["ignore", "warn", "forbid"],
     nested_policy: Literal["ignore", "warn", "forbid"],
@@ -424,6 +441,31 @@ class TestNestedTree:
 
 
 class TestCandidateScope:
+    def test_mixed_empty_prefix_root_brings_bare_leaves_into_scope(self) -> None:
+        """A bare leaf on an empty-prefix root has no boundary, so typos are seen."""
+        config_cls = _unprefixed_leaf_root("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"DEBG": "1"})
+
+        assert exc_info.value.env_var_name == "DEBG"
+
+    def test_mixed_empty_prefix_root_keeps_prefixed_children_in_scope(self) -> None:
+        config_cls = _unprefixed_leaf_root("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"DB_TYPO": "1"})
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+    def test_prefixed_container_leaves_unprefixed_keys_out_of_scope(self) -> None:
+        """Only the mixed root is unscoped; a pure container still has a boundary."""
+        config_cls = _empty_prefix_container("forbid")
+
+        config = config_cls.load_from_dict({"DB_PORT": "6543", "DEBG": "1"})
+
+        assert config.db.port == 6543
+
     def test_dict_field_name_in_prefix_scope_is_recognized(self) -> None:
         """A dict key consumed through the field-name fallback is not an extra key."""
 
@@ -1729,6 +1771,140 @@ class TestIgnoredPrefixesAllowlist:
         message = " ".join(record.getMessage() for record in caplog.records)
         assert "extra_ignored_vars or extra_ignored_prefixes" in message
         assert "hunter2" not in message
+
+
+class TestIgnoredPrefixSpecificity:
+    """Longest-Prefix-Wins precedence between an exemption and a declared section.
+
+    An ignored prefix only exempts a candidate when it is at least as specific
+    as the longest declared ``env_prefix`` that candidate matches. Ties exempt,
+    longer entries exempt, and a shorter stem never hides a typo inside a
+    more-specific declared section.
+    """
+
+    def test_broad_entry_does_not_shadow_a_more_specific_section(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"CLOUD_AI_ENDPOIT": "hunter2"})
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+        assert exc_info.value.value is None
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_broad_stem_without_the_separator_does_not_shadow_a_root_prefix(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP"})
+            port: int = Field(default=1)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_TYPO": "1"})
+
+        assert exc_info.value.env_var_name == "APP_TYPO"
+
+    def test_entry_matching_the_root_prefix_still_exempts_its_own_namespace(self) -> None:
+        """A tie exempts, so the ignored section's unrelated keys stay quiet."""
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        config = config_cls.load_from_dict({"CLOUD_LEGACY_FLAG": "on", "CLOUD_REGION": "us"})
+
+        assert config.region == "us"
+
+    def test_entry_matching_the_child_prefix_exempts_only_the_child(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_AI_"}))
+
+        config = config_cls.load_from_dict({"CLOUD_AI_LEGACY_ENDPOINT": "grpc://ai"})
+
+        assert config.ai.endpoint == ""
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"CLOUD_RUNTIME_FLAG": "on"})
+
+        assert exc_info.value.env_var_name == "CLOUD_RUNTIME_FLAG"
+
+    def test_three_level_tree_protects_the_deepest_section(self) -> None:
+        class CloudAiLlm(DotEnvConfig):
+            env_prefix = "CLOUD_AI_LLM_"
+            model: str = Field(default="")
+
+        class CloudAi(DotEnvConfig):
+            env_prefix = "CLOUD_AI_"
+            endpoint: str = Field(default="")
+            llm: CloudAiLlm = Field(default_factory=CloudAiLlm)
+
+        class Cloud(DotEnvConfig):
+            env_prefix = "CLOUD_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"CLOUD_"})
+            ai: CloudAi = Field(default_factory=CloudAi)
+
+        config = Cloud.load_from_dict({"CLOUD_OWNER": "platform"})
+
+        assert config.ai.llm.model == ""
+        for candidate in ("CLOUD_AI_ENDPOIT", "CLOUD_AI_LLM_MDOEL"):
+            with pytest.raises(UnknownFieldError) as exc_info:
+                Cloud.load_from_dict({candidate: "1"})
+
+            assert exc_info.value.env_var_name == candidate
+
+    def test_exact_ignored_var_stays_unconditional_inside_a_specific_section(self) -> None:
+        """Name exemptions do not compare lengths; a broad prefix never narrows them."""
+
+        class CloudAi(DotEnvConfig):
+            env_prefix = "CLOUD_AI_"
+            endpoint: str = Field(default="")
+
+        class Cloud(DotEnvConfig):
+            env_prefix = "CLOUD_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"CLOUD_"})
+            extra_ignored_vars = frozenset({"CLOUD_AI_LEGACY_ENDPOINT"})
+            ai: CloudAi = Field(default_factory=CloudAi)
+
+        config = Cloud.load_from_dict({"CLOUD_AI_LEGACY_ENDPOINT": "grpc://ai"})
+
+        assert config.ai.endpoint == ""
+
+    def test_warn_policy_applies_the_same_specificity(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _cloud_tree("warn", frozenset({"CLOUD_"}))
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load_from_dict({"CLOUD_AI_ENDPOIT": "hunter2", "CLOUD_OTHER": "on"})
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert "CLOUD_AI_ENDPOIT" in message
+        assert "CLOUD_OTHER" not in message
+        assert "hunter2" not in message
+
+    def test_environment_load_reports_a_more_specific_typo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        monkeypatch.setenv("CLOUD_AI_ENDPOIT", "1")
+        monkeypatch.setenv("CLOUD_OTHER", "2")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+
+    def test_dotfile_load_reports_a_more_specific_typo(self, tmp_path: Path) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+        (tmp_path / ".env").write_text("CLOUD_AI_ENDPOIT=1\nCLOUD_OTHER=2\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(env_dir=tmp_path, read_environ=False)
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+
+    def test_introspection_still_lists_every_declared_section(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        assert config_cls.env_prefixes() == frozenset({"CLOUD_", "CLOUD_AI_"})
 
 
 class TestIgnoredPrefixesInheritance:

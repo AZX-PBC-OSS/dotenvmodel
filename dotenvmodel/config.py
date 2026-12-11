@@ -1009,11 +1009,13 @@ def _unknown_env_var_names(
     value source: a key that would be ignored today is still a typo worth
     reporting.
 
-    A tree with no `env_prefix` anywhere has no scope to filter by, so every
-    candidate is in scope. In production that is reachable for the
-    application's own dotfiles with `read_environ=False` and for validating
-    dict loads (whose candidates the caller's dict bounds); loads that read
-    the process environment are gated by `_check_strict_policy_scope`.
+    A tree with no boundary of its own has no scope to filter by, so every
+    candidate is in scope: either it declares no `env_prefix` anywhere, or its
+    empty-prefix root keeps a leaf that reads an unprefixed variable next to
+    prefixed child sections. Both cases are reachable for the application's
+    own dotfiles with `read_environ=False` and for validating dict loads
+    (whose candidates the caller's dict bounds); loads that read the process
+    environment are gated by `_check_strict_policy_scope`.
     """
     if env_source is not None:
         candidates = set(env_source) - schema.dict_field_names
@@ -1428,12 +1430,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             is exempt when it starts with any entry, compared literally and
             case-sensitively: no globbing, case folding, or composition with
             `env_prefix`, and a nested section's entries accumulate into the
-            root scan. Because a prefix exemption is not a namespace
-            declaration, it never appears in `env_prefixes()`, `describe()`, or
-            `generate_env_example()`, and it never supplies the prefix scope a
-            strict `extra_policy` requires. Validation matches
-            `extra_ignored_vars`: a `frozenset` of non-empty, non-whitespace
-            strings, checked at class-definition time.
+            root scan. The most specific prefix wins: an entry exempts a
+            candidate only when it is at least as long as the longest declared
+            `env_prefix` the candidate also matches, so a broad `APP_` cannot
+            shadow a more-specific `APP_DB_` section while `APP_OTEL_` still
+            covers its own namespace. Because a prefix exemption is not a
+            namespace declaration, it never appears in `env_prefixes()`,
+            `describe()`, or `generate_env_example()`, and it never supplies
+            the prefix scope a strict `extra_policy` requires. Validation
+            matches `extra_ignored_vars`: a `frozenset` of non-empty,
+            non-whitespace strings, checked at class-definition time.
 
         Every knob above is a class variable (`ClassVar[...]`), not a field
         and not an instance attribute. Override one in a subclass with an
@@ -1534,9 +1540,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # the metaclass validates the declaration at class-definition time.
     extra_ignored_vars: ClassVar[frozenset[str]] = frozenset()
     # Env var name prefixes exempted from the extra_policy scan. Matching is a
-    # literal, case-sensitive `startswith` accumulated across the nested tree;
-    # an exemption only — it never supplies prefix scope and never advertises
-    # a namespace through env_prefixes()/describe().
+    # literal, case-sensitive `startswith` accumulated across the nested tree,
+    # resolved by the longest matching declared prefix: a broad entry never
+    # hides a more-specific nested section. An exemption only — it never
+    # supplies prefix scope and never advertises a namespace through
+    # env_prefixes()/describe().
     extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset()
 
     def _process_field(

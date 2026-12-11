@@ -68,6 +68,22 @@ class _UnprefixedConfig(DotEnvConfig):
     name: str = Field(default="app")
 
 
+class _CloudAiConfig(DotEnvConfig):
+    """The more-specific ``CLOUD_AI_`` section of ``_CloudConfig``."""
+
+    env_prefix = "CLOUD_AI_"
+    endpoint: str = Field(default="")
+
+
+class _CloudConfig(DotEnvConfig):
+    """A ``CLOUD_`` root exempting its whole namespace, with a nested AI section."""
+
+    env_prefix = "CLOUD_"
+    extra_ignored_prefixes = frozenset({"CLOUD_"})
+    region: str = Field(default="eu")
+    ai: _CloudAiConfig = Field(default_factory=_CloudAiConfig)
+
+
 # PEP 695 aliases keep these cross-references lazy, so the cycle is declared
 # the way a user would declare it.
 type _CyclicChild = _CyclicSection | None
@@ -284,6 +300,95 @@ class TestSiblingRecognition:
         )
 
         assert duplicated == single
+
+
+class TestIgnoredPrefixSpecificity:
+    """Scans apply Longest-Prefix-Wins precedence between exemptions and sections.
+
+    A broad ``extra_ignored_prefixes`` entry from a class or from the caller
+    never hides a typo inside a more-specific declared ``env_prefix``, and
+    merging sibling trees keeps every declared prefix for that comparison even
+    when one sibling leaves the merged scan unscoped.
+    """
+
+    def test_caller_prefix_does_not_shadow_a_more_specific_section(self) -> None:
+        reports = find_unknown_env_vars(
+            [_CloudAiConfig],
+            environ={"CLOUD_AI_ENDPOIT": "1"},
+            read_dotfiles=False,
+            extra_ignored_prefixes=["CLOUD_"],
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT"]
+
+    def test_caller_prefix_still_exempts_its_own_namespace(self) -> None:
+        reports = find_unknown_env_vars(
+            [_WorkerConfig],
+            environ={"WORKER_OTHER": "1"},
+            read_dotfiles=False,
+            extra_ignored_prefixes=["WORKER_"],
+        )
+
+        assert reports == []
+
+    def test_class_prefix_and_its_child_prefix_are_compared_by_length(self) -> None:
+        reports = find_unknown_env_vars(
+            [_CloudConfig],
+            environ={"CLOUD_AI_ENDPOIT": "1", "CLOUD_OTHER": "2"},
+            read_dotfiles=False,
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT"]
+
+    def test_caller_child_prefix_overrides_a_class_root_prefix(self) -> None:
+        reports = find_unknown_env_vars(
+            [_CloudConfig],
+            environ={"CLOUD_AI_LEGACY_ENDPOINT": "1"},
+            read_dotfiles=False,
+            extra_ignored_prefixes=["CLOUD_AI_"],
+        )
+
+        assert reports == []
+
+    @pytest.mark.parametrize(
+        "configs",
+        [
+            [_UnprefixedConfig, _CloudConfig, _CloudAiConfig],
+            [_CloudAiConfig, _CloudConfig, _UnprefixedConfig],
+        ],
+        ids=["prefixed-last", "prefixed-first"],
+    )
+    def test_unscoped_merge_keeps_specificity_from_every_sibling(self, configs: list[Any]) -> None:
+        """Collapsing the merged scope must not erase the prefixes LPW compares."""
+        reports = find_unknown_env_vars(
+            configs,
+            environ={
+                "NAME": "app",
+                "CLOUD_AI_ENDPOIT": "1",
+                "CLOUD_OTHER": "2",
+                "OTHER_KEY": "x",
+            },
+            read_dotfiles=False,
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT", "OTHER_KEY"]
+
+    def test_mixed_root_merge_preserves_bare_scope_and_declared_prefixes(self) -> None:
+        class MixedRoot(DotEnvConfig):
+            debug: bool = Field(default=False)
+            cloud: _CloudConfig = Field(default_factory=_CloudConfig)
+
+        reports = find_unknown_env_vars(
+            [MixedRoot],
+            environ={
+                "DEBG": "1",
+                "CLOUD_AI_ENDPOIT": "1",
+                "CLOUD_OTHER": "2",
+            },
+            read_dotfiles=False,
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT", "DEBG"]
 
 
 class TestSourceAttribution:

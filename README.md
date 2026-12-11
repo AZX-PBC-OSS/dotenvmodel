@@ -1414,7 +1414,7 @@ class AppConfig(DotEnvConfig):
     port: int = Field(default=8000)
 ```
 
-`extra_ignored_prefixes` follows the same inheritance, nesting, validation, and display rules as `extra_ignored_vars`, and matching is a literal, case-sensitive prefix test. It only narrows the scan: it never supplies the prefix scope a strict policy requires.
+`extra_ignored_prefixes` follows the same inheritance, nesting, validation, and display rules as `extra_ignored_vars`, and matching is a literal, case-sensitive prefix test. An entry only exempts a variable when it is at least as long as the most specific `env_prefix` that variable also matches, so a broad `"APP_"` never hides a typo inside a more-specific `APP_DB_` section while `"APP_OTEL_"` still covers its own namespace. It only narrows the scan: it never supplies the prefix scope a strict policy requires.
 
 ### Multiple Config Classes with Different Prefixes
 

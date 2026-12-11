@@ -35,9 +35,11 @@ interpolation off, so a `${SECRET}` reference in a scanned file is not resolved.
 
 ## Scope
 
-The combined candidate scope is the union of the scanned trees' prefixes. If
-**any** scanned tree declares no `env_prefix`, the scan has no scope and sees
-every candidate — an unprefixed sibling's unknown keys are never hidden by a
+The combined candidate scope is the union of the scanned trees' prefixes unless
+**any** scanned tree is unscoped. A tree is unscoped when it declares no
+non-empty `env_prefix` anywhere, or when its empty-prefix root mixes a leaf that
+reads an unprefixed variable with prefixed child sections. The scan then sees
+every candidate, so an unscoped sibling's unknown keys are never hidden by a
 prefixed one.
 
 When the scan reads the unbounded ambient process environment (the default),
