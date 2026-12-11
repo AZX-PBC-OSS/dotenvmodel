@@ -230,3 +230,14 @@ class TestSelectorClassSetting:
             class Config(DotEnvConfig):
                 env_selector_var = ""
                 value: str = Field(default="x")
+
+    def test_invalid_setting_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the selector's declaration guard."""
+
+        class InvalidSelector:
+            env_selector_var = ""
+
+        with pytest.raises(TypeError, match="env_selector_var"):
+
+            class Config(InvalidSelector, DotEnvConfig):
+                value: str = Field(default="x")

@@ -440,8 +440,8 @@ def filter_unknown_env_vars(
     """Return the candidate keys no field in *schema*'s tree recognises, sorted.
 
     The single unknown-key filter. A candidate survives when it is inside the
-    tree's prefix scope and is neither a variable some leaf reads nor a name or
-    prefix the tree exempts. Scope is the union of the tree's non-empty
+    tree's candidate scope and is neither a variable some leaf reads nor a name
+    or prefix the tree exempts. Scope is the union of the tree's non-empty
     `env_prefix` values, or an `unscoped` tree; a tree with none has no scope to
     filter by, so every candidate is in scope (callers operating on the shared,
     unbounded process environment gate that case with

@@ -1379,6 +1379,22 @@ class TestExtraPolicyScope:
 
         assert [error.env_var_name for error in exc_info.value.errors] == ["DB_TYPO", "DEBG"]
 
+    def test_mixed_root_reports_an_unrelated_dotfile_key(self, tmp_path: Path) -> None:
+        """An unscoped mixed root reports even a name no declared prefix owns."""
+
+        class Root(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        (tmp_path / ".env").write_text("DB_HOST=db.internal\nUNRELATED=1\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "UNRELATED"
+
     def test_prefixed_root_stays_scoped(self, tmp_path: Path) -> None:
         class Root(DotEnvConfig):
             env_prefix = "APP_"
@@ -1872,6 +1888,17 @@ class TestIgnoredVarsDeclaration:
             class Config(DotEnvConfig):
                 extra_ignored_vars = frozenset({entry})
 
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the allowlist's declaration guard."""
+
+        class InvalidIgnoredVars:
+            extra_ignored_vars = ("APP_LEGACY_FLAG",)
+
+        with pytest.raises(TypeError, match="extra_ignored_vars"):
+
+            class Config(InvalidIgnoredVars, DotEnvConfig):
+                pass
+
     def test_base_default_is_empty(self) -> None:
         assert DotEnvConfig.extra_ignored_vars == frozenset()
 
@@ -2345,6 +2372,17 @@ class TestIgnoredPrefixesDeclaration:
 
         assert Config.load_from_dict({"APP_OTEL_TRACE": "on"}).port == 1
         assert "extra_ignored_prefixes" not in Config.get_fields()
+
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the prefix allowlist's declaration guard."""
+
+        class InvalidIgnoredPrefixes:
+            extra_ignored_prefixes = ("APP_OTEL_",)
+
+        with pytest.raises(TypeError, match="extra_ignored_prefixes"):
+
+            class Config(InvalidIgnoredPrefixes, DotEnvConfig):
+                pass
 
     def test_base_default_is_empty(self) -> None:
         assert DotEnvConfig.extra_ignored_prefixes == frozenset()

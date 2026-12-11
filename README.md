@@ -17,7 +17,7 @@
 - **File Export**: Save documentation directly to files for integration with build tools and wikis
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
-- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names, `extra_ignored_prefixes` exempting whole shared namespaces, and `extra_policy_scope` limiting the check to the `.env` files while the process environment still supplies values
+- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables selected for the load's unknown-key scan, with `extra_ignored_vars` exempting known non-field names, `extra_ignored_prefixes` exempting whole shared namespaces, and `extra_policy_scope` limiting the check to the `.env` files while the process environment still supplies values
 - **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions
 - **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
@@ -1366,7 +1366,7 @@ config = DatabaseConfig.load_from_dict(
 
 ### Strict Unknown-Key Handling
 
-Set `extra_policy` to have the load check every variable in the class's prefix scope against the declared field inputs:
+Set `extra_policy` to have the load check its selected candidate keys against the declared field inputs:
 
 ```python
 class AppConfig(DotEnvConfig):
@@ -1577,7 +1577,7 @@ except ConstraintViolationError as e:
 
 ### Unknown Environment Variable
 
-Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
+Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
 
 ```python
 try:

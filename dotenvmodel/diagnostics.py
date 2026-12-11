@@ -94,7 +94,7 @@ def find_unknown_env_vars(
           config's `extra_policy="forbid"` on a sibling's legitimate keys
         - To inspect a deployment's variables without loading any config
 
-    A variable is unknown when it is inside the combined prefix scope and none
+    A variable is unknown when it is inside the combined candidate scope and none
     of the scanned trees reads it or exempts it. Recognition is exactly
     `extra_policy`'s: every leaf field's env-var name (aliases included), the
     root classes' `env_selector_var` names, every class's `extra_ignored_vars`

@@ -991,9 +991,11 @@ class ConfigMeta(type):
     field's resolved type cannot constrain.
     """
 
-    # Installed per-class in __new__ (namespace["_fields"]); declared here so
-    # classes using this metaclass expose it to type checkers.
+    # Declared here so classes using this metaclass expose these attributes to
+    # type checkers. _fields is installed per class in __new__; the selector's
+    # value comes from DotEnvConfig or an override.
     _fields: dict[str, tuple[Any, FieldInfo]]
+    env_selector_var: ClassVar[str | None]
 
     def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
         fields: dict[str, tuple[Any, FieldInfo]] = {}
@@ -1005,26 +1007,6 @@ class ConfigMeta(type):
         # A pydantic validator decorator in the class body would never run;
         # fail fast instead of silently dropping a validation hook.
         _reject_pydantic_validators(namespace)
-
-        # env_selector_var is either absent/None (no selector) or the name of
-        # a process environment variable. An empty name would read no
-        # variable at all, so it is rejected here rather than silently
-        # disabling the tier.
-        if "env_selector_var" in namespace:
-            selector = namespace["env_selector_var"]
-            if selector is not None and (not isinstance(selector, str) or not selector):
-                raise TypeError(
-                    f"env_selector_var must be None or a non-empty str, got "
-                    f"{type(selector).__name__}: {selector!r}"
-                )
-
-        # extra_ignored_vars / extra_ignored_prefixes are the exemptions for
-        # extra_policy's scan. Validate them even under the default "ignore"
-        # policy: each declaration is a class contract, so a malformed one must
-        # never sit dormant until someone flips the policy on.
-        for setting in _EXTRA_IGNORED_SETTINGS:
-            if setting in namespace:
-                _validate_extra_ignored_entries(setting, namespace[setting])
 
         module_globals = _module_globals(namespace)
         localns = _defining_frame_locals(namespace)
@@ -1101,11 +1083,25 @@ class ConfigMeta(type):
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
-        # Validate the effective class-level settings after MRO assembly. A
-        # plain policy mixin's value is inherited without passing through
-        # ConfigMeta itself, so checking only this class's namespace would let
-        # a truthy string or a misspelled policy silently bypass the
-        # declaration contract.
+        # Validate effective class-level settings after MRO assembly. A plain
+        # mixin's value is inherited without passing through ConfigMeta itself,
+        # so checking only this class's namespace would bypass every declaration
+        # contract. The selector is either absent/None (no selector) or the name
+        # of a process environment variable; an empty name would silently disable
+        # the tier.
+        selector = cls.env_selector_var
+        if selector is not None and (not isinstance(selector, str) or not selector):
+            raise TypeError(
+                f"env_selector_var must be None or a non-empty str, got "
+                f"{type(selector).__name__}: {selector!r}"
+            )
+
+        # Exemptions remain declaration contracts even under the default
+        # "ignore" policy: a malformed one must not sit dormant until someone
+        # enables the scan.
+        for setting in _EXTRA_IGNORED_SETTINGS:
+            _validate_extra_ignored_entries(setting, getattr(cls, setting))
+
         for setting in _BOOL_CLASS_SETTINGS:
             value = getattr(cls, setting)
             if not isinstance(value, bool):

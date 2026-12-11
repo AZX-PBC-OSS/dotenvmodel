@@ -1420,8 +1420,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             (default `None`). It wins over `ENV`, an empty value falls through,
             and `env_prefix` is never applied — like an alias. The resolved
             name is recorded in `LoadParams`, so a bare `reload()` keeps it.
-        extra_policy: What to do with environment variables in this load's
-            prefix scope that no field in the config tree recognises (default
+        extra_policy: What to do with candidate keys selected for this load's
+            unknown-key scan that no field in the config tree recognises (default
             `"ignore"`). `"warn"` logs one names-only warning per load;
             `"forbid"` raises an `UnknownFieldError` per key, aggregated like
             any other validation error. The root class's setting governs its
