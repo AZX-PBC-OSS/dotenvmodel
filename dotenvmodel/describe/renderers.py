@@ -110,8 +110,8 @@ def _sanitize_for_table(value: str) -> str:
 
 
 def _format_table_example(example: str | None) -> str:
-    """Format an example for an ASCII table cell, escaping pipes so columns stay aligned."""
-    return _sanitize_for_table(_display_example(example)).replace("|", r"\|")
+    """Format an example for an ASCII table cell."""
+    return _sanitize_for_table(_display_example(example))
 
 
 def _format_markdown_code_span(value: str) -> str:
@@ -168,12 +168,12 @@ def render_table(
 
     widths = [len(h) for h in headers]
     for f in fields:
-        widths[0] = max(widths[0], len(f.env_var))
-        widths[1] = max(widths[1], len(f.type_name))
+        widths[0] = max(widths[0], len(_sanitize_for_table(f.env_var)))
+        widths[1] = max(widths[1], len(_sanitize_for_table(f.type_name)))
         widths[2] = max(widths[2], 3)
-        widths[3] = max(widths[3], len(f.default))
-        widths[4] = max(widths[4], len(f.description))
-        widths[5] = max(widths[5], len(f.constraints))
+        widths[3] = max(widths[3], len(_sanitize_for_table(f.default)))
+        widths[4] = max(widths[4], len(_sanitize_for_table(f.description)))
+        widths[5] = max(widths[5], len(_sanitize_for_table(f.constraints)))
         if show_example:
             widths[6] = max(widths[6], len(_format_table_example(f.example)))
 
@@ -247,16 +247,10 @@ def _markdown_table_lines(fields: list[FieldDescription]) -> list[str]:
         required_str = "Yes" if f.required else "No"
 
         env_var = escape_markdown(_sanitize_for_table(f.env_var))
-        type_name = f"`{escape_markdown(_sanitize_for_table(f.type_name))}`"
-        default = (
-            f"`{escape_markdown(_sanitize_for_table(f.default))}`" if f.default != "-" else "-"
-        )
+        type_name = _format_markdown_code_span(f.type_name)
+        default = _format_markdown_code_span(f.default) if f.default != "-" else "-"
         description = escape_markdown(_sanitize_for_table(f.description))
-        constraints = (
-            f"`{escape_markdown(_sanitize_for_table(f.constraints))}`"
-            if f.constraints != "-"
-            else "-"
-        )
+        constraints = _format_markdown_code_span(f.constraints) if f.constraints != "-" else "-"
 
         row = f"| {env_var} | {type_name} | {required_str} | {default} | {description} | {constraints} |"
         if show_example:
@@ -382,6 +376,16 @@ def render_dotenv(
     return line_ending.join(lines)
 
 
+def _append_comment_lines(lines: list[str], text: str) -> None:
+    """Append *text* to *lines* with every physical line prefixed by ``#``."""
+    physical_lines = text.splitlines()
+    if not physical_lines:
+        lines.append("#")
+        return
+    for line in physical_lines:
+        lines.append(f"# {line}" if line else "#")
+
+
 def _append_dotenv_field_lines(
     lines: list[str],
     field: FieldDescription,
@@ -392,13 +396,12 @@ def _append_dotenv_field_lines(
 ) -> None:
     """Append one field's comment block and value line to *lines*."""
     if include_descriptions and field.description and field.description != "-":
-        for desc_line in field.description.splitlines():
-            lines.append(f"# {desc_line}" if desc_line else "#")
+        _append_comment_lines(lines, field.description)
 
-    type_info = f"# Type: {field.type_name}"
+    type_info = f"Type: {field.type_name}"
     if field.constraints and field.constraints != "-":
         type_info += f" | Constraints: {field.constraints}"
-    lines.append(type_info)
+    _append_comment_lines(lines, type_info)
 
     # Type-based Example lines cover only the cases where the value line
     # below shows nothing useful: required fields (default "-") and empty
@@ -411,34 +414,36 @@ def _append_dotenv_field_lines(
     secret_default = not field.required and field.default == "<secret>"
     if field.example is not None:
         if include_examples and not secret_default:
-            lines.append(f"# Example: {field.env_var}={field.example}")
+            _append_comment_lines(lines, f"Example: {field.env_var}={field.example}")
     elif include_examples and field.default in ("", "-"):
         if field.type_name.startswith("list["):
             sep = field.separator
-            lines.append(f"# Example: {field.env_var}=value1{sep}value2{sep}value3")
+            _append_comment_lines(lines, f"Example: {field.env_var}=value1{sep}value2{sep}value3")
         elif field.type_name == "int":
-            lines.append(f"# Example: {field.env_var}=8000")
+            _append_comment_lines(lines, f"Example: {field.env_var}=8000")
         elif field.type_name == "bool":
-            lines.append(f"# Example: {field.env_var}=true")
+            _append_comment_lines(lines, f"Example: {field.env_var}=true")
         elif field.type_name == "str":
-            lines.append(f"# Example: {field.env_var}=your_value_here")
+            _append_comment_lines(lines, f"Example: {field.env_var}=your_value_here")
 
     if field.required:
-        prefix = "# " if comment_required else ""
-        lines.append(f"{prefix}{field.env_var}=")
+        if comment_required:
+            _append_comment_lines(lines, f"{field.env_var}=")
+        else:
+            lines.append(f"{field.env_var}=")
     elif secret_default:
         # A masked default never reaches the file; the public placeholder
         # (author-declared or generic) stands in for it.
         placeholder = "your_secret_here" if field.example is None else field.example
-        lines.append(f"# {field.env_var}={placeholder}")
+        _append_comment_lines(lines, f"{field.env_var}={placeholder}")
     elif field.default and field.default not in ("-", "None"):
-        lines.append(f"# {field.env_var}={field.default}")
+        _append_comment_lines(lines, f"{field.env_var}={field.default}")
     else:
         # A "None" default lands here on purpose: "KEY=None" fails
         # coercion for non-str fields when uncommented, and env
         # files cannot express None — the empty value (which
         # Optional fields map back to None) is the honest render.
-        lines.append(f"# {field.env_var}=")
+        _append_comment_lines(lines, f"{field.env_var}=")
 
     lines.append("")
 

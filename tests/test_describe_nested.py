@@ -637,9 +637,8 @@ class TestTruncate:
 
         for output_format in ("table", "markdown", "json", "dotenv", "html"):
             output = Config.describe(output_format=output_format, truncate=True)
-            ellipsis = r"\.\.\." if output_format == "markdown" else "..."
             assert str(path) not in output, output_format
-            assert ellipsis in output, output_format
+            assert "..." in output, output_format
 
     def test_explicit_flag_controls_constraints_in_every_format(self) -> None:
         pattern = "a" * 40
@@ -1207,8 +1206,8 @@ class TestMarkdownControlsWithOptionalSectionsAndTypeFeatures:
 
         # Field constraints are preserved while validator names are omitted.
         assert "validator=" not in markdown
-        assert "case\\_insensitive" in markdown
-        assert "fallback\\_aliases=MD\\_TIER\\_OLD" in markdown
-        assert "ge=2020\\-01\\-01, le=2030\\-01\\-01" in markdown
+        assert "`case_insensitive, fallback_aliases=MD_TIER_OLD`" in markdown
+        assert "ge=2020-01-01, le=2030-01-01" in markdown
+        assert r"ge=2020\-01\-01" not in markdown
         assert "finite" in markdown
         assert "activates required section 'activation'" in markdown

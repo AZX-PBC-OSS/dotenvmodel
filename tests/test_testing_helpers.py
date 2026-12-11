@@ -13,7 +13,6 @@ import pytest
 
 import dotenvmodel
 from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig, Field
-from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import resolve_load_params
 from dotenvmodel.testing import DOTENV_KNOB_VARS as TESTING_DOTENV_KNOB_VARS
 from dotenvmodel.testing import isolated_env
@@ -345,6 +344,29 @@ class TestIsolatedEnvScrubbing:
         # The scrubbed selector falls through to the ENV default.
         assert loaded.loaded_with().env == "dev"
 
+    def test_ambient_nested_section_selector_is_scrubbed_and_restored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class NestedService(DotEnvConfig):
+            env_prefix = "ISO_SVC_"
+            env_selector_var = "SVC_STAGE"
+            host: str = Field(default="localhost")
+
+        class RootWithNestedSelector(DotEnvConfig):
+            env_prefix = "ISO_ROOT_"
+            service: NestedService = Field(default_factory=NestedService)
+
+        monkeypatch.setenv("SVC_STAGE", "staging")
+
+        with isolated_env(RootWithNestedSelector):
+            assert "SVC_STAGE" not in os.environ
+            direct_loaded = NestedService.load(read_dotfiles=False)
+            direct_cached = NestedService.cached()
+
+        assert direct_loaded.loaded_with().env == "dev"
+        assert direct_cached.loaded_with().env == "dev"
+        assert os.environ["SVC_STAGE"] == "staging"
+
     def test_ambient_override_knob_cannot_flip_dotenv_precedence(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
@@ -503,33 +525,38 @@ class TestIsolatedEnvRestoration:
             assert Database.peek_cached() is section_before
 
 
+type _CyclicNodeARef = _CyclicNodeA | None
+type _CyclicNodeBRef = _CyclicNodeB | None
+
+
+class _CyclicNodeA(DotEnvConfig):
+    child: _CyclicNodeBRef = Field(default=None)
+
+
+class _CyclicNodeB(DotEnvConfig):
+    parent: _CyclicNodeARef = Field(default=None)
+
+
 class TestIsolatedEnvSchemaWalk:
     """The isolation covers exactly the config tree it is given."""
 
     def test_rejects_a_cyclic_config_tree_before_mutating_state(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        cached_before = NodeA.load_from_dict({})
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
+        cached_before = _CyclicNodeA()
         monkeypatch.setenv("ENV", "prod")
 
-        with NodeA.cached_override(cached_before):
+        with _CyclicNodeA.cached_override(cached_before):
             with (
                 pytest.raises(
-                    ValueError, match=r"cyclic nested configuration: NodeA -> NodeB -> NodeA"
+                    ValueError,
+                    match=r"cyclic nested configuration: _CyclicNodeA -> _CyclicNodeB -> _CyclicNodeA",
                 ),
-                isolated_env(NodeA),
+                isolated_env(_CyclicNodeA),
             ):
                 pass
 
-            assert NodeA.peek_cached() is cached_before
+            assert _CyclicNodeA.peek_cached() is cached_before
         assert os.environ["ENV"] == "prod"
         assert "DOTENV_LOAD_LOCAL" not in os.environ
 

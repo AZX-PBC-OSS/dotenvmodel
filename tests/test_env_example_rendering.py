@@ -30,7 +30,7 @@ import pytest
 from dotenvmodel import DotEnvConfig, Field, generate_env_example
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import describe_class, format_default
-from dotenvmodel.describe.renderers import escape_markdown, render_dotenv
+from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json, PostgresDsn, SecretStr
 
@@ -607,7 +607,7 @@ class TestParseableRendering:
         assert "Path(" not in example
 
         assert "Path('/data')" in Config.describe(output_format="table")
-        assert "Path\\('/data'\\)" in Config.describe(output_format="markdown")
+        assert "`Path('/data')`" in Config.describe(output_format="markdown")
         assert "Path('/data')" in Config.describe(output_format="json")
         assert "Path('/data')" in Config.describe(output_format="html")
 
@@ -1557,7 +1557,7 @@ class TestScalarDisplayParity:
     def test_markdown_keeps_display_rendering(self) -> None:
         markdown = _ScalarDefaults.describe(output_format="markdown", truncate=False)
         for display in _DISPLAY_DEFAULTS.values():
-            assert escape_markdown(display) in markdown
+            assert f"`{display}`" in markdown
 
     def test_html_keeps_display_rendering(self) -> None:
         html = _ScalarDefaults.describe(output_format="html", truncate=False)
@@ -1799,13 +1799,7 @@ class TestAssembledRoundTrip:
         output = ServiceConfig.describe(output_format=output_format, truncate=False)
 
         assert "1:30:00" in output
-        # The markdown renderer escapes cell text; the other formats do not.
-        price_repr = (
-            escape_markdown("Decimal('19.99')")
-            if output_format == "markdown"
-            else "Decimal('19.99')"
-        )
-        assert price_repr in output
+        assert "Decimal('19.99')" in output
         assert "PT1H30M" not in output
 
 
@@ -2069,6 +2063,30 @@ class TestAuthorDeclaredExampleRendering:
         assert "# DB_PASSWORD=from-description" in non_empty_lines
         assert "#" in non_empty_lines
         assert "# API_KEY=injected" in non_empty_lines
+        assert dotenv_values(stream=io.StringIO(example)) == {}
+
+    def test_multiline_default_and_type_constraints_prefix_every_line_without_injection(
+        self,
+    ) -> None:
+        import io
+
+        from dotenv import dotenv_values
+
+        class Config(DotEnvConfig):
+            banner: str = Field(default="line1\nAPP_PWNED=1")
+            mode: Literal["ok", "line1\nLIT_PWNED=1"] = Field(
+                default="ok",
+                regex="line1\nREGEX_PWNED=1",
+            )
+
+        example = Config.generate_env_example(line_ending="\n")
+
+        non_empty_lines = [line for line in example.splitlines() if line]
+        assert all(line.startswith("#") for line in non_empty_lines)
+        assert '# BANNER="line1' in non_empty_lines
+        assert '# APP_PWNED=1"' in non_empty_lines
+        assert any("LIT_PWNED=1" in line and line.startswith("# ") for line in non_empty_lines)
+        assert any("REGEX_PWNED=1" in line and line.startswith("# ") for line in non_empty_lines)
         assert dotenv_values(stream=io.StringIO(example)) == {}
 
     def test_include_examples_false_suppresses_the_declared_hint_line(self) -> None:

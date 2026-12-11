@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable
 from decimal import Decimal
 from enum import StrEnum
+from itertools import pairwise
 from typing import Any, ClassVar, Literal
 
 import pytest
@@ -992,20 +993,59 @@ class TestExampleColumn:
 
         assert "x" * (MAX_WIDTHS[6] - 3) + "..." in output
 
-    def test_table_escapes_pipes_in_example_cells_and_keeps_column_alignment(self) -> None:
+    def test_table_preserves_pipes_and_fixed_column_alignment(self) -> None:
         class Config(DotEnvConfig):
-            pattern: str = Field(example="a|b")
+            pattern: str | None = Field(regex="^(dev|prod)$", example="a|b")
             port: int = Field(default=8000)
 
-        output = Config.describe(output_format="table")
+        output = Config.describe(output_format="table", truncate=False)
         table_lines = [line for line in output.splitlines() if line.startswith(("+", "|"))]
         assert len({len(line) for line in table_lines}) == 1
 
-        pattern_line = next(line for line in table_lines if "PATTERN" in line)
-        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", pattern_line.strip("|"))]
-        assert len(cells) == 7
+        sep = table_lines[0]
+        border_positions = [idx for idx, ch in enumerate(sep) if ch == "+"]
+        assert len(border_positions) == 8  # 7 columns -> 8 vertical borders
+
+        data_rows = [line for line in table_lines if line.startswith("|")]
+        for row in data_rows:
+            for pos in border_positions:
+                assert row[pos] == "|"
+
+        pattern_line = next(row for row in data_rows if "PATTERN" in row)
+        cells = [pattern_line[start + 1 : end].strip() for start, end in pairwise(border_positions)]
         assert cells[0] == "PATTERN"
-        assert cells[-1] == r"a\|b"
+        assert cells[1] == "str | None"
+        assert cells[5] == "regex=^(dev|prod)$"
+        assert cells[6] == "a|b"
+        assert r"\|" not in output
+
+    def test_markdown_code_spans_keep_types_defaults_and_constraints_clean(self) -> None:
+        import markdown as md_lib  # type: ignore[import-untyped]
+
+        class Config(DotEnvConfig):
+            optional_name: str | None = Field(
+                default=None, description="Optional a_b name", regex="^(dev|prod)$"
+            )
+            tags: list[str] = Field(default=["a", "b"])
+            backtick_default: str = Field(default="a`b")
+
+        rendered = Config.describe(output_format="markdown")
+
+        assert "`list[str]`" in rendered
+        assert r"`list\[str\]`" not in rendered
+        assert r"`str \| None`" in rendered
+        assert '``"a`b"``' in rendered
+        # Prose outside code spans keeps ordinary Markdown escaping.
+        assert r"Optional a\_b name" in rendered
+        assert r"OPTIONAL\_NAME" in rendered
+
+        html = md_lib.markdown(rendered, extensions=["tables"])
+        assert "<td><code>list[str]</code></td>" in html
+        assert '<td><code>"a`b"</code></td>' in html
+        row_cell_counts = [
+            row.count("<td>") for row in re.findall(r"<tr>(.*?)</tr>", html, flags=re.DOTALL)[1:]
+        ]
+        assert row_cell_counts == [6] * 3
 
     def test_markdown_adds_an_escaped_example_column(self) -> None:
         import markdown as md_lib  # type: ignore[import-untyped]

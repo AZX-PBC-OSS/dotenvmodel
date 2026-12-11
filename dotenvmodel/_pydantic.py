@@ -22,6 +22,7 @@ form (see the Pydantic integration notes in ``docs/guides/types.md``).
 from __future__ import annotations
 
 from collections.abc import Mapping
+from decimal import Decimal
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -33,7 +34,7 @@ from dotenvmodel._overrides import validated_overrides
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import resolve_nested_section
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases
-from dotenvmodel.coercion import _BUILTIN_DSN_TYPES
+from dotenvmodel.coercion import _BUILTIN_DSN_TYPES, _is_empty_tuple_annotation
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     DotEnvModelError,
@@ -47,7 +48,14 @@ from dotenvmodel.exceptions import (
     _raise_without_context,
 )
 from dotenvmodel.fields import FieldInfo
-from dotenvmodel.types import BaseDsn, SecretStr, contains_sensitive_type, is_field_sensitive
+from dotenvmodel.types import (
+    _NOT_JSON,
+    BaseDsn,
+    SecretStr,
+    _json_inner_type,
+    contains_sensitive_type,
+    is_field_sensitive,
+)
 
 if TYPE_CHECKING:
     from pydantic import (
@@ -104,13 +112,37 @@ class _RedactedConfigInput:
         return "<redacted config mapping>"
 
 
+def _construct_secret_str(cls: type[SecretStr], value: object) -> SecretStr:
+    """Validate *value* into an instance of *cls*, keeping errors secret-free."""
+    if isinstance(value, cls):
+        return value
+    if isinstance(value, _RedactedTextInput):
+        raw = value.raw
+        # Detach the original before any branch can raise into Pydantic's
+        # structured error input, including the wrong-type rejection below.
+        del value.raw
+    else:
+        raw = value
+    if not isinstance(raw, str):
+        _raise_without_context(ValueError(f"{cls.__name__} must be constructed from str"))
+    try:
+        return cls(raw)
+    except (TypeError, ValueError):
+        # A subclass constructor may quote the secret in its failure
+        # diagnostic. The value is secret by contract, so drop both the
+        # message and the chained cause.
+        _raise_without_context(ValueError(f"{cls.__name__} rejected the supplied value"))
+
+
 def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
     """Build the Pydantic core schema for ``SecretStr`` and its subclasses.
 
     Accepts an instance of ``cls`` or a ``str`` (constructed through ``cls``)
     and preserves the wrapper in Python mode. JSON serialization always emits
     the shared mask, in both a ``model_dump(mode="json")`` dict and
-    ``model_dump_json()``.
+    ``model_dump_json()``. Wrapping in ``lax_or_strict_schema`` lets Pydantic
+    apply ``Field(strict=True)`` / ``StringConstraints(strict=True)`` cleanly,
+    while ``SecretStr.__len__`` enables ``min_length`` and ``max_length``.
     """
     from pydantic_core import core_schema
 
@@ -119,34 +151,14 @@ def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
             return value
         return _RedactedTextInput(value)
 
-    def construct(value: object) -> SecretStr:
-        if isinstance(value, cls):
-            return value
-        if isinstance(value, _RedactedTextInput):
-            raw = value.raw
-            # Detach the original before any branch can raise into Pydantic's
-            # structured error input, including the wrong-type rejection below.
-            del value.raw
-        else:
-            raw = value
-        if not isinstance(raw, str):
-            _raise_without_context(ValueError(f"{cls.__name__} must be constructed from str"))
-        try:
-            return cls(raw)
-        except (TypeError, ValueError):
-            # A subclass constructor may quote the secret in its failure
-            # diagnostic. The value is secret by contract, so drop both the
-            # message and the chained cause.
-            _raise_without_context(ValueError(f"{cls.__name__} rejected the supplied value"))
-
-    return core_schema.chain_schema(
+    chain = core_schema.chain_schema(
         [
             core_schema.no_info_plain_validator_function(
                 redact_input,
                 json_schema_input_schema=core_schema.str_schema(),
             ),
             core_schema.no_info_after_validator_function(
-                construct,
+                partial(_construct_secret_str, cls),
                 core_schema.any_schema(),
                 serialization=core_schema.plain_serializer_function_ser_schema(
                     lambda _value: SENSITIVE_MASK,
@@ -156,6 +168,7 @@ def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
             ),
         ]
     )
+    return core_schema.lax_or_strict_schema(lax_schema=chain, strict_schema=chain)
 
 
 def secret_str_json_schema() -> dict[str, Any]:
@@ -179,7 +192,7 @@ def dsn_core_schema(cls: type[BaseDsn]) -> CoreSchema:
             return value
         return _RedactedTextInput(value)
 
-    return core_schema.chain_schema(
+    chain = core_schema.chain_schema(
         [
             core_schema.no_info_plain_validator_function(
                 redact_input,
@@ -196,6 +209,7 @@ def dsn_core_schema(cls: type[BaseDsn]) -> CoreSchema:
             ),
         ]
     )
+    return core_schema.lax_or_strict_schema(lax_schema=chain, strict_schema=chain)
 
 
 def _dsn_as_string(value: BaseDsn) -> str:
@@ -282,6 +296,133 @@ def _format_mapping_load_error(exc: DotEnvModelError) -> str:
     return str(exc)
 
 
+def _unwrap_annotated_and_aliases(field_type: Any) -> Any:
+    """Resolve type aliases and strip outer ``Annotated`` wrappers."""
+    node: Any = resolve_type_aliases(field_type)
+    while get_origin(node) is Annotated:
+        args = get_args(node)
+        if not args:
+            return node
+        node = resolve_type_aliases(args[0])
+    return node
+
+
+def _unwrap_leaf_type(field_type: Any) -> Any:
+    """Return the underlying non-``None`` leaf type, expanding aliases and ``Annotated``."""
+    node = _unwrap_annotated_and_aliases(field_type)
+    if is_optional_type(node):
+        origin = get_origin(node)
+        if origin is Union or origin is UnionType:
+            non_none = [arg for arg in get_args(node) if arg is not type(None)]
+            if len(non_none) == 1:
+                return _unwrap_annotated_and_aliases(non_none[0])
+    return node
+
+
+def _normalize_field_value(value: object, field_type: Any, *, is_element: bool = False) -> object:
+    """Normalize Pydantic/JSON-decoded container and element shapes before ``load()``.
+
+    Top-level ``str`` values pass through untouched so ``load(overrides=...)``
+    continues to coerce raw strings via dotenvmodel's standard pipeline. Inside
+    collections, JSON-decoded ``list`` values normalize to declared ``set`` /
+    ``frozenset`` / ``tuple`` containers, and ``SecretStr`` / ``BaseDsn``
+    elements construct through the same secret-safe helpers used by the scalar
+    hooks so invalid elements never leak secrets or retain exception context.
+    """
+    try:
+        declared = _unwrap_leaf_type(field_type)
+    except TypeAliasResolutionError:
+        return value
+
+    if value is None:
+        return None
+    if not is_element and type(value) is str:
+        return value
+    if _json_inner_type(declared) is not _NOT_JSON:
+        return value
+
+    if is_element and isinstance(declared, type):
+        if issubclass(declared, SecretStr):
+            return _construct_secret_str(declared, value)
+        if issubclass(declared, BaseDsn):
+            return _construct_dsn(declared, value)
+        if declared in (int, float, Decimal) and type(value) is bool:
+            _raise_without_context(
+                ValueError(
+                    f"a bool is not a valid element for {declared.__name__}; "
+                    f"pass {declared.__name__}(value) to convert it explicitly"
+                )
+            )
+
+    origin = get_origin(declared)
+    container = origin if origin is not None else declared
+    args = get_args(declared)
+
+    if container is list and isinstance(value, list):
+        if not args:
+            return list(value)
+        return [_normalize_field_value(item, args[0], is_element=True) for item in value]
+
+    if container in (set, frozenset) and isinstance(value, (list, container)):
+        items = (
+            [_normalize_field_value(item, args[0], is_element=True) for item in value]
+            if args
+            else value
+        )
+        try:
+            return container(items)
+        except TypeError:
+            _raise_without_context(ValueError(f"Elements of {container.__name__} must be hashable"))
+
+    if container is tuple and isinstance(value, (list, tuple)):
+        if _is_empty_tuple_annotation(declared):
+            return tuple(value)
+        if args and args[-1] is not Ellipsis:
+            if len(value) != len(args):
+                # Hand the mismatched tuple to load() so the canonical
+                # fixed-length tuple diagnostic is emitted.
+                return tuple(value)
+            return tuple(
+                _normalize_field_value(item, arg_type, is_element=True)
+                for item, arg_type in zip(value, args, strict=True)
+            )
+        if args:
+            return tuple(_normalize_field_value(item, args[0], is_element=True) for item in value)
+        return tuple(value)
+
+    if container is dict and isinstance(value, dict):
+        if len(args) != 2:
+            return dict(value)
+        key_type, val_type = args
+        return {
+            _normalize_field_value(k, key_type, is_element=True): _normalize_field_value(
+                v, val_type, is_element=True
+            )
+            for k, v in value.items()
+        }
+
+    return value
+
+
+def _normalize_mapping_for_load(
+    cls: type[DotEnvConfig], data: Mapping[str, object]
+) -> dict[str, object]:
+    """Recursively normalize a validated Pydantic mapping for ``cls.load(overrides=...)``."""
+    normalized: dict[str, object] = {}
+    for key, value in data.items():
+        field_type, _field_info = cls._fields[key]
+        section = resolve_nested_section(field_type)
+        if section is not None:
+            nested_cls, _optional = section
+            if isinstance(value, Mapping):
+                normalized[key] = _normalize_mapping_for_load(nested_cls, value)
+            else:
+                normalized[key] = value
+        else:
+            normalized[key] = _normalize_field_value(value, field_type)
+    return normalized
+
+
 def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -> CoreSchema:
     """Build the Pydantic core schema for a ``DotEnvConfig`` subclass.
 
@@ -323,6 +464,7 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
                 validated_overrides(cls, data, subject="pydantic validation")
             except (TypeError, ValueError) as exc:
                 _raise_without_context(ValueError(str(exc)))
+            normalized = _normalize_mapping_for_load(cls, data)
             try:
                 return cls.load(
                     env="dev",
@@ -331,7 +473,7 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
                     read_dotfiles=False,
                     read_environ=False,
                     load_local=False,
-                    overrides=data,
+                    overrides=normalized,
                 )
             except DotEnvModelError as exc:
                 _raise_without_context(ValueError(_format_mapping_load_error(exc)))

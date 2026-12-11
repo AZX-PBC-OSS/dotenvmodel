@@ -47,11 +47,12 @@ def isolated_env(
 
     Args:
         config_classes: The concrete `DotEnvConfig` subclasses the block loads.
-            Each contributes its recursive env-var names, its root
-            `env_selector_var`, and its recursive `env_prefix` values to the
-            scrub list, and — with *reset_caches* — every class in its tree
-            (see `iter_section_classes`) has its cached instance cleared. Pass
-            none to scrub only the knob variables (`DOTENV_KNOB_VARS`).
+            Each contributes its recursive env-var names, every
+            `env_selector_var` in the passed config trees, and its recursive
+            `env_prefix` values to the scrub list, and — with *reset_caches* —
+            every class in its tree (see `iter_section_classes`) has its cached
+            instance cleared. Pass none to scrub only the knob variables
+            (`DOTENV_KNOB_VARS`).
         read_dotfiles: Whether `.env` files may be read inside the block
             (default `False`). Independent of this flag, `DOTENV_LOAD_LOCAL`
             is pinned to `"false"` before *env* is applied, suppressing
@@ -94,7 +95,7 @@ def isolated_env(
         any instance populated inside the block.
 
         Scrubbing removes the six knob variables, every declared field/alias
-        name and root `env_selector_var` of *config_classes*, and every
+        name and every `env_selector_var` in the passed config trees, and every
         variable whose name starts with any recursive `env_prefix` of
         *config_classes* (including variables no field declares). A `${VAR}`
         reference to a variable outside that scrub set still resolves against
@@ -162,12 +163,10 @@ def isolated_env(
     scrub_prefixes: set[str] = set()
     for root in roots:
         scrub_names |= root.env_var_names(recursive=True)
-        if root.env_selector_var:
-            # Only root selectors: a nested section's selector is inert until
-            # that section is loaded on its own, which its test does by passing
-            # it here as a root.
-            scrub_names.add(root.env_selector_var)
         scrub_prefixes |= root.env_prefixes(recursive=True)
+    for cls in section_classes:
+        if cls.env_selector_var:
+            scrub_names.add(cls.env_selector_var)
 
     before_env = dict(os.environ)
     cached_entries = begin_isolation(section_classes) if reset_caches else ()

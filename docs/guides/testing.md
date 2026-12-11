@@ -240,8 +240,8 @@ def test_dotfiles_are_read_inside_the_isolation(tmp_path: Path) -> None:
 Inside the block:
 
 - every knob variable, the config's recursive field env vars (nested sections
-  included), its root `env_selector_var`, and every variable starting with one
-  of its recursive `env_prefix` values are removed;
+  included), every `env_selector_var` in the passed config trees, and every
+  variable starting with one of its recursive `env_prefix` values are removed;
 - `DOTENV_LOAD_LOCAL` is pinned to `"false"` by default, suppressing
   `.env.local` and `.env.{env}.local` even when `read_dotfiles=True`;
 - `DOTENV_READ_DOTFILES` follows the `read_dotfiles` argument (default
@@ -264,8 +264,9 @@ Invalid arguments are rejected before anything changes: the flags must be
 and `env` must map `str` to `str`.
 
 Scrubbing removes the knob variables, the config classes' declared field/alias
-names and root `env_selector_var`, and every variable sharing any of their
-recursive `env_prefix` values (including variables no field reads). A `${VAR}`
+names and every `env_selector_var` in the passed config trees, and every
+variable sharing any of their recursive `env_prefix` values (including variables
+no field reads). A `${VAR}`
 reference to a variable outside that scrub set still resolves against whatever
 remains in `os.environ`, so pass those names through `env={...}` (or pin
 `read_environ=False` / `interpolate_values=False` on the load) when the

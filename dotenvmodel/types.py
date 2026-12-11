@@ -163,6 +163,9 @@ class SecretStr:
         """
         return self
 
+    def __len__(self) -> int:
+        return len(self.__secret)
+
     def __eq__(self, other: object) -> bool:
         if isinstance(other, SecretStr):
             return self.__secret == other.__secret

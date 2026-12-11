@@ -869,9 +869,13 @@ A field validated from a mapping runs `DotEnvConfig.load(..., overrides=...)`
 with every load knob pinned: no `.env` file is read, `os.environ` supplies no
 values, and `ENV`, `DOTENV_DIR`, and a class's `env_selector_var` are ignored.
 Mapping keys are Python field names, and values follow the
-[override contract](loading.md#layered-overrides): a scalar
-accepts a raw string and coerces it, while a typed collection takes its members
-already typed (`list[SecretStr]`, not `list[str]`).
+[override contract](loading.md#layered-overrides) with JSON-boundary
+normalization: a top-level scalar or string-coercible collection accepts a raw
+string and coerces it, JSON-decoded `list` arrays normalize to declared `set`,
+`frozenset`, and `tuple` fields (enforcing fixed-length tuple arity), and plain
+strings inside collections (`list[SecretStr]`, `dict[str, HttpUrl]`, and so on)
+construct the declared `SecretStr` or `BaseDsn` instances safely so
+`model_validate_json(model.model_dump_json())` round-trips cleanly.
 
 Serialization depends on the mode:
 
@@ -902,8 +906,18 @@ propagates unchanged.
 
 Every error these hooks raise replaces the input Pydantic would echo with the
 shared mask, so a rejected `SecretStr` or DSN value never appears in
-`input_value`, `errors()[...]["input"]`, or an exception chain. A validator the
-host model composes *outside* the type — `Annotated[SecretStr,
+`input_value`, `errors()[...]["input"]`, or an exception chain. `SecretStr`
+implements `__len__` and `lax_or_strict_schema`, so Pydantic's
+`Field(min_length=...)`, `Field(max_length=...)`, `Field(strict=True)`, and
+`StringConstraints(min_length=..., max_length=..., strict=True)` enforce
+constraints on both raw strings and `SecretStr` instances and raise a
+structured `ValidationError` (`too_short` / `too_long`), matching native
+`pydantic.SecretStr`. String-only Pydantic constraints such as
+`Field(pattern=...)` apply after the type hook against a `str` schema and are
+not supported directly on `SecretStr` (matching native `pydantic.SecretStr`);
+declare `dotenvmodel.Field(regex=...)` on a `DotEnvConfig` field or attach a
+validator on the host model instead. A constraint or validator the host model
+composes *outside* the type — `Field(min_length=...)`, `Annotated[SecretStr,
 AfterValidator(...)]`, `@field_validator`, `@model_validator` — runs after the
 hook has succeeded, and Pydantic reports it against the input the model itself
 received, exactly as it does for Pydantic's own `SecretStr`. Such a model owns

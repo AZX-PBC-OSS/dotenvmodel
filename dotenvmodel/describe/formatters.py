@@ -111,8 +111,9 @@ class FieldDescription:
         constraints: Formatted constraints string (e.g., "ge=1, le=65535")
         separator: Delimiter the field uses for collection values (default ",")
         example: Author-declared public placeholder, or `None` when the field
-            declares none. Rendered verbatim; each format escapes it for its
-            own syntax.
+            declares none. Markdown, HTML, JSON, and dotenv escape the example
+            for their syntax; plain-text ASCII tables sanitize control
+            whitespace and keep text verbatim inside fixed-width columns.
     """
 
     env_var: str

@@ -710,8 +710,7 @@ class TestEmptyAuthorityDsnRedaction:
         assert url not in described_table
         assert masked in described_table
         assert url not in described_markdown
-        markdown_masked = masked.replace("+", r"\+").replace("***", r"\*\*\*")
-        assert markdown_masked in described_markdown
+        assert f'`"{masked}"`' in described_markdown
 
     @pytest.mark.parametrize(
         "bad",

@@ -24,13 +24,20 @@ from typing import Annotated, Literal, NoReturn
 from uuid import UUID
 
 import pytest
-from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError, create_model
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    StringConstraints,
+    ValidationError,
+    create_model,
+)
+from pydantic import Field as PydanticField
 
 from dotenvmodel import (
     BaseDsn,
     DotEnvConfig,
     Field,
-    FieldInfo,
     HttpUrl,
     Json,
     PostgresDsn,
@@ -239,6 +246,69 @@ class TestSecretStrInterop:
         assert_secret_absent_from_chain(context_error, "short")
         error_input = error["input"]
         assert not hasattr(error_input, "raw")
+
+    def test_length_and_strict_constraints_raise_validation_error(self) -> None:
+        class Model(BaseModel):
+            model_config = ConfigDict(hide_input_in_errors=True)
+            password: SecretStr = PydanticField(min_length=8, max_length=16)
+            token: Annotated[SecretStr, StringConstraints(min_length=8, max_length=16, strict=True)]
+
+        ok_from_str = Model.model_validate({"password": "long-enough", "token": "valid-token-12"})
+        ok_from_instance = Model.model_validate(
+            {"password": SecretStr("long-enough"), "token": SecretStr("valid-token-12")}
+        )
+        assert ok_from_str.password.get_secret_value() == "long-enough"
+        assert ok_from_instance.token.get_secret_value() == "valid-token-12"
+
+        # Existing SecretStr instance failing min_length stays masked everywhere.
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {"password": SecretStr("pw123"), "token": SecretStr("valid-token-12")}
+            )
+        assert exc_info.value.errors()[0]["type"] == "too_short"
+        assert_secret_absent_from_chain(exc_info.value, "pw123")
+        assert "pw123" not in exc_info.value.json()
+
+        # Raw string failing min_length produces too_short and honours host hiding.
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"password": "pw123", "token": "valid-token-12"})
+        assert exc_info.value.errors()[0]["type"] == "too_short"
+        assert_secret_absent_from_chain(exc_info.value, "pw123")
+        assert "pw123" not in exc_info.value.json(include_input=False)
+        assert "pw123" not in repr(exc_info.value.errors(include_input=False))
+
+        # Raw string failing max_length produces too_long.
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {"password": "way-too-long-secret-value", "token": "valid-token-12"}
+            )
+        assert exc_info.value.errors()[0]["type"] == "too_long"
+        assert_secret_absent_from_chain(exc_info.value, "way-too-long-secret-value")
+
+        # JSON Schema preserves both password metadata and length bounds.
+        props = Model.model_json_schema()["properties"]
+        assert props["password"]["format"] == "password"
+        assert props["password"]["writeOnly"] is True
+        assert props["password"]["minLength"] == 8
+        assert props["password"]["maxLength"] == 16
+        assert props["token"]["minLength"] == 8
+        assert props["token"]["maxLength"] == 16
+
+    def test_embedded_config_enforces_secret_length_and_regex_without_leaking(self) -> None:
+        class CredConfig(DotEnvConfig):
+            password: SecretStr = Field(min_length=8, regex=r"^[a-z0-9-]+$")
+
+        class Model(BaseModel):
+            cfg: CredConfig
+
+        ok = Model.model_validate({"cfg": {"password": "long-enough-1"}})
+        assert ok.cfg.password.get_secret_value() == "long-enough-1"
+
+        for bad in ("pw123", "INVALID!PASSWORD"):
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": {"password": bad}})
+            assert_secret_absent_from_chain(exc_info.value, bad)
+            assert bad not in exc_info.value.json()
 
 
 class TestDsnInterop:
@@ -754,25 +824,138 @@ class TestDotEnvConfigInterop:
         assert "a-plain-secret" not in serialized_error
         assert "section-secret" not in serialized_error
 
-    def test_cyclic_section_schema_generation_terminates(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        class NodeA(DotEnvConfig):
-            pass
-
-        class NodeB(DotEnvConfig):
-            pass
-
-        monkeypatch.setattr(NodeA, "_fields", {"child": (NodeB, FieldInfo())})
-        monkeypatch.setattr(NodeB, "_fields", {"parent": (NodeA, FieldInfo())})
-
+    def test_cyclic_section_schema_generation_terminates(self) -> None:
         class Model(BaseModel):
-            cfg: NodeA
+            cfg: _CyclicSectionA
 
         properties = Model.model_json_schema()["properties"]["cfg"]["properties"]
 
         assert "child" in properties
         assert properties["child"]["type"] == "object"
+        assert properties["child"]["properties"]["parent"]["type"] == "object"
+
+    def test_collection_of_secrets_and_dsns_accepts_json_string_arrays_safely(self) -> None:
+        class RejectingDsn(BaseDsn):
+            @classmethod
+            def _parse_url(cls, value: str) -> NoReturn:
+                raise ValueError(f"rejected connection string: {value}")
+
+        class NestedSecrets(DotEnvConfig):
+            tokens: list[SecretStr] = Field(default_factory=list)
+
+        class SecretCollectionConfig(DotEnvConfig):
+            scopes: list[SecretStr] = Field(default_factory=list)
+            endpoints: dict[str, HttpUrl] = Field(default_factory=dict)
+            custom_dsns: list[RejectingDsn] = Field(default_factory=list)
+            nested: NestedSecrets = Field(default_factory=NestedSecrets)
+
+        class Model(BaseModel):
+            cfg: SecretCollectionConfig
+
+        from_mapping = Model.model_validate(
+            {
+                "cfg": {
+                    "scopes": ["scope-a", "scope-b"],
+                    "endpoints": {"api": "https://api.example.com/v1"},
+                    "nested": {"tokens": ["nested-a"]},
+                }
+            }
+        )
+        assert [s.get_secret_value() for s in from_mapping.cfg.scopes] == ["scope-a", "scope-b"]
+        assert isinstance(from_mapping.cfg.endpoints["api"], HttpUrl)
+        assert [t.get_secret_value() for t in from_mapping.cfg.nested.tokens] == ["nested-a"]
+
+        from_json = Model.model_validate_json(
+            json.dumps(
+                {
+                    "cfg": {
+                        "scopes": ["json-a", "json-b"],
+                        "endpoints": {"api": "https://api.example.com/v2"},
+                        "nested": {"tokens": ["nested-json"]},
+                    }
+                }
+            )
+        )
+        assert [s.get_secret_value() for s in from_json.cfg.scopes] == ["json-a", "json-b"]
+        assert str(from_json.cfg.endpoints["api"]) == "https://api.example.com/v2"
+        assert [t.get_secret_value() for t in from_json.cfg.nested.tokens] == ["nested-json"]
+
+        # Invalid elements never leak secrets and always detach pre-existing context.
+        for bad_payload, secret in [
+            ({"scopes": [b"raw-secret-bytes"]}, "raw-secret-bytes"),
+            (
+                {"custom_dsns": ["custom://user:custom-dsn-secret@example.com/db"]},
+                "custom-dsn-secret",
+            ),
+            (
+                {"endpoints": {"api": "http://user:dsn-secret@example.com:notaport/v1"}},
+                "dsn-secret",
+            ),
+        ]:
+            try:
+                raise ValueError("ambient-secret")
+            except ValueError:
+                with pytest.raises(ValidationError) as exc_info:
+                    Model.model_validate({"cfg": bad_payload})
+
+            assert_secret_absent_from_chain(exc_info.value, secret, "ambient-secret")
+            assert secret not in exc_info.value.json()
+            err = exc_info.value.errors()[0]
+            ctx = err.get("ctx")
+            assert isinstance(ctx, dict)
+            ctx_err = ctx.get("error")
+            assert isinstance(ctx_err, ValueError)
+            assert ctx_err.__cause__ is None
+            assert ctx_err.__context__ is None
+
+    def test_set_frozenset_and_tuple_round_trip_through_json(self) -> None:
+        class CollectionConfig(DotEnvConfig):
+            ports: set[int] = Field()
+            tags: frozenset[str] = Field()
+            coords: tuple[int, int] = Field()
+            labels: tuple[str, ...] = Field(default=())
+            empty_tuple: tuple[()] = Field(default=())
+
+        class Model(BaseModel):
+            cfg: CollectionConfig
+
+        initial = Model.model_validate(
+            {
+                "cfg": {
+                    "ports": [8000, 8001, 8000],
+                    "tags": ["alpha", "beta"],
+                    "coords": [10, 20],
+                    "labels": ["one", "two"],
+                    "empty_tuple": [],
+                }
+            }
+        )
+        assert initial.cfg.ports == {8000, 8001}
+        assert initial.cfg.tags == frozenset({"alpha", "beta"})
+        assert initial.cfg.coords == (10, 20)
+        assert initial.cfg.labels == ("one", "two")
+        assert initial.cfg.empty_tuple == ()
+
+        round_tripped = Model.model_validate_json(initial.model_dump_json())
+        assert round_tripped.cfg.ports == {8000, 8001}
+        assert round_tripped.cfg.tags == frozenset({"alpha", "beta"})
+        assert round_tripped.cfg.coords == (10, 20)
+        assert round_tripped.cfg.labels == ("one", "two")
+        assert round_tripped.cfg.empty_tuple == ()
+
+        # Wrong-arity fixed-length tuple is rejected cleanly.
+        with pytest.raises(ValidationError, match="declared with 2 element"):
+            Model.model_validate_json(
+                json.dumps({"cfg": {"ports": [8000], "tags": ["a"], "coords": [10]}})
+            )
+
+        # Bool elements inside an int set are rejected rather than collapsing into 1.
+        with pytest.raises(ValidationError, match="bool is not a valid"):
+            Model.model_validate({"cfg": {"ports": [1, True], "tags": ["a"], "coords": [1, 2]}})
+
+        # Unhashable elements inside a set/frozenset produce a ValidationError.
+        with pytest.raises(ValidationError, match="hashable"):
+            Model.model_validate({"cfg": {"ports": [[1]], "tags": ["a"], "coords": [1, 2]}})
 
     def test_aliased_nested_section_is_recognised(self) -> None:
         class Config(DotEnvConfig):
@@ -1281,6 +1464,18 @@ def test_importing_dotenvmodel_does_not_import_pydantic() -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False False"
+
+
+type _CyclicSectionARef = _CyclicSectionA
+type _CyclicSectionBRef = _CyclicSectionB
+
+
+class _CyclicSectionA(DotEnvConfig):
+    child: _CyclicSectionBRef = Field()
+
+
+class _CyclicSectionB(DotEnvConfig):
+    parent: _CyclicSectionARef = Field()
 
 
 type _CyclicOptionalNodeRef = _CyclicOptionalNode | None
