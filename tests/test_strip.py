@@ -617,7 +617,7 @@ class TestStripStringsClassLevelValidation:
         with pytest.raises(TypeError) as exc_info:
 
             class Config(DotEnvConfig):
-                strip_strings: str = "true"  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                strip_strings: str = "true"  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 name: str = Field()
 
         assert "strip_strings" in str(exc_info.value)
@@ -629,7 +629,7 @@ class TestStripStringsClassLevelValidation:
         with pytest.raises(TypeError) as exc_info:
 
             class Config(DotEnvConfig):
-                strip_strings: int = 1  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                strip_strings: int = 1  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 name: str = Field()
 
         assert "strip_strings" in str(exc_info.value)
@@ -647,7 +647,7 @@ class TestStripStringsClassLevelValidation:
         with pytest.raises(TypeError) as exc_info:
 
             class Config(DotEnvConfig):
-                strip_strings: str = "true"  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                strip_strings: str = "true"  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 port: int = Field()
 
         assert "strip_strings" in str(exc_info.value)

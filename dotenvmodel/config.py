@@ -1434,12 +1434,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         extra_policy_scope: Which sources the `extra_policy` scan checks
             (default `"all"`). `"all"` checks the process environment (when
             the load reads it) and the merged `.env` values; `"dotenv"`
-            checks only the `.env` values and the keys of a
-            `load_from_dict()` dict, leaving ambient process variables out of
-            the scan. Values are unaffected either way: with
-            `read_environ=True`, process environment values, `override`,
-            `${VAR}` interpolation, and field provenance load exactly as they
-            do under `"all"`. This is what lets an unprefixed config enforce
+            checks only the `.env` values, leaving ambient process variables
+            out of the scan. Dictionary loads (`load_from_dict()`) are
+            unchanged and check the caller's dict keys under either scope.
+            Values are unaffected either way: with `read_environ=True`,
+            process environment values, `override`, `${VAR}` interpolation,
+            and field provenance load exactly as they do under `"all"`. This is what lets an unprefixed config enforce
             `warn`/`forbid` on its own dotfiles without the prefix scope an
             ambient scan requires. The root class's setting governs its whole
             load; a nested section's own value is inert until that section is
@@ -4432,7 +4432,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         """
         if not recursive:
             return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
-        return frozenset(env_schema(cls).prefixes)
+        return frozenset(env_schema(cls).owned_prefixes)
 
     def iter_sensitive_values(self, *, recursive: bool = True) -> Iterator[str]:
         """Yield the plaintext secret values this instance currently holds.

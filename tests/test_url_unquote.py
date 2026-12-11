@@ -363,7 +363,7 @@ def test_url_unquote_secrets_rejects_non_bool_at_class_definition(bad_value: obj
     with pytest.raises(TypeError) as exc_info:
 
         class Config(DotEnvConfig):
-            url_unquote_secrets = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+            url_unquote_secrets = bad_value  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     assert "url_unquote_secrets" in str(exc_info.value)
     assert "bool" in str(exc_info.value).lower()

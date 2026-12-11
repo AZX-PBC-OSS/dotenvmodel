@@ -498,6 +498,12 @@ class TestCandidateScope:
 
         assert exc_info.value.env_var_name == "DB_TYPO"
 
+    def test_mixed_empty_prefix_root_still_reports_declared_child_prefixes(self) -> None:
+        """An unscoped mixed root still exposes its children's prefixes via env_prefixes()."""
+        config_cls = _unprefixed_leaf_root("forbid")
+
+        assert config_cls.env_prefixes() == frozenset({"DB_"})
+
     def test_prefixed_container_leaves_unprefixed_keys_out_of_scope(self) -> None:
         """Only the mixed root is unscoped; a pure container still has a boundary."""
         config_cls = _empty_prefix_container("forbid")
@@ -1476,7 +1482,7 @@ class TestPolicyClassSetting:
         with pytest.raises(TypeError, match="extra_policy"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_policy: str = "forbide"  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                extra_policy: str = "forbide"  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 port: int = Field(default=1)
 
     @pytest.mark.parametrize("declared", [[], {}], ids=["list", "dict"])
@@ -1485,7 +1491,7 @@ class TestPolicyClassSetting:
         with pytest.raises(TypeError, match="extra_policy must be"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_policy = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_policy = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
         """A reused policy mixin must not bypass the declaration check."""
@@ -1534,7 +1540,7 @@ class TestExtraPolicyScopeDeclaration:
         with pytest.raises(TypeError, match="extra_policy_scope must be"):
             # Deliberately invalid values: exercise the class-definition guard.
             class Config(DotEnvConfig):
-                extra_policy_scope = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_policy_scope = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
         """A reused mixin must not bypass the declaration check."""
@@ -1552,7 +1558,7 @@ class TestExtraPolicyScopeDeclaration:
             # Deliberately invalid value under a policy that never scans.
             class Config(DotEnvConfig):
                 extra_policy = "ignore"
-                extra_policy_scope = "ambient"  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_policy_scope = "ambient"  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_valid_value_is_not_discovered_as_a_field(self) -> None:
         class Config(DotEnvConfig):
@@ -1863,19 +1869,19 @@ class TestIgnoredVarsDeclaration:
         with pytest.raises(TypeError, match="extra_ignored_vars"):
             # Deliberately invalid values: exercise the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_vars = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_vars = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_generator_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="extra_ignored_vars"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_vars = (name for name in ["APP_LEGACY_FLAG"])  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_vars = (name for name in ["APP_LEGACY_FLAG"])  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_non_str_entry_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="entries must be str"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_vars = frozenset({1})  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_vars = frozenset({1})  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     @pytest.mark.parametrize(
         "entry",
@@ -2338,19 +2344,19 @@ class TestIgnoredPrefixesDeclaration:
         with pytest.raises(TypeError, match="extra_ignored_prefixes"):
             # Deliberately invalid values: exercise the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_prefixes = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_prefixes = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_generator_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="extra_ignored_prefixes"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_prefixes = (name for name in ["APP_OTEL_"])  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_prefixes = (name for name in ["APP_OTEL_"])  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_non_str_entry_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="entries must be str"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_prefixes = frozenset({1})  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_prefixes = frozenset({1})  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     @pytest.mark.parametrize(
         "entry",

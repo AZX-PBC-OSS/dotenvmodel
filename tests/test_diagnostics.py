@@ -378,7 +378,9 @@ class TestIgnoredPrefixSpecificity:
             debug: bool = Field(default=False)
             cloud: _CloudConfig = Field(default_factory=_CloudConfig)
 
-        reports = find_unknown_env_vars(
+        assert MixedRoot.env_prefixes() == frozenset({"CLOUD_", "CLOUD_AI_"})
+
+        single = find_unknown_env_vars(
             [MixedRoot],
             environ={
                 "DEBG": "1",
@@ -387,8 +389,19 @@ class TestIgnoredPrefixSpecificity:
             },
             read_dotfiles=False,
         )
+        merged = find_unknown_env_vars(
+            [MixedRoot, _AppConfig],
+            environ={
+                "DEBG": "1",
+                "APP_TYPO": "1",
+                "CLOUD_AI_ENDPOIT": "1",
+                "CLOUD_OTHER": "2",
+            },
+            read_dotfiles=False,
+        )
 
-        assert _names(reports) == ["CLOUD_AI_ENDPOIT", "DEBG"]
+        assert _names(single) == ["CLOUD_AI_ENDPOIT", "DEBG"]
+        assert _names(merged) == ["APP_TYPO", "CLOUD_AI_ENDPOIT", "DEBG"]
 
 
 class TestSourceAttribution:

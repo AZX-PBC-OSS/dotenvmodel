@@ -232,3 +232,34 @@ class TestEnvPrefix:
         assert str(config.tenant_id) == "550e8400-e29b-41d4-a716-446655440000"
         assert isinstance(config.database_url, PostgresDsn)
         assert config.database_url.database == "db"
+
+
+class TestEnvPrefixDeclaration:
+    """`env_prefix` is validated at class-definition time."""
+
+    @pytest.mark.parametrize(
+        "declared",
+        [None, 42, b"APP_", ["APP_"], {"secret": "hunter2"}],
+        ids=["none", "int", "bytes", "list", "dict"],
+    )
+    def test_non_string_env_prefix_rejected_at_class_definition(self, declared: object) -> None:
+        """Non-str values fail at class definition without echoing sensitive data."""
+        with pytest.raises(TypeError, match="env_prefix must be a str") as exc_info:
+
+            class Config(DotEnvConfig):
+                env_prefix = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # Deliberately invalid: exercises the class-definition guard.
+                host: str = Field(default="localhost")
+
+        assert "hunter2" not in str(exc_info.value)
+
+    @pytest.mark.parametrize("declared", [None, 42], ids=["none", "int"])
+    def test_non_string_env_prefix_from_a_plain_mixin_is_rejected(self, declared: object) -> None:
+        """A reused mixin must not bypass the `env_prefix` declaration guard."""
+
+        class InvalidPrefix:
+            env_prefix = declared
+
+        with pytest.raises(TypeError, match="env_prefix must be a str"):
+
+            class Config(InvalidPrefix, DotEnvConfig):
+                host: str = Field(default="localhost")

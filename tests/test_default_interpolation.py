@@ -1128,7 +1128,7 @@ class TestInterpolationOptOut:
         with pytest.raises(TypeError) as exc_info:
 
             class Config(DotEnvConfig):
-                interpolate_values = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                interpolate_values = bad_value  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
         assert "interpolate_values" in str(exc_info.value)
         assert "bool" in str(exc_info.value).lower()

@@ -221,7 +221,7 @@ class TestSelectorClassSetting:
 
             class Config(DotEnvConfig):
                 # Deliberately invalid value: exercises the class-definition guard.
-                env_selector_var: int = 123  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                env_selector_var: int = 123  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 value: str = Field(default="x")
 
     def test_empty_string_setting_rejected_at_class_definition(self) -> None:

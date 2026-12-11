@@ -397,6 +397,6 @@ class TestClassLevelKnobOverrides:
             # Static checkers reject an instance-variable override of the
             # `ClassVar` declaration. The metaclass still reads the value, so
             # configurations written against the earlier spelling keep loading.
-            strip_strings: bool = True  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+            strip_strings: bool = True  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
 
         assert LegacyConfig.load_from_dict({"NAME": "  padded  "}).name == "padded"

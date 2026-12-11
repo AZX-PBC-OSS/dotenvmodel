@@ -214,6 +214,7 @@ _BOOL_CLASS_SETTINGS = (
 # The class-level settings declaring a closed set of strings, with the values
 # each accepts. A typo ("forbide") would otherwise fall through to an
 # unintended branch — the strictest one, for extra_policy.
+# Must match the Literal[...] declarations on DotEnvConfig.
 _STRING_CLASS_SETTINGS: Final[Mapping[str, tuple[str, ...]]] = {
     "extra_policy": ("ignore", "warn", "forbid"),
     "extra_policy_scope": ("all", "dotenv"),
@@ -992,9 +993,10 @@ class ConfigMeta(type):
     """
 
     # Declared here so classes using this metaclass expose these attributes to
-    # type checkers. _fields is installed per class in __new__; the selector's
-    # value comes from DotEnvConfig or an override.
+    # type checkers. _fields is installed per class in __new__; env_prefix and
+    # env_selector_var come from DotEnvConfig or an override.
     _fields: dict[str, tuple[Any, FieldInfo]]
+    env_prefix: ClassVar[str]
     env_selector_var: ClassVar[str | None]
 
     def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
@@ -1086,8 +1088,15 @@ class ConfigMeta(type):
         # Validate effective class-level settings after MRO assembly. A plain
         # mixin's value is inherited without passing through ConfigMeta itself,
         # so checking only this class's namespace would bypass every declaration
-        # contract. The selector is either absent/None (no selector) or the name
-        # of a process environment variable; an empty name would silently disable
+        # contract. env_prefix may be "" (unprefixed) or any string prefix; a
+        # non-str value would either silently bind an unprefixed namespace or
+        # break downstream string composition.
+        prefix: object = cls.env_prefix
+        if not isinstance(prefix, str):
+            raise TypeError(f"env_prefix must be a str, got {type(prefix).__name__}")
+
+        # The selector is either absent/None (no selector) or the name of a
+        # process environment variable; an empty name would silently disable
         # the tier.
         selector = cls.env_selector_var
         if selector is not None and (not isinstance(selector, str) or not selector):

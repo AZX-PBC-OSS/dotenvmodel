@@ -260,16 +260,10 @@ class ConfigEnvSchema:
             selector variable.
         dict_field_names: Every leaf's Python field name, which
             `load_from_dict()` accepts as a fallback to its env-var names.
-        prefixes: The distinct non-empty `env_prefix` values the tree's
-            candidate scope covers, sorted. Candidate keys are in scope when
-            they start with one of them, or when `unscoped` is set. For a
-            single tree, an empty tuple means it declares no prefix anywhere,
-            so every key of a config-owned source is in scope.
-            `merge_env_schemas()` also collapses this to `()` when any merged
-            tree is unscoped, even though `owned_prefixes` retains its sections.
         owned_prefixes: Every non-empty `env_prefix` declared anywhere in the
-            tree(s), sorted, independent of `unscoped`. Exemptions compare
-            against these so a broad `extra_ignored_prefixes` entry cannot
+            tree(s), sorted, independent of `unscoped`. Both candidate scoping
+            (when `unscoped` is false) and exemption specificity compare
+            against these, so a broad `extra_ignored_prefixes` entry cannot
             shadow a more-specific declared section, and merging never erases
             them.
         unscoped: Whether the tree has no usable candidate boundary of its own,
@@ -289,7 +283,7 @@ class ConfigEnvSchema:
             field reads it; matching is literal and case-sensitive, and the
             longest match against `owned_prefixes` decides, so a broad entry
             never shadows a more-specific declared section. These are
-            exemptions only — they never join `prefixes`, so they cannot
+            exemptions only — they never join `owned_prefixes`, so they cannot
             supply the prefix scope a strict `extra_policy` requires.
         unprefixed_field_names: The dotted Python paths of every leaf that
             resolves an unprefixed environment variable — its owning class
@@ -303,7 +297,6 @@ class ConfigEnvSchema:
 
     env_names: frozenset[str]
     dict_field_names: frozenset[str]
-    prefixes: tuple[str, ...]
     owned_prefixes: tuple[str, ...]
     unscoped: bool
     ignored_vars: frozenset[str]
@@ -321,22 +314,22 @@ def merge_env_schemas(schemas: Sequence[ConfigEnvSchema]) -> ConfigEnvSchema:
 
     Scope is merged conservatively. If **any** input tree is unscoped — it
     declares no `env_prefix` anywhere, or mixes a bare leaf with prefixed
-    children — the merged schema is unscoped too (`prefixes` is empty), which
+    children — the merged schema is unscoped too (`unscoped` is `True`), which
     puts every candidate in scope: a prefixed sibling must never narrow the
     scan and hide the unscoped sibling's unknown keys. Only when every input
-    tree brings a scope does the merged scope become the sorted union of their
-    prefixes. `owned_prefixes` is always the union of every input's declared
-    prefixes, so exemptions still compare against the most specific section any
-    sibling declares.
+    tree brings a scope does candidate filtering restrict candidates to
+    `owned_prefixes`. `owned_prefixes` is always the sorted union of every
+    input's declared prefixes, so exemptions still compare against the most
+    specific section any sibling declares.
 
     Args:
         schemas: The trees' schemas, in any order. An empty sequence merges to
-            an empty schema rather than raising.
+            an empty, unscoped schema rather than raising.
 
     Returns:
         One `ConfigEnvSchema` holding the union of every name, distinction, and
-        exemption. `prefixes` is `()` when any input is unscoped;
-        `owned_prefixes` always keeps every declared prefix.
+        exemption. `unscoped` is `True` when any input is unscoped or no prefix
+        is declared; `owned_prefixes` always keeps every declared prefix.
     """
     env_names: set[str] = set()
     dict_field_names: set[str] = set()
@@ -355,18 +348,15 @@ def merge_env_schemas(schemas: Sequence[ConfigEnvSchema]) -> ConfigEnvSchema:
         unprefixed_field_names.update(schema.unprefixed_field_names)
         # A tree with no boundary of its own cannot borrow its siblings'
         # prefixes to hide its keys, so the merged scan is unscoped too.
-        if schema.unscoped or not schema.prefixes:
+        if schema.unscoped or not schema.owned_prefixes:
             unscoped = True
 
-    # `prefixes` is derived from `owned_prefixes`: a scoped merge uses every
-    # declared prefix, an unscoped one advertises no boundary at all.
     owned = tuple(sorted(owned_prefixes))
     return ConfigEnvSchema(
         env_names=frozenset(env_names),
         dict_field_names=frozenset(dict_field_names),
-        prefixes=() if unscoped else owned,
         owned_prefixes=owned,
-        unscoped=unscoped,
+        unscoped=unscoped or not owned,
         ignored_vars=frozenset(ignored_vars),
         ignored_prefixes=tuple(sorted(ignored_prefixes)),
         unprefixed_field_names=tuple(sorted(unprefixed_field_names)),
@@ -418,7 +408,6 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
     return ConfigEnvSchema(
         env_names=frozenset(names),
         dict_field_names=frozenset(dict_field_names),
-        prefixes=owned,
         owned_prefixes=owned,
         # A tree has no boundary of its own when it declares no prefix
         # anywhere, or when an empty-prefix root keeps bare leaves next to its
@@ -480,8 +469,7 @@ def filter_unknown_env_vars(
     Returns:
         The unknown keys, sorted for a deterministic report.
     """
-    scope = schema.prefixes
-    unscoped = schema.unscoped or not scope
+    scope = () if schema.unscoped else schema.owned_prefixes
     recognized = schema.env_names | schema.ignored_vars | frozenset(extra_ignored_vars)
     # Longest first, so the first match is the most specific declaration. Both
     # sides are ordered once for the whole call rather than per candidate.
@@ -490,7 +478,7 @@ def filter_unknown_env_vars(
 
     unknown: set[str] = set()
     for name in set(candidates) - recognized:
-        if not unscoped and not name.startswith(scope):
+        if scope and not name.startswith(scope):
             continue
         exempt_length = _longest_match(name, exempt_desc)
         if exempt_length and exempt_length >= _longest_match(name, owned_desc):
@@ -562,7 +550,7 @@ def validate_strict_policy_scope(
         if suggest_dotenv_scope
         else ""
     )
-    if not schema.prefixes:
+    if not schema.owned_prefixes:
         raise ValueError(
             f"{cls.__name__} {subject} but has no env_prefix. Unknown-key handling "
             "needs a non-empty env_prefix somewhere in the config tree whenever "

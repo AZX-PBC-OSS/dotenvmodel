@@ -305,7 +305,7 @@ class BaseDsn(str):
             repeated values
         username: URL username (or None)
         password: URL password, URL-decoded (or None; an explicitly empty
-            password, e.g. ``user:@host``, is `""` rather than None)
+            password, e.g. `user:@host`, is `""` rather than None)
 
     See Also:
         - [`HttpUrl`][dotenvmodel.types.HttpUrl]: For HTTP/HTTPS URLs.

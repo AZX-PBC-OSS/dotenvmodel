@@ -311,7 +311,7 @@ class TestMetaclassEdgeCases:
         with pytest.raises(TypeError, match="strip_strings must be a bool"):
 
             class Bad(DotEnvConfig):
-                strip_strings = "true"  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Deliberately invalid: the metaclass rejects a non-bool override.
+                strip_strings = "true"  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # Deliberately invalid: the metaclass rejects a non-bool override.
                 name: str = Field()
 
     def test_non_bool_allow_non_finite_rejected_at_class_definition(self) -> None:
@@ -319,7 +319,7 @@ class TestMetaclassEdgeCases:
         with pytest.raises(TypeError, match="allow_non_finite must be a bool"):
 
             class Bad(DotEnvConfig):
-                allow_non_finite = "false"  # type: ignore[assignment]  # ty: ignore[invalid-assignment]  # Deliberately invalid: the metaclass rejects a non-bool override.
+                allow_non_finite = "false"  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # Deliberately invalid: the metaclass rejects a non-bool override.
                 ratio: float = Field()
 
     def test_non_bool_allow_non_finite_from_a_mixin_is_rejected(self) -> None:
