@@ -92,12 +92,12 @@ def test_worker_uses_the_configured_pool_size() -> None:
 
 The copy is built like a load, so an override is still coerced, validated, and
 tracked in the copy's provenance (`small_pool.field_sources["port"] ==
-"override"`). Only overridden fields are processed: untouched fields keep the
-value and `field_sources` entry they already had, and their `after` hooks are
-not re-run. `post_load()` still runs — bottom-up on the sections that changed,
-then on the root — so a derived fixture carries the same cross-field
-normalisation the original load produced, and you can keep the original value
-if you need the un-normalised one.
+"override"` and `small_pool.field_env_vars["port"] is None`). Only overridden
+fields are processed: untouched fields keep the value and provenance entries
+they already had, and their `after` hooks are not re-run. `post_load()` still
+runs — bottom-up on the sections that changed, then on the root — so a derived
+fixture carries the same cross-field normalisation the original load produced,
+and you can keep the original value if you need the un-normalised one.
 
 Keys are Python field names. A nested section is overridden with a nested
 mapping, and only the keys you name change:

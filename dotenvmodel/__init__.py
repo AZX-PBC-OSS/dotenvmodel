@@ -31,8 +31,9 @@ Public API:
     - `DotEnvConfig.is_cached` / `DotEnvConfig.peek_cached`: Read-only cache
       probes that never trigger `load()`
     - `DotEnvConfig.is_loaded` / `DotEnvConfig.field_sources` /
-      `DotEnvConfig.fields_set`: Read-only load state and leaf-local value
-      provenance, visible inside `post_load()`
+      `DotEnvConfig.field_env_vars` / `DotEnvConfig.fields_set`: Read-only load
+      state and leaf-local value provenance, including the winning env-var name
+      per field, visible inside `post_load()`
     - `DotEnvConfig.with_overrides`: Derive an independent loaded copy with
       selective, validated field overrides (and `overrides=` on `load()` /
       `reload()` layers overrides above the environment cascade)

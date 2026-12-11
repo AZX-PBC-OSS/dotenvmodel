@@ -124,7 +124,8 @@ class _ProcessedField:
 
     ``source`` is `None` for a nested `DotEnvConfig` section: provenance is
     leaf-local, so the enclosing instance records nothing for the section
-    container field and the section publishes its own `field_sources`.
+    container field and the section publishes its own `field_sources` and
+    `field_env_vars`.
     """
 
     value: Any
@@ -203,14 +204,32 @@ def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedDictValue:
+    """One dict load's per-field resolution, with the alias that matched.
+
+    ``env_var_name`` is the name diagnostics report: the matched alias, or the
+    primary name when no alias matched, so a missing-field error still names
+    the variable to set. ``matched_env_var`` is the alias that actually
+    supplied the value, and is `None` when the value came from the bare Python
+    field-name fallback or from no key at all. In both cases an environment
+    variable name never won, which is exactly what `field_env_vars` reports.
+    """
+
+    env_var_name: str
+    matched_env_var: str | None
+    raw_value: str | None
+
+
 def _dict_field_value(
     env_source: Mapping[str, str], env_var_names: tuple[str, ...], field_name: str
-) -> tuple[str, str | None]:
+) -> _ResolvedDictValue:
     """Resolve a dict load's value for one field: aliases first, then its field name.
 
-    Returns the matched env var name and the raw value. The primary name is
-    returned when nothing matched, so a missing-field error still reports it;
-    the bare field-name fallback is not an env var, so it never does.
+    The declaration order of ``env_var_names`` is the alias priority order. A
+    bare field-name fallback still yields its value (and stays in
+    `fields_set`), but it is not an environment variable, so it reports no
+    matched alias.
 
     Shared by `_load_fields` and the optional-section activation check, so both
     resolve a dict key identically — the activation decision and the load it
@@ -218,10 +237,10 @@ def _dict_field_value(
     """
     for env_var_name in env_var_names:
         if env_var_name in env_source:
-            return env_var_name, env_source[env_var_name]
+            return _ResolvedDictValue(env_var_name, env_var_name, env_source[env_var_name])
     if field_name in env_source:
-        return env_var_names[0], env_source[field_name]
-    return env_var_names[0], None
+        return _ResolvedDictValue(env_var_names[0], None, env_source[field_name])
+    return _ResolvedDictValue(env_var_names[0], None, None)
 
 
 def _optional_section_is_active(
@@ -269,7 +288,7 @@ def _optional_section_is_active(
     """
     for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
         if env_source is not None:
-            _matched_name, raw_value = _dict_field_value(env_source, leaf.env_vars, leaf.field_name)
+            raw_value = _dict_field_value(env_source, leaf.env_vars, leaf.field_name).raw_value
         else:
             raw_value = _resolve_env_value_with_source(
                 leaf.env_vars,
@@ -1535,6 +1554,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # the read-only view and reload staging stay consistent, and so pickling
     # stays a plain dict copy.
     _field_sources: builtins.dict[str, FieldSource] | None = None
+    # The environment variable name that supplied each leaf's value, mirroring
+    # `_field_sources`: the exact alias that won for an externally sourced
+    # value, or None when a default, an override, or a bare Python field-name
+    # dict fallback produced it. Replaced wholesale per load beside
+    # `_field_sources`, so both maps always carry the same keys. It stores
+    # names only, never values, so it stays a plain picklable dict.
+    _field_env_vars: builtins.dict[str, str | None] | None = None
     # Resolved load settings from the most recent load()/reload(); None
     # until an environment load succeeds. load_from_dict() records nothing
     # — a dict load has no environment parameters to record, so
@@ -2366,6 +2392,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         self._parent_section_chain = parent_section_chain
         errors: list[ValidationError] = []
         field_sources: dict[str, FieldSource] = {}
+        field_env_vars: dict[str, str | None] = {}
 
         if is_root and validate:
             _check_unknown_env_vars(
@@ -2390,6 +2417,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             env_var_names = get_field_env_var_names(field_name, resolved_info, prefix)
 
             try:
+                # The env var name that supplied this field, when one did: the
+                # matched alias for an external source, None for an override.
+                # No default path keeps it, and every default path records
+                # `"default"` as the source instead.
+                matched_env_var: str | None = None
                 if overrides is not None and field_name in overrides:
                     processed = self._process_overridden_field(
                         field_name,
@@ -2410,10 +2442,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     raw_source: FieldSource
                     if env_source is not None:
                         # A dict load accepts every alias in declaration order, then
-                        # the Python field name as a documented fallback.
-                        env_var_name, raw_value = _dict_field_value(
-                            env_source, env_var_names, field_name
-                        )
+                        # the Python field name as a documented fallback. Only an
+                        # alias is an env-var winner; the bare field name is not.
+                        resolved = _dict_field_value(env_source, env_var_names, field_name)
+                        env_var_name = resolved.env_var_name
+                        matched_env_var = resolved.matched_env_var
+                        raw_value = resolved.raw_value
                         raw_source = "dict" if raw_value is not None else "default"
                     else:
                         env_var_name, raw_value, raw_source = _resolve_environ_input(
@@ -2423,6 +2457,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                             override=override,
                             read_environ=read_environ,
                         )
+                        # The winning layer's matched alias (or the primary name
+                        # when unset, which the source gate below excludes).
+                        matched_env_var = env_var_name
                     processed = self._process_field(
                         field_name,
                         field_type,
@@ -2451,13 +2488,19 @@ class DotEnvConfig(metaclass=ConfigMeta):
             else:
                 if processed.source is not None:
                     field_sources[field_name] = processed.source
+                    field_env_vars[field_name] = (
+                        matched_env_var
+                        if processed.source in ("environ", "dotenv", "dict")
+                        else None
+                    )
 
         _raise_collected(errors)
         # Commit load state before post_load() runs so a hook sees the current
-        # load's provenance. Assigning a freshly built dict (never mutating one)
+        # load's provenance. Assigning freshly built dicts (never mutating one)
         # keeps a reload staging clone's failure from touching the live
-        # instance, whose _field_sources the shallow clone may still share.
+        # instance, whose maps the shallow clone may still share.
         self._field_sources = field_sources
+        self._field_env_vars = field_env_vars
         self._read_environ = read_environ
         self._loaded = True
         _raise_collected(self.post_load())
@@ -2484,8 +2527,32 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `"default"` when the field's own default (or `default_factory`) was
         used, including a blank external value that fell back to it. Empty
         on an unloaded instance.
+
+        `field_env_vars` reports the exact env-var name behind each entry that
+        had one, and always carries the same keys as this map.
         """
         return MappingProxyType(self._field_sources or {})
+
+    @property
+    def field_env_vars(self) -> Mapping[str, str | None]:
+        """Read-only map of this instance's leaf field names to the winning env var.
+
+        Leaf-local like `field_sources`: the keys are exactly the same, and a
+        nested section container field never appears; the loaded section
+        publishes its own map. Each value is the exact environment variable
+        name that supplied the field: the matched alias in the winning layer
+        for an `"environ"` or `"dotenv"` source, or the alias matched in the
+        dict for a `"dict"` source. It is `None` whenever the value did not
+        come from an environment variable name: `"default"` (including a
+        blank external value that fell back to the default), `"override"`, and
+        a `load_from_dict()` value matched by the bare Python field name rather
+        than one of the field's aliases.
+
+        Only names are recorded, never the values, so the map is safe to log
+        and survives `pickle` alongside the rest of the instance state. Empty
+        on an unloaded instance.
+        """
+        return MappingProxyType(self._field_env_vars or {})
 
     @property
     def fields_set(self) -> frozenset[str]:
@@ -2627,8 +2694,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 read, so a malformed tree fails even when `env_dir` is missing.
                 Applied values record `"override"` as their source (or
                 `"default"` when a blank value falls back to the field
-                default). Recorded on the instance for a bare `reload()` to
-                replay; `reload(overrides={})` clears them.
+                default) and carry no winning env-var name in
+                `field_env_vars`. Recorded on the instance for a bare
+                `reload()` to replay; `reload(overrides={})` clears them.
 
         Returns:
             Instance of the config class with all fields populated and validated
@@ -2716,7 +2784,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         instance = cls()
         logger.debug(f"Processing {len(cls._fields)} field(s)")
         # Record the applied overrides before the fields load, matching how
-        # `_field_sources` and `_loaded` are committed before post_load() runs.
+        # the provenance maps and `_loaded` are committed before post_load() runs.
         instance._load_overrides = record_overrides(cls, overrides)
 
         instance._load_fields(
@@ -2949,8 +3017,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 overrides=applied_overrides,
             )
             # Loading, validation, and post_load() all ran against the staging
-            # clone, which also carries the staged load state (`_loaded`,
-            # `_field_sources`, and the recorded overrides); any failure above
+            # clone, which also carries the staged load state (`_loaded`, both
+            # provenance maps, and the recorded overrides); any failure above
             # left this instance untouched.
             staging._load_params = params
             _commit_staged_state(self, staging)
@@ -2974,12 +3042,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         The copy is built the same way a load is: an overridden field goes
         through the normal coercion, constraint, validator, and sensitive-value
-        handling, and its provenance becomes `"override"`. Every field that was
-        not overridden keeps the value and the `field_sources` entry it already
-        had, and its `after` hooks are not re-run. `self` and every nested
-        section of `self` are never mutated — the copy owns its own sections, so
-        a `post_load()` hook on the copy cannot write back into the source by
-        assigning to it.
+        handling, and its provenance becomes `"override"` with no env-var name
+        in `field_env_vars`. Every field that was not overridden keeps the
+        value, the `field_sources` entry, and the `field_env_vars` entry it
+        already had, and its `after` hooks are not re-run. `self` and every
+        nested section of `self` are never mutated — the copy owns its own
+        sections, so a `post_load()` hook on the copy cannot write back into
+        the source by assigning to it.
 
         When to use:
             - Building a derived config from an already-loaded one (a worker
@@ -3026,8 +3095,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         path, constraint, and validator error and detach the exception chain.
 
         Provenance and load state are committed before `post_load()` runs, so
-        the hook sees the updated `is_loaded`, `fields_set`, and
-        `field_sources`. `post_load()` runs bottom-up: first on every nested
+        the hook sees the updated `is_loaded`, `fields_set`, `field_sources`,
+        and `field_env_vars`. `post_load()` runs bottom-up: first on every nested
         section with at least one applied override in its subtree, then on the
         root. A nested section with no override in its subtree does not re-run
         its hook. `loaded_with()` is preserved on the copy (and still raises
@@ -3169,7 +3238,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         """Apply one section's override mapping, recursively, without committing hooks.
 
         Leaf overrides are adopted and stored on ``self`` first, then the
-        section's own provenance is replaced (never mutated in place) and
+        section's own provenance maps are replaced (never mutated in place) and
         `_loaded` is set, so every hook this method runs afterwards — including
         a child's `post_load()` — observes the updated state. Nested sections
         are walked after the parent's leaves, and the caller records each
@@ -3207,6 +3276,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         policies = resolve_section_policies(cls, parent_policies)
         sources: dict[str, FieldSource] = dict(self._field_sources or {})
+        env_vars: dict[str, str | None] = dict(self._field_env_vars or {})
         for key in leaf_keys:
             field_type, field_info = fields[key]
             # Resolve the tri-state fidelity options against this section's
@@ -3234,13 +3304,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
             setattr(self, key, processed.value)
             # Only a nested section container processes to a None source, and
-            # those fields are handled by the recursion below.
+            # those fields are handed to the recursion below. An override value
+            # is caller-supplied, so it has no winning env-var name.
             sources[key] = cast(FieldSource, processed.source)
+            env_vars[key] = None
 
-        # Always install a fresh provenance dict on the clone so the source and
-        # derived copy never share `_field_sources`, even on nested-only or
-        # no-op overrides.
+        # Always install fresh provenance dicts on the clone so the source and
+        # derived copy never share them, even on nested-only or no-op overrides.
         self._field_sources = sources
+        self._field_env_vars = env_vars
         changed = bool(leaf_keys)
         if changed:
             self._loaded = True
@@ -3342,7 +3414,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `${VAR}` template resolves against `os.environ` — the documented
             behavior, kept unchanged. Callers wanting a hermetic template
             load should use `load(read_dotfiles=False, read_environ=False)`
-            instead.
+            instead. A field resolved from one of its declared aliases
+            records that alias in `field_env_vars`; a value matched only by
+            the bare Python field name is not an environment variable, so it
+            records `None` there while still counting in `fields_set`.
 
         Args:
             data: Mapping of environment variable names (or field names) to

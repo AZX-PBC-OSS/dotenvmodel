@@ -611,10 +611,12 @@ class TestReloadProvenance:
             def post_load(self) -> None:
                 self.seen_loaded = self.is_loaded
                 self.seen_sources = dict(self.field_sources)
+                self.seen_env_vars = dict(self.field_env_vars)
                 self.seen_set = set(self.fields_set)
 
         config = Config.load(read_dotfiles=False)
         assert config.seen_sources == {"value": "default"}
+        assert config.seen_env_vars == {"value": None}
         assert config.seen_set == set()
 
         monkeypatch.setenv("RELOAD_PROV_VALUE", "configured")
@@ -622,7 +624,52 @@ class TestReloadProvenance:
 
         assert config.seen_loaded is True
         assert config.seen_sources == {"value": "environ"}
+        assert config.seen_env_vars == {"value": "RELOAD_PROV_VALUE"}
         assert config.seen_set == {"value"}
+
+    def test_successful_reload_replaces_the_winning_env_var_names(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_ALIAS_"
+            token: str = Field(default="default", alias=("RELOAD_NEW_TOKEN", "RELOAD_OLD_TOKEN"))
+
+        monkeypatch.delenv("RELOAD_NEW_TOKEN", raising=False)
+        monkeypatch.setenv("RELOAD_OLD_TOKEN", "from-old")
+        config = Config.load(read_dotfiles=False)
+        assert dict(config.field_env_vars) == {"token": "RELOAD_OLD_TOKEN"}
+
+        monkeypatch.delenv("RELOAD_OLD_TOKEN")
+        monkeypatch.setenv("RELOAD_NEW_TOKEN", "from-new")
+        config.reload()
+
+        assert config.token == "from-new"
+        assert dict(config.field_env_vars) == {"token": "RELOAD_NEW_TOKEN"}
+
+    def test_failed_reload_leaves_the_winning_env_var_names_untouched(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_ALIAS_"
+            token: str = Field(default="default", alias=("RELOAD_NEW_TOKEN", "RELOAD_OLD_TOKEN"))
+            port: int = Field(default=8000, ge=1, le=65535)
+
+        monkeypatch.delenv("RELOAD_NEW_TOKEN", raising=False)
+        monkeypatch.setenv("RELOAD_OLD_TOKEN", "from-old")
+        monkeypatch.setenv("RELOAD_ALIAS_PORT", "9000")
+        config = Config.load(read_dotfiles=False)
+        env_vars_before = dict(config.field_env_vars)
+        assert env_vars_before == {
+            "token": "RELOAD_OLD_TOKEN",
+            "port": "RELOAD_ALIAS_PORT",
+        }
+
+        # The staged load would report a different alias and a rejected value;
+        # the failure must leave the committed map exactly as it was.
+        monkeypatch.delenv("RELOAD_OLD_TOKEN")
+        monkeypatch.setenv("RELOAD_NEW_TOKEN", "from-new")
+        monkeypatch.setenv("RELOAD_ALIAS_PORT", "99999")
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert dict(config.field_env_vars) == env_vars_before
+        assert dict(config.field_sources) == {"token": "environ", "port": "environ"}
 
     def test_validation_failure_leaves_provenance_untouched(self, monkeypatch) -> None:
         class Config(DotEnvConfig):
@@ -699,8 +746,10 @@ class TestReloadProvenance:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         class Section(DotEnvConfig):
-            env_prefix = "RELOAD_NESTED_"
-            value: str = Field(default="section-default")
+            value: str = Field(
+                default="section-default",
+                alias=("RELOAD_NESTED_NEW_VALUE", "RELOAD_NESTED_OLD_VALUE"),
+            )
 
         class Config(DotEnvConfig):
             env_prefix = "RELOAD_ROOT_"
@@ -715,14 +764,18 @@ class TestReloadProvenance:
                 return None
 
         monkeypatch.setenv("RELOAD_ROOT_VALUE", "initial-root")
-        monkeypatch.setenv("RELOAD_NESTED_VALUE", "initial-section")
+        monkeypatch.delenv("RELOAD_NESTED_NEW_VALUE", raising=False)
+        monkeypatch.setenv("RELOAD_NESTED_OLD_VALUE", "initial-section")
         config = Config.load(read_dotfiles=False)
         section_before = config.section
         root_sources_before = dict(config.field_sources)
         section_sources_before = dict(config.section.field_sources)
+        section_env_vars_before = dict(config.section.field_env_vars)
+        assert section_env_vars_before == {"value": "RELOAD_NESTED_OLD_VALUE"}
 
         monkeypatch.setenv("RELOAD_ROOT_VALUE", "reject")
-        monkeypatch.setenv("RELOAD_NESTED_VALUE", "changed-section")
+        monkeypatch.delenv("RELOAD_NESTED_OLD_VALUE")
+        monkeypatch.setenv("RELOAD_NESTED_NEW_VALUE", "changed-section")
         with pytest.raises(ValidationError, match="rejected"):
             config.reload()
 
@@ -731,6 +784,7 @@ class TestReloadProvenance:
         assert config.section.value == "initial-section"
         assert dict(config.field_sources) == root_sources_before
         assert dict(config.section.field_sources) == section_sources_before
+        assert dict(config.section.field_env_vars) == section_env_vars_before
         assert config.fields_set == frozenset({"value"})
         assert config.section.fields_set == frozenset({"value"})
 
