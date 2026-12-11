@@ -1081,6 +1081,42 @@ def _clone_nested_sections(instance: "DotEnvConfig", clones: list["DotEnvConfig"
         setattr(instance, field_name, clone)
 
 
+def _clear_detached_section_clones(instance: "DotEnvConfig", clones: list["DotEnvConfig"]) -> None:
+    """Clear nested clones a successful override hook removed from the result.
+
+    A clone that remains reachable from the returned object stays intact,
+    including through custom attributes, slots, and built-in containers
+    (``list``/``tuple``/``set``/``frozenset`` elements, ``dict`` values). One
+    that was deleted or replaced must not later run its finalizer with custom
+    attributes borrowed from the source instance.
+    """
+    retained: set[int] = set()
+    pending: list[object] = [instance]
+    while pending:
+        current = pending.pop()
+        if id(current) in retained:
+            continue
+        retained.add(id(current))
+        if isinstance(current, DotEnvConfig):
+            values = list(object.__getattribute__(current, "__dict__").values())
+            for name in _iter_slot_names(type(current)):
+                try:
+                    values.append(object.__getattribute__(current, name))
+                except AttributeError:
+                    continue
+        elif isinstance(current, dict):
+            values = list(current.values())
+        elif isinstance(current, (list, tuple, set, frozenset)):
+            values = list(current)
+        else:
+            continue
+        pending.extend(values)
+
+    for staged in reversed(clones[1:]):
+        if id(staged) not in retained:
+            _clear_staging_instance(staged)
+
+
 def _merge_override_updates(
     overrides: Mapping[str, object] | None,
     updates: Mapping[str, object],
@@ -1325,8 +1361,9 @@ class _RecordedOverrides:
 
     - it stores a defensive copy of the tree, so mutating the mapping or a
       nested container the caller passed cannot change what a `reload()` replays;
-    - `__repr__` renders field paths only, so debug output, logging, and a
-      captured ``__dict__`` never print an override value;
+    - `__repr__` renders field paths only, so rendering the snapshot in debug
+      output or a log line never prints its retained values (the containing
+      instance's own fields still hold the applied values);
     - `__reduce__` refuses to pickle, so a config carrying recorded overrides
       is never silently serialized into a cache, a task queue, or a log. Call
       `reload(overrides={})` to clear the snapshot and restore pickleability.
@@ -2926,6 +2963,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # are already earlier in the list, and the root always runs last.
             for section in (*changed_sections, clone):
                 _raise_collected(section.post_load())
+            _clear_detached_section_clones(clone, clones)
         except BaseException as error:
             # Nothing here is visible to the caller yet. Clear the allocated
             # clones themselves: a failing hook may have deleted or replaced the

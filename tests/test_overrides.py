@@ -99,6 +99,62 @@ class LayeredRoot(DotEnvConfig):
     section: LayeredSection = Field(default_factory=LayeredSection)
 
 
+_lifecycle_calls: list[str] = []
+
+
+class LifecycleDb(DotEnvConfig):
+    """Database section of the assembled lifecycle schema (one feature per leaf)."""
+
+    env_prefix = "ASM_DB_"
+    host: str = Field(default="db.internal")
+    port: int = Field(default=5432, ge=1, le=65535)
+
+    @field_validator("port", mode="before")
+    def only_strings(self, value: str, ctx: ValidatorContext) -> str:
+        # Raises AttributeError if an already-typed value ever reaches it.
+        return value.strip()
+
+    @field_validator("port")
+    def record_after(self, value: int, ctx: ValidatorContext) -> int:
+        _lifecycle_calls.append("db.port")
+        return value
+
+
+class LifecycleRoot(DotEnvConfig):
+    """Assembled lifecycle schema, module-level so pickle contracts can run.
+
+    Carries the pieces the cross-slice contract needs at once: an
+    `env_selector_var`-chosen cascade, `strip_strings` inherited by the
+    nested section, `SecretStr`, `PostgresDsn`, a parameterized sensitive
+    collection, `mode="before"` / `mode="after"` hooks, and a `post_load()`
+    that inspects `field_sources` / `fields_set`.
+    """
+
+    env_prefix = "ASM_"
+    env_selector_var = "ASM_ENV"
+    strip_strings = True
+    app_name: str = Field(default="service")
+    api_token: SecretStr = Field(default=SecretStr("default-api-token"))
+    dsn: PostgresDsn = Field(default=PostgresDsn("postgresql://asm:default-pw@localhost:5432/app"))
+    scopes: list[SecretStr] = Field(default_factory=list)
+    workers: int = Field(default=1, ge=1)
+    db: LifecycleDb = Field(default_factory=LifecycleDb)
+
+    @field_validator("app_name", mode="before")
+    def record_raw(self, value: str, ctx: ValidatorContext) -> str:
+        _lifecycle_calls.append("app_name.before")
+        return value
+
+    @field_validator("app_name")
+    def record_after(self, value: str, ctx: ValidatorContext) -> str:
+        _lifecycle_calls.append("app_name.after")
+        return value
+
+    def post_load(self) -> None:
+        self.post_load_sources = dict(self.field_sources)
+        self.post_load_fields_set = set(self.fields_set)
+
+
 class TestArgumentForms:
     def test_positional_mapping_applies_the_override(self) -> None:
         config = _loaded_root()
@@ -384,6 +440,86 @@ class TestImmutability:
         del config
         gc.collect()
         assert resource.closed is True
+
+    def test_successful_hook_does_not_release_resources_from_a_removed_section_clone(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class ResourceSection(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_REMOVED_S_"
+
+            def __init__(self) -> None:
+                self._resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "_resource", None)
+                if resource is not None:
+                    resource.close()
+
+        class ResourceRoot(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_REMOVED_"
+            remove: bool = Field(default=False)
+            section: ResourceSection = Field(default_factory=ResourceSection)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    del self.section
+
+        config = ResourceRoot.load_from_dict({})
+        resource = Resource()
+        config.section._resource = resource
+
+        copy = config.with_overrides(remove=True)
+        gc.collect()
+
+        assert copy.section is None
+        assert resource.closed is False
+
+        del config
+        gc.collect()
+        assert resource.closed is True
+
+    def test_successful_hook_preserves_a_section_referenced_by_a_custom_attribute(self) -> None:
+        class Mutating(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_RETAINED_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    self.saved_section = self.section
+                    del self.section
+
+        config = Mutating.load_from_dict({"OVR_SECTION_PORT": "11"})
+
+        copy = config.with_overrides(remove=True)
+
+        assert copy.saved_section.port == 11
+        assert copy.saved_section.host == "localhost"
+        assert config.section.port == 11
+
+    def test_successful_hook_preserves_sections_referenced_by_a_container_attribute(self) -> None:
+        class Mutating(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_CONTAINER_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    self.saved_sections = [self.section]
+                    del self.section
+
+        config = Mutating.load_from_dict({"OVR_SECTION_PORT": "11"})
+
+        copy = config.with_overrides(remove=True)
+
+        assert copy.saved_sections[0].port == 11
+        assert copy.saved_sections[0].host == "localhost"
+        assert config.section.port == 11
 
     def test_failed_override_does_not_release_resources_borrowed_from_a_section(self) -> None:
         class Resource:
@@ -1688,3 +1824,154 @@ class TestRecordedOverrides:
         assert repr(config._load_overrides) == "_RecordedOverrides(tokens)"
         config.reload()
         assert [token.get_secret_value() for token in config.tokens] == ["s3cr3t"]
+
+
+class TestAssembledLifecycle:
+    """All four slices compose on one schema, driven through one workflow."""
+
+    @staticmethod
+    def _write_cascade(tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("ASM_DB_HOST=base-host\n")
+        (tmp_path / ".env.dev").write_text("ASM_DB_PORT=6500\n")
+        (tmp_path / ".env.dev.local").write_text("ASM_APP_NAME=local-name\n")
+
+    def test_full_lifecycle_layers_overrides_and_reloads(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _lifecycle_calls.clear()
+        self._write_cascade(tmp_path)
+        monkeypatch.setenv("ASM_ENV", "dev")
+        monkeypatch.setenv("ASM_WORKERS", "3")
+
+        # 1. `load(overrides=...)` layers above the cascade, and the recorded
+        #    provenance is already committed when `post_load()` runs.
+        config = LifecycleRoot.load(
+            env_dir=tmp_path,
+            overrides={"app_name": "  hotfix  ", "db": {"port": "6544"}},
+        )
+
+        assert config.app_name == "hotfix"
+        assert config.db.port == 6544
+        assert config.db.host == "base-host"
+        assert config.workers == 3
+        assert config.api_token.get_secret_value() == "default-api-token"
+        assert dict(config.field_sources) == {
+            "app_name": "override",
+            "api_token": "default",
+            "dsn": "default",
+            "scopes": "default",
+            "workers": "environ",
+        }
+        assert config.fields_set == frozenset({"app_name", "workers"})
+        assert config.post_load_sources == dict(config.field_sources)
+        assert config.post_load_fields_set == set(config.fields_set)
+        assert dict(config.db.field_sources) == {"host": "dotenv", "port": "override"}
+        # Exact-`str` overrides take the full raw-string pipeline.
+        assert _lifecycle_calls == ["app_name.before", "app_name.after", "db.port"]
+        # The record renders paths only, never the override values.
+        assert repr(config._load_overrides) == "_RecordedOverrides(app_name, db.port)"
+
+        # 2. `with_overrides()` derives an independent copy: a typed override
+        #    skips the string-only `mode="before"` hook but still runs the
+        #    `mode="after"` hook, and the record merges for the copy alone.
+        _lifecycle_calls.clear()
+        copy = config.with_overrides(
+            {"db": {"port": 6600}}, scopes=[SecretStr("read"), SecretStr("write")]
+        )
+
+        assert copy.db.port == 6600
+        assert copy.db.field_sources["port"] == "override"
+        assert [token.get_secret_value() for token in copy.scopes] == ["read", "write"]
+        assert copy.field_sources["scopes"] == "override"
+        assert _lifecycle_calls == ["db.port"]
+        assert repr(copy._load_overrides) == "_RecordedOverrides(app_name, db.port, scopes)"
+        assert config.db.port == 6544
+        assert config.scopes == []
+
+        # 3. `cached_override()` installs the derived copy as the singleton.
+        with LifecycleRoot.cached_override(copy):
+            assert LifecycleRoot.peek_cached() is copy
+            assert LifecycleRoot.is_cached() is True
+        assert LifecycleRoot.is_cached() is False
+
+        # 4. `iter_sensitive_values()` seeds a scrubber with every secret the
+        #    copy holds, including the secrets supplied by the overrides.
+        assert sorted(copy.iter_sensitive_values()) == [
+            "default-api-token",
+            "default-pw",
+            "read",
+            "write",
+        ]
+
+        # 5. A bare `reload()` refreshes from the (updated) cascade while
+        #    replaying the merged recorded overrides — the raw string through
+        #    its `mode="before"` hook, the typed values through adoption.
+        (tmp_path / ".env.dev").write_text("ASM_DB_PORT=6500\nASM_DB_HOST=dev-host-v2\n")
+        monkeypatch.setenv("ASM_WORKERS", "4")
+        _lifecycle_calls.clear()
+
+        copy.reload()
+
+        assert copy.app_name == "hotfix"
+        assert copy.db.port == 6600
+        assert copy.db.host == "dev-host-v2"
+        assert copy.workers == 4
+        assert [token.get_secret_value() for token in copy.scopes] == ["read", "write"]
+        assert copy.field_sources["app_name"] == "override"
+        assert copy.field_sources["workers"] == "environ"
+        assert copy.db.field_sources == {"host": "dotenv", "port": "override"}
+        assert _lifecycle_calls == ["app_name.before", "app_name.after", "db.port"]
+        # Neither earlier immutable copy moved.
+        assert config.app_name == "hotfix"
+        assert config.db.port == 6544
+        assert config.db.host == "base-host"
+        assert config.workers == 3
+
+        # 6. A failed `reload()` rolls back: values, provenance, and the
+        #    recorded overrides stay exactly as they were, and no secret
+        #    reaches the error chain.
+        monkeypatch.setenv("ASM_WORKERS", "0")
+        sources_before = dict(copy.field_sources)
+        db_sources_before = dict(copy.db.field_sources)
+
+        try:
+            raise ValueError("ambient caller failure")
+        except ValueError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                copy.reload()
+
+        assert_secret_absent_from_chain(exc_info.value, "default-api-token", "default-pw")
+        assert copy.app_name == "hotfix"
+        assert copy.db.port == 6600
+        assert copy.db.host == "dev-host-v2"
+        assert copy.workers == 4
+        assert dict(copy.field_sources) == sources_before
+        assert dict(copy.db.field_sources) == db_sources_before
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(copy)
+        monkeypatch.setenv("ASM_WORKERS", "4")
+
+        # 7. `reload(overrides={})` clears the record: every leaf falls back
+        #    to the cascade and defaults, and the copy becomes picklable up
+        #    to its own SecretStr fields' independent guard.
+        _lifecycle_calls.clear()
+
+        copy.reload(overrides={})
+
+        assert copy.app_name == "local-name"
+        assert copy.field_sources["app_name"] == "dotenv"
+        assert copy.db.port == 6500
+        assert copy.db.field_sources["port"] == "dotenv"
+        assert copy.scopes == []
+        assert copy.field_sources["scopes"] == "default"
+        assert copy._load_overrides is None
+
+        restored_db = pickle.loads(pickle.dumps(copy.db))
+        assert restored_db.port == 6500
+        assert restored_db.host == "dev-host-v2"
+        assert dict(restored_db.field_sources) == dict(copy.db.field_sources)
+        with pytest.raises(TypeError, match="SecretStr"):
+            pickle.dumps(copy)
+        # The first copy kept its own record and still refuses pickling.
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(config)

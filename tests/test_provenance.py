@@ -16,6 +16,7 @@ import pytest
 
 import dotenvmodel
 from dotenvmodel import DotEnvConfig, Field, FieldSource
+from dotenvmodel.exceptions import ConstraintViolationError
 
 
 class Section(DotEnvConfig):
@@ -333,3 +334,117 @@ class TestPickleCompatibility:
         assert restored.name == "from-env"
         assert restored.section.is_loaded is True
         assert dict(restored.section.field_sources) == dict(config.section.field_sources)
+
+
+class MetricsSection(DotEnvConfig):
+    env_prefix = "SVC_METRICS_"
+    endpoint: str = Field(default="otel.internal:4317")
+    interval: int = Field(default=30, ge=1)
+
+
+class SvcStackRoot(DotEnvConfig):
+    """Assembled schema: selector-chosen cascade, inherited strip policy, sections."""
+
+    env_prefix = "SVC_"
+    env_selector_var = "SVC_ENV"
+    strip_strings = True
+    name: str = Field(default="svc")
+    retries: int = Field(default=3, ge=0)
+    workers: int = Field(default=2, ge=1)
+    metrics: MetricsSection = Field(default_factory=MetricsSection)
+
+
+def _write_svc_cascade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Layer the cascade so each leaf wins from a different place."""
+    (tmp_path / ".env").write_text("SVC_METRICS_ENDPOINT=  otel.base  \n")
+    (tmp_path / ".env.prod").write_text("SVC_METRICS_INTERVAL=60\n")
+    (tmp_path / ".env.prod.local").write_text("SVC_NAME=local-svc\n")
+    monkeypatch.setenv("SVC_ENV", "prod")
+    monkeypatch.setenv("SVC_RETRIES", "5")
+    monkeypatch.setenv("SVC_WORKERS", "4")
+
+
+class TestAssembledCascadeProvenance:
+    """Provenance stays coherent across sections and across the override slices."""
+
+    def test_full_cascade_records_leaf_local_sources_across_sections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_svc_cascade(tmp_path, monkeypatch)
+
+        config = SvcStackRoot.load(env_dir=tmp_path)
+
+        # Each leaf reports the layer that actually supplied it: the process
+        # environment beats the dotfiles, the selector-chosen `.env.prod`
+        # beats the base `.env`, and `.env.prod.local` beats both. The root
+        # strips the padded metrics endpoint through the inherited policy.
+        assert config.name == "local-svc"
+        assert config.retries == 5
+        assert config.workers == 4
+        assert config.metrics.endpoint == "otel.base"
+        assert config.metrics.interval == 60
+
+        assert dict(config.field_sources) == {
+            "name": "dotenv",
+            "retries": "environ",
+            "workers": "environ",
+        }
+        assert config.fields_set == frozenset({"name", "retries", "workers"})
+        # The section container appears on neither map: provenance is
+        # leaf-local, and the loaded section publishes its own view.
+        assert dict(config.metrics.field_sources) == {"endpoint": "dotenv", "interval": "dotenv"}
+        assert config.metrics.fields_set == frozenset({"endpoint", "interval"})
+
+    def test_override_copy_and_reload_keep_provenance_coherent_across_sections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_svc_cascade(tmp_path, monkeypatch)
+        config = SvcStackRoot.load(env_dir=tmp_path)
+        sources_before = dict(config.field_sources)
+        metrics_before = dict(config.metrics.field_sources)
+
+        copy = config.with_overrides({"retries": 9, "metrics": {"interval": 15}})
+
+        # Overridden leaves record `override` leaf-locally; every untouched
+        # leaf keeps the source its layer supplied, on both instances.
+        assert copy.retries == 9
+        assert copy.metrics.interval == 15
+        assert dict(copy.field_sources) == {
+            "name": "dotenv",
+            "retries": "override",
+            "workers": "environ",
+        }
+        assert dict(copy.metrics.field_sources) == {"endpoint": "dotenv", "interval": "override"}
+        assert dict(config.field_sources) == sources_before
+        assert dict(config.metrics.field_sources) == metrics_before
+
+        # A failed reload (the non-overridden `workers` constraint) leaves all
+        # three maps exactly as they were.
+        monkeypatch.setenv("SVC_WORKERS", "0")
+        with pytest.raises(ConstraintViolationError):
+            copy.reload()
+        assert dict(copy.field_sources) == {
+            "name": "dotenv",
+            "retries": "override",
+            "workers": "environ",
+        }
+        assert dict(copy.metrics.field_sources) == {"endpoint": "dotenv", "interval": "override"}
+
+        # A successful bare reload replays the recorded overrides and
+        # refreshes the rest from the updated cascade.
+        monkeypatch.setenv("SVC_WORKERS", "4")
+        (tmp_path / ".env.prod").write_text("SVC_METRICS_INTERVAL=90\n")
+
+        copy.reload()
+
+        assert copy.retries == 9
+        assert copy.field_sources["retries"] == "override"
+        assert copy.metrics.interval == 15
+        assert copy.metrics.field_sources["interval"] == "override"
+        assert copy.workers == 4
+        assert copy.field_sources["workers"] == "environ"
+        assert copy.metrics.endpoint == "otel.base"
+        assert copy.metrics.field_sources["endpoint"] == "dotenv"
+        # The source instance never moved.
+        assert config.retries == 5
+        assert config.metrics.interval == 60

@@ -8,6 +8,7 @@ variable name, or a nested section container fails before any dotfile I/O.
 """
 
 import logging
+from functools import reduce
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,51 @@ type _ClusterAlias = Cluster
 class AliasedRoot(DotEnvConfig):
     env_prefix = "LFA_"
     cluster: _ClusterAlias = Field(default_factory=Cluster)
+
+
+def _leaf_value(instance: DotEnvConfig, dotted_name: str) -> object:
+    """Read a loaded value by its dotted field path (the path `load_field()` took)."""
+    return reduce(getattr, dotted_name.split("."), instance)
+
+
+_stack_post_load_calls: list[str] = []
+
+
+class StackDb(DotEnvConfig):
+    env_prefix = "STACK_DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432, ge=1, le=65535)
+
+
+class StackAuth(DotEnvConfig):
+    env_prefix = "STACK_AUTH_"
+    token: SecretStr = Field(default=SecretStr("stack-default-token"))
+
+
+class StackRoot(DotEnvConfig):
+    """Assembled multi-section schema for `TestAssembledLeafParity`.
+
+    Carries the pieces the cross-slice contract needs at once: an
+    `env_selector_var`-chosen cascade over three layers, the process
+    environment, `SectionPolicies` (`strip_strings`) inherited by nested
+    sections, a required field only `load()` needs, `extra_policy="forbid"`,
+    and `SecretStr` / `PostgresDsn` / `Path` leaves. Module-level so pickle
+    and type checks see a stable class; the `post_load()` log is per-test
+    state the owning tests clear before reading.
+    """
+
+    env_prefix = "STACK_"
+    env_selector_var = "STACK_ENV"
+    extra_policy = "forbid"
+    strip_strings = True
+    service_name: str = Field(default="stack")
+    database_url: PostgresDsn = Field()
+    data_dir: Path = Field(default=Path("/var/lib/stack"))
+    db: StackDb = Field(default_factory=StackDb)
+    auth: StackAuth = Field(default_factory=StackAuth)
+
+    def post_load(self) -> None:
+        _stack_post_load_calls.append("root")
 
 
 def _remove_bang(value: str, ctx: ValidatorContext) -> str:
@@ -722,3 +768,93 @@ class TestSensitiveDiagnostics:
             Config.load_field("token", env_dir=tmp_path, read_environ=False)
 
         assert_secret_absent_from_chain(exc_info.value, "hunter2-plain")
+
+
+class TestAssembledLeafParity:
+    """`load_field()` matches `load()` for every leaf of one assembled schema.
+
+    The schema carries the pieces the cross-slice contract needs at once: an
+    `env_selector_var`-chosen `.env` cascade over three layers, the process
+    environment, `SectionPolicies` (`strip_strings`) inherited by nested
+    sections, a required field only `load()` needs, `extra_policy="forbid"`,
+    and `SecretStr` / `PostgresDsn` / `Path` leaves.
+    """
+
+    @staticmethod
+    def _write_cascade(tmp_path: Path) -> None:
+        """Layer the cascade so every leaf wins from a different place."""
+        (tmp_path / ".env").write_text("STACK_DB_HOST=  base-host  \n")
+        (tmp_path / ".env.dev").write_text(
+            "STACK_DATABASE_URL=postgresql://stack:s3cr3t@db.example.com:5432/app\n"
+            "STACK_DB_PORT=6500\n"
+        )
+        (tmp_path / ".env.dev.local").write_text("STACK_AUTH_TOKEN=  local-secret  \n")
+
+    @staticmethod
+    def _seed_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("STACK_ENV", "dev")
+        # Padded on purpose: the inherited strip policy must apply identically
+        # to both entry points.
+        monkeypatch.setenv("STACK_DB_HOST", "  env-host  ")
+
+    def test_every_leaf_matches_a_full_load(self, tmp_path: Path, monkeypatch) -> None:
+        self._write_cascade(tmp_path)
+        self._seed_environ(monkeypatch)
+
+        loaded = StackRoot.load(env_dir=tmp_path)
+
+        for spec in StackRoot.iter_fields(recursive=True):
+            assert StackRoot.load_field(spec.dotted_name, env_dir=tmp_path) == _leaf_value(
+                loaded, spec.dotted_name
+            ), spec.dotted_name
+
+    def test_each_leaf_resolves_from_the_layer_the_full_load_reports(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        self._write_cascade(tmp_path)
+        self._seed_environ(monkeypatch)
+
+        loaded = StackRoot.load(env_dir=tmp_path)
+
+        # The cascade supplies each leaf from a different layer: the process
+        # environment beats `.env` by default, the selector-chosen `.env.dev`
+        # beats the base `.env`, and `.env.dev.local` beats both. The inherited
+        # strip policy strips the padded values on every path.
+        assert loaded.db.host == "env-host"
+        assert loaded.db.port == 6500
+        assert loaded.database_url.host == "db.example.com"
+        assert loaded.auth.token.get_secret_value() == "local-secret"
+        assert loaded.service_name == "stack"
+        assert loaded.data_dir == Path("/var/lib/stack")
+
+        assert StackRoot.load_field("db.host", env_dir=tmp_path) == "env-host"
+        assert StackRoot.load_field("db.port", env_dir=tmp_path) == 6500
+        assert StackRoot.load_field("database_url", env_dir=tmp_path) == loaded.database_url
+        assert StackRoot.load_field("auth.token", env_dir=tmp_path).get_secret_value() == (
+            "local-secret"
+        )
+        assert StackRoot.load_field("service_name", env_dir=tmp_path) == "stack"
+        assert StackRoot.load_field("data_dir", env_dir=tmp_path) == Path("/var/lib/stack")
+
+    def test_load_field_stays_isolated_from_whole_config_side_effects(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        _stack_post_load_calls.clear()
+        self._seed_environ(monkeypatch)
+
+        # The required DSN is missing and an unknown variable is present, so a
+        # whole-config load fails twice over; the single field does not care.
+        (tmp_path / ".env").write_text("STACK_DB_HOST=base-host\n")
+        with pytest.raises(MissingFieldError):
+            StackRoot.load(env_dir=tmp_path)
+
+        monkeypatch.setenv("STACK_DATABASE_URL", "postgresql://stack@db/app")
+        monkeypatch.setenv("STACK_UNKNOWN", "1")
+        with pytest.raises(UnknownFieldError):
+            StackRoot.load(env_dir=tmp_path)
+
+        assert _stack_post_load_calls == []
+
+        assert StackRoot.load_field("db.port", env_dir=tmp_path) == 5432
+        assert StackRoot.load_field("service_name", env_dir=tmp_path) == "stack"
+        assert _stack_post_load_calls == []

@@ -48,7 +48,7 @@ Masking is a display guarantee, not a container. The runtime value is unchanged 
 
 `load(..., overrides=...)`, `reload(..., overrides=...)`, and `with_overrides()` keep a private snapshot of the override tree they applied so a bare `reload()` can replay it. The snapshot retains caller-supplied values in their original Python form rather than a schema-masked representation — a plain `str` passed for a `sensitive=True` field is one example — so it has its own boundaries:
 
-- **No value rendering.** `repr()` of the snapshot lists field paths only (`_RecordedOverrides(db.port, token)`). Because it is stored in the instance's `__dict__`, an error reporter, debugger, or log line that dumps that dictionary sees paths, never override values.
+- **No value rendering by the snapshot.** `repr()` of the snapshot lists field paths only (`_RecordedOverrides(db.port, token)`), so rendering that snapshot in an error report, debugger, or log line does not expose its retained values. The containing instance's `__dict__` is not value-free: its fields still hold the applied values.
 - **Caller mutation is isolated.** The snapshot deep-copies the tree at capture time, so mutating the mapping or a nested container you passed to `load()`/`reload()` afterwards does not change what a later `reload()` replays.
 - **Pickling is refused while overrides are recorded.** `pickle.dumps(config)` raises `TypeError` for a config that has non-empty recorded overrides, so those values cannot be silently serialized into a cache, a task queue, or a log. Call `reload(overrides={})` to clear the snapshot. Without recorded overrides (including after `load(overrides={})`), this guard does not apply; existing type-specific restrictions such as `SecretStr`'s pickle guard are unchanged.
 

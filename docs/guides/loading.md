@@ -546,9 +546,9 @@ config = AppConfig.load_from_dict(data, validate=False)
 
     Dictionary keys can be either the env var name (e.g., `"DATABASE_URL"`) or the field name (e.g., `"database_url"`). Env var names take precedence.
 
-!!! warning "Nested overrides must use the emitted env var names"
+!!! warning "Nested `load_from_dict()` keys must use the emitted env var names"
 
-    For a config with nested sections, key nested overrides by their emitted leaf env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as `"oidc.port"` (as published in `describe()` output) are not accepted input keys — they are silently ignored, as is a nested section's own env var (e.g., `"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable placeholder). A bare field name (`"port"`) resolves independently in the parent and every nested section, so it can set the same field name in more than one section.
+    This section is about `load_from_dict()` keys, which may be env var names — not the [`overrides=` mapping of `load()`](#layered-overrides), which is keyed by Python field names. For a config with nested sections, key nested `load_from_dict()` values by their emitted leaf env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as `"oidc.port"` (as published in `describe()` output) are not accepted input keys — they are silently ignored, as is a nested section's own env var (e.g., `"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable placeholder). A bare field name (`"port"`) resolves independently in the parent and every nested section, so it can set the same field name in more than one section.
 
 !!! note "No hermetic-template mode here"
 
