@@ -38,7 +38,12 @@ from dotenvmodel import (
     field_validator,
     read_env_files,
 )
-from dotenvmodel.exceptions import ConstraintViolationError, TypeCoercionError, ValidationError
+from dotenvmodel.exceptions import (
+    ConstraintViolationError,
+    MissingFieldError,
+    TypeCoercionError,
+    ValidationError,
+)
 from tests.conftest import assert_secret_absent_from_chain
 
 
@@ -2024,6 +2029,25 @@ class TestOverridesStayOffOtherEntryPoints:
             "localhost",
             "default",
         )
+
+    def test_require_explicit_does_not_count_a_recorded_override_as_external(
+        self, tmp_path: Path
+    ) -> None:
+        config = Root.load(
+            env_dir=tmp_path,
+            read_environ=False,
+            overrides={"name": "override-name"},
+        )
+        params = config.loaded_with()
+        layer = read_env_files(params=params)
+
+        with pytest.raises(MissingFieldError):
+            Root.load_field_with_source(
+                "name",
+                params=params,
+                dotenv_layer=layer,
+                require_explicit=True,
+            )
 
     def test_load_params_does_not_accept_overrides(self, tmp_path: Path) -> None:
         load_params = cast(Any, LoadParams)

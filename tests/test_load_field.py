@@ -25,6 +25,7 @@ from dotenvmodel import (
     DotenvLayer,
     Field,
     FieldSource,
+    Json,
     LoadParams,
     MissingFieldError,
     PostgresDsn,
@@ -833,6 +834,35 @@ class TestSnapshotBoundaryValidation:
             # Deliberately invalid: exercises the runtime guard.
             App.load_field("no_such_field", params={"env": "dev"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
+    def test_companion_method_rejects_mistyped_snapshot_arguments_without_echoing_values(
+        self,
+    ) -> None:
+        with pytest.raises(TypeError, match="params must be a LoadParams") as params_info:
+            App.load_field_with_source("log_level", params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        assert "hunter2" not in str(params_info.value)
+
+        with pytest.raises(TypeError, match="dotenv_layer must be a DotenvLayer") as layer_info:
+            App.load_field_with_source("log_level", dotenv_layer={"LF_LOG_LEVEL": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        assert "hunter2" not in str(layer_info.value)
+
+    def test_companion_method_rejects_explicit_dotfile_opt_out_before_schema_walk(
+        self, tmp_path: Path
+    ) -> None:
+        layer = DotenvLayer(values={"LF_LOG_LEVEL": "from-layer"}, base_dir=tmp_path, files=())
+
+        with pytest.raises(ValueError) as exc_info:
+            App.load_field_with_source(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                read_dotfiles=False,
+                dotenv_layer=layer,
+            )
+
+        assert str(exc_info.value) == (
+            "read_dotfiles=False contradicts dotenv_layer: nothing would be read from the "
+            "layer. Omit one of them."
+        )
+
 
 class TestValidation:
     """`validate` gates built-in constraints; hooks and coercion always run."""
@@ -1583,6 +1613,36 @@ class TestRequireExplicit:
         assert Config.load_field("number", read_dotfiles=False) == 1
         assert created == [1]
 
+    @pytest.mark.parametrize("method_name", ["load_field", "load_field_with_source"])
+    def test_blank_dotfile_fallback_does_not_invoke_default_factory(
+        self, tmp_path: Path, method_name: str
+    ) -> None:
+        created: list[int] = []
+
+        def build() -> int:
+            created.append(1)
+            return 1
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            number: int = Field(default_factory=build)
+
+        layer = DotenvLayer(
+            values={"LFRE_NUMBER": ""},
+            base_dir=tmp_path,
+            files=(),
+            raw_values={"LFRE_NUMBER": ""},
+        )
+
+        with pytest.raises(MissingFieldError):
+            getattr(Config, method_name)(
+                "number",
+                dotenv_layer=layer,
+                read_environ=False,
+                require_explicit=True,
+            )
+        assert created == []
+
     @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
     def test_string_default_template_is_never_resolved(
         self, monkeypatch: pytest.MonkeyPatch, raw_value: str | None
@@ -1745,6 +1805,35 @@ class TestRequireExplicit:
 
         # Unguarded, the blank value falls back to the field default.
         assert getattr(Config.load(read_dotfiles=False), field_name) == expected
+
+    @pytest.mark.parametrize(
+        "field_name", ["path_value", "json_value"], ids=["path", "json-scalar"]
+    )
+    def test_blank_non_string_scalar_types_raise_before_default_resolution(
+        self, monkeypatch: pytest.MonkeyPatch, field_name: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            path_value: Path = Field(default=Path("/tmp/default"))
+            json_value: Json = Field(default={"configured": True})
+
+        monkeypatch.setenv(f"LFRE_{field_name.upper()}", "")
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field_with_source(field_name, read_dotfiles=False, require_explicit=True)
+
+    def test_blank_json_collection_remains_an_external_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            value: Json[list] = Field(default_factory=lambda: [1])
+
+        monkeypatch.setenv("LFRE_VALUE", "")
+
+        assert Config.load_field_with_source(
+            "value", read_dotfiles=False, require_explicit=True
+        ) == ([], "environ")
 
     @pytest.mark.parametrize("raw_value", ["", "   "], ids=["blank", "whitespace"])
     @pytest.mark.parametrize(

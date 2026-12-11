@@ -33,7 +33,10 @@ _FALSY = frozenset(("false", "0", "no", "off"))
 
 @dataclass(frozen=True, kw_only=True)
 class LoadParams:
-    """Resolved load settings for one `load()` / `reload()` / `cached()` / `load_field()` call.
+    """Resolved load settings for a load or single-field lookup.
+
+    Shared by `load()` / `reload()` / `cached()` and the two single-field
+    entry points, `load_field()` and `load_field_with_source()`.
 
     Every behavior knob follows the same three-tier model: an explicit
     (non-`None`) argument wins, then the well-known environment variable,
@@ -249,9 +252,9 @@ def _validate_load_params(params: object) -> None:
 
     The one boundary check for every entry point that accepts an
     already-resolved record (`read_env_files()`, `resolve_env_value()`,
-    `resolve_env_value_by_names()`, and
-    `DotEnvConfig.load_field()`). Type name only: a mistyped record may be a
-    mapping that holds real values, so no `repr` of it can appear in the
+    `resolve_env_value_by_names()`, `DotEnvConfig.load_field()`, and
+    `DotEnvConfig.load_field_with_source()`). Type name only: a mistyped record
+    may be a mapping that holds real values, so no `repr` of it can appear in the
     message.
     """
     if params is not None and not isinstance(params, LoadParams):
@@ -265,8 +268,9 @@ def _validate_dotenv_layer(dotenv_layer: object) -> None:
 
     Shared by every entry point that accepts a pre-read layer
     (`find_unknown_env_vars()`, `resolve_env_value()`,
-    `resolve_env_value_by_names()`, and `DotEnvConfig.load_field()`). Type
-    name only, for the same secret-safety reason as `_validate_load_params()`:
+    `resolve_env_value_by_names()`, `DotEnvConfig.load_field()`, and
+    `DotEnvConfig.load_field_with_source()`). Type name only, for the same
+    secret-safety reason as `_validate_load_params()`:
     a layer holds values that may be secrets.
     """
     if dotenv_layer is not None and not isinstance(dotenv_layer, DotenvLayer):

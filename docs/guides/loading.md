@@ -622,6 +622,15 @@ log_level = AppConfig.load_field("log_level", params=params, dotenv_layer=layer)
 db_port = AppConfig.load_field("db.port", params=params, dotenv_layer=layer)
 ```
 
+Only that field is touched. Nothing else is resolved or validated, so:
+
+- A missing unrelated required field does not matter.
+- `extra_policy` (`"warn"` or `"forbid"`) never runs: it governs a whole load's namespace.
+- No `post_load()` hook runs, on the root class or on a nested section — cross-field invariants are outside what a single field can prove.
+- Optional-section activation (`Optional[NestedConfig]`) is **not** evaluated: resolving a leaf inside an optional nested section resolves that leaf as if its enclosing section were active (returning its default or raising `MissingFieldError`), even when full `load()` would leave the section `None`.
+
+`validate=False` skips the built-in constraints (`ge`/`le`, `choices`, `min_length`, …) exactly as it does in `load()`, while coercion and the custom hooks still run — they may transform the value, and transformation is part of loading. A hook declared on a nested section binds to an instance of that section class, not to the root class. That instance is bare, because no sibling field was loaded, so its sibling attributes are `None`: a hook must judge the value it is handed rather than other fields.
+
 ### Single-Field Provenance and Explicit Values
 
 `load_field_with_source()` is the same lookup, returning the resolved value together with the [`FieldSource`](../api-reference/config.md) that supplied it. A single-field lookup reports `"environ"` for the process environment, `"dotenv"` for the dotfile cascade, and `"default"` when the field's own default was used — the same source `load()` records in `field_sources` for that leaf:
@@ -641,15 +650,6 @@ assert source in {"environ", "dotenv"}
 ```
 
 A blank value is "explicit" exactly when a full `load()` would count the field in [`fields_set`](../api-reference/config.md), so the two entry points never disagree about what was configured. A mistyped `require_explicit` — anything that is not a `bool` — raises a `TypeError` naming only the argument's type, before the schema walk or any I/O, like the boundary checks on `params` and `dotenv_layer`.
-
-Only that field is touched. Nothing else is resolved or validated, so:
-
-- A missing unrelated required field does not matter.
-- `extra_policy` (`"warn"` or `"forbid"`) never runs: it governs a whole load's namespace.
-- No `post_load()` hook runs, on the root class or on a nested section — cross-field invariants are outside what a single field can prove.
-- Optional-section activation (`Optional[NestedConfig]`) is **not** evaluated: resolving a leaf inside an optional nested section resolves that leaf as if its enclosing section were active (returning its default or raising `MissingFieldError`), even when full `load()` would leave the section `None`.
-
-`validate=False` skips the built-in constraints (`ge`/`le`, `choices`, `min_length`, …) exactly as it does in `load()`, while coercion and the custom hooks still run — they may transform the value, and transformation is part of loading. A hook declared on a nested section binds to an instance of that section class, not to the root class. That instance is bare, because no sibling field was loaded, so its sibling attributes are `None`: a hook must judge the value it is handed rather than other fields.
 
 ## Checking for Unknown Variables Before Load
 
@@ -879,7 +879,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 - [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`, `get_env_var_names()`
 - [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
-- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `load_field_with_source()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`
 - [Validation](validation.md) — Constraint validation

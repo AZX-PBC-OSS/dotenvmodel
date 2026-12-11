@@ -3527,14 +3527,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         See Also:
             - [`load`][dotenvmodel.config.DotEnvConfig.load]: Load every field.
             - [`load_field_with_source`][dotenvmodel.config.DotEnvConfig.load_field_with_source]:
-              The same lookup, also returning the layer that supplied the value.
+              The same lookup, also returning the `FieldSource` that supplied the value.
             - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]:
               Enumerate the leaf paths this method accepts.
             - [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the
               cascade snapshot a `dotenv_layer` argument carries.
         """
-        # The engine also reports the supplying layer; this entry point
-        # returns the value alone.
+        # The engine also reports provenance; this entry point returns the value alone.
         value, _source = cls._load_field(
             field_name,
             env=env,
@@ -3676,7 +3675,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         require_explicit: bool = False,
         method_name: str = "load_field",
     ) -> tuple[Any, FieldSource]:
-        """The shared single-field engine: the value and the layer that supplied it.
+        """The shared single-field engine: the value and the `FieldSource` that supplied it.
 
         `load_field()` and `load_field_with_source()` delegate here, so the
         resolution rules, boundary checks, and error formatting live in one
@@ -3806,8 +3805,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # _raise_collected always raises for a non-empty list; this is the
             # terminal statement the type checker needs to see.
             raise  # pragma: no cover
-        # `_leaf_spec()` only ever returns a leaf, and a leaf always records the
-        # layer that supplied it; the `None` case belongs to section containers.
+        # `_leaf_spec()` only ever returns a leaf, and a leaf always records its
+        # source; the `None` case belongs to section containers.
         return processed.value, cast(FieldSource, processed.source)
 
     @classmethod
