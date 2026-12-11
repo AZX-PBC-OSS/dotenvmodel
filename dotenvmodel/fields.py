@@ -3,16 +3,18 @@
 import copy
 import inspect
 import math
+import operator
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 from uuid import UUID
 
-from dotenvmodel.types import BaseDsn, SecretStr
+from dotenvmodel.types import BaseDsn, SecretStr, _format_timedelta_iso8601
 
 # Type variable for generic field types
 T = TypeVar("T")
@@ -457,6 +459,70 @@ def smart_deepcopy(value: Any, memo: dict[int, Any] | None = None) -> Any:
     return copy.deepcopy(value, memo)
 
 
+# Every value a `ge`/`le`/`gt`/`lt` bound may compare against: the numeric
+# family plus the temporal scalars. `bool` is excluded on purpose (it is an
+# `int` subclass but never a meaningful bound).
+type BoundValue = int | float | Decimal | timedelta | datetime | date
+
+
+def _bound_family(value: object) -> Literal["numeric", "timedelta", "datetime", "date"] | None:
+    """Classify a `ge`/`le`/`gt`/`lt` bound by the value family it constrains.
+
+    ``datetime`` is checked before ``date`` because every ``datetime`` is also
+    a ``date``; checking the subclass first keeps a timestamp bound in its own
+    family. `bool` is rejected rather than reported as numeric, even though
+    Python classes it as an ``int``.
+
+    Args:
+        value: The declared bound value.
+
+    Returns:
+        The family name, or None when the value cannot be a bound.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, Decimal)):
+        return "numeric"
+    if isinstance(value, timedelta):
+        return "timedelta"
+    if isinstance(value, datetime):
+        return "datetime"
+    if isinstance(value, date):
+        return "date"
+    return None
+
+
+def _format_bound(value: BoundValue) -> str:
+    """Render a bound in the wire form ``coerce_value`` reads back.
+
+    Temporal bounds render as ISO 8601 (``2025-01-15``, ``2025-01-15T10:30:00``,
+    ``PT1H30M``) so a reported bound is unambiguous and can be pasted into an
+    environment value. An Enum bound uses its member value's spelling, which is
+    what Enum coercion matches. Numeric bounds keep their natural spelling.
+    """
+    if isinstance(value, Enum):
+        return str(value.value)
+    if isinstance(value, timedelta):
+        return _format_timedelta_iso8601(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+def _bounds_conflict(lower: BoundValue, upper: BoundValue, *, inclusive: bool) -> bool:
+    """Whether *lower* leaves no room below *upper*.
+
+    Both bounds already share one value family (mixed families are rejected
+    first), so the comparison is well defined; ``operator`` keeps the shared
+    union signature type-safe.
+    """
+    if operator.gt(lower, upper):
+        return True
+    return inclusive and operator.eq(lower, upper)
+
+
 class FieldInfo:
     """Information about a configuration field.
 
@@ -480,16 +546,18 @@ class FieldInfo:
         metadata: Read-only, user-defined mapping (for example ownership or
             classification tags). Never rendered by `describe()`,
             `generate_env_example()`, or any `repr()`
-        ge: Greater-than-or-equal constraint (>=)
-        le: Less-than-or-equal constraint (<=)
-        gt: Greater-than constraint (>)
-        lt: Less-than constraint (<)
+        ge: Greater-than-or-equal constraint (>=). A numeric bound for
+            `int`/`float`/`Decimal` fields, or a `timedelta`, `datetime`, or
+            `date` bound for the matching temporal field.
+        le: Less-than-or-equal constraint (<=), same accepted value families.
+        gt: Greater-than constraint (>), same accepted value families.
+        lt: Less-than constraint (<), same accepted value families.
         min_length: Minimum string length
         max_length: Maximum string length
         regex: Regular expression pattern to match
         starts_with: Required string prefix
         ends_with: Required string suffix
-        strip: Strip mode for string values (bool, char-set str, or re.Pattern)
+        strip: Strip mode for raw string and date values (bool, char-set str, or re.Pattern)
         choices: List of allowed values
         validator: Custom validation/transformation hook
         before_validators: `field_validator(mode="before")` hooks attached to
@@ -522,10 +590,10 @@ class FieldInfo:
     aliases: tuple[str, ...]
     description: str | None
     metadata: Mapping[str, Any]
-    ge: int | float | Decimal | None
-    le: int | float | Decimal | None
-    gt: int | float | Decimal | None
-    lt: int | float | Decimal | None
+    ge: BoundValue | None
+    le: BoundValue | None
+    gt: BoundValue | None
+    lt: BoundValue | None
     min_length: int | None
     max_length: int | None
     regex: str | None
@@ -559,11 +627,11 @@ class FieldInfo:
         description: str | None = None,
         # User-defined metadata
         metadata: Mapping[str, Any] | None = None,
-        # Numeric validation
-        ge: int | float | Decimal | None = None,
-        le: int | float | Decimal | None = None,
-        gt: int | float | Decimal | None = None,
-        lt: int | float | Decimal | None = None,
+        # Bound validation
+        ge: BoundValue | None = None,
+        le: BoundValue | None = None,
+        gt: BoundValue | None = None,
+        lt: BoundValue | None = None,
         # String validation
         min_length: int | None = None,
         max_length: int | None = None,
@@ -601,20 +669,51 @@ class FieldInfo:
         if default is ...:
             default = _MISSING
 
-        # Validate numeric constraint types
-        for param_name, param_value in [("ge", ge), ("le", le), ("gt", gt), ("lt", lt)]:
+        # Validate ge/le/gt/lt bound types and the value family they constrain.
+        bounds: list[tuple[str, BoundValue, str]] = []
+        for param_name, param_value in (("ge", ge), ("le", le), ("gt", gt), ("lt", lt)):
             if param_value is None:
                 continue
-            if not isinstance(param_value, (int, float, Decimal)):
+            family = _bound_family(param_value)
+            if family is None:
                 raise TypeError(
-                    f"{param_name} must be int, float, or Decimal, got {type(param_value).__name__}"
+                    f"{param_name} must be int, float, Decimal, timedelta, datetime, or date, "
+                    f"got {type(param_value).__name__}"
                 )
-            # A NaN bound never compares true, so it would silently disable the
-            # constraint (and hide itself from the contradiction checks below).
-            if isinstance(param_value, float) and math.isnan(param_value):
-                raise ValueError(f"{param_name} cannot be NaN")
-            if isinstance(param_value, Decimal) and param_value.is_nan():
-                raise ValueError(f"{param_name} cannot be NaN")
+            if family == "numeric":
+                # A NaN bound never compares true, so it would silently disable
+                # the constraint (and hide itself from the contradiction checks
+                # below). Infinite bounds remain valid.
+                if isinstance(param_value, float) and math.isnan(param_value):
+                    raise ValueError(f"{param_name} cannot be NaN")
+                if isinstance(param_value, Decimal) and param_value.is_nan():
+                    raise ValueError(f"{param_name} cannot be NaN")
+            bounds.append((param_name, param_value, family))
+
+        # One field holds one scalar family, so every bound must name the same
+        # one: a date bound can never order a timedelta value.
+        if len({family for _, _, family in bounds}) > 1:
+            declared_bounds = ", ".join(
+                f"{param_name}={_format_bound(param_value)} ({family})"
+                for param_name, param_value, family in bounds
+            )
+            raise ValueError(
+                f"ge, le, gt, and lt bounds must all constrain the same value family; "
+                f"got {declared_bounds}"
+            )
+
+        # A naive and a timezone-aware datetime raise TypeError when compared,
+        # so a field that mixes them could never satisfy its own bounds. A
+        # ``tzinfo`` whose ``utcoffset()`` is ``None`` is naive, exactly as
+        # ``datetime`` itself treats it.
+        aware_bounds = {
+            bound.utcoffset() is not None for _, bound, _ in bounds if isinstance(bound, datetime)
+        }
+        if len(aware_bounds) > 1:
+            raise ValueError(
+                "datetime bounds must be either all timezone-aware or all naive; "
+                "a naive and an aware datetime cannot be compared"
+            )
 
         # Validate length/size constraint types
         for param_name, param_value in [
@@ -686,10 +785,20 @@ class FieldInfo:
             normalized_metadata = MappingProxyType(dict(metadata))
 
         # Validate contradictory constraints
-        if ge is not None and le is not None and ge > le:
-            raise ValueError(f"ge ({ge}) cannot be greater than le ({le})")
-        if gt is not None and lt is not None and gt >= lt:
-            raise ValueError(f"gt ({gt}) must be less than lt ({lt})")
+        if ge is not None and le is not None and _bounds_conflict(ge, le, inclusive=False):
+            raise ValueError(
+                f"ge ({_format_bound(ge)}) cannot be greater than le ({_format_bound(le)})"
+            )
+        if gt is not None and lt is not None and _bounds_conflict(gt, lt, inclusive=True):
+            raise ValueError(f"gt ({_format_bound(gt)}) must be less than lt ({_format_bound(lt)})")
+        if ge is not None and lt is not None and _bounds_conflict(ge, lt, inclusive=True):
+            raise ValueError(
+                f"ge ({_format_bound(ge)}) cannot be greater than or equal to lt ({_format_bound(lt)})"
+            )
+        if gt is not None and le is not None and _bounds_conflict(gt, le, inclusive=True):
+            raise ValueError(
+                f"gt ({_format_bound(gt)}) cannot be greater than or equal to le ({_format_bound(le)})"
+            )
         if min_length is not None and max_length is not None and min_length > max_length:
             raise ValueError(
                 f"min_length ({min_length}) cannot be greater than max_length ({max_length})"
@@ -710,7 +819,7 @@ class FieldInfo:
         self.description = description
         self.metadata = normalized_metadata
 
-        # Numeric constraints
+        # Bound constraints
         self.ge = ge
         self.le = le
         self.gt = gt
@@ -779,6 +888,19 @@ class FieldInfo:
     def fallback_aliases(self) -> tuple[str, ...]:
         """The declared aliases after the primary one, in priority order."""
         return self.aliases[1:]
+
+    @property
+    def bound_family(self) -> Literal["numeric", "timedelta", "datetime", "date"] | None:
+        """The value family the declared `ge`/`le`/`gt`/`lt` bounds constrain.
+
+        `None` when the field declares no bound. Every non-`None` bound shares
+        one family (mixed families are rejected at construction), so the first
+        declared bound names it.
+        """
+        for bound in (self.ge, self.le, self.gt, self.lt):
+            if bound is not None:
+                return _bound_family(bound)
+        return None
 
     @property
     def url_unquote(self) -> bool:
@@ -985,10 +1107,10 @@ def Field(
     alias: str | Sequence[str] | None = None,
     description: str | None = None,
     metadata: Mapping[str, Any] | None = None,
-    ge: int | float | Decimal | None = None,
-    le: int | float | Decimal | None = None,
-    gt: int | float | Decimal | None = None,
-    lt: int | float | Decimal | None = None,
+    ge: BoundValue | None = None,
+    le: BoundValue | None = None,
+    gt: BoundValue | None = None,
+    lt: BoundValue | None = None,
     min_length: int | None = None,
     max_length: int | None = None,
     regex: str | None = None,
@@ -1059,13 +1181,19 @@ def Field(
             not change it, and redeclaring the field replaces it. It is never
             rendered by `describe()`, `generate_env_example()`, or any
             `repr()`. Example: `metadata={"owner": "platform"}`
-        ge: Greater than or equal to (>=). For int, float, and Decimal fields.
-            Example: `ge=1` ensures value >= 1
-        le: Less than or equal to (<=). For int, float, and Decimal fields.
+        ge: Greater than or equal to (>=). For int, float, Decimal, timedelta,
+            datetime, and date fields; the bound's value family must match the
+            field's declared type.
+            Example: `ge=1` ensures value >= 1, `ge=timedelta(minutes=5)`
+            ensures a duration is at least five minutes
+        le: Less than or equal to (<=). For int, float, Decimal, timedelta,
+            datetime, and date fields.
             Example: `le=65535` ensures value <= 65535
-        gt: Greater than (>). For int, float, and Decimal fields.
+        gt: Greater than (>). For int, float, Decimal, timedelta, datetime,
+            and date fields.
             Example: `gt=0` ensures value > 0
-        lt: Less than (<). For int, float, and Decimal fields.
+        lt: Less than (<). For int, float, Decimal, timedelta, datetime, and
+            date fields.
             Example: `lt=100` ensures value < 100
         min_length: Minimum string length (inclusive). For str and SecretStr fields.
             Example: `min_length=8` ensures string is at least 8 characters
@@ -1080,7 +1208,7 @@ def Field(
             SecretStr and DSN types like HttpUrl, PostgresDsn, RedisDsn).
             Example: `ends_with=".sig"` ensures the value ends with ".sig"
         strip: Strip mode applied to the raw string before coercion. Applies to
-            str, SecretStr, their Optional forms, and str subclasses (e.g. HttpUrl):
+            str, SecretStr, date, their Optional forms, and str subclasses (e.g. HttpUrl):
 
             - `None` (default): inherit the class-level `strip_strings` setting
             - `True`: strip leading/trailing whitespace (`value.strip()`)
@@ -1143,12 +1271,15 @@ def Field(
 
     Raises:
         ValueError: If both `default` and `default_factory` are specified,
-            if constraint values are invalid (e.g., `ge > le`, or a NaN
-            numeric bound), if `min_length > max_length`, if `uuid_version`
+            if constraint values are invalid (e.g., `ge > le`, `gt >= lt`,
+            `ge >= lt`, `gt >= le`, a NaN numeric bound, bounds from different
+            value families, or mixed naive and timezone-aware datetime
+            bounds), if `min_length > max_length`, if `uuid_version`
             is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
             or repeated name, or if `strip` is an empty string
-        TypeError: If numeric constraints (`ge`, `le`, `gt`, `lt`) are not
-            int, float, or Decimal, if `starts_with`/`ends_with` are not str,
+        TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
+            Decimal, timedelta, datetime, or date (bool is rejected), if
+            `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
             a bytes pattern is also rejected), if `alias` is not a str, an
             ordered sequence of str, or None (bytes, bytearray, and sets are
@@ -1170,6 +1301,9 @@ def Field(
 
             # With validation
             port: int = Field(default=8000, ge=1, le=65535)
+
+            # Temporal bounds: the bound's value family must match the field type
+            cache_ttl: timedelta = Field(default=timedelta(minutes=5), ge=timedelta(minutes=1))
 
             # With alias (overrides env_prefix)
             postgres_dsn: str = Field(alias="DATABASE_URL")

@@ -31,7 +31,7 @@ libraries.
 
     ---
 
-    `UUID`, `Decimal`, `datetime`, `timedelta`, `SecretStr`, `HttpUrl`, `PostgresDsn`,
+    `UUID`, `Decimal`, `datetime`, `date`, `timedelta`, `SecretStr`, `HttpUrl`, `PostgresDsn`,
     `RedisDsn`, `Json[T]`, `Path`, and all standard Python collection types.
 
 -   :material-file-cog:{ .lg .middle } **Smart `.env` Loading**
@@ -45,10 +45,11 @@ libraries.
 
     ---
 
-    Numeric constraints (`ge`, `le`, `gt`, `lt`), string constraints (`min_length`,
-    `max_length`, `regex`, `starts_with`, `ends_with`), choice validation, custom
-    `validator` hooks, a model-level `post_load` hook for cross-field validation,
-    string `strip` processing, and collection size constraints.
+    Bound constraints (`ge`, `le`, `gt`, `lt`) for numeric and temporal fields,
+    string constraints (`min_length`, `max_length`, `regex`, `starts_with`,
+    `ends_with`), choice validation, custom `validator` hooks, a model-level
+    `post_load` hook for cross-field validation, string `strip` processing, and
+    collection size constraints.
 
 -   :material-file-document-multiple:{ .lg .middle } **Configuration Documentation**
 

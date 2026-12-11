@@ -10,6 +10,7 @@ from collections import ChainMap
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from types import (
     CodeType,
@@ -67,6 +68,7 @@ from dotenvmodel.coercion import (
     _masked_report_value,
     apply_strip,
     coerce_value,
+    is_date_type,
     is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
@@ -555,12 +557,14 @@ def _typed_before_hook_result(
     ``None`` keeps its Optional meaning. A value already of the field's
     Optional-unwrapped declared type is used as-is: parameterized generics
     such as ``list[str]`` match by their origin, and ``Literal`` members match
-    by exact type. Re-coercing a typed value would at best rebuild it and at
-    worst die on a string-only method (``bool`` has no ``lower``, ``list`` no
-    ``split``, ``UUID`` no ``replace``). ``Any`` names no concrete type to
-    instance-check against, so it adopts nothing either. Every other non-``str``
-    value is a hook-contract violation and fails with the library's coercion
-    error, never a bare ``AttributeError`` from inside a coercer.
+    by exact type. A ``datetime`` is never adopted by a ``date`` field even
+    though ``datetime`` subclasses ``date``. Re-coercing a typed value would
+    at best rebuild it and at worst die on a string-only method (``bool`` has
+    no ``lower``, ``list`` no ``split``, ``UUID`` no ``replace``). ``Any``
+    names no concrete type to instance-check against, so it adopts nothing
+    either. Every other non-``str`` value is a hook-contract violation and
+    fails with the library's coercion error, never a bare ``AttributeError``
+    from inside a coercer.
 
     Raises:
         TypeCoercionError: If the value is neither ``None`` nor an instance
@@ -583,7 +587,15 @@ def _typed_before_hook_result(
         # list[str] and friends are not classes; an already-shaped
         # collection is accepted by its origin, elements untouched.
         declared = origin
-    if inspect.isclass(declared) and declared is not Any:
+    # datetime subclasses date, so a non-str date value must not be adopted by
+    # a `date` field: coercing a date string can only ever produce a plain
+    # date, and adopting a datetime would smuggle in a value the declared type
+    # cannot express.
+    if (
+        inspect.isclass(declared)
+        and declared is not Any
+        and not (declared is date and isinstance(value, datetime))
+    ):
         try:
             if isinstance(value, declared):
                 return value
@@ -1340,10 +1352,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     Class attributes:
         env_prefix: Prefix prepended to every field's environment variable
             name (default `""`, no prefix). Fields with an `alias` ignore it.
-        strip_strings: Default strip mode for string-like fields (default
-            `False`). When `True`, raw values of `str`/`SecretStr` (and their
-            Optional forms and `str` subclasses) are whitespace-stripped before
-            coercion. Per-field `Field(strip=...)` overrides this setting. A
+        strip_strings: Default strip mode for string-like and date fields
+            (default `False`). When `True`, raw values of `str`/`SecretStr`/`date`
+            (and their Optional forms and `str` subclasses) are whitespace-stripped
+            before coercion. Per-field `Field(strip=...)` overrides this setting. A
             nested config section inherits it unless the nested class declares
             its own.
         url_unquote_secrets: Whether `SecretStr` values are URL-unquoted
@@ -1760,8 +1772,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             if isinstance(raw_value, str):
                 # Strip string-like raw values before coercion. This is value
                 # processing, not validation — it runs regardless of the
-                # validate flag, so min_length etc. see the final string.
-                if is_string_like_type(field_type):
+                # validate flag, so min_length etc. see the final string. A
+                # `date` joins the string-like branch explicitly: temporal
+                # scalars are not string-like, and a calendar date string is
+                # the only temporal field whose declared stripping applies.
+                if is_string_like_type(field_type) or is_date_type(field_type):
                     strip_mode = field_info.strip
                     if strip_mode is None:
                         strip_mode = section_policies.strip_strings
@@ -1778,8 +1793,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # into False and silently invert a True default, and every
                 # other scalar would raise instead of resolving its default.
                 # Before-hooks above already saw the raw string and may have
-                # replaced it.
-                elif is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
+                # replaced it. A date with stripping turned off keeps this
+                # unset path: whitespace alone is not a date, it is a blank.
+                if is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
                     raw_value = ""
 
                 # An empty external value means "unset" (None) for a bool

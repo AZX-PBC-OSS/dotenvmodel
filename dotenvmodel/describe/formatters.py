@@ -10,7 +10,7 @@ import logging
 import re
 import types
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -32,16 +32,18 @@ from dotenvmodel._typing import (
 from dotenvmodel.coercion import (
     _match_enum_member,
     _match_literal_members,
+    is_date_type,
     is_string_like_type,
     matches_declared_member,
 )
 from dotenvmodel.exceptions import TypeAliasResolutionError
-from dotenvmodel.fields import _MISSING, FieldInfo, _validator_name
+from dotenvmodel.fields import _MISSING, FieldInfo, _format_bound, _validator_name
 from dotenvmodel.loading import _escape_interpolation, interpolate_value
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
     SecretStr,
+    _format_timedelta_iso8601,
     _json_inner_type,
     _redact_choice_value,
     contains_sensitive_type,
@@ -89,6 +91,7 @@ TYPE_PARSING_HINTS = {
     "Json": "valid JSON string",
     "SecretStr": "sensitive string (won't be logged)",
     "datetime": "ISO 8601 datetime string",
+    "date": "ISO 8601 date string",
 }
 
 
@@ -439,13 +442,13 @@ def format_constraints(
         constraints.append(f"choices: {choices_str}")
 
     if field_info.ge is not None:
-        constraints.append(f"ge={field_info.ge}")
+        constraints.append(f"ge={_format_bound(field_info.ge)}")
     if field_info.le is not None:
-        constraints.append(f"le={field_info.le}")
+        constraints.append(f"le={_format_bound(field_info.le)}")
     if field_info.gt is not None:
-        constraints.append(f"gt={field_info.gt}")
+        constraints.append(f"gt={_format_bound(field_info.gt)}")
     if field_info.lt is not None:
-        constraints.append(f"lt={field_info.lt}")
+        constraints.append(f"lt={_format_bound(field_info.lt)}")
 
     if field_info.min_length is not None:
         constraints.append(f"min_length={field_info.min_length}")
@@ -496,8 +499,9 @@ def format_constraints(
     # Effective strip mode: field-level overrides class-level inheritance.
     # strip=None inherits class_strip_strings; strip=False explicitly disables.
     effective_strip = field_info.strip if field_info.strip is not None else class_strip_strings
+    strip_applies = is_string_like or (field_type is not None and is_date_type(field_type))
 
-    if is_string_like:
+    if strip_applies:
         if effective_strip is True:
             constraints.append("strip")
         elif isinstance(effective_strip, str):
@@ -654,7 +658,7 @@ def _render_collection_item(
     and a ``BaseDsn`` prints its password verbatim.
 
     ``dotenv`` selects the wire form for scalar items (``timedelta``,
-    ``datetime``, ``Decimal``, ``UUID``) and UTF-8-decodes Literal bytes so
+    ``datetime``, ``date``, ``Decimal``, ``UUID``) and UTF-8-decodes Literal bytes so
     the joined value parses back; ``interpolate`` controls reference escaping
     for those bytes. Display rendering keeps ``str(item)``.
     """
@@ -831,54 +835,19 @@ def _bounded(rendered: str, truncate: bool) -> str:
     return rendered
 
 
-def _format_timedelta_iso8601(value: timedelta) -> str:
-    """Render a ``timedelta`` as the ISO-8601 duration ``parse_timedelta`` reads back.
-
-    Decomposes the value with integer divmod on total microseconds, never
-    ``total_seconds()``: that returns a float and rounds away the microsecond
-    at the ``timedelta.max`` boundary. ``timedelta`` normalises itself to whole
-    days, seconds, and microseconds, so a negative value is a leading ``-`` on
-    the absolute total, which the ISO parser negates after parsing. Days are
-    the largest unit emitted — the value is already normalised to days, so
-    weeks would add nothing — and the ``T`` section is omitted when it would be
-    empty (``P2D``).
-    """
-    total_us = ((value.days * 86_400) + value.seconds) * 1_000_000 + value.microseconds
-    if total_us == 0:
-        return "PT0S"
-
-    sign = "-" if total_us < 0 else ""
-    days, remainder = divmod(abs(total_us), 86_400_000_000)
-    hours, remainder = divmod(remainder, 3_600_000_000)
-    minutes, remainder = divmod(remainder, 60_000_000)
-    seconds, microseconds = divmod(remainder, 1_000_000)
-
-    time_parts: list[str] = []
-    if hours:
-        time_parts.append(f"{hours}H")
-    if minutes:
-        time_parts.append(f"{minutes}M")
-    if seconds or microseconds:
-        # Trailing zeros in the fractional part carry no information, and the
-        # parser accepts any number of fraction digits.
-        fraction = f".{microseconds:06d}".rstrip("0") if microseconds else ""
-        time_parts.append(f"{seconds}{fraction}S")
-
-    date_part = f"{days}D" if days else ""
-    time_part = f"T{''.join(time_parts)}" if time_parts else ""
-    return f"{sign}P{date_part}{time_part}"
-
-
 def _format_dotenv_scalar(value: object) -> str | None:
     """Render a scalar in the wire form ``coerce_value`` reads back from a `.env` file.
 
     Returns ``None`` for any other value so callers fall through to their
-    display rendering. A bare ``datetime.date`` is deliberately excluded: it is
-    not a ``datetime``, and loading has no ``date`` branch to coerce the result.
+    display rendering. A ``date`` is checked after ``datetime`` because a
+    ``datetime`` is also a ``date``: the timestamp keeps its full ISO-8601
+    spelling, and a calendar date renders as ``YYYY-MM-DD``.
     """
     if isinstance(value, timedelta):
         return _format_timedelta_iso8601(value)
     if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
         return value.isoformat()
     if isinstance(value, Decimal):
         # str() keeps precision, exponent notation, and the special values
@@ -919,7 +888,7 @@ def _render_default_value(
     be guarded by its never-crash handler. ``dotenv`` selects the ``.env``
     file form rather than the display form (see the ``Path`` branch and the
     non-``Json[...]`` scalar branch for
-    ``timedelta``/``datetime``/``Decimal``/``UUID``, which applies top-level
+    ``timedelta``/``datetime``/``date``/``Decimal``/``UUID``, which applies top-level
     and to collection items and ``dict`` keys and values). ``Path``,
     ``Literal`` ``str``, and ``Literal`` ``bytes`` defaults escape ``${``
     when interpolation is active, and JSON-quote dotenv-significant characters;
@@ -1158,9 +1127,9 @@ def format_default(
     ``TRUNCATE_THRESHOLD_MEDIUM``. With ``dotenv`` true, a ``Path`` default
     renders as its path string instead of ``Path(...)``, quoted when dotenv
     syntax requires it, and outside ``Json[...]`` fields a
-    ``timedelta``/``datetime``/``Decimal``/``UUID`` default renders in the
+    ``timedelta``/``datetime``/``date``/``Decimal``/``UUID`` default renders in the
     wire form ``coerce_value`` reads back (ISO-8601
-    duration, ISO-8601 timestamp, plain decimal, canonical UUID) —
+    duration, ISO-8601 timestamp or calendar date, plain decimal, canonical UUID) —
     top-level and as collection items and ``dict`` keys and values.
     """
     if field_info.default is _MISSING and field_info.default_factory is None:
@@ -1225,7 +1194,7 @@ def describe_class(
             nested field itself is not rendered as a row.
         dotenv: Render values for a `.env` file rather than for display. The
             `Path` branch and the scalar branch for non-`Json[...]`
-            `timedelta`/`datetime`/`Decimal`/`UUID` defaults — top-level and for
+            `timedelta`/`datetime`/`date`/`Decimal`/`UUID` defaults — top-level and for
             collection items and `dict` keys and values — change shape (see
             `_render_default_value`). `Path`, `Literal` `str`, and `Literal`
             `bytes` defaults escape `${`; other defaults containing it are

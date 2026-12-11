@@ -4,7 +4,7 @@ import inspect
 import logging
 import re
 import types
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -67,7 +67,7 @@ _BUILTIN_DSN_TYPES: Final[frozenset[type[Any]]] = frozenset((HttpUrl, PostgresDs
 # IntEnum is an int) and a custom str subclass keep their own coercion of a
 # blank string.
 _NON_STRING_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
-    (bool, int, float, Decimal, UUID, datetime, timedelta, Path)
+    (bool, int, float, Decimal, UUID, datetime, date, timedelta, Path)
 )
 
 
@@ -146,6 +146,27 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     if inner_type is _NOT_JSON:
         return False
     return (get_origin(inner_type) or inner_type) not in (list, dict)
+
+
+def is_date_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type is exactly ``datetime.date``.
+
+    ``datetime`` is a ``date`` subclass, so the check is by exact type: a
+    ``datetime`` field must keep its own coercion and must not be treated as a
+    calendar date. Optional forms are unwrapped and aliases expanded first; a
+    type whose aliases cannot be resolved is reported as not a date.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``date`` field type (and never for ``datetime``)
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    return unwrap_optional(resolved) is date
 
 
 def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
@@ -758,6 +779,10 @@ def _adopt_declared_scalar(
         if isinstance(value, datetime):
             return value
         reject(_override_mismatch_message(value, declared))
+    if declared is date:
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return value
+        reject(_override_mismatch_message(value, declared))
     if declared is timedelta:
         if isinstance(value, timedelta):
             return value
@@ -790,7 +815,7 @@ def coerce_value(
     Supported types:
         - Basic: `str`, `int`, `float`, `bool`, `Path`
         - Collections: `list[T]`, `set[T]`, `tuple[T, ...]`, `tuple[T1, T2, ...]`, `dict[K, V]`
-        - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
+        - Advanced: `UUID`, `Decimal`, `datetime`, `date`, `timedelta`
         - Special: `SecretStr`, `BaseDsn` subclasses (including `HttpUrl`,
           `PostgresDsn`, and `RedisDsn`), `Json[T]`
         - Optional: `T | None`, `Optional[T]`
@@ -960,6 +985,9 @@ def coerce_value(
 
         case type() if field_type is datetime:
             return dotenv_types.coerce_datetime(value, field_name, env_var_name)
+
+        case type() if field_type is date:
+            return dotenv_types.coerce_date(value, field_name, env_var_name)
 
         case type() if field_type is timedelta:
             return dotenv_types.coerce_timedelta(value, field_name, env_var_name)

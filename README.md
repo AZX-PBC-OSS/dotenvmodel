@@ -8,7 +8,7 @@
 
 - **Minimal Dependencies**: Two dependency-free runtime libraries (`python-dotenv`, `typing-extensions`)
 - **Type Safety**: Full type hint support with automatic type coercion
-- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
+- **Rich Type Support**: UUID, Decimal, datetime, date, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
 - **Developer Experience**: Intuitive Pydantic-style API
 - **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
@@ -19,7 +19,7 @@
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
 - **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names and `extra_ignored_prefixes` exempting whole shared namespaces
 - **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions
-- **Validation**: Numeric constraints (ge, le, gt, lt), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
+- **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
 - **Optional Logging**: Built-in logging support to debug configuration loading
@@ -243,15 +243,19 @@ class Config(DotEnvConfig):
     # Result: config.price == Decimal('19.99')
 ```
 
-**Datetime and Timedelta**
+**Datetime, Date, and Timedelta**
 ```python
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 
 class Config(DotEnvConfig):
     created_at: datetime = Field()
     # Environment: CREATED_AT=2025-01-15T10:30:00
     # Result: config.created_at == datetime(2025, 1, 15, 10, 30, 0)
+
+    released_on: date = Field()
+    # Environment: RELEASED_ON=2025-01-15
+    # Result: config.released_on == date(2025, 1, 15)
 
     cache_ttl: timedelta = Field()
     # Environment: CACHE_TTL=1h30m  (or: 5400 for seconds)
@@ -476,11 +480,14 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `date`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
-### Numeric Validation
+### Numeric and Temporal Validation
 
 ```python
+from datetime import UTC, date, datetime, timedelta
+
+
 class Config(DotEnvConfig):
     # Greater than or equal (>=)
     min_connections: int = Field(ge=1)
@@ -497,6 +504,11 @@ class Config(DotEnvConfig):
     # Combined constraints
     port: int = Field(default=8000, ge=1, le=65535)
     pool_size: int = Field(default=10, ge=1, le=100)
+
+    # Temporal bounds: the bound family must match the field type
+    cache_ttl: timedelta = Field(ge=timedelta(minutes=5))
+    released_on: date = Field(ge=date(2025, 1, 1))
+    starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
 ```
 
 ### String Validation

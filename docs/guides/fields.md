@@ -34,10 +34,10 @@ class Config(DotEnvConfig):
 | `alias` | `str \| Sequence[str] \| None` | Alternative environment variable name, or an ordered list of fallback names. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
 | `metadata` | `Mapping[str, Any] \| None` | Read-only, user-defined tags (for example ownership or classification). Keys must be `str`. Never rendered in `describe()`, `.env.example`, or any `repr()`. |
-| `ge` | `int \| float \| Decimal \| None` | Greater-than-or-equal (`>=`) constraint. |
-| `le` | `int \| float \| Decimal \| None` | Less-than-or-equal (`<=`) constraint. |
-| `gt` | `int \| float \| Decimal \| None` | Greater-than (`>`) constraint. |
-| `lt` | `int \| float \| Decimal \| None` | Less-than (`<`) constraint. |
+| `ge` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than-or-equal (`>=`) constraint. The bound's value family must match the field type. |
+| `le` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than-or-equal (`<=`) constraint. The bound's value family must match the field type. |
+| `gt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than (`>`) constraint. The bound's value family must match the field type. |
+| `lt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than (`<`) constraint. The bound's value family must match the field type. |
 | `min_length` | `int \| None` | Minimum string length (inclusive). For `str` and `SecretStr`. |
 | `max_length` | `int \| None` | Maximum string length (inclusive). For `str` and `SecretStr`. |
 | `regex` | `str \| None` | Regular expression pattern the string must match. |
@@ -283,7 +283,7 @@ the base declaration).
 
 ## String Stripping
 
-The `strip` parameter cleans raw string values **before** coercion and validation. It applies to string-like fields: `str`, `SecretStr`, their `Optional` forms, `str` subclasses (`HttpUrl`, `PostgresDsn`, `RedisDsn`), and `Literal["a", "b"]` fields whose every member is `str`.
+The `strip` parameter cleans raw string values **before** coercion and validation. It applies to string-like fields: `str`, `SecretStr`, their `Optional` forms, `str` subclasses (`HttpUrl`, `PostgresDsn`, `RedisDsn`), and `Literal["a", "b"]` fields whose every member is `str`. It also applies to `date` and `date | None` fields, where padding is removed before ISO-8601 parsing.
 
 ```python
 import re
@@ -300,7 +300,7 @@ class Config(DotEnvConfig):
     key: SecretStr = Field(strip=re.compile(r"^['\"]+|['\"]+$"))
 ```
 
-Set the `strip_strings` class attribute to strip every string-like field by default; per-field `strip` overrides it:
+Set the `strip_strings` class attribute to strip every string-like or `date` field by default; per-field `strip` overrides it:
 
 ```python
 class Config(DotEnvConfig):

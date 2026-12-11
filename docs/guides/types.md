@@ -284,6 +284,31 @@ Collection types are parsed from comma-separated strings by default. Use the `se
     assert config.created_at == datetime(2025, 1, 15, 10, 30, 0)
     ```
 
+=== "Date"
+
+    `date` fields accept an ISO 8601 calendar date (`YYYY-MM-DD`). A timestamp
+    is not a calendar date and is rejected, so a `date` field can never
+    silently drop its time component. Strip padding with `strip=True` or the
+    class-level `strip_strings` when the source pads its values.
+
+    ```python
+    from datetime import date
+
+
+    class Config(DotEnvConfig):
+        released_on: date = Field()
+    ```
+
+    ```bash
+    # .env
+    RELEASED_ON=2025-01-15
+    ```
+
+    ```python
+    config = Config.load()
+    assert config.released_on == date(2025, 1, 15)
+    ```
+
 === "Timedelta"
 
     `timedelta` accepts human-readable duration strings and ISO-8601 durations.

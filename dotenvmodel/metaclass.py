@@ -8,7 +8,9 @@ import copy
 import inspect
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import (
     Annotated,
     Any,
@@ -23,16 +25,21 @@ from typing import (
     get_type_hints,
 )
 
-from dotenvmodel._typing import is_optional_type
+from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
+from dotenvmodel.coercion import _is_unusable_json
+from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import (
     _MISSING,
     _VALIDATOR_SPECS_ATTR,
     FieldInfo,
+    _bound_family,
+    _format_bound,
     _hook_bind,
     _RequiredSentinel,
     _ValidatorHook,
     _ValidatorSpec,
 )
+from dotenvmodel.types import _NOT_JSON, _json_inner_type
 
 # A pydantic validator decorator left in a class namespace is a silently inert
 # hook: DotEnvConfig only honours its own field pipeline. A pydantic decorator
@@ -230,6 +237,120 @@ def _validate_extra_ignored_entries(setting_name: str, raw: object) -> None:
             )
         if not item.strip():
             raise ValueError(f"{setting_name} entries must be non-empty strings, got {item!r}")
+
+
+# The field types each bound family can constrain, phrased for a declaration
+# error message.
+_BOUND_FAMILY_FIELD_TYPES: Final[Mapping[str, str]] = {
+    "numeric": "int, float, or Decimal",
+    "timedelta": "timedelta",
+    "datetime": "datetime",
+    "date": "date",
+}
+
+
+def _field_bound_family(field_type: Any) -> str | None:
+    """The bound family an alias-resolved field annotation can carry.
+
+    Optional forms unwrap first. Classification follows the runtime value
+    families: numbers for `int`/`float`/`Decimal` (including `bool`, as Python
+    classes it), timestamps for `datetime`, calendar dates for `date`, and
+    durations for `timedelta`. Supported subclasses and wrappers keep their
+    runtime family's bounds — an `IntEnum` field, an integer `Literal`, or a
+    numeric scalar `Json[T]`, for example, is bounded numerically. `datetime`
+    is checked before `date` because a timestamp is also a date; a type outside
+    these families (`str`, a collection, a nested section) returns None.
+    """
+    resolved = unwrap_optional(field_type)
+    json_inner = _json_inner_type(resolved)
+    if json_inner is not _NOT_JSON:
+        # JSON decoding produces Python numeric values for a numeric declared
+        # payload, and those values received numeric bounds before this check.
+        # It never produces datetime/date/timedelta objects, so temporal bounds
+        # remain invalid on Json annotations.
+        if json_inner is None:
+            return None
+        return "numeric" if _field_bound_family(json_inner) == "numeric" else None
+    if get_origin(resolved) is Literal:
+        # Literal members are runtime values, so classify them with the same
+        # helper as declared bounds. This covers numeric members and temporal
+        # Enum mixins without duplicating their subclass rules here. A bool is
+        # a numeric field value even though it is not a meaningful bound.
+        families = {
+            "numeric" if isinstance(member, bool) else _bound_family(member)
+            for member in get_args(resolved)
+            if member is not None
+        }
+        return families.pop() if len(families) == 1 else None
+    if not inspect.isclass(resolved):
+        return None
+    if issubclass(resolved, (int, float, Decimal)):
+        return "numeric"
+    if issubclass(resolved, timedelta):
+        return "timedelta"
+    if issubclass(resolved, datetime):
+        return "datetime"
+    if issubclass(resolved, date):
+        return "date"
+    return None
+
+
+def _reject_mismatched_bound_families(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when a bound cannot constrain its field's type.
+
+    A bound is only meaningful for the value family it was declared in, so a
+    `timedelta` bound on an `int` field or a `date` bound on a `datetime` field
+    would otherwise either raise a raw `TypeError` at load time or silently
+    never apply. Both would only surface once the config was loaded, so the
+    mismatch is rejected at class definition instead. Runs after forward
+    references resolve, so the annotation checked is the live type `load()`
+    uses. Fields are examined in declaration order.
+
+    Raises:
+        TypeError: If a field declares a bound from a family its type is not.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields:
+            # An inherited field was already checked against the annotation it
+            # was declared with.
+            continue
+        family = field_info.bound_family
+        if family is None:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+            if _is_unusable_json(unwrap_optional(resolved_type)):
+                # Loading owns the field-scoped diagnostic for an unresolvable
+                # Json payload; do not replace it with a bound-family error.
+                continue
+            field_family = _field_bound_family(resolved_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand, including
+            # one in a Json payload, and load reports the real problem; there
+            # is no live type to compare.
+            continue
+        if field_family == family:
+            continue
+        declared_bounds = ", ".join(
+            f"{param_name}={_format_bound(bound)}"
+            for param_name, bound in (
+                ("ge", field_info.ge),
+                ("le", field_info.le),
+                ("gt", field_info.gt),
+                ("lt", field_info.lt),
+            )
+            if bound is not None
+        )
+        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        raise TypeError(
+            f"{class_name}.{field_name} declares {declared_bounds}, but its type "
+            f"{rendered_type} cannot carry {family} bounds (which require "
+            f"{_BOUND_FAMILY_FIELD_TYPES[family]} fields)"
+        )
 
 
 def _get_annotations_from_namespace(
@@ -683,9 +804,10 @@ class ConfigMeta(type):
 
     Collects type annotations, associates them with FieldInfo metadata,
     inherits fields from parent classes, skips `ClassVar` class state, handles
-    Optional defaults, and resolves forward-reference annotations once per
+    Optional defaults, resolves forward-reference annotations once per
     field, failing class creation when a field's type is unavailable at
-    runtime.
+    runtime, and rejects a `ge`/`le`/`gt`/`lt` bound whose value family the
+    field's resolved type cannot constrain.
     """
 
     # Installed per-class in __new__ (namespace["_fields"]); declared here so
@@ -826,5 +948,6 @@ class ConfigMeta(type):
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
+        _reject_mismatched_bound_families(name, fields, own_fields)
 
         return cls

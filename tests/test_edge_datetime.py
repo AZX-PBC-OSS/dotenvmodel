@@ -1,11 +1,38 @@
-"""Edge case tests for datetime and timedelta handling."""
+"""Edge case tests for date, datetime, and timedelta handling."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field
 from dotenvmodel.exceptions import TypeCoercionError
+
+
+class TestDateEdgeCases:
+    """Date coercion edges around its ``datetime`` subclass relationship."""
+
+    def test_padded_date_is_not_implicitly_stripped(self) -> None:
+        """Date parsing takes the raw value; stripping is a configured option."""
+
+        class Config(DotEnvConfig):
+            released: date = Field()
+
+        with pytest.raises(TypeCoercionError, match="Invalid date format"):
+            Config.load_from_dict({"RELEASED": " 2025-01-15 "})
+
+    def test_date_and_datetime_fields_load_their_own_kind(self) -> None:
+        """The declared type, not the value's class hierarchy, picks the branch."""
+
+        class Config(DotEnvConfig):
+            released: date = Field()
+            logged_at: datetime = Field()
+
+        config = Config.load_from_dict(
+            {"RELEASED": "2025-01-15", "LOGGED_AT": "2025-01-15T10:30:00"}
+        )
+
+        assert type(config.released) is date
+        assert type(config.logged_at) is datetime
 
 
 class TestDatetimeEdgeCases:

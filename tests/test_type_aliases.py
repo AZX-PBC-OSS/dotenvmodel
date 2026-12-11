@@ -11,6 +11,7 @@ fails here rather than only in the resolver's own unit tests.
 import collections.abc
 import sys
 import typing
+from datetime import date
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Concatenate, Literal, TypeVar
@@ -19,6 +20,7 @@ import pytest
 import typing_extensions
 
 from dotenvmodel import (
+    ConstraintViolationError,
     DotEnvConfig,
     DotEnvModelError,
     Field,
@@ -34,6 +36,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.coercion import (
     coerce_value,
+    is_date_type,
     is_literal_or_enum_type,
     is_non_string_scalar_type,
     is_string_like_type,
@@ -63,6 +66,7 @@ class SecretChoice(Enum):
 type Port = int
 type MaybePort = int | None
 type PortChain = Port
+type ReleaseDate = date
 type RegionAlias = Region
 type StatusAlias = Status
 type SecretChoiceAlias = Literal[SecretChoice.TOKEN]
@@ -253,6 +257,12 @@ class TestAliasCoercion:
             port: PortChain = Field()
 
         assert Config.load_from_dict({"PORT": "8081"}).port == 8081
+
+    def test_aliased_date_coerces(self) -> None:
+        class Config(DotEnvConfig):
+            released: ReleaseDate = Field()
+
+        assert Config.load_from_dict({"RELEASED": "2025-01-15"}).released == date(2025, 1, 15)
 
     def test_typing_extensions_alias_loads_like_its_underlying_type(self) -> None:
         class Config(DotEnvConfig):
@@ -903,9 +913,50 @@ class TestAliasFailures:
 
         assert Config.get_fields()["value"][1].required is True
 
+    def test_class_definition_tolerates_an_unresolvable_alias_behind_a_bound(self) -> None:
+        # The bound-family check resolves the annotation; an alias it cannot
+        # expand must stay a load-time report, never a class-definition crash.
+        class Config(DotEnvConfig):
+            value: TreeCycle = Field(ge=1)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"VALUE": "1"})
+
+    def test_recursive_json_payload_keeps_numeric_bounds(self) -> None:
+        class Config(DotEnvConfig):
+            value: Json[TreeCycle] = Field(ge=1)
+
+        assert Config.load_from_dict({"VALUE": "1"}).value == 1
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"VALUE": "0"})
+
+        assert exc_info.value.constraint == "ge=1"
+
+    @pytest.mark.parametrize(
+        "annotation", ["Json[Broken]", "Json[Broken] | None"], ids=["required", "optional"]
+    )
+    def test_class_definition_tolerates_an_unresolvable_json_payload_behind_a_bound(
+        self, annotation: str
+    ) -> None:
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Json": Json,
+            "Broken": Broken,
+        }
+        exec(
+            f"class Config(DotEnvConfig):\n    value: {annotation} = Field(ge=1)\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match="Unsupported type"):
+            namespace["Config"].load_from_dict({"VALUE": "1"})
+
     def test_alias_predicates_do_not_raise_on_cycles(self) -> None:
         assert is_string_like_type(SelfCycle) is False
         assert is_non_string_scalar_type(SelfCycle) is False
+        assert is_date_type(SelfCycle) is False
         assert is_literal_or_enum_type(SelfCycle) is False
         assert matches_declared_member(SelfCycle, "value") is False
 

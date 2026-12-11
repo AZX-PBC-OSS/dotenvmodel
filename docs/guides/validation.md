@@ -7,13 +7,13 @@ Constraints are defined as parameters to `Field()`. This page covers every suppo
 For the complete API reference, see [Validation API](../api-reference/validation.md).
 
 !!! note "Empty vs missing values"
-    `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](types.md#literal-types) and [Enum Types](types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+    `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `date`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, a `date` field also strips when configured, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](types.md#literal-types) and [Enum Types](types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ---
 
-## Numeric Constraints
+## Numeric and Temporal Constraints
 
-Numeric constraints apply to `int`, `float`, and `Decimal` fields.
+The bound constraints apply to `int`, `float`, `Decimal`, `timedelta`, `datetime`, and `date` fields. The bound's value family must match the field's declared type: numeric bounds (`int`, `float`, `Decimal`) for a numeric field, a `timedelta` bound for a `timedelta` field, a `datetime` bound for a `datetime` field, and a `date` bound for a `date` field. `bool` is rejected as a bound.
 
 | Parameter | Operator | Description |
 |-----------|----------|-------------|
@@ -25,6 +25,7 @@ Numeric constraints apply to `int`, `float`, and `Decimal` fields.
 ### Examples
 
 ```python
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from dotenvmodel import DotEnvConfig, Field
 
@@ -48,6 +49,11 @@ class Config(DotEnvConfig):
 
     # Works with Decimal too
     tax_rate: Decimal = Field(ge=Decimal("0"), le=Decimal("1"))
+
+    # Temporal bounds: durations and calendar values
+    cache_ttl: timedelta = Field(ge=timedelta(minutes=5), le=timedelta(days=1))
+    released_on: date = Field(ge=date(2025, 1, 1))
+    starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
 ```
 
 !!! example "Valid vs Invalid"
@@ -60,6 +66,9 @@ class Config(DotEnvConfig):
         TIMEOUT=30.0
         PERCENTAGE=75.5
         PORT=8000
+        CACHE_TTL=PT30M
+        RELEASED_ON=2025-01-15
+        STARTS_AT=2025-06-01T00:00:00Z
         ```
 
         ```python
@@ -75,6 +84,8 @@ class Config(DotEnvConfig):
         TIMEOUT=0            # violates gt=0
         PERCENTAGE=100.0     # violates lt=100.0
         PORT=99999           # violates le=65535
+        CACHE_TTL=30s        # violates ge=PT5M
+        RELEASED_ON=2024-12-31  # violates ge=2025-01-01
         ```
 
         ```python
@@ -85,14 +96,26 @@ class Config(DotEnvConfig):
         # Error: Value must be less than or equal to 65535
         ```
 
+        Temporal bounds render in the error in the same ISO form the environment
+        carries: `Constraint: ge=PT5M` for a duration and `Constraint: ge=2025-01-01`
+        for a date.
+
 !!! warning "Contradictory constraints"
-    `Field()` raises `ValueError` at class definition time if you specify impossible constraints: `ge > le`, `gt >= lt`. This fails fast so you catch the bug immediately, not at runtime.
+    `Field()` raises `ValueError` at class definition time if you specify impossible constraints: `ge > le`, `gt >= lt`, `ge >= lt`, and `gt >= le`. This fails fast so you catch the bug immediately, not at runtime.
 
 !!! warning "NaN bounds are rejected"
     Nothing ever compares true against `NaN`, so a `NaN` bound would silently disable its own constraint. `Field()` raises `ValueError` at class definition time when `ge`, `le`, `gt`, or `lt` is `NaN` (e.g. `float("nan")` or `Decimal("NaN")`). Infinite bounds such as `le=float("inf")` remain valid.
 
+!!! warning "Bounds must share one value family"
+    Every bound on a field must constrain the same value family, because one field holds one value. `Field(ge=date(...), le=datetime(...))` and `Field(ge=1, le=timedelta(...))` raise `ValueError` at `Field()` construction. `datetime` bounds must also be all timezone-aware or all naive: comparing a naive datetime with an aware one raises `TypeError`, so `Field(ge=datetime(2025, 1, 1), le=datetime(2025, 2, 1, tzinfo=UTC))` is rejected.
+
+    The bound family must also match the field's resolved type. A `timedelta` bound on an `int` field or a `date` bound on a `datetime` field raises `TypeError` when the class is defined, before anything is loaded. `Optional[T]` and PEP 695 aliases are resolved first, so `timedelta | None` and an alias of `date` are checked exactly like their expanded spellings.
+
 !!! note "Bounded numeric values must be finite"
     A numeric field carrying any of `ge`, `le`, `gt`, or `lt` must load a finite value: `nan`, `inf`, and `-inf` raise `ConstraintViolationError` with `Constraint: finite` rather than silently satisfying every bound. A numeric field with no bounds still accepts non-finite values.
+
+!!! note "Datetime values and bounds must agree on timezone awareness"
+    A naive `datetime` value cannot be ordered against a timezone-aware bound (or the reverse) — the comparison itself raises `TypeError`. dotenvmodel reports that as a `ConstraintViolationError` naming both sides instead of leaking the `TypeError`. Declare the bound with the same awareness your values load with.
 
 ---
 

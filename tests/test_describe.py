@@ -220,6 +220,33 @@ class TestFormatConstraints:
         assert "gt=0" in result
         assert "lt=100" in result
 
+    def test_temporal_bounds_render_in_wire_form(self) -> None:
+        """Temporal bounds render as the values an environment variable carries."""
+        from datetime import UTC, date, datetime, timedelta
+
+        duration = format_constraints(FieldInfo(ge=timedelta(minutes=30), lt=timedelta(days=1)))
+        assert duration == "ge=PT30M, lt=P1D"
+
+        calendar = format_constraints(FieldInfo(ge=date(2025, 1, 1), le=date(2025, 12, 31)))
+        assert calendar == "ge=2025-01-01, le=2025-12-31"
+
+        moment = format_constraints(FieldInfo(ge=datetime(2025, 1, 1, 10, 30, tzinfo=UTC)))
+        assert moment == "ge=2025-01-01T10:30:00+00:00"
+
+    def test_describe_renders_temporal_bounds_for_each_format(self) -> None:
+        from datetime import UTC, date, datetime, timedelta
+
+        class Config(DotEnvConfig):
+            ttl: timedelta = Field(ge=timedelta(minutes=5))
+            released: date = Field(ge=date(2025, 1, 1))
+            starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
+
+        for output_format in ("table", "json", "dotenv"):
+            rendered = Config.describe(output_format=output_format)
+            assert "ge=PT5M" in rendered, output_format
+            assert "ge=2025-01-01" in rendered, output_format
+            assert "gt=2025-01-01T00:00:00+00:00" in rendered, output_format
+
     def test_custom_separator(self) -> None:
         """Test custom separator constraint formatting."""
         field_info = FieldInfo(separator=";")
@@ -1773,6 +1800,15 @@ class TestTypeParsingHints:
         assert ";" in hint
         assert "separated" in hint
 
+    def test_get_type_parsing_hint_date(self) -> None:
+        """Test parsing hint for date."""
+        from datetime import date
+
+        from dotenvmodel.describe.formatters import get_type_parsing_hint
+
+        hint = get_type_parsing_hint(date, None)
+        assert hint == "ISO 8601 date string"
+
     def test_get_type_parsing_hint_timedelta(self) -> None:
         """Test parsing hint for timedelta."""
         from datetime import timedelta
@@ -2993,6 +3029,18 @@ class TestDescribeInheritedStrip:
         assert repr(",") in constraints
         # Should NOT show bare "strip" (which would mean True/whitespace mode)
         assert constraints.count("strip") == 1
+
+    def test_date_field_shows_its_effective_strip_mode(self) -> None:
+        """Date stripping is part of loading and belongs in generated documentation."""
+        from datetime import date
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            released: date = Field()
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "strip"
 
 
 class TestDescribeValueFidelityOptions:

@@ -1,7 +1,7 @@
 """Tests for type coercion logic."""
 
 import typing
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, IntFlag, StrEnum
 from pathlib import Path
@@ -175,6 +175,18 @@ class TestCoerceValue:
         """Test coercing to datetime type."""
         result = coerce_value("test_field", "2024-01-15T10:30:00", datetime, "TEST_FIELD")
         assert isinstance(result, datetime)
+
+    def test_coerce_date_type(self) -> None:
+        """Test coercing to date type."""
+        result = coerce_value("test_field", "2024-01-15", date, "TEST_FIELD")
+        assert result == date(2024, 1, 15)
+        assert type(result) is date
+
+    def test_coerce_date_rejects_a_timestamp(self) -> None:
+        """A timestamp is not a calendar date: the date branch owns only dates."""
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("test_field", "2024-01-15T10:30:00", date, "TEST_FIELD")
+        assert "Invalid date format" in str(exc_info.value)
 
     def test_coerce_timedelta_type(self) -> None:
         """Test coercing to timedelta type."""

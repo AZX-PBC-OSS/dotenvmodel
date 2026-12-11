@@ -1,6 +1,7 @@
 """Tests for the Field(strip=...) string-processing option and strip_strings."""
 
 import re
+from datetime import date
 from enum import StrEnum
 from typing import Literal, Optional
 
@@ -765,3 +766,35 @@ class TestStripYieldsToDeclaredMembers:
             spacing: Literal[Spacing.PADDED, Spacing.WORD] = Field(default=Spacing.WORD)
 
         assert Config.load_from_dict({"SPACING": "   "}).spacing is Spacing.PADDED
+
+
+class TestStripOnDateFields:
+    """A date field takes its stripping from `strip` / `strip_strings` like a string.
+
+    Temporal scalars are not string-like, so the date branch is wired
+    explicitly: without it a padded date could never load, and with implicit
+    stripping `Field(strip=False)` could not opt out.
+    """
+
+    def test_field_strip_true_strips_padded_date(self) -> None:
+        class Config(DotEnvConfig):
+            released: date = Field(strip=True)
+
+        assert Config.load_from_dict({"RELEASED": "  2025-01-15  "}).released == date(2025, 1, 15)
+
+    def test_class_strip_strings_strips_padded_date(self) -> None:
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            released: date = Field()
+
+        assert Config.load_from_dict({"RELEASED": "\t2025-01-15\n"}).released == date(2025, 1, 15)
+
+    def test_field_strip_false_opts_out_of_class_stripping(self) -> None:
+        from dotenvmodel import TypeCoercionError
+
+        class Config(DotEnvConfig):
+            strip_strings: bool = True
+            released: date = Field(strip=False)
+
+        with pytest.raises(TypeCoercionError, match="Invalid date format"):
+            Config.load_from_dict({"RELEASED": " 2025-01-15 "})

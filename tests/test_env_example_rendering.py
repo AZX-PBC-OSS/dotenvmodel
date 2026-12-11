@@ -1,8 +1,8 @@
 """Rendering of parseable example values for scalars, collections and factories.
 
 ``format_default`` renders values in the format dotenvmodel itself parses:
-``timedelta``, ``datetime``, ``Decimal`` and ``UUID`` defaults take their
-``.env`` wire form in ``.env.example`` output, factories are invoked once,
+``timedelta``, ``datetime``, ``date``, ``Decimal`` and ``UUID`` defaults take
+their ``.env`` wire form in ``.env.example`` output, factories are invoked once,
 collections are joined with the field's separator, dicts as ``key=value``
 pairs, and ``Json`` fields as JSON. Collection items and ``dict`` keys take
 the same scalar wire form, ``Enum`` unwrapping, and ``BaseDsn``/``SecretStr``
@@ -1659,13 +1659,27 @@ class TestScalarDefaultGuards:
         assert full.startswith(truncated.removesuffix("..."))
         assert len(truncated) < len(full)
 
-    def test_bare_date_default_keeps_repr_fallback(self) -> None:
+    def test_date_default_renders_iso_date_and_round_trips(self, tmp_path: Path) -> None:
         class Config(DotEnvConfig):
             released: date = Field(default=date(2025, 1, 15))
 
-        value = _generated_value(Config.generate_env_example(), "RELEASED")
+        example = Config.generate_env_example()
+        assert _generated_value(example, "RELEASED") == "2025-01-15"
+        assert _write_generated_env_file(tmp_path, example)["RELEASED"] == "2025-01-15"
 
-        assert value == "datetime.date(2025, 1, 15)"
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.released == date(2025, 1, 15)
+
+    def test_date_collection_default_renders_iso_dates(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            releases: list[date] = Field(default=[date(2025, 1, 15), date(2025, 2, 28)])
+
+        example = Config.generate_env_example()
+        assert _generated_value(example, "RELEASES") == "2025-01-15,2025-02-28"
+
+        assert _write_generated_env_file(tmp_path, example)["RELEASES"] == "2025-01-15,2025-02-28"
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.releases == [date(2025, 1, 15), date(2025, 2, 28)]
 
     def test_scalar_render_failure_uses_placeholder(self, caplog) -> None:
         class BrokenDecimal(Decimal):
