@@ -8,8 +8,9 @@ import sys
 from collections import ChainMap
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
-from types import MemberDescriptorType
+from types import MappingProxyType, MemberDescriptorType
 from typing import Any, ClassVar, Literal, Self, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
@@ -64,10 +65,10 @@ from dotenvmodel.fields import FieldInfo, ValidatorContext, _validator_name
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
+    _resolve_env_value_with_source,
     get_env_var_name,
     interpolate_value,
     read_env_files,
-    resolve_env_value,
     resolve_load_params,
 )
 from dotenvmodel.metaclass import ConfigMeta
@@ -81,6 +82,25 @@ from dotenvmodel.types import (
 from dotenvmodel.validation import validate_field
 
 logger = logging.getLogger(LOGGER_NAME)
+
+# The layer that supplied a field's value. `"default"` covers every path where
+# the field's own default (or `default_factory`) produced the value, including
+# a blank external value falling back to it, so `fields_set` can exclude the
+# fields no external source actually set.
+FieldSource = Literal["environ", "dotenv", "dict", "override", "default"]
+
+
+@dataclass(frozen=True, slots=True)
+class _ProcessedField:
+    """One processed field value and the layer that supplied it.
+
+    ``source`` is `None` for a nested `DotEnvConfig` section: provenance is
+    leaf-local, so the enclosing instance records nothing for the section
+    container field and the section publishes its own `field_sources`.
+    """
+
+    value: Any
+    source: FieldSource | None
 
 
 def _masked_report_value(value: Any, field_type: TypeForm[Any]) -> Any:
@@ -1019,6 +1039,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
     _fields: builtins.dict[str, tuple[Any, FieldInfo]]
     _loaded: bool = False
+    # Load provenance: direct leaf field name -> the layer that supplied its
+    # value. None until a load commits (bare instances and instances whose
+    # load is still running). Replaced wholesale per load, never mutated, so
+    # the read-only view and reload staging stay consistent, and so pickling
+    # stays a plain dict copy.
+    _field_sources: builtins.dict[str, FieldSource] | None = None
     # Resolved load settings from the most recent load()/reload(); None
     # until an environment load succeeds. load_from_dict() records nothing
     # — a dict load has no environment parameters to record, so
@@ -1068,6 +1094,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         raw_value: str | None,
         env_var_name: str,
         *,
+        raw_source: FieldSource,
         env_source: builtins.dict[str, str] | None = None,
         validate: bool = True,
         dotenv_layer: DotenvLayer | None = None,
@@ -1076,7 +1103,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         section_policies: SectionPolicies,
         parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
-    ) -> Any:
+    ) -> _ProcessedField:
         """
         Process a single field: handle missing values, coerce, and validate.
 
@@ -1089,6 +1116,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 by `_load_fields`
             raw_value: Raw string value from environment (or None)
             env_var_name: Environment variable name for error messages
+            raw_source: The layer `raw_value` came from. Every default path
+                records `"default"` instead, so pass the layer the value would
+                otherwise have come from (`"default"` when there is none).
             env_source: The source passed to the enclosing `_load_fields` call
                 (None for real env vars, or a dict for `load_from_dict`).
                 Forwarded to nested `DotEnvConfig` fields so they resolve
@@ -1116,7 +1146,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 declaration before recursively loading it.
 
         Returns:
-            Processed and validated value
+            The processed and validated value, plus the `FieldSource` that
+            supplied it (`None` source for a nested section container).
 
         Raises:
             MissingFieldError: If required field is missing
@@ -1204,13 +1235,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 parent_section_chain=(*parent_section_chain, type(self)),
                 section_ancestors=(*section_ancestors, field_type),
             )
-            return nested
+            return _ProcessedField(nested, None)
 
         # The unresolved ${VAR} template, when the value came from an
         # interpolated string default. Errors report it in place of the
         # resolution, which can carry secret material out of the dotfile
         # layer or os.environ. Stays None on every other path.
         template: str | None = None
+        # The layer that supplied the value: the external winner until a
+        # default path below replaces it.
+        source: FieldSource = raw_source
 
         # Handle missing values
         if raw_value is None:
@@ -1220,6 +1254,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     field_type=field_type,
                     env_var_name=env_var_name,
                 )
+            source = "default"
             value, template = _resolve_default_value(
                 field_name,
                 field_type,
@@ -1324,6 +1359,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 logger.debug(
                     f"{env_var_name}: empty value in winning layer, using the field default"
                 )
+                source = "default"
                 value, template = _resolve_default_value(
                     field_name,
                     field_type,
@@ -1398,7 +1434,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 field_name, value, field_type, field_info, hook.resolve(self), env_var_name
             )
 
-        return value
+        return _ProcessedField(value, source)
 
     def _load_fields(
         self,
@@ -1471,6 +1507,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         policies = resolve_section_policies(cls, parent_policies)
         self._parent_section_chain = parent_section_chain
         errors: list[ValidationError] = []
+        field_sources: dict[str, FieldSource] = {}
 
         if is_root and validate:
             _check_unknown_env_vars(
@@ -1493,26 +1530,33 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
             env_var_name = get_env_var_name(field_name, resolved_info.alias, prefix)
 
+            raw_source: FieldSource
             if env_source is not None:
                 raw_value = env_source.get(env_var_name)
                 if raw_value is None:
                     raw_value = env_source.get(field_name)
+                raw_source = "dict" if raw_value is not None else "default"
             else:
-                raw_value = resolve_env_value(
+                resolved = _resolve_env_value_with_source(
                     env_var_name,
                     dotenv_layer=dotenv_layer,
                     override=override,
                     read_environ=read_environ,
                     interpolate=resolved_info.interpolate,
                 )
+                raw_value = resolved.raw_value
+                # An unset variable resolves from the field default, which is
+                # what `_process_field` records either way.
+                raw_source = resolved.source or "default"
 
             try:
-                value = self._process_field(
+                processed = self._process_field(
                     field_name,
                     field_type,
                     resolved_info,
                     raw_value,
                     env_var_name,
+                    raw_source=raw_source,
                     env_source=env_source,
                     validate=validate,
                     dotenv_layer=dotenv_layer,
@@ -1522,7 +1566,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     parent_section_chain=parent_section_chain,
                     section_ancestors=section_ancestors,
                 )
-                setattr(self, field_name, value)
+                setattr(self, field_name, processed.value)
             except ValidationError as e:
                 errors.append(e)
             except MultipleValidationErrors as e:
@@ -1531,9 +1575,55 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # flatten into this level's collection instead of letting
                 # it escape uncaught past the aggregation loop.
                 errors.extend(e.errors)
+            else:
+                if processed.source is not None:
+                    field_sources[field_name] = processed.source
 
         _raise_collected(errors)
+        # Commit load state before post_load() runs so a hook sees the current
+        # load's provenance. Assigning a freshly built dict (never mutating one)
+        # keeps a reload staging clone's failure from touching the live
+        # instance, whose _field_sources the shallow clone may still share.
+        self._field_sources = field_sources
+        self._loaded = True
         _raise_collected(self.post_load())
+
+    @property
+    def is_loaded(self) -> bool:
+        """Whether this instance's fields were resolved from a load.
+
+        `False` on a bare `Config()`, `True` on an instance produced by
+        `load()`, `load_from_dict()`, or a successful `reload()` — including
+        a nested `DotEnvConfig` section instance, which reports its own load
+        state rather than inheriting the root's.
+        """
+        return bool(self._loaded)
+
+    @property
+    def field_sources(self) -> Mapping[str, FieldSource]:
+        """Read-only map of this instance's leaf field names to their source.
+
+        Leaf-local: only the direct fields of this instance appear, never a
+        nested section container field — a loaded section publishes its own
+        map. Each source is the layer that supplied the value: `"environ"`,
+        `"dotenv"`, or `"dict"`; `"override"` for an explicit override; or
+        `"default"` when the field's own default (or `default_factory`) was
+        used, including a blank external value that fell back to it. Empty
+        on an unloaded instance.
+        """
+        return MappingProxyType(self._field_sources or {})
+
+    @property
+    def fields_set(self) -> frozenset[str]:
+        """Leaf field names an external source supplied, derived from `field_sources`.
+
+        Excludes fields whose source is `"default"`, so it names exactly the
+        fields carrying a value someone else provided. Empty on an unloaded
+        instance.
+        """
+        return frozenset(
+            name for name, source in (self._field_sources or {}).items() if source != "default"
+        )
 
     @classmethod
     def load(
@@ -1721,7 +1811,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
         logger.info(f"{cls.__name__} configuration loaded successfully")
         logger.debug(f"Loaded fields: {', '.join(cls._fields.keys())}")
 
-        instance._loaded = True
         instance._load_params = params
         return instance
 
@@ -1895,8 +1984,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 parent_section_chain=self._parent_section_chain,
             )
             # Loading, validation, and post_load() all ran against the staging
-            # clone; any failure above left this instance untouched.
-            staging._loaded = True
+            # clone, which also carries the staged load state (`_loaded` and
+            # `_field_sources`); any failure above left this instance untouched.
             staging._load_params = params
             _commit_staged_state(self, staging)
         finally:
@@ -1979,7 +2068,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # its own keys, never `os.environ`, so strict policies stay bounded
         # without a prefix.
         instance._load_fields(data, validate=validate, read_environ=True, is_root=True)
-        instance._loaded = True
         return instance
 
     @classmethod

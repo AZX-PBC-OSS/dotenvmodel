@@ -30,6 +30,12 @@ Public API:
       self-restoring override for test isolation
     - `DotEnvConfig.is_cached` / `DotEnvConfig.peek_cached`: Read-only cache
       probes that never trigger `load()`
+    - `DotEnvConfig.is_loaded` / `DotEnvConfig.field_sources` /
+      `DotEnvConfig.fields_set`: Read-only load state and leaf-local value
+      provenance, visible inside `post_load()`
+    - `FieldSource`: The literal set of value origins a field's provenance
+      can report (`"environ"`, `"dotenv"`, `"dict"`, `"override"`,
+      `"default"`)
     - `DotEnvConfig.env_prefix` / `DotEnvConfig.env_selector_var` /
       `DotEnvConfig.extra_policy` / `DotEnvConfig.extra_ignored_vars` /
       `DotEnvConfig.extra_ignored_prefixes`: Class-level settings for env-var
@@ -81,7 +87,7 @@ __url__ = "https://github.com/AZX-PBC-OSS/dotenvmodel"
 
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._schema import FieldSpec
-from dotenvmodel.config import DotEnvConfig
+from dotenvmodel.config import DotEnvConfig, FieldSource
 from dotenvmodel.describe import describe_configs, generate_env_example
 from dotenvmodel.diagnostics import UnknownEnvVar, find_unknown_env_vars
 from dotenvmodel.exceptions import (
@@ -123,6 +129,7 @@ __all__ = [
     "DotenvLayer",
     "Field",
     "FieldInfo",
+    "FieldSource",
     "FieldSpec",
     "HttpUrl",
     "Json",

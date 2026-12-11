@@ -441,6 +441,26 @@ Semantics:
 - The hook runs **only when every field loaded cleanly** — cross-field checks always see **coerced** values; constraint validation has also been applied unless you loaded with `validate=False` (which skips constraints but still runs the hook). A nested config's hook fires when the nested instance finishes loading, before the parent's hook; its returned errors flatten into the parent's collection. A `ValidationError` or `MultipleValidationErrors` **raised** (rather than returned) by a nested hook is treated the same way — its errors join the parent's collection like nested field failures: a single collected error is re-raised as-is (a solo raised `MultipleValidationErrors` surfaces as its bare member), several aggregate into `MultipleValidationErrors`.
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
 
+Because load state is committed before `post_load()` runs, the hook can also read `self.is_loaded`, `self.fields_set`, and `self.field_sources` to tell a value someone configured from one that fell back to its default. A nested section's hook sees that section's own leaf-local map, never the parent's:
+
+```python
+import logging
+
+from dotenvmodel import DotEnvConfig, Field
+
+logger = logging.getLogger(__name__)
+
+
+class ServiceConfig(DotEnvConfig):
+    api_key: str = Field(default="development-key")
+
+    def post_load(self) -> None:
+        if "api_key" not in self.fields_set:
+            logger.warning("api_key was not configured; using the development default")
+```
+
+See [Inspecting Load State and Provenance](loading.md#inspecting-load-state-and-provenance) for the full contract.
+
 !!! warning "Keep secrets out of error messages"
     The library applies sensitive-field redaction to per-field load errors for `SecretStr`, DSN types, collection types holding either, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 

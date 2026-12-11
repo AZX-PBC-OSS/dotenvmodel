@@ -534,6 +534,160 @@ class TestReload:
         assert config.middle.leaf.name == "  padded  "
 
 
+class TestReloadProvenance:
+    """reload() commits load state and provenance atomically with the values."""
+
+    def test_successful_reload_replaces_provenance(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PROV_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=8000)
+
+        monkeypatch.setenv("RELOAD_PROV_PORT", "9000")
+        config = Config.load(read_dotfiles=False)
+        assert dict(config.field_sources) == {"host": "default", "port": "environ"}
+        assert config.fields_set == frozenset({"port"})
+
+        monkeypatch.delenv("RELOAD_PROV_PORT")
+        monkeypatch.setenv("RELOAD_PROV_HOST", "example.com")
+        config.reload()
+
+        assert (config.host, config.port) == ("example.com", 8000)
+        assert dict(config.field_sources) == {"host": "environ", "port": "default"}
+        assert config.fields_set == frozenset({"host"})
+
+    def test_post_load_on_the_staging_clone_sees_the_staged_state(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PROV_"
+            value: str = Field(default="a")
+
+            def post_load(self) -> None:
+                self.seen_loaded = self.is_loaded
+                self.seen_sources = dict(self.field_sources)
+                self.seen_set = set(self.fields_set)
+
+        config = Config.load(read_dotfiles=False)
+        assert config.seen_sources == {"value": "default"}
+        assert config.seen_set == set()
+
+        monkeypatch.setenv("RELOAD_PROV_VALUE", "configured")
+        config.reload()
+
+        assert config.seen_loaded is True
+        assert config.seen_sources == {"value": "environ"}
+        assert config.seen_set == {"value"}
+
+    def test_validation_failure_leaves_provenance_untouched(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PROV_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=8000, ge=1, le=65535)
+
+        monkeypatch.setenv("RELOAD_PROV_HOST", "example.com")
+        monkeypatch.setenv("RELOAD_PROV_PORT", "9000")
+        config = Config.load(read_dotfiles=False)
+        sources_before = dict(config.field_sources)
+        fields_before = config.fields_set
+
+        monkeypatch.setenv("RELOAD_PROV_PORT", "99999")
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert config.is_loaded is True
+        assert dict(config.field_sources) == sources_before
+        assert config.fields_set == fields_before
+
+    def test_post_load_failure_leaves_provenance_untouched(self, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PROV_"
+            value: str = Field(default="good")
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.value == "bad":
+                    return [ValidationError(field_name="value", value="bad", error_msg="rejected")]
+                return None
+
+        monkeypatch.setenv("RELOAD_PROV_VALUE", "changed")
+        config = Config.load(read_dotfiles=False)
+        sources_before = dict(config.field_sources)
+
+        monkeypatch.setenv("RELOAD_PROV_VALUE", "bad")
+        with pytest.raises(ValidationError, match="rejected"):
+            config.reload()
+
+        assert config.is_loaded is True
+        assert dict(config.field_sources) == sources_before
+        assert config.value == "changed"
+
+    def test_failed_reload_on_bare_instance_leaves_it_unloaded(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PROV_"
+            host: str = Field()
+
+        config = Config()
+
+        with pytest.raises(MissingFieldError):
+            config.reload(read_dotfiles=False)
+
+        assert config.is_loaded is False
+        assert dict(config.field_sources) == {}
+        assert config.fields_set == frozenset()
+
+    def test_successful_reload_on_bare_instance_marks_it_loaded(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_BARE_"
+            value: str = Field(default="default")
+
+        config = Config()
+        monkeypatch.setenv("RELOAD_BARE_VALUE", "configured")
+
+        assert config.reload(read_dotfiles=False) is config
+        assert config.is_loaded is True
+        assert dict(config.field_sources) == {"value": "environ"}
+        assert config.fields_set == frozenset({"value"})
+
+    def test_root_hook_failure_preserves_nested_provenance_and_identity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "RELOAD_NESTED_"
+            value: str = Field(default="section-default")
+
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_ROOT_"
+            value: str = Field(default="root-default")
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.value == "reject":
+                    return [
+                        ValidationError(field_name="value", value=self.value, error_msg="rejected")
+                    ]
+                return None
+
+        monkeypatch.setenv("RELOAD_ROOT_VALUE", "initial-root")
+        monkeypatch.setenv("RELOAD_NESTED_VALUE", "initial-section")
+        config = Config.load(read_dotfiles=False)
+        section_before = config.section
+        root_sources_before = dict(config.field_sources)
+        section_sources_before = dict(config.section.field_sources)
+
+        monkeypatch.setenv("RELOAD_ROOT_VALUE", "reject")
+        monkeypatch.setenv("RELOAD_NESTED_VALUE", "changed-section")
+        with pytest.raises(ValidationError, match="rejected"):
+            config.reload()
+
+        assert config.value == "initial-root"
+        assert config.section is section_before
+        assert config.section.value == "initial-section"
+        assert dict(config.field_sources) == root_sources_before
+        assert dict(config.section.field_sources) == section_sources_before
+        assert config.fields_set == frozenset({"value"})
+        assert config.section.fields_set == frozenset({"value"})
+
+
 class TestReloadAtomicity:
     """A failed reload() discards the staged state; a successful one commits it."""
 

@@ -44,6 +44,48 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
     load_dotenv("/app/config/.env", override=True)
     ```
 
+## Inspecting Load State and Provenance
+
+Every instance exposes read-only load state, so callers — and `post_load()` hooks — can tell what was loaded without re-deriving precedence:
+
+- `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, or a successful `reload()`. A loaded nested section reports its own `True`.
+- `field_sources` — a read-only `Mapping[str, FieldSource]` from each direct leaf field to the layer that supplied its value: `"environ"` (the process environment), `"dotenv"` (the merged `.env` cascade), `"dict"` (`load_from_dict()`), `"override"` (an explicit override), or `"default"` (the field's own default or `default_factory` produced the value, including a blank external value that fell back to it).
+- `fields_set` — a `frozenset` of the leaf fields an external source supplied: exactly the fields in `field_sources` whose source is not `"default"`.
+
+```python
+import os
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+
+
+config = AppConfig.load(read_dotfiles=False)  # no APP_PORT in the environment
+assert config.is_loaded is True
+assert dict(config.field_sources) == {"port": "default"}
+assert config.fields_set == frozenset()
+
+os.environ["APP_PORT"] = "9000"
+config.reload()
+assert dict(config.field_sources) == {"port": "environ"}
+assert config.fields_set == frozenset({"port"})
+```
+
+The map is **leaf-local**: only this instance's own fields appear. A nested section container field is never listed on its parent — the section is a loaded instance and publishes its own `field_sources` and `fields_set`. Both views are read-only (mutating `field_sources` raises `TypeError`), `fields_set` is derived from `field_sources` so the two cannot disagree, and `reload()` commits them atomically with the values: a failed reload leaves the previous mappings untouched. Plain config instances (bare or loaded, nested sections included) survive `pickle.dumps()` / `pickle.loads()` with their provenance intact.
+
+`FieldSource` is exported from `dotenvmodel` for annotating that provenance:
+
+```python
+from dotenvmodel import FieldSource
+
+
+def provenance(config: AppConfig) -> dict[str, FieldSource]:
+    return dict(config.field_sources)
+```
+
 ## .env File Cascading
 
 When you call `load()`, dotenvmodel automatically reads `.env` files in a cascading order. Later files override earlier ones, giving you layered configuration from shared base values to local overrides.
@@ -548,7 +590,7 @@ config.reload(read_dotfiles=False)
 
 !!! info "A failed reload is atomic for instance state"
 
-    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, and recorded load parameters are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
+    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, recorded load parameters, and provenance (`is_loaded`, `field_sources`, `fields_set`) are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
 
     Both instance-bound `@field_validator` methods and `post_load()` execute against that temporary staging clone during `reload()`, not your live instance, and the clone's attributes are cleared once `reload()` completes. Hooks must not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks — register the instance after `load()` or `reload()` returns instead.
 

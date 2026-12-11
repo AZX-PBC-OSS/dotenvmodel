@@ -7,4 +7,10 @@ its schema as data through the `iter_fields()`, `env_var_names()`, and
 `env_prefixes()` classmethods, and an instance exposes the plaintext secrets it
 holds through `iter_sensitive_values()`.
 
+Each instance also reports its load state through the read-only `is_loaded`
+boolean, its leaf-local `field_sources` mapping (each direct field's
+[`FieldSource`][dotenvmodel.config.FieldSource]), and `fields_set` — the leaf
+fields an external source supplied. The three are visible inside `post_load()`,
+are committed atomically by `reload()`, and are preserved by pickling.
+
 ::: dotenvmodel.config
