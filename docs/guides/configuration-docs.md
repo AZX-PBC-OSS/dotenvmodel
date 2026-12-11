@@ -134,17 +134,13 @@ from dotenvmodel import DotEnvConfig, Field, SecretStr
 class AppConfig(DotEnvConfig):
     env_prefix = "APP_"
 
-    api_url: str = Field(
-        description="API URL", example="https://api.example.com/v1"
-    )
+    api_url: str = Field(description="API URL", example="https://api.example.com/v1")
     api_key: SecretStr = Field(
         default=SecretStr("change_me_in_production"),
         description="API key",
         example="sk-your-key-here",
     )
-    region: str = Field(
-        default="us-east-1", description="Region", example="eu-west-1"
-    )
+    region: str = Field(default="us-east-1", description="Region", example="eu-west-1")
 ```
 
 **Table, Markdown, and HTML** add a seventh `Example` column when at least one rendered field declares an example. Fields that declare none show `-`, and an explicitly empty example renders as `""` so it stays distinguishable from no example. When no field declares one, these formats omit the column and render exactly as before.
@@ -199,6 +195,49 @@ json.loads(AppConfig.describe(output_format="json"))["fields"]
 Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output. In that mode a nested section is rendered as one opaque, non-loadable placeholder row (e.g. `# APP_OIDC=OIDCSettings(issuer=None)` showing the section's repr) rather than as settable environment variables — only the recursive output's leaf env vars load back.
 
 `Optional[NestedConfig]` / `NestedConfig | None` is expanded the same way, one leaf row per real env var. When the section may legitimately be absent (`Field()` / `default=None`), its leaves are never reported as required. When the section is explicitly required (`Field(...)`, `Required`, or bare `...`) and has no absentable enclosing section, required leaves inside it are reported as required (and emitted uncommented in `.env.example`); if every leaf inside a required optional section has a default, each leaf stays non-required and carries an `activates required section '<path>'` constraint so both `describe()` and `.env.example` show that at least one variable in that section must be set. `recursive=False` keeps any nested section as one opaque placeholder row.
+
+## Embedding Generated Docs in a Larger Page
+
+Markdown output defaults to a level-2 root heading (`## AppConfig`) so it reads as a standalone section. When the generated table is one part of a larger documentation page, set `heading_level` (1–6) to fit it under that page's own hierarchy, and `group_by_section=True` to give every nested config section its own subheading and table instead of one flat table:
+
+```python
+class OIDCSettings(DotEnvConfig):
+    env_prefix = "APP_OIDC_"
+    issuer: str = Field(default="")
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+    oidc: OIDCSettings = Field(default_factory=OIDCSettings)
+
+
+print(AppConfig.describe(output_format="markdown", heading_level=3, group_by_section=True))
+```
+
+```markdown
+### AppConfig (prefix: `APP\_`)
+
+| ENV Variable | Type | Required | Default | Description | Constraints |
+|--------------|------|----------|---------|-------------|-------------|
+| APP\_PORT | `int` | No | `8000` | \- | - |
+
+#### Section: oidc
+
+| ENV Variable | Type | Required | Default | Description | Constraints |
+|--------------|------|----------|---------|-------------|-------------|
+| APP\_OIDC\_ISSUER | `str` | No | `""` | \- | - |
+```
+
+Section subheadings render one level below the root heading, so `heading_level=6` cannot be combined with `group_by_section=True`; that combination raises `ValueError` instead of collapsing the section titles onto the root level. `heading_level` outside 1–6 raises `ValueError` and a non-`int` (including `bool`) raises `TypeError`.
+
+The same controls exist on `describe_single()` and `describe_configs()`. `group_by_section` is supported by the `markdown` and `dotenv` formats; asking for it with `table`, `html`, or `json` raises `ValueError` rather than silently producing an ungrouped table.
+
+`include_validators=False` removes every `validator=<name>` entry from the constraints column. The remaining constraints are unchanged, so internal hook names stay out of published documentation without losing the documented rules:
+
+```python
+AppConfig.describe(output_format="markdown", include_validators=False)
+```
 
 ## Inspecting the Schema Programmatically
 
@@ -303,7 +342,7 @@ AppConfig.describe(output_format="markdown", line_ending="\r\n")
 AppConfig.describe(output_format="markdown", line_ending="\r")
 ```
 
-If `line_ending` is `None` (default), the platform default (`os.linesep`) is used.
+If `line_ending` is `None` (default), the platform default (`os.linesep`) is used. `generate_env_example()` accepts the same keyword.
 
 ## Generating `.env.example` Files
 
@@ -372,6 +411,78 @@ The `.env.example` file includes:
 - **Commented defaults** — Optional fields are commented out with their default values
 - **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; on a `Field(sensitive=True)` field the default, declared `Enum`/`Literal` member values, and `choices` render `<secret>`, and the field is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
 
+### Formatting Controls
+
+`generate_env_example()` accepts keywords that tune the template for a specific workflow:
+
+| Option | Default | Effect |
+|---|---|---|
+| `output` | `None` | File path to write as well as return. |
+| `recursive` | `True` | Descend into nested config sections and emit each leaf's real env var. |
+| `line_ending` | platform default | Line ending used throughout the file. |
+| `comment_required` | `False` | Write a required field's value line as `# VAR=` instead of active `VAR=`. |
+| `include_header` | `True` | Emit the `# Configuration for ...` / prefix banner. |
+| `include_validators` | `True` | Include `validator=<name>` in the constraints comment. |
+| `group_by_section` | `False` | Emit a `# Section: <dotted>` banner before each nested section. |
+
+```python
+class DatabaseConfig(DotEnvConfig):
+    env_prefix = "DB_"
+    host: str = Field(description="Database host")
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    api_key: str = Field(description="API key")
+    port: int = Field(default=8000, ge=1, le=65535)
+    database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+
+
+print(
+    AppConfig.generate_env_example(
+        comment_required=True,
+        include_header=False,
+        include_validators=False,
+        group_by_section=True,
+    )
+)
+```
+
+```bash
+# API key
+# Type: str
+# Example: APP_API_KEY=your_value_here
+# APP_API_KEY=
+
+# Type: int | Constraints: ge=1, le=65535
+# APP_PORT=8000
+
+# Section: database
+
+# Database host
+# Type: str
+# Example: DB_HOST=your_value_here
+# DB_HOST=
+```
+
+With `comment_required=True`, a required variable is still documented but commented out, leaving it unset rather than supplying an empty string. Real required values must still be provided before loading. `group_by_section=True` only changes output with `recursive=True`; with `recursive=False` a nested section is already a single opaque row, so there are no leaf sections to group.
+
+### Combining Multiple Configurations
+
+Pass a sequence of config classes to render one `.env.example` for an application with several configuration roots. Every entry is validated before any rendering or file I/O, and the blocks appear in the order given, separated by one blank line:
+
+```python
+from dotenvmodel import generate_env_example
+
+generate_env_example(
+    [AppConfig, DatabaseConfig],
+    output=".env.example",
+    comment_required=True,
+)
+```
+
+Each class keeps its own `# Configuration for ...` header and prefix scope. An empty sequence returns `""`. The same call through `AppConfig.generate_env_example()` remains the single-class form and is identical to `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. A non-class entry, a bare `DotEnvConfig`, a string, or a mapping raises `TypeError` naming only the offending type.
+
 ### How default values are rendered
 
 Defaults render in the format dotenvmodel itself parses, so uncommenting a default line round-trips — for joined collections, `dict` pairs, JSON, `Enum` values, and unquoted strings for non-`str` fields — as long as no value contains the field's `separator`, no `dict` key contains `=` (a value containing `=` round-trips fine: pairs split on the first `=` only), and no value contains `${` unless the field's default is a literal `str`, a `Literal` `str` value, or a `Literal` `bytes` value. `a,b` parses back as `["a", "b"]`, but a value that itself contains a comma would split incorrectly. For data whose values may contain the delimiter, use a `Json[...]` field instead. On non-`Json[...]` fields, `timedelta`, `datetime`, `date`, `Decimal`, and `UUID` defaults render in their `.env` wire forms — ISO-8601 durations (`PT30M`, `P1D`), `isoformat()` timestamps and dates (`2025-06-01T00:00:00`, `2025-01-15`), `str(Decimal)` strings (preserving precision, exponent notation, and `Infinity`/`NaN`), and canonical UUID strings — both top-level and as `list`/`set`/`tuple` items and `dict` keys and values, so uncommenting them loads back the exact typed value. The `table`, `markdown`, `html`, and `json` formats keep the 1.x display rendering for these types (`1:00:00`, `datetime.datetime(2024, 1, 1, 12, 30)`, `Decimal('19.99')`, `UUID('...')`); only the `dotenv` format departs from it. `Enum` members render as their value strings — including mixed-in enums (`class DurationChoice(timedelta, Enum)`) and plain enums wrapping scalars — which is the form the loader matches on reload, whatever the member wraps. A `Path` default renders `Path('/tmp/data')` in the display formats; the `dotenv` format renders the plain path (`/tmp/data`) so an uncommented example loads back (paths are resolved to absolute paths at load time by default). A path containing dotenv-significant characters is quoted, and one containing `${` is emitted with the doubled-brace escape (`/srv/${{HOST}`), so the interpolator leaves it literal instead of resolving it. That escape covers a top-level `Path` default, a top-level `Literal` `str` default, and a `Literal` `bytes` default (top-level and as a collection item). `load()` interpolates a plain literal `str` default as a template but leaves every other kind verbatim, so any other default containing `${` — a collection, `dict`, `Json[...]`, `Enum`, or `default_factory` value — is emitted unescaped and the file layer resolves it on reload: keep `${` out of those defaults, or set the value through the environment.
@@ -429,15 +540,10 @@ Generate `.env.example` files automatically so new developers know exactly what 
 # Generate .env.example with helpful comments and type information
 AppConfig.generate_env_example(output=".env.example")
 
-# Or combine multiple configs
-from dotenvmodel import describe_configs
+# Or combine every configuration root into one template
+from dotenvmodel import generate_env_example
 
-with open(".env.example", "w") as f:
-    f.write("# Application Configuration\n\n")
-    f.write("# Copy this file to .env and fill in the values\n\n")
-    for config_cls in [AppConfig, DatabaseConfig, RedisConfig]:
-        f.write(config_cls.generate_env_example())
-        f.write("\n\n")
+generate_env_example([AppConfig, DatabaseConfig, RedisConfig], output=".env.example")
 ```
 
 ### CI Configuration Validation

@@ -1082,6 +1082,21 @@ print(Settings.describe(output_format="dotenv"))
 
 Pass `recursive=False` to `describe()` or `generate_env_example()` for the shallow, one-row-per-top-level-field output. In that mode a nested section is rendered as one opaque, non-loadable placeholder row (e.g. `# WARDEN_OIDC=OIDCSettings(...)` showing the section's repr) rather than as settable environment variables — only the recursive output's leaf env vars load back.
 
+### Markdown Heading and Section Controls
+
+Markdown output defaults to a level-2 root heading. `heading_level` (1–6) lets the generated table sit correctly inside a larger documentation page, and `group_by_section=True` gives each nested config section its own subheading and table. `include_validators=False` drops `validator=<name>` entries while keeping every other constraint.
+
+```python
+Settings.describe(
+    output_format="markdown",
+    heading_level=3,
+    group_by_section=True,  # `#### Section: oidc` and its own table
+    include_validators=False,
+)
+```
+
+Section subheadings render one level below the root, so `heading_level=6` with `group_by_section=True` raises `ValueError`; a non-`int` `heading_level` or one outside 1–6 is rejected too. `group_by_section` is supported for `markdown` and `dotenv` output only, and raises `ValueError` for `table`, `html`, or `json` rather than silently rendering an ungrouped table. The same keywords are accepted by `describe_configs()`.
+
 ### Truncating Values
 
 Long values, descriptions, and constraints are truncated in the `table` and `markdown` formats by default; `json`, `dotenv`, and `html` render them in full. The `truncate` keyword overrides this per call:
@@ -1173,6 +1188,18 @@ The `.env.example` file includes:
 - **Commented defaults** - Optional fields are commented out with their default values
 - **Secret handling** - SecretStr fields are masked appropriately
 
+`generate_env_example()` also accepts `line_ending`, `comment_required` (write required value lines as `# VAR=`), `include_header` (omit the `# Configuration for ...` banner), `include_validators` (hide `validator=<name>` from the constraints comment), and `group_by_section` (emit a `# Section: <dotted>` banner before each nested section).
+
+Pass a list of config classes to render one combined `.env.example`; every entry is validated before rendering or file I/O, blocks appear in order separated by one blank line, and an empty list returns `""`:
+
+```python
+from dotenvmodel import generate_env_example
+
+generate_env_example([AppConfig, DatabaseConfig], output=".env.example", comment_required=True)
+```
+
+`AppConfig.generate_env_example()` keeps its single-class form and matches `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output.
+
 ### Document Multiple Configurations
 
 Use `describe_configs()` to document multiple related configuration classes:
@@ -1206,15 +1233,10 @@ print(all_docs)
 # Generate .env.example with helpful comments and type information
 AppConfig.generate_env_example(output=".env.example")
 
-# Or combine multiple configs
-from dotenvmodel import describe_configs
+# Or combine every configuration root into one template
+from dotenvmodel import generate_env_example
 
-with open(".env.example", "w") as f:
-    f.write("# Application Configuration\n\n")
-    f.write("# Copy this file to .env and fill in the values\n\n")
-    for config_cls in [AppConfig, DatabaseConfig, RedisConfig]:
-        f.write(config_cls.generate_env_example())
-        f.write("\n\n")
+generate_env_example([AppConfig, DatabaseConfig, RedisConfig], output=".env.example")
 ```
 
 **2. CI Configuration Validation:**

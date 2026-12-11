@@ -17,7 +17,7 @@ from dotenvmodel import (
     SecretStr,
     describe_configs,
 )
-from dotenvmodel.describe import FieldDescription, describe_class
+from dotenvmodel.describe import FieldDescription, describe_class, describe_single
 from dotenvmodel.describe.formatters import (
     MAX_WIDTHS,
     TRUNCATE_THRESHOLD_MEDIUM,
@@ -811,6 +811,133 @@ class TestDescribeFormats:
             Config.describe(output_format="xml")  # type: ignore
 
 
+class TestMarkdownLayoutControls:
+    """Root heading depth and grouped-section layout for Markdown docs."""
+
+    @pytest.mark.parametrize("level", [1, 2, 3, 4, 5, 6])
+    def test_root_heading_uses_heading_level(self, level: int) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        output = Config.describe(output_format="markdown", heading_level=level)
+
+        assert output.splitlines()[0] == f"{'#' * level} Config"
+        assert [line for line in output.splitlines() if line.startswith("#")] == [
+            output.splitlines()[0]
+        ]
+
+    def test_custom_heading_level_applies_to_an_empty_config(self) -> None:
+        class Config(DotEnvConfig):
+            pass
+
+        output = Config.describe(output_format="markdown", heading_level=4)
+
+        assert output.startswith("#### Config")
+        assert "No fields defined." in output
+
+    @pytest.mark.parametrize("value", [True, False, "3", 3.0, None])
+    def test_non_int_heading_level_is_rejected(self, value: object) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        with pytest.raises(TypeError, match="heading_level must be an int"):
+            Config.describe(
+                output_format="markdown",
+                heading_level=value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    @pytest.mark.parametrize("value", [0, 7, -1])
+    def test_out_of_range_heading_level_is_rejected(self, value: int) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        with pytest.raises(ValueError, match="between 1 and 6"):
+            Config.describe(output_format="markdown", heading_level=value)
+
+    def test_heading_level_is_validated_in_every_format(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        with pytest.raises(ValueError, match="between 1 and 6"):
+            Config.describe(output_format="table", heading_level=0)
+
+    def test_grouping_at_the_deepest_heading_is_rejected(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        with pytest.raises(ValueError, match="heading_level=6"):
+            Config.describe(output_format="markdown", heading_level=6, group_by_section=True)
+
+        assert Config.describe(output_format="markdown", heading_level=6).startswith(
+            "###### Config"
+        )
+
+    @pytest.mark.parametrize("output_format", ["table", "html", "json"])
+    def test_group_by_section_is_rejected_for_formats_without_sections(
+        self, output_format: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        with pytest.raises(ValueError, match="group_by_section is only supported"):
+            Config.describe(
+                output_format=output_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                group_by_section=True,
+            )
+
+    def test_grouping_a_flat_config_matches_the_ungrouped_table(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+            debug: bool = Field(default=False)
+
+        grouped = Config.describe(output_format="markdown", group_by_section=True)
+
+        assert grouped == Config.describe(output_format="markdown")
+
+    def test_describe_single_forwards_the_heading_level(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        output = describe_single(Config, output_format="markdown", heading_level=3)
+
+        assert output.startswith("### Config")
+
+
+class TestIncludeValidators:
+    """`include_validators=False` hides hook names but keeps every other constraint."""
+
+    @pytest.mark.parametrize("output_format", ["table", "markdown", "json", "html", "dotenv"])
+    def test_false_hides_the_validator_name_in_every_describe_format(
+        self, output_format: str
+    ) -> None:
+        def mycheck(value: object, ctx: object) -> object:
+            return value
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, ge=1, validator=mycheck)  # type: ignore[arg-type]
+
+        hidden = Config.describe(
+            output_format=output_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            include_validators=False,
+        )
+        documented = Config.describe(
+            output_format=output_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        )
+
+        assert "validator=" not in hidden
+        assert "ge=1" in hidden
+        assert "validator=mycheck" in documented
+
+    def test_format_constraints_only_drops_the_validator_entry(self) -> None:
+        def mycheck(value: object, ctx: object) -> object:
+            return value
+
+        info = FieldInfo(ge=1, validator=mycheck)  # type: ignore[arg-type]
+
+        assert format_constraints(info, include_validators=False) == "ge=1"
+        assert format_constraints(info) == "ge=1, validator=mycheck"
+
+
 class TestExampleColumn:
     """A declared `example` adds a conditional Example column to display formats."""
 
@@ -1005,6 +1132,62 @@ class TestDescribeConfigs:
         """Test describing empty list of classes."""
         output = describe_configs([])
         assert "No configuration classes provided" in output
+
+    def test_layout_controls_forward_to_every_configuration(self) -> None:
+        class Database(DotEnvConfig):
+            env_prefix = "DB_"
+            host: str = Field(default="localhost")
+
+        class App(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000)
+            database: Database = Field(default_factory=Database)
+
+        class Cache(DotEnvConfig):
+            env_prefix = "CACHE_"
+            ttl: int = Field(default=60)
+
+        output = describe_configs(
+            [App, Cache],
+            output_format="markdown",
+            heading_level=3,
+            group_by_section=True,
+        )
+
+        assert "### App" in output
+        assert "### Cache" in output
+        assert "#### Section: database" in output
+        assert output.count("| ENV Variable |") == 3
+
+    def test_include_validators_false_reaches_the_json_output(self) -> None:
+        def my_check(value: object, ctx: object) -> object:
+            return value
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, ge=1, validator=my_check)  # type: ignore[arg-type]
+
+        data = json.loads(
+            describe_configs([Config], output_format="json", include_validators=False)
+        )
+
+        assert "validator=" not in data[0]["fields"][0]["constraints"]
+        assert "ge=1" in data[0]["fields"][0]["constraints"]
+
+    def test_include_validators_false_reaches_rendered_output(self) -> None:
+        def my_check(value: object, ctx: object) -> object:
+            return value
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, ge=1, validator=my_check)  # type: ignore[arg-type]
+
+        output = describe_configs([Config], output_format="markdown", include_validators=False)
+
+        assert "validator=" not in output
+        assert "ge=1" in output
+
+    def test_invalid_layout_is_rejected_before_the_empty_list_shortcut(self) -> None:
+        with pytest.raises(ValueError, match="between 1 and 6"):
+            describe_configs([], heading_level=7)
 
 
 class TestEdgeCases:
@@ -1905,10 +2088,13 @@ class TestFileExport:
 
         output_file = tmp_path / "configs.md"
         result = describe_configs(
-            [Config1, Config2], output_format="markdown", output=str(output_file)
+            [Config1, Config2],
+            output_format="markdown",
+            output=str(output_file),
+            line_ending="\r\n",
         )
 
-        assert output_file.exists()
+        assert output_file.read_bytes() == result.encode("utf-8")
         assert "Config1" in result
         assert "Config2" in result
 

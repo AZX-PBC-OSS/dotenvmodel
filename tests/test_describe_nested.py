@@ -475,6 +475,119 @@ class TestRecursiveDescribe:
         )
 
 
+class TestGroupedSectionMarkdown:
+    """group_by_section splits nested leaves into their own Markdown tables."""
+
+    def test_root_fields_and_each_nested_section_get_their_own_table(self) -> None:
+        output = Outer.describe(output_format="markdown", group_by_section=True, line_ending="\n")
+        lines = output.splitlines()
+
+        assert lines[0] == r"## Outer (prefix: `APP\_`)"
+        assert "### Section: section" in lines
+        assert output.count("| ENV Variable |") == 2
+
+        subheading = lines.index("### Section: section")
+        root_row = next(line for line in lines if r"APP\_NAME" in line)
+        nested_rows = [line for line in lines if r"APP\_SECTION\_" in line]
+        assert lines.index(root_row) < subheading
+        assert all(lines.index(row) > subheading for row in nested_rows)
+
+    def test_section_subheading_is_one_level_below_the_root(self) -> None:
+        output = Outer.describe(
+            output_format="markdown", heading_level=1, group_by_section=True, line_ending="\n"
+        )
+
+        assert output.startswith("# Outer")
+        assert "\n## Section: section\n" in output
+
+    def test_deeply_nested_section_path_is_escaped_in_the_subheading(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "APP_INNER_"
+            value: int = Field(default=1)
+
+        class Middle(DotEnvConfig):
+            env_prefix = "APP_MIDDLE_"
+            inner_section: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            middle_section: Middle = Field(default_factory=Middle)
+
+        output = Root.describe(output_format="markdown", group_by_section=True, line_ending="\n")
+
+        assert r"### Section: middle\_section\.inner\_section" in output
+        assert output.count("| ENV Variable |") == 1
+
+    def test_config_with_only_nested_fields_skips_the_empty_root_table(self) -> None:
+        class Wrapper(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section = Field(default_factory=Section)
+
+        output = Wrapper.describe(output_format="markdown", group_by_section=True, line_ending="\n")
+        lines = output.splitlines()
+
+        assert lines[0].startswith("## Wrapper")
+        assert lines[1] == ""
+        assert lines[2] == "### Section: section"
+        assert output.count("| ENV Variable |") == 1
+
+    def test_recursive_false_keeps_the_single_opaque_table(self) -> None:
+        output = Outer.describe(
+            output_format="markdown", recursive=False, group_by_section=True, line_ending="\n"
+        )
+
+        assert "Section:" not in output
+        assert output.count("| ENV Variable |") == 1
+        assert r"APP\_SECTION" in output
+
+    def test_dotenv_grouping_emits_one_banner_per_nested_section(self) -> None:
+        grouped = Outer.describe(output_format="dotenv", group_by_section=True, line_ending="\n")
+        ungrouped = Outer.describe(output_format="dotenv", line_ending="\n")
+
+        assert grouped.count("# Section: section") == 1
+        assert grouped.index("# Section: section") < grouped.index("# APP_SECTION_PORT")
+        assert grouped.index("# Section: section") > grouped.index("# APP_NAME")
+        assert grouped.replace("# Section: section\n\n", "") == ungrouped
+
+    def test_root_group_precedes_sections_when_a_nested_section_is_declared_first(self) -> None:
+        class NestedFirst(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section = Field(default_factory=Section)
+            last: int = Field(default=2)
+
+        markdown = NestedFirst.describe(
+            output_format="markdown", group_by_section=True, line_ending="\n"
+        )
+        dotenv = NestedFirst.describe(
+            output_format="dotenv", group_by_section=True, line_ending="\n"
+        )
+
+        assert markdown.index(r"APP\_LAST") < markdown.index("### Section: section")
+        assert dotenv.index("# APP_LAST") < dotenv.index("# Section: section")
+
+    def test_interleaved_top_level_fields_stay_in_one_root_group(self) -> None:
+        class Interleaved(DotEnvConfig):
+            env_prefix = "APP_"
+            first: int = Field(default=1)
+            section: Section = Field(default_factory=Section)
+            last: int = Field(default=2)
+
+        markdown = Interleaved.describe(
+            output_format="markdown", group_by_section=True, line_ending="\n"
+        )
+        root_table = markdown.split("### Section: section")[0]
+
+        assert markdown.count("| ENV Variable |") == 2
+        assert r"APP\_FIRST" in root_table
+        assert r"APP\_LAST" in root_table
+
+        dotenv = Interleaved.describe(
+            output_format="dotenv", group_by_section=True, line_ending="\n"
+        )
+        assert dotenv.index("# APP_FIRST") < dotenv.index("# Section: section")
+        assert dotenv.index("# APP_LAST") < dotenv.index("# Section: section")
+
+
 class TestTruncate:
     """`truncate` defaults per format and overrides it on every entry point."""
 

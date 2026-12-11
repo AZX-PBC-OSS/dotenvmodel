@@ -427,8 +427,14 @@ def format_constraints(
     class_strip_strings: bool = False,
     *,
     required_section_activation: collections.abc.Sequence[str] = (),
+    include_validators: bool = True,
 ) -> str:
-    """Format field constraints as a readable string."""
+    """Format field constraints as a readable string.
+
+    ``include_validators=False`` omits the ``validator=<name>`` entry, which
+    keeps a generated document or ``.env.example`` free of internal hook names
+    while every other constraint still renders.
+    """
     if field_type is not None:
         field_type = resolve_type_aliases(field_type)
     constraints: list[str] = []
@@ -550,7 +556,7 @@ def format_constraints(
         if not field_info.url_unquote and _url_unquote_applies_to(field_type):
             constraints.append(f"url_unquote={field_info.url_unquote}")
 
-    if field_info.validator is not None:
+    if field_info.validator is not None and include_validators:
         constraints.append(f"validator={_validator_name(field_info.validator)}")
 
     if field_info.sensitive:
@@ -1227,6 +1233,7 @@ def describe_class(
     *,
     recursive: bool = True,
     dotenv: bool = False,
+    include_validators: bool = True,
 ) -> tuple[str, str, list[FieldDescription]]:
     """Extract field descriptions from a config class.
 
@@ -1248,6 +1255,8 @@ def describe_class(
             emitted unescaped, so an uncommented line interpolates them on
             reload unless the default is a plain literal `str` — the one kind
             `load()` interpolates too.
+        include_validators: Whether `validator=<name>` entries appear in the
+            constraints string. `False` hides internal hook names.
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)
@@ -1275,6 +1284,7 @@ def describe_class(
             field_type=leaf.field_type,
             class_strip_strings=leaf.strip_strings,
             required_section_activation=leaf.required_section_activation,
+            include_validators=include_validators,
         )
         description = field_info.description or "-"
 

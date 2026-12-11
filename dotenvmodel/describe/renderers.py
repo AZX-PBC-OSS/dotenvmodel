@@ -39,6 +39,58 @@ def _shows_example_column(fields: list[FieldDescription]) -> bool:
     return any(field.example is not None for field in fields)
 
 
+def _section_groups(fields: list[FieldDescription]) -> list[tuple[str, list[FieldDescription]]]:
+    """Group rendered fields by the parent of their dotted ``field_name``.
+
+    Grouping derives from the already-flattened field list, so no second
+    schema walk happens here. A root group (``""``) holds top-level fields; a
+    nested section's group is named for its dotted path (``"oidc"``,
+    ``"oidc.advanced"``). The root group comes first whenever it exists, so
+    its fields stay under the root heading; nested sections then appear once,
+    in first-declaration order. Fields keep their declaration order within
+    their section, so an opt-in group is never split by a later field.
+    """
+    groups: dict[str, list[FieldDescription]] = {}
+    for field in fields:
+        groups.setdefault(field.field_name.rpartition(".")[0], []).append(field)
+
+    root_fields = groups.pop("", None)
+    ordered = list(groups.items())
+    if root_fields is not None:
+        ordered.insert(0, ("", root_fields))
+    return ordered
+
+
+def validate_heading_level(heading_level: object) -> int:
+    """Return *heading_level* when it is a usable Markdown heading depth.
+
+    ``bool`` is rejected explicitly: it is an ``int`` subclass, and
+    ``heading_level=True`` would silently render an ``#`` heading. The bound is
+    Markdown's own: only ``1`` through ``6`` have a defined meaning.
+    """
+    if isinstance(heading_level, bool) or not isinstance(heading_level, int):
+        raise TypeError(f"heading_level must be an int, got {type(heading_level).__name__}")
+    if not 1 <= heading_level <= 6:
+        raise ValueError(f"heading_level must be between 1 and 6, got {heading_level}")
+    return heading_level
+
+
+def validate_markdown_layout(heading_level: object, group_by_section: bool) -> int:
+    """Validate the Markdown heading layout and return the root heading level.
+
+    Grouped sections render one level below the root heading, so depth 6 has
+    no room for them; rejecting that combination keeps the emitted document
+    hierarchy from collapsing section titles onto the root level.
+    """
+    level = validate_heading_level(heading_level)
+    if group_by_section and level == 6:
+        raise ValueError(
+            "group_by_section renders section headings at heading_level + 1, so "
+            "heading_level=6 would collapse them onto the root level; use a level from 1 to 5"
+        )
+    return level
+
+
 def _display_example(example: str | None) -> str:
     """Render a declared example for a display table cell.
 
@@ -153,32 +205,15 @@ def escape_markdown(text: str) -> str:
     return text
 
 
-def render_markdown(
-    class_name: str,
-    prefix: str,
-    fields: list[FieldDescription],
-    line_ending: str,
-) -> str:
-    """Render fields as Markdown table."""
-    if not fields:
-        return f"## {class_name}{line_ending}{line_ending}No fields defined.{line_ending}"
-
-    lines: list[str] = []
-
-    title = class_name
-    if prefix:
-        title += f" (prefix: `{escape_markdown(prefix)}`)"
-    lines.append(f"## {title}")
-    lines.append("")
-
+def _markdown_table_lines(fields: list[FieldDescription]) -> list[str]:
+    """Render one Markdown table, header included, for *fields*."""
     header = "| ENV Variable | Type | Required | Default | Description | Constraints |"
     divider = "|--------------|------|----------|---------|-------------|-------------|"
     show_example = _shows_example_column(fields)
     if show_example:
         header += " Example |"
         divider += "---------|"
-    lines.append(header)
-    lines.append(divider)
+    lines = [header, divider]
 
     for f in fields:
         required_str = "Yes" if f.required else "No"
@@ -206,6 +241,46 @@ def render_markdown(
             row += f" {example} |"
         lines.append(row)
 
+    return lines
+
+
+def render_markdown(
+    class_name: str,
+    prefix: str,
+    fields: list[FieldDescription],
+    line_ending: str,
+    *,
+    heading_level: int = 2,
+    group_by_section: bool = False,
+) -> str:
+    """Render fields as one or more Markdown tables.
+
+    ``heading_level`` sets the root heading depth (default the historical
+    ``##``). With ``group_by_section`` true, top-level fields render under the
+    root heading and each nested section gets a subheading one level deeper,
+    followed by its own table, so the generated document can be embedded in a
+    larger Markdown hierarchy. Sections derive from the already-flattened
+    ``field_name`` paths.
+    """
+    level = validate_markdown_layout(heading_level, group_by_section)
+    hashes = "#" * level
+    if not fields:
+        return f"{hashes} {class_name}{line_ending}{line_ending}No fields defined.{line_ending}"
+
+    title = class_name
+    if prefix:
+        title += f" (prefix: `{escape_markdown(prefix)}`)"
+
+    lines: list[str] = [f"{hashes} {title}", ""]
+    groups = _section_groups(fields) if group_by_section else [("", fields)]
+    for index, (section, section_fields) in enumerate(groups):
+        if index:
+            lines.append("")
+        if section:
+            lines.append(f"{'#' * (level + 1)} Section: {escape_markdown(section)}")
+            lines.append("")
+        lines.extend(_markdown_table_lines(section_fields))
+
     return line_ending.join(lines)
 
 
@@ -230,6 +305,10 @@ def render_dotenv(
     line_ending: str,
     include_descriptions: bool = True,
     include_examples: bool = True,
+    *,
+    comment_required: bool = False,
+    include_header: bool = True,
+    group_by_section: bool = False,
 ) -> str:
     """Render fields as a .env.example file.
 
@@ -241,68 +320,99 @@ def render_dotenv(
     ``VAR=`` line is never pre-filled. ``include_examples=False`` suppresses
     the generic and declared ``# Example:`` hint lines, but not the masked
     sensitive placeholder value line.
+
+    ``comment_required`` renders a required field's value line commented out
+    (``# VAR=``), leaving it unset rather than supplying an empty string.
+    ``include_header=False`` omits the ``# Configuration for ...`` banner.
+    ``group_by_section`` emits a ``# Section: <dotted>`` banner before each
+    nested section, derived from the already-flattened ``field_name`` paths.
     """
     lines: list[str] = []
 
-    lines.append(f"# Configuration for {class_name}")
-    if prefix:
-        if all(field.env_var.startswith(prefix) for field in fields):
-            lines.append(f"# All variables prefixed with: {prefix}")
-        else:
-            lines.append(f"# Top-level env_prefix: {prefix}")
-    lines.append("")
-
-    for field in fields:
-        if include_descriptions and field.description and field.description != "-":
-            lines.append(f"# {field.description}")
-
-        type_info = f"# Type: {field.type_name}"
-        if field.constraints and field.constraints != "-":
-            type_info += f" | Constraints: {field.constraints}"
-        lines.append(type_info)
-
-        # Type-based Example lines cover only the cases where the value line
-        # below shows nothing useful: required fields (default "-") and empty
-        # defaults (""). Any other default is already shown on the value
-        # line, so an Example line would be a duplicate. An author-declared
-        # example replaces the type-based hint and is written for every
-        # non-sensitive-placeholder field. Unknowable defaults (a raising
-        # factory renders SET_PER_ENVIRONMENT), secrets, and None defaults get
-        # no type-based Example line.
-        secret_default = not field.required and field.default == "<secret>"
-        if field.example is not None:
-            if include_examples and not secret_default:
-                lines.append(f"# Example: {field.env_var}={field.example}")
-        elif include_examples and field.default in ("", "-"):
-            if field.type_name.startswith("list["):
-                sep = field.separator
-                lines.append(f"# Example: {field.env_var}=value1{sep}value2{sep}value3")
-            elif field.type_name == "int":
-                lines.append(f"# Example: {field.env_var}=8000")
-            elif field.type_name == "bool":
-                lines.append(f"# Example: {field.env_var}=true")
-            elif field.type_name == "str":
-                lines.append(f"# Example: {field.env_var}=your_value_here")
-
-        if field.required:
-            lines.append(f"{field.env_var}=")
-        elif secret_default:
-            # A masked default never reaches the file; the public placeholder
-            # (author-declared or generic) stands in for it.
-            placeholder = "your_secret_here" if field.example is None else field.example
-            lines.append(f"# {field.env_var}={placeholder}")
-        elif field.default and field.default not in ("-", "None"):
-            lines.append(f"# {field.env_var}={field.default}")
-        else:
-            # A "None" default lands here on purpose: "KEY=None" fails
-            # coercion for non-str fields when uncommented, and env
-            # files cannot express None — the empty value (which
-            # Optional fields map back to None) is the honest render.
-            lines.append(f"# {field.env_var}=")
-
+    if include_header:
+        lines.append(f"# Configuration for {class_name}")
+        if prefix:
+            if all(field.env_var.startswith(prefix) for field in fields):
+                lines.append(f"# All variables prefixed with: {prefix}")
+            else:
+                lines.append(f"# Top-level env_prefix: {prefix}")
         lines.append("")
 
+    groups = _section_groups(fields) if group_by_section else [("", fields)]
+    for section, section_fields in groups:
+        if section:
+            lines.append(f"# Section: {section}")
+            lines.append("")
+        for field in section_fields:
+            _append_dotenv_field_lines(
+                lines,
+                field,
+                include_descriptions=include_descriptions,
+                include_examples=include_examples,
+                comment_required=comment_required,
+            )
+
     return line_ending.join(lines)
+
+
+def _append_dotenv_field_lines(
+    lines: list[str],
+    field: FieldDescription,
+    *,
+    include_descriptions: bool,
+    include_examples: bool,
+    comment_required: bool,
+) -> None:
+    """Append one field's comment block and value line to *lines*."""
+    if include_descriptions and field.description and field.description != "-":
+        lines.append(f"# {field.description}")
+
+    type_info = f"# Type: {field.type_name}"
+    if field.constraints and field.constraints != "-":
+        type_info += f" | Constraints: {field.constraints}"
+    lines.append(type_info)
+
+    # Type-based Example lines cover only the cases where the value line
+    # below shows nothing useful: required fields (default "-") and empty
+    # defaults (""). Any other default is already shown on the value
+    # line, so an Example line would be a duplicate. An author-declared
+    # example replaces the type-based hint and is written for every
+    # non-sensitive-placeholder field. Unknowable defaults (a raising
+    # factory renders SET_PER_ENVIRONMENT), secrets, and None defaults get
+    # no type-based Example line.
+    secret_default = not field.required and field.default == "<secret>"
+    if field.example is not None:
+        if include_examples and not secret_default:
+            lines.append(f"# Example: {field.env_var}={field.example}")
+    elif include_examples and field.default in ("", "-"):
+        if field.type_name.startswith("list["):
+            sep = field.separator
+            lines.append(f"# Example: {field.env_var}=value1{sep}value2{sep}value3")
+        elif field.type_name == "int":
+            lines.append(f"# Example: {field.env_var}=8000")
+        elif field.type_name == "bool":
+            lines.append(f"# Example: {field.env_var}=true")
+        elif field.type_name == "str":
+            lines.append(f"# Example: {field.env_var}=your_value_here")
+
+    if field.required:
+        prefix = "# " if comment_required else ""
+        lines.append(f"{prefix}{field.env_var}=")
+    elif secret_default:
+        # A masked default never reaches the file; the public placeholder
+        # (author-declared or generic) stands in for it.
+        placeholder = "your_secret_here" if field.example is None else field.example
+        lines.append(f"# {field.env_var}={placeholder}")
+    elif field.default and field.default not in ("-", "None"):
+        lines.append(f"# {field.env_var}={field.default}")
+    else:
+        # A "None" default lands here on purpose: "KEY=None" fails
+        # coercion for non-str fields when uncommented, and env
+        # files cannot express None — the empty value (which
+        # Optional fields map back to None) is the honest render.
+        lines.append(f"# {field.env_var}=")
+
+    lines.append("")
 
 
 def _escape_html(text: str) -> str:

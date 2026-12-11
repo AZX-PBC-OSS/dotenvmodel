@@ -27,7 +27,7 @@ from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import DotEnvConfig, Field, generate_env_example
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import describe_class, format_default
 from dotenvmodel.describe.renderers import escape_markdown, render_dotenv
@@ -2066,3 +2066,251 @@ class TestAuthorDeclaredExampleRendering:
             token: SecretStr = Field(default=SecretStr("s"), example="placeholder")
 
         assert Config.generate_env_example() == Config.describe(output_format="dotenv")
+
+
+class _RequiredAndOptional(DotEnvConfig):
+    env_prefix = "APP_"
+    api_key: str = Field(description="API key")
+    api_url: str = Field(description="API URL", example="https://api.example.com")
+    port: int = Field(default=8000, ge=1, le=65535)
+
+
+class _NestedOidc(DotEnvConfig):
+    env_prefix = "APP_OIDC_"
+    issuer: str = Field(default="")
+    session_max_age: int = Field(default=3600, ge=1)
+
+
+class _NestedApp(DotEnvConfig):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+    oidc: _NestedOidc = Field(default_factory=_NestedOidc)
+
+
+class _Billing(DotEnvConfig):
+    env_prefix = "BILLING_"
+    public_key: str = Field(description="Billing public key")
+
+
+type _RecursiveAlias = list[_RecursiveAlias]
+
+
+class TestEnvExampleFormattingControls:
+    """comment_required, include_header, include_validators and line_ending."""
+
+    def test_comment_required_only_comments_the_required_value_lines(self) -> None:
+        output = _RequiredAndOptional.generate_env_example(line_ending="\n")
+        commented = _RequiredAndOptional.generate_env_example(
+            line_ending="\n", comment_required=True
+        )
+
+        assert "\nAPP_API_KEY=\n" in output
+        assert "\n# APP_API_KEY=\n" in commented
+        assert "\nAPP_API_KEY=\n" not in commented
+        # Every other line - defaults, examples, descriptions - is untouched.
+        uncommented = commented.replace("# APP_API_KEY=", "APP_API_KEY=").replace(
+            "# APP_API_URL=", "APP_API_URL="
+        )
+        assert uncommented == output
+
+    def test_include_header_false_omits_every_header_variant(self) -> None:
+        class MixedPrefix(DotEnvConfig):
+            env_prefix = "APP_"
+            local: str = Field(default="x", alias="OTHER_VAR")
+
+        assert _RequiredAndOptional.generate_env_example(line_ending="\n").startswith(
+            "# Configuration for _RequiredAndOptional\n# All variables prefixed with: APP_"
+        )
+        assert MixedPrefix.generate_env_example(line_ending="\n").startswith(
+            "# Configuration for MixedPrefix\n# Top-level env_prefix: APP_"
+        )
+
+        for config_cls in (_RequiredAndOptional, MixedPrefix):
+            output = config_cls.generate_env_example(line_ending="\n", include_header=False)
+            assert not output.startswith("# Configuration for")
+            assert "# All variables prefixed with" not in output
+            assert "# Top-level env_prefix" not in output
+            assert output.startswith(("# Type:", "# API key"))
+
+    def test_include_validators_false_hides_hook_names_but_keeps_constraints(self) -> None:
+        def positive(value: object, ctx: object) -> object:
+            return value
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000, ge=1, validator=positive)  # type: ignore[arg-type]
+
+        documented = Config.generate_env_example(line_ending="\n")
+        hidden = Config.generate_env_example(line_ending="\n", include_validators=False)
+
+        assert "validator=positive" in documented
+        assert "validator=" not in hidden
+        assert "ge=1" in hidden
+
+    @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+    def test_line_ending_is_honoured_for_a_single_config(self, line_ending: str) -> None:
+        output = _RequiredAndOptional.generate_env_example(line_ending=line_ending)
+
+        assert line_ending in output
+        assert "\n" not in output.replace(line_ending, "")
+        assert "\r" not in output.replace(line_ending, "")
+
+    @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
+    def test_line_ending_is_honoured_for_multiple_configs(self, line_ending: str) -> None:
+        output = generate_env_example([_RequiredAndOptional, _Billing], line_ending=line_ending)
+
+        assert output.count("# Configuration for") == 2
+        assert "\n" not in output.replace(line_ending, "")
+        assert "\r" not in output.replace(line_ending, "")
+
+    def test_group_by_section_emits_one_banner_before_each_nested_section(self) -> None:
+        grouped = _NestedApp.generate_env_example(line_ending="\n", group_by_section=True)
+        ungrouped = _NestedApp.generate_env_example(line_ending="\n")
+
+        assert grouped.count("# Section: oidc") == 1
+        assert grouped.index("# Section: oidc") < grouped.index("# APP_OIDC_ISSUER")
+        assert grouped.index("# Section: oidc") > grouped.index("# APP_PORT")
+        assert grouped.replace("# Section: oidc\n\n", "") == ungrouped
+        assert "# Section:" not in ungrouped
+
+    def test_group_by_section_with_recursive_false_emits_no_banner(self) -> None:
+        output = _NestedApp.generate_env_example(
+            line_ending="\n", recursive=False, group_by_section=True
+        )
+
+        assert "# Section:" not in output
+        assert "# APP_OIDC" in output
+
+    def test_grouped_env_example_matches_grouped_describe(self) -> None:
+        assert _NestedApp.generate_env_example(
+            line_ending="\n", group_by_section=True, include_validators=False
+        ) == _NestedApp.describe(
+            output_format="dotenv",
+            line_ending="\n",
+            group_by_section=True,
+            include_validators=False,
+        )
+
+
+class TestMultipleConfigEnvExample:
+    """A sequence of config classes renders one combined .env.example."""
+
+    def test_each_block_renders_in_order_with_one_blank_line_between(self) -> None:
+        single_app = _RequiredAndOptional.generate_env_example(line_ending="\n")
+        single_billing = _Billing.generate_env_example(line_ending="\n")
+
+        combined = generate_env_example([_RequiredAndOptional, _Billing], line_ending="\n")
+
+        assert combined == "\n".join([single_app, single_billing])
+        assert combined.index("# Configuration for _RequiredAndOptional") < combined.index(
+            "# Configuration for _Billing"
+        )
+        assert "APP_API_KEY=" in combined
+        assert "BILLING_PUBLIC_KEY=" in combined
+
+    def test_a_single_entry_sequence_matches_the_scalar_call(self) -> None:
+        scalar = generate_env_example(_NestedApp, line_ending="\n")
+
+        assert generate_env_example([_NestedApp], line_ending="\n") == scalar
+        assert generate_env_example((_NestedApp,), line_ending="\n") == scalar
+        assert scalar == _NestedApp.generate_env_example(line_ending="\n")
+
+    def test_single_config_output_path_remains_positional(self, tmp_path: Path) -> None:
+        function_output = tmp_path / "function.env.example"
+        method_output = tmp_path / "method.env.example"
+
+        from_function = generate_env_example(_Billing, function_output, line_ending="\n")
+        from_method = _Billing.generate_env_example(method_output, line_ending="\n")
+
+        assert from_function == from_method
+        assert function_output.read_text(encoding="utf-8") == from_function
+        assert method_output.read_text(encoding="utf-8") == from_method
+
+    def test_empty_sequence_returns_and_writes_an_empty_string(self, tmp_path: Path) -> None:
+        output = tmp_path / "empty.env.example"
+
+        result = generate_env_example([], output=output)
+
+        assert result == ""
+        assert output.read_text(encoding="utf-8") == ""
+
+    def test_headerless_fieldless_config_leaves_no_blank_block(self) -> None:
+        class Empty(DotEnvConfig):
+            pass
+
+        combined = generate_env_example([Empty, _Billing], line_ending="\n", include_header=False)
+        billing_only = _Billing.generate_env_example(line_ending="\n", include_header=False)
+
+        assert combined == billing_only
+
+    def test_output_file_preserves_the_requested_line_endings(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+
+        result = generate_env_example([_NestedApp, _Billing], output=output, line_ending="\r\n")
+
+        assert output.read_bytes() == result.encode("utf-8")
+
+    def test_every_entry_is_validated_before_rendering_or_writing(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+        output.write_text("existing template", encoding="utf-8")
+        rendered: list[str] = []
+
+        def default_value() -> str:
+            rendered.append("rendered")
+            return "value"
+
+        class First(DotEnvConfig):
+            value: str = Field(default_factory=default_value)
+
+        with pytest.raises(TypeError, match="DotEnvConfig subclasses"):
+            generate_env_example(
+                [First, 42],  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]
+                output=output,
+            )
+
+        assert rendered == []
+        assert output.read_text(encoding="utf-8") == "existing template"
+
+    def test_a_rendering_failure_preserves_an_existing_output_file(self, tmp_path: Path) -> None:
+        output = tmp_path / ".env.example"
+        output.write_text("existing template", encoding="utf-8")
+
+        class Broken(DotEnvConfig):
+            value: _RecursiveAlias = Field(default=None)
+
+        with pytest.raises(TypeError, match="cyclic type alias"):
+            generate_env_example([_Billing, Broken], output=output)
+
+        assert output.read_text(encoding="utf-8") == "existing template"
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("_NestedApp", "must be a DotEnvConfig subclass or a sequence"),
+            (b"_NestedApp", "must be a DotEnvConfig subclass or a sequence"),
+            (42, "must be a DotEnvConfig subclass or a sequence"),
+            ({"_NestedApp": 1}, "must be a DotEnvConfig subclass or a sequence"),
+            (iter([_NestedApp]), "must be a DotEnvConfig subclass or a sequence"),
+            ([_NestedApp, "_Billing"], "entries must be DotEnvConfig subclasses"),
+            ([DotEnvConfig], "not DotEnvConfig itself"),
+        ],
+    )
+    def test_invalid_config_arguments_are_rejected(self, value: object, expected: str) -> None:
+        with pytest.raises(TypeError, match=expected):
+            generate_env_example(value)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    def test_error_messages_report_type_names_only(self) -> None:
+        class NotAConfig:
+            pass
+
+        with pytest.raises(TypeError) as exc_info:
+            generate_env_example(
+                [{"DB_PASSWORD": "hunter2"}],  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]
+            )
+
+        assert "hunter2" not in str(exc_info.value)
+        assert "dict" in str(exc_info.value)
+        assert "DotEnvConfig subclasses" in str(exc_info.value)
+
+        # A plain class is a type, but not a DotEnvConfig subclass.
+        with pytest.raises(TypeError, match="entries must be DotEnvConfig subclasses"):
+            generate_env_example(NotAConfig)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
