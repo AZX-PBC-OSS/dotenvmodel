@@ -4,14 +4,25 @@ from typing import Any
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
-from dotenvmodel.types import BaseDsn, HttpUrl, PostgresDsn, RedisDsn
+from dotenvmodel import DotEnvConfig, Field, SecretStr, TypeCoercionError
+from dotenvmodel.types import (
+    BaseDsn,
+    HttpUrl,
+    PostgresDsn,
+    RedisDsn,
+    contains_sensitive_type,
+    is_sensitive_type,
+)
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class CustomDsn(BaseDsn):
     """A custom DSN type exercising the base class's default parse and validation."""
 
     allowed_schemes = ("custom",)
+
+
+type AliasedCustomDsn = CustomDsn
 
 
 class TestHttpUrl:
@@ -1073,6 +1084,32 @@ class TestCustomDsnSubclass:
         assert config.endpoint.port == 8080
         assert config.endpoint.password == "pass"
         assert config.endpoint.query_params == {"mode": ("ro",)}
+
+    def test_pep695_alias_to_custom_dsn_coerces_and_masks_as_sensitive(self) -> None:
+        """A PEP 695 alias to a custom BaseDsn subclass stays sensitive and coerces cleanly."""
+        assert is_sensitive_type(AliasedCustomDsn) is True
+        assert contains_sensitive_type(AliasedCustomDsn) is True
+        assert contains_sensitive_type(list[AliasedCustomDsn]) is True
+
+        class Config(DotEnvConfig):
+            endpoint: AliasedCustomDsn = Field()
+
+        config = Config.load_from_dict(
+            {"ENDPOINT": "custom://user:hunter2-dsn@example.test:8080/app?mode=ro"}
+        )
+        assert isinstance(config.endpoint, CustomDsn)
+        assert config.endpoint.password == "hunter2-dsn"
+        assert "hunter2-dsn" not in repr(config)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": "https://user:hunter2-dsn@example.test/app"})
+
+        err = exc_info.value
+        assert err.error_msg == "Invalid CustomDsn value"
+        assert err.value == SecretStr("**********")
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-dsn")
 
 
 class TestUrlDsnProperties:
