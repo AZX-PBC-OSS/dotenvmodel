@@ -6,6 +6,7 @@ path. `truncate` controls value-level truncation on every public entry point.
 """
 
 import json
+from datetime import date
 from enum import Enum
 from pathlib import Path
 from typing import Literal
@@ -780,3 +781,101 @@ class TestAssembledAliasedSectionsDescribe:
         )
         # The overriding section keeps its inherited interpolation opt-out.
         assert '# ASSEMBLY_BILLING_TEMPLATE="${BASE}/v1"' in example
+
+
+class _TierSection(DotEnvConfig):
+    env_prefix = "APP_TIER_"
+    tier: Literal["Dev", "Prod"] = Field(
+        default="dev",
+        alias=["APP_TIER_NEW", "APP_TIER_OLD"],
+        case_sensitive=False,
+    )
+    token: SecretStr = Field(alias=["APP_TIER_NEW_TOKEN", "APP_TIER_OLD_TOKEN"])
+
+
+class _MetricsSection(DotEnvConfig):
+    env_prefix = "APP_METRICS_"
+    launch: date = Field(ge=date(2020, 1, 1), le=date(2030, 1, 1))
+    ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class FeatureApp(DotEnvConfig):
+    """A root combining every assembled feature: an optional section holding a
+    multi-alias case-insensitive leaf and a required secret, plus a plain
+    section with a temporally bounded date and a finite float."""
+
+    env_prefix = "APP_"
+    allow_non_finite = False
+    service: _TierSection | None = Field(default=None)
+    metrics: _MetricsSection = Field(default_factory=_MetricsSection)
+
+
+class TestAssembledTypeFeaturesDescribe:
+    """describe() flattens the fully assembled feature combination: optional
+    and plain sections, multi-alias case-insensitive leaves, temporal bounds,
+    and the inherited finiteness policy, all under the pinned 8-key JSON
+    schema."""
+
+    def test_recursive_describe_flattens_every_feature_leaf(self) -> None:
+        _, _, fields = describe_class(FeatureApp)
+
+        assert [f.field_name for f in fields] == [
+            "service.tier",
+            "service.token",
+            "metrics.launch",
+            "metrics.ratio",
+        ]
+        by_name = {f.field_name: f for f in fields}
+
+        assert by_name["service.tier"].env_var == "APP_TIER_NEW"
+        assert by_name["service.tier"].type_name == "Literal[Dev, Prod]"
+        # A Literal names its members in the type column, so only the
+        # case-insensitivity marker and the fallback aliases remain.
+        assert (
+            by_name["service.tier"].constraints == "case_insensitive, fallback_aliases=APP_TIER_OLD"
+        )
+        assert by_name["service.token"].env_var == "APP_TIER_NEW_TOKEN"
+        assert by_name["metrics.launch"].type_name == "date"
+        assert by_name["metrics.launch"].constraints == "ge=2020-01-01, le=2030-01-01"
+        assert by_name["metrics.ratio"].constraints == "ge=0.0, le=1.0, finite"
+
+    def test_required_flag_distinguishes_optional_sections_from_plain_ones(self) -> None:
+        _, _, fields = describe_class(FeatureApp)
+        required = {f.field_name: f.required for f in fields}
+
+        # Leaves of the optional section are never required, even the ones
+        # declared with a bare `Field()`; the plain section's required date
+        # leaf stays required.
+        assert required == {
+            "service.tier": False,
+            "service.token": False,
+            "metrics.launch": True,
+            "metrics.ratio": False,
+        }
+
+    def test_shallow_describe_keeps_both_sections_opaque(self) -> None:
+        _, _, fields = describe_class(FeatureApp, recursive=False)
+
+        assert [f.field_name for f in fields] == ["service", "metrics"]
+        assert all(f.constraints == "-" for f in fields)
+
+    def test_json_output_keeps_the_existing_8_key_schema(self) -> None:
+        data = json.loads(FeatureApp.describe(output_format="json"))
+
+        assert [f["field_name"] for f in data["fields"]] == [
+            "service.tier",
+            "service.token",
+            "metrics.launch",
+            "metrics.ratio",
+        ]
+        for row in data["fields"]:
+            assert set(row) == {
+                "env_var",
+                "field_name",
+                "type_name",
+                "required",
+                "default",
+                "description",
+                "constraints",
+                "separator",
+            }

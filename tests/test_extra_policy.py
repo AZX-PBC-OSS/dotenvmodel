@@ -375,6 +375,34 @@ class TestNestedTree:
 
         assert exc_info.value.env_var_name == "APP_NESTED_PROT"
 
+    def test_optional_section_fallback_aliases_are_recognised(self) -> None:
+        """Every alias of an optional section's leaf is a known key, so a load
+        that supplies only a fallback alias passes the strict scan while a
+        near-miss of that alias is still reported."""
+
+        class Service(DotEnvConfig):
+            env_prefix = "APP_SERVICE_"
+            tier: Literal["Dev", "Prod"] = Field(
+                default="dev",
+                alias=["APP_SERVICE_NEW_TIER", "APP_SERVICE_OLD_TIER"],
+                case_sensitive=False,
+            )
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            service: Service | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_SERVICE_OLD_TIER": "prod"})
+
+        assert config.service is not None
+        assert config.service.tier == "Prod"
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load_from_dict({"APP_SERVICE_NEW_TIER": "prod", "APP_SERVICE_TIER_TYPO": "prod"})
+
+        assert exc_info.value.env_var_name == "APP_SERVICE_TIER_TYPO"
+
 
 class TestCandidateScope:
     def test_dict_field_name_in_prefix_scope_is_recognized(self) -> None:

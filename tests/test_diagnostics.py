@@ -1292,3 +1292,48 @@ class TestAssembledMultiConfigJourney:
         assert _names(reports) == ["APP_TOKEN_REF"]
         assert "referenced-hunter2" not in repr(reports)
         assert all("referenced-hunter2" not in report.name for report in reports)
+
+
+class TestOptionalNestedAliasesAndSecrets:
+    """The diagnostics and secret-extraction surfaces treat a fallback alias
+    of an optional section's leaf exactly like the leaf's primary name."""
+
+    def test_scan_recognizes_fallback_aliases_of_optional_section_leaves(self) -> None:
+        class Service(DotEnvConfig):
+            env_prefix = "APP_SERVICE_"
+            tier: str = Field(
+                default="dev",
+                alias=["APP_SERVICE_NEW_TIER", "APP_SERVICE_OLD_TIER"],
+                choices=["Dev", "Prod"],
+                case_sensitive=False,
+            )
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            service: Service | None = Field(default=None)
+
+        scan = find_unknown_env_vars(
+            [Root],
+            environ={"APP_SERVICE_OLD_TIER": "prod", "APP_SERVICE_TIRE": "prod"},
+            read_dotfiles=False,
+        )
+
+        assert _names(scan) == ["APP_SERVICE_TIRE"]
+
+    def test_secret_delivered_through_a_fallback_alias_is_extracted(self) -> None:
+        class Service(DotEnvConfig):
+            env_prefix = "APP_SERVICE_"
+            token: SecretStr = Field(
+                default=SecretStr("unset"),
+                alias=["APP_SERVICE_NEW_TOKEN", "APP_SERVICE_OLD_TOKEN"],
+            )
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            service: Service | None = Field(default=None)
+
+        inactive = Root.load_from_dict({})
+        assert list(inactive.iter_sensitive_values()) == []
+
+        active = Root.load_from_dict({"APP_SERVICE_OLD_TOKEN": "fallback-s3cret"})
+        assert list(active.iter_sensitive_values()) == ["fallback-s3cret"]

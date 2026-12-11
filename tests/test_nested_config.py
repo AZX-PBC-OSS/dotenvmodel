@@ -11,6 +11,7 @@ so every one of its fields stayed at that reset-to-None class attribute.
 """
 
 import math
+from datetime import date
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -965,3 +966,158 @@ class TestAssembledAliasedSections:
 
         with pytest.raises(TypeCoercionError, match="must be one of"):
             AssemblyApp.load(env_dir=tmp_path)
+
+
+class ReleaseSection(DotEnvConfig):
+    """A section whose only leaf is a bounded `datetime.date`."""
+
+    env_prefix = "APP_RELEASE_"
+    since: date = Field(default=date(2025, 1, 1), ge=date(2020, 1, 1), le=date(2030, 1, 1))
+
+
+class ReleaseOuter(DotEnvConfig):
+    """A root holding that date section as optional."""
+
+    env_prefix = "APP_"
+    release: ReleaseSection | None = Field(default=None)
+
+
+class TestOptionalNestedTemporalLeaves:
+    """An optional section's activation rule treats a `date` leaf like the
+    other non-string scalars (whitespace means unset), while an active section
+    enforces the leaf's temporal bounds exactly like a top-level field."""
+
+    @pytest.mark.parametrize("raw", ["", "   ", "\t\n"], ids=["empty", "spaces", "tabs"])
+    def test_a_blank_date_leaf_does_not_activate_the_section(self, raw: str) -> None:
+        config = ReleaseOuter.load_from_dict({"APP_RELEASE_SINCE": raw})
+
+        assert config.release is None
+
+    def test_a_valid_date_leaf_activates_the_section(self) -> None:
+        config = ReleaseOuter.load_from_dict({"APP_RELEASE_SINCE": "2025-06-15"})
+
+        assert config.release is not None
+        assert config.release.since == date(2025, 6, 15)
+
+    def test_an_empty_environment_value_suppresses_the_dotfile_date(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The activation rule resolves the winning value through the same
+        precedence engine as the load, so `os.environ["..."]=""` disables a
+        section a `.env` file would otherwise activate."""
+        (tmp_path / ".env").write_text("APP_RELEASE_SINCE=2025-06-15\n")
+
+        assert ReleaseOuter.load(env_dir=tmp_path).release is not None
+
+        monkeypatch.setenv("APP_RELEASE_SINCE", "")
+        assert ReleaseOuter.load(env_dir=tmp_path).release is None
+
+    @pytest.mark.parametrize(
+        ("raw", "constraint"),
+        [
+            ("2019-12-31", "ge=2020-01-01"),
+            ("2030-01-02", "le=2030-01-01"),
+        ],
+        ids=["below-ge", "above-le"],
+    )
+    def test_an_active_section_enforces_its_temporal_bounds(
+        self, raw: str, constraint: str
+    ) -> None:
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            ReleaseOuter.load_from_dict({"APP_RELEASE_SINCE": raw})
+
+        assert exc_info.value.constraint == constraint
+        assert exc_info.value.env_var_name == "APP_RELEASE_SINCE"
+
+    def test_exclusive_temporal_bounds_are_enforced_in_the_section(self) -> None:
+        class Window(DotEnvConfig):
+            env_prefix = "APP_WINDOW_"
+            first_day: date = Field(ge=date(2025, 1, 1), gt=date(2025, 1, 1), lt=date(2025, 1, 31))
+
+        class WindowOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            window: Window | None = Field(default=None)
+
+        config = WindowOuter.load_from_dict({"APP_WINDOW_FIRST_DAY": "2025-01-02"})
+        assert config.window is not None
+        assert config.window.first_day == date(2025, 1, 2)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            WindowOuter.load_from_dict({"APP_WINDOW_FIRST_DAY": "2025-01-01"})
+        assert exc_info.value.constraint == "gt=2025-01-01"
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            WindowOuter.load_from_dict({"APP_WINDOW_FIRST_DAY": "2025-01-31"})
+        assert exc_info.value.constraint == "lt=2025-01-31"
+
+
+class TierSection(DotEnvConfig):
+    """A section whose leaves read multi-alias, case-insensitive names."""
+
+    env_prefix = "APP_TIER_"
+    tier: Literal["Dev", "Prod"] = Field(
+        default="dev",
+        alias=["APP_TIER_NEW", "APP_TIER_OLD"],
+        case_sensitive=False,
+    )
+
+
+class TierOuter(DotEnvConfig):
+    """A root holding that section as optional."""
+
+    env_prefix = "APP_"
+    service: TierSection | None = Field(default=None)
+
+
+class TestOptionalNestedCaseInsensitiveAliases:
+    """A fallback alias holding differently-cased text activates an optional
+    section and the value is canonicalized to the declared spelling, with
+    coercion errors attributed to the alias that actually matched."""
+
+    def test_a_differently_cased_fallback_alias_activates_and_canonicalizes(self) -> None:
+        config = TierOuter.load_from_dict({"APP_TIER_OLD": "prod"})
+
+        assert config.service is not None
+        assert config.service.tier == "Prod"
+
+    def test_a_blank_primary_alias_suppresses_a_fallback_in_the_other_layer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Layer precedence and presence-based suppression also govern activation."""
+        (tmp_path / ".env").write_text("APP_TIER_OLD=prod\n")
+        monkeypatch.setenv("APP_TIER_NEW", "")
+
+        config = TierOuter.load(env_dir=tmp_path)
+
+        assert config.service is None
+
+    def test_a_choices_leaf_canonicalizes_through_a_fallback_alias(self) -> None:
+        class ChoicesSection(DotEnvConfig):
+            env_prefix = "APP_CHOICES_"
+            tier: str = Field(
+                default="dev",
+                alias=["APP_CHOICES_NEW", "APP_CHOICES_OLD"],
+                choices=["Dev", "Prod"],
+                case_sensitive=False,
+            )
+
+        class ChoicesOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            service: ChoicesSection | None = Field(default=None)
+
+        config = ChoicesOuter.load_from_dict({"APP_CHOICES_OLD": "DEV"})
+
+        assert config.service is not None
+        assert config.service.tier == "Dev"
+
+    @pytest.mark.parametrize(
+        "env_var",
+        ["APP_TIER_NEW", "APP_TIER_OLD"],
+        ids=["primary-alias", "fallback-alias"],
+    )
+    def test_a_coercion_failure_names_the_matched_alias(self, env_var: str) -> None:
+        with pytest.raises(TypeCoercionError) as exc_info:
+            TierOuter.load_from_dict({env_var: "staging"})
+
+        assert exc_info.value.env_var_name == env_var
+        assert "staging" in str(exc_info.value)

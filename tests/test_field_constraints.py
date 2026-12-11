@@ -494,12 +494,19 @@ class TestFiniteDeclarationValidation:
             pytest.param(lambda: Field(finite=False, le=0), id="le"),
             pytest.param(lambda: Field(finite=False, gt=0), id="gt"),
             pytest.param(lambda: Field(finite=False, lt=0), id="lt"),
+            pytest.param(lambda: Field(finite=False, ge=date(2025, 1, 1)), id="ge-date"),
+            pytest.param(
+                lambda: Field(finite=False, le=datetime(2025, 1, 1, tzinfo=UTC)),
+                id="le-datetime",
+            ),
+            pytest.param(lambda: Field(finite=False, gt=timedelta(0)), id="gt-timedelta"),
         ],
     )
     def test_finite_false_with_a_bound_is_rejected(
         self, build_field: Callable[[], FieldInfo]
     ) -> None:
-        """A bounded numeric field always requires a finite value."""
+        """A bounded numeric field always requires a finite value, whatever
+        family the bound belongs to."""
 
         with pytest.raises(ValueError, match="finite=False cannot be combined"):
             build_field()
@@ -511,8 +518,28 @@ class TestFiniteDeclarationValidation:
 
     @pytest.mark.parametrize(
         "field_type",
-        [int, str, bool, list[float], int | None, dict[str, float]],
-        ids=["int", "str", "bool", "list-float", "optional-int", "dict"],
+        [
+            int,
+            str,
+            bool,
+            list[float],
+            int | None,
+            dict[str, float],
+            date,
+            datetime,
+            timedelta,
+        ],
+        ids=[
+            "int",
+            "str",
+            "bool",
+            "list-float",
+            "optional-int",
+            "dict",
+            "date",
+            "datetime",
+            "timedelta",
+        ],
     )
     @pytest.mark.parametrize("finite", [True, False])
     def test_explicit_finite_on_an_incompatible_annotation_is_rejected(

@@ -1870,3 +1870,98 @@ class TestOptionalNestedExampleRendering:
         assert loaded.section is not None
         assert loaded.section.port == 10
         assert loaded.section.label == "section-label"
+
+
+class _TierSection(DotEnvConfig):
+    env_prefix = "APP_TIER_"
+    tier: Literal["Dev", "Prod"] = Field(
+        default="dev",
+        alias=["APP_TIER_NEW", "APP_TIER_OLD"],
+        case_sensitive=False,
+    )
+    token: SecretStr = Field(
+        default=SecretStr("unset"), alias=["APP_TIER_NEW_TOKEN", "APP_TIER_OLD_TOKEN"]
+    )
+
+
+class _MetricsSection(DotEnvConfig):
+    env_prefix = "APP_METRICS_"
+    launch: date = Field(default=date(2025, 6, 1), ge=date(2020, 1, 1), le=date(2030, 1, 1))
+    ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class FeatureRoundTripApp(DotEnvConfig):
+    """A root combining every assembled field feature for the `.env.example`
+    round trip."""
+
+    env_prefix = "APP_"
+    allow_non_finite = False
+    service: _TierSection | None = Field(default=None)
+    metrics: _MetricsSection = Field(default_factory=_MetricsSection)
+
+
+class TestAssembledTypeFeaturesRoundTrip:
+    """The generated `.env.example` of the fully assembled feature
+    combination is a loadable `.env`: uncommenting any optional section's leaf
+    activates it, every wire value re-coerces to its typed default, and a
+    reload through a fallback alias re-canonicalizes."""
+
+    def test_example_renders_every_feature_in_wire_form(self) -> None:
+        example = FeatureRoundTripApp.generate_env_example()
+
+        assert _generated_value(example, "APP_TIER_NEW") == '"dev"'
+        assert _generated_value(example, "APP_METRICS_LAUNCH") == "2025-06-01"
+        assert _generated_value(example, "APP_METRICS_RATIO") == "0.5"
+        # The sensitive default stays a commented placeholder...
+        assert "# APP_TIER_NEW_TOKEN=your_secret_here" in example
+        # ...and the feature markers reach the type comments.
+        assert (
+            "# Type: Literal[Dev, Prod] | Constraints: case_insensitive, "
+            "fallback_aliases=APP_TIER_OLD" in example
+        )
+        assert "# Type: date | Constraints: ge=2020-01-01, le=2030-01-01" in example
+        assert "# Type: float | Constraints: ge=0.0, le=1.0, finite" in example
+
+    def test_uncommented_example_activates_the_optional_section_and_round_trips(
+        self, tmp_path: Path
+    ) -> None:
+        example = FeatureRoundTripApp.generate_env_example()
+        _write_generated_env_file(tmp_path, example, skip_values=frozenset({"your_secret_here"}))
+
+        loaded = FeatureRoundTripApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.service is not None
+        # The declared default "dev" canonicalizes to the declared member
+        # spelling once it round-trips through the wire.
+        assert loaded.service.tier == "Dev"
+        assert loaded.service.token.get_secret_value() == "unset"
+        assert loaded.metrics.launch == date(2025, 6, 1)
+        assert loaded.metrics.ratio == 0.5
+
+    def test_reload_through_a_fallback_alias_re_canonicalizes(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text(
+            "APP_TIER_OLD=prod\nAPP_METRICS_LAUNCH=2026-03-01\nAPP_METRICS_RATIO=0.75\n"
+        )
+
+        config = FeatureRoundTripApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert config.service is not None
+        assert config.service.tier == "Prod"
+
+        (tmp_path / ".env").write_text(
+            "APP_TIER_NEW=DEV\nAPP_METRICS_LAUNCH=2026-03-01\nAPP_METRICS_RATIO=0.75\n"
+        )
+        config.reload()
+
+        assert config.service is not None
+        assert config.service.tier == "Dev"
+        assert config.metrics.launch == date(2026, 3, 1)
+
+    def test_a_metrics_only_env_file_leaves_the_optional_section_inactive(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("APP_METRICS_LAUNCH=2026-03-01\nAPP_METRICS_RATIO=0.75\n")
+
+        config = FeatureRoundTripApp.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert config.service is None
+        assert config.metrics.launch == date(2026, 3, 1)
