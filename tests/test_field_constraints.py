@@ -691,11 +691,14 @@ class TestChoicesDeclaration:
             pytest.param(3.5, "float", id="float"),
         ],
     )
+    @pytest.mark.parametrize(
+        "case_sensitive", [True, False], ids=["case-sensitive", "case-insensitive"]
+    )
     def test_non_sequence_choices_are_rejected_without_leaking_values(
-        self, choices: Any, type_name: str
+        self, choices: Any, type_name: str, case_sensitive: bool
     ) -> None:
         with pytest.raises(TypeError) as exc_info:
-            Field(choices=choices)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+            Field(choices=choices, case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
 
         message = str(exc_info.value)
         assert message == (

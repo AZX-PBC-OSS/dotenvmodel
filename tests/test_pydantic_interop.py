@@ -112,6 +112,16 @@ def _assert_traceback_does_not_retain(error: BaseException, value: object) -> No
         traceback = traceback.tb_next
 
 
+def _assert_traceback_omits(error: BaseException, *needles: str) -> None:
+    traceback = error.__traceback__
+    assert traceback is not None
+    while traceback is not None:
+        frame_locals = repr(traceback.tb_frame.f_locals)
+        for needle in needles:
+            assert needle not in frame_locals
+        traceback = traceback.tb_next
+
+
 class TestSecretStrInterop:
     """`SecretStr` keeps its wrapper in Python mode and masks every JSON surface."""
 
@@ -833,6 +843,90 @@ class TestDotEnvConfigInterop:
         assert "s3cr3t-api-key" not in serialized_error
         assert "a-plain-secret" not in serialized_error
         assert "section-secret" not in serialized_error
+
+    def test_mapping_error_traceback_does_not_retain_sensitive_values(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {**FLAT_INPUT, "endpoint": "not-a-url"}})
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "s3cr3t-api-key", "a-plain-secret", "section-secret")
+
+    def test_mapping_normalization_error_does_not_retain_other_sensitive_values(self) -> None:
+        class Config(DotEnvConfig):
+            scopes: list[SecretStr] = Field(default_factory=list)
+            endpoints: list[HttpUrl] = Field(default_factory=list)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {
+                    "cfg": {
+                        "scopes": ["valid-scope-secret"],
+                        "endpoints": ["http://user:invalid-dsn-secret@example.com:notaport"],
+                    }
+                }
+            )
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "valid-scope-secret")
+
+    def test_nested_normalization_error_does_not_retain_other_sensitive_values(self) -> None:
+        class Credentials(DotEnvConfig):
+            password: SecretStr = Field()
+            endpoints: list[HttpUrl] = Field()
+
+        class Config(DotEnvConfig):
+            credentials: Credentials = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {
+                    "cfg": {
+                        "credentials": {
+                            "password": "valid-nested-secret",
+                            "endpoints": ["http://user:invalid-dsn-secret@example.com:notaport"],
+                        }
+                    }
+                }
+            )
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "valid-nested-secret")
+
+    def test_collection_normalization_error_does_not_retain_earlier_sensitive_items(
+        self,
+    ) -> None:
+        class Config(DotEnvConfig):
+            scopes: list[list[SecretStr]] = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {"scopes": [["valid-scope-secret"], [b"invalid-scope"]]}})
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "valid-scope-secret")
 
     def test_cyclic_section_schema_generation_terminates(self) -> None:
         class Model(BaseModel):

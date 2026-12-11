@@ -21,6 +21,7 @@ form (see the Pydantic integration notes in ``docs/guides/types.md``).
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import Mapping
 from decimal import Decimal
 from enum import Enum
@@ -518,6 +519,7 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
 
     def validate(input_value: object) -> DotEnvConfig:
         data = input_value.raw if isinstance(input_value, _RedactedConfigInput) else input_value
+        normalized: dict[str, object] | None = None
         try:
             if isinstance(data, cls):
                 _validate_loaded_instance(data, root_cls=type(data), path=(), seen=set())
@@ -536,7 +538,14 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
                 validated_overrides(cls, data, subject="pydantic validation")
             except (TypeError, ValueError) as exc:
                 _raise_without_context(ValueError(str(exc)))
-            normalized = _normalize_mapping_for_load(cls, data)
+            try:
+                normalized = _normalize_mapping_for_load(cls, data)
+            except Exception as exc:
+                # The first traceback frame is this still-executing validator.
+                # Clear every unwound normalization frame, including hidden
+                # comprehension frames, before Pydantic retains the error.
+                traceback.clear_frames(exc.__traceback__.tb_next if exc.__traceback__ else None)
+                raise
             try:
                 return cls.load(
                     env="dev",
@@ -552,8 +561,8 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
         finally:
             if isinstance(input_value, _RedactedConfigInput):
                 del input_value.raw
-            # The wrapper is not the only traceback local holding the input.
-            del data
+            # The wrapper and derived mapping are traceback locals too.
+            del data, normalized
 
     return core_schema.chain_schema(
         [

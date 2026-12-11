@@ -574,6 +574,19 @@ class TestLoadFromDictMappingInputs:
         assert config.debug is True
         assert (config.database.host, config.database.port) == ("db.internal", 6543)
 
+    def test_read_only_mapping_activates_an_optional_nested_section(self) -> None:
+        class Database(DotEnvConfig):
+            env_prefix = "DB_"
+            host: str = Field(default="localhost")
+
+        class App(DotEnvConfig):
+            database: Database | None = Field(default=None)
+
+        config = App.load_from_dict(MappingProxyType({"DB_HOST": "db.internal"}))
+
+        assert config.database is not None
+        assert config.database.host == "db.internal"
+
     def test_read_only_mapping_supplies_fallback_aliases(self) -> None:
         class Config(DotEnvConfig):
             region: str = Field(alias=["NEW_REGION", "OLD_REGION"], default="us-east-1")
