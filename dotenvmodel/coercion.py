@@ -153,8 +153,8 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
 
     Both match the external string against their declared members, so a value
     they cannot match is reported as a coercion error instead of normalizing
-    onto the blank-value path. Aliases are expanded first; a type whose aliases
-    cannot be resolved is reported as neither.
+    onto the blank-value path. Optional forms are unwrapped, and aliases are
+    expanded first; a type whose aliases cannot be resolved is reported as neither.
 
     Args:
         field_type: The field's type annotation
@@ -166,6 +166,7 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    resolved = unwrap_optional(resolved)
     if get_origin(resolved) is Literal:
         return True
     return inspect.isclass(resolved) and issubclass(resolved, Enum)

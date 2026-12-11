@@ -24,6 +24,29 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
 
 A field can declare several aliases — `Field(alias=["NEW_API_KEY", "OLD_API_KEY"])` — to rename an environment variable without downtime (see [Fallback aliases](fields.md#fallback-aliases)). Layer priority is settled before alias priority: every alias is tried in the higher-priority layer, in declaration order, before the lower layer is consulted. A committed `.env` value for the fallback alias therefore never outranks a primary alias set in the process environment, and `override=True` flips that for alias lookups exactly as it does for every other key. Presence still stops the search, so an explicit `""` for an earlier alias or in a higher layer masks the aliases and layers after it.
 
+### Conditional Sections
+
+A nested section declared `Nested | None` (or `Optional[Nested]`) is loaded only when at least one of its leaves resolves a usable value — by the same resolution order above, and through every one of the leaf's aliases:
+
+```python
+class Metrics(DotEnvConfig):
+    env_prefix = "METRICS_"
+    endpoint: str = Field()
+    interval_seconds: int = Field(default=60)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    metrics: Metrics | None = Field(default=None)
+```
+
+- A leaf value that is missing, an explicit empty value, or whitespace-only for a type where whitespace means unset (`int`, `bool`, `Literal`, …) leaves the section off. Because precedence is presence-based, `METRICS_INTERVAL_SECONDS=""` in the process environment suppresses a `.env` value and keeps the section off under `override=False`.
+- The section's own env var (`APP_METRICS`) is never read — a section is not a value.
+- An inactive section resolves to `None`, or to the field's declared `default` / `default_factory`. A `default_factory` that only constructs the section is hydrated with the section's own defaults rather than left as an empty instance.
+- An active section is a full load: required leaves, constraints, validators, inherited policies, and `post_load()` all run, and `reload()` switches between `None` and a loaded section as the environment changes.
+
+`Required` on an optional section means “must be populated”: with no leaf value the load raises `MissingFieldError`. A union mixing a section with any other non-`None` type (for example `Metrics | dict`) is rejected with a `TypeError`.
+
 !!! info "`load()` never mutates `os.environ`"
 
     Loading is a pure read: dotfile values resolve inside the config instance only and are never injected into the process environment. If another part of your process needs the values in `os.environ` (a library that reads the environment directly, for example), inject them yourself with the reader's explicit opt-in export:

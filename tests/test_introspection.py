@@ -292,12 +292,48 @@ class TestIterFields:
         ):
             introspect(NodeA)
 
+    def test_optional_section_leaves_are_walked_and_flagged_optional(self) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            token: SecretStr = Field()
+            label: str = Field(default="x")
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        specs = list(Root.iter_fields())
+
+        assert [spec.dotted_name for spec in specs] == ["section.token", "section.label"]
+        assert [spec.optional_sections for spec in specs] == [("section",), ("section",)]
+        # The section may legitimately be absent, so its leaves are not required…
+        assert [spec.required for spec in specs] == [False, False]
+        # …while `has_default` still reports each leaf's own declaration.
+        assert [spec.has_default for spec in specs] == [False, True]
+
+    def test_optional_self_cycle_raises_instead_of_recursing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Node(DotEnvConfig):
+            pass
+
+        monkeypatch.setattr(Node, "_fields", {"child": (Node | None, FieldInfo())})
+
+        with pytest.raises(ValueError, match="cyclic nested configuration: Node -> Node"):
+            list(Node.iter_fields())
+
 
 class TestEnvVarNames:
     """`env_var_names()` reports the names read by `iter_fields()` leaves."""
 
     def test_names_match_primary_names_for_single_alias_leaves(self) -> None:
         assert _Outer.env_var_names() == frozenset(spec.env_var for spec in _Outer.iter_fields())
+
+    def test_optional_section_leaf_names_are_reported(self) -> None:
+        class Root(DotEnvConfig):
+            section: _Section | None = Field(default=None)
+
+        assert Root.env_var_names() == frozenset({"APP_SECTION_PORT", "SECTION_LABEL"})
         assert _Outer.env_var_names(recursive=False) == frozenset(
             spec.env_var for spec in _Outer.iter_fields(recursive=False)
         )
@@ -361,6 +397,14 @@ class TestEnvPrefixes:
         assert _Outer.env_prefixes(recursive=False) == frozenset({"APP_"})
         assert _Outer.env_prefixes() == frozenset({"APP_", "APP_SECTION_"})
 
+    def test_optional_section_prefix_is_reported_while_inactive(self) -> None:
+        class Root(DotEnvConfig):
+            section: _Section | None = Field(default=None)
+
+        # The scope still covers the section's namespace while no leaf value
+        # is set, so a strict unknown-key scan can recognise it.
+        assert Root.env_prefixes() == frozenset({"APP_SECTION_"})
+
 
 def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
     """Build a config class whose single `payload` field holds *default*.
@@ -381,6 +425,33 @@ def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
 
 class TestSensitiveValues:
     """`iter_sensitive_values()` yields the plaintext secrets a config holds."""
+
+    def test_secrets_inside_an_active_optional_section_are_yielded(self) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            token: SecretStr = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_OPTIONAL_TOKEN": "optional-secret"})
+
+        assert list(config.iter_sensitive_values()) == ["optional-secret"]
+
+    def test_an_inactive_optional_section_contributes_no_secrets(self) -> None:
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "APP_OPTIONAL_"
+            token: SecretStr = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            section: OptionalSection | None = Field(default=None)
+
+        config = Root.load_from_dict({})
+
+        assert config.section is None
+        assert list(config.iter_sensitive_values()) == []
 
     def test_secretstr_and_sensitive_string_are_yielded(self) -> None:
         class Config(DotEnvConfig):

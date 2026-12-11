@@ -243,15 +243,19 @@ class TestSiblingRecognition:
 
         assert _names(reports) == ["APP_PROT", "OTHER_KEY"]
 
-    def test_optional_nested_section_is_a_scalar_leaf_like_extra_policy(self) -> None:
+    def test_optional_nested_section_leaves_are_recognised(self) -> None:
         class OptionalHolder(DotEnvConfig):
+            env_prefix = "APP_"
             section: _DatabaseSection | None = Field(default=None)
 
         reports = find_unknown_env_vars(
-            [OptionalHolder], environ={"DB_HOST": "db.internal"}, read_dotfiles=False
+            [OptionalHolder],
+            environ={"DB_HOST": "db.internal", "DB_PROT": "5432"},
+            read_dotfiles=False,
         )
 
-        assert _names(reports) == ["DB_HOST"]
+        # `DB_HOST` is a leaf of the optional section, so only the typo remains.
+        assert _names(reports) == ["DB_PROT"]
 
     def test_duplicate_configs_do_not_change_the_report(self) -> None:
         single = find_unknown_env_vars([_AppConfig], environ={"APP_PROT": "1"}, read_dotfiles=False)

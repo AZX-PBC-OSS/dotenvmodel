@@ -22,7 +22,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._redaction import redact_url_password
-from dotenvmodel._schema import is_nested_config_type, leaf_fields
+from dotenvmodel._schema import leaf_fields, resolve_nested_section
 from dotenvmodel._typing import (
     _is_runtime_json,
     is_optional_type,
@@ -509,7 +509,7 @@ def format_constraints(
     # them only where loading applies them: nested configs resolve their own
     # fields, and URL decoding applies to SecretStr values and collections.
     if not field_info.interpolate or not field_info.url_unquote:
-        is_nested_config = field_type is not None and is_nested_config_type(field_type)
+        is_nested_config = field_type is not None and resolve_nested_section(field_type) is not None
 
         if not is_nested_config and not field_info.interpolate:
             constraints.append(f"interpolate={field_info.interpolate}")
@@ -1275,7 +1275,7 @@ def describe_class(
                         sensitive=field_info.sensitive, field_type=leaf.field_type
                     ),
                 ),
-                required=field_info.required,
+                required=leaf.required,
                 default=default_str,
                 description=description,
                 constraints=constraints_str,

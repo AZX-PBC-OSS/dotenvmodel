@@ -5,9 +5,14 @@
 a `DotEnvConfig` tree into the leaf fields `load()` actually reads. A nested
 `DotEnvConfig` field is not an environment variable itself — its own fields are —
 so this module owns the single recursive tree walk, the single nested-section
-predicate (`is_nested_config_type`), and the single resolution of the
+predicate (`resolve_nested_section`), and the single resolution of the
 class-level processing policies a section's fields are loaded with
 (`SectionPolicies`).
+
+A nested section may be declared plain (`nested: Section`) or optional
+(`nested: Section | None`). Both resolve through the same predicate, so the
+walk, the unknown-key engine, and runtime loading always agree on which
+fields are leaves and which are sections.
 
 The walk mirrors runtime loading: a nested section resolves through its own
 `env_prefix` (never a composed parent prefix), each field's type aliases are
@@ -26,11 +31,12 @@ the one surface a multi-config namespace scan needs.
 
 from __future__ import annotations
 
+import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
 
-from typing_extensions import TypeIs
+from typing_extensions import TypeForm
 
 from dotenvmodel._typing import resolve_type_aliases
 from dotenvmodel.exceptions import TypeAliasResolutionError
@@ -141,6 +147,10 @@ class FieldSpec:
             top-level leaf, or the nested section that owns it.
         strip_strings: The effective `strip_strings` policy of the owning
             section.
+        optional_sections: The names of the fields on this leaf's path whose
+            section is declared optional (`Nested | None`), outermost first. A
+            leaf below such a field is never required: the enclosing section
+            may be absent entirely, which its own leaves decide at load time.
     """
 
     env_vars: tuple[str, ...]
@@ -149,6 +159,7 @@ class FieldSpec:
     field_info: FieldInfo
     section_cls: type[DotEnvConfig]
     strip_strings: bool
+    optional_sections: tuple[str, ...] = ()
 
     @property
     def env_var(self) -> str:
@@ -167,8 +178,14 @@ class FieldSpec:
 
     @property
     def required(self) -> bool:
-        """Whether the field has neither a default nor a default factory."""
-        return self.field_info.required
+        """Whether the leaf must always resolve a value.
+
+        True only when the field declares neither a default nor a default
+        factory *and* no optional section on its path may be absent: a leaf
+        inside `Nested | None` is never required, because the section itself
+        may legitimately stay inactive.
+        """
+        return self.field_info.required and not self.optional_sections
 
     @property
     def has_default(self) -> bool:
@@ -307,7 +324,7 @@ def merge_env_schemas(schemas: Sequence[ConfigEnvSchema]) -> ConfigEnvSchema:
 def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
     """Walk a config tree and collect the environment variables it resolves.
 
-    Shares `_walk` and `is_nested_config_type` with `leaf_fields()` and
+    Shares `_walk` and `resolve_nested_section` with `leaf_fields()` and
     runtime loading, so unknown-key detection recognises the exact same tree
     and handles nested prefixes (and cyclic definitions) identically. The
     same walk accumulates each visited class's `extra_ignored_vars`, keeping
@@ -464,6 +481,7 @@ def leaf_fields(
     *,
     recursive: bool = True,
     include_nested_sections: bool = True,
+    parent_policies: SectionPolicies | None = None,
 ) -> Iterator[FieldSpec]:
     """Yield the leaf fields of *config_cls* in declaration order.
 
@@ -474,9 +492,10 @@ def leaf_fields(
     nested sections are always descended into and only their leaves are
     yielded; the nested field itself is not a row.
 
-    Nested classes are detected by the same shared predicate runtime loading
-    uses (`is_nested_config_type`), so `Optional[Nested]` stays a scalar leaf
-    here just as it does in `load()`.
+    Nested classes — plain and optional alike — are detected by the same
+    shared predicate runtime loading uses (`resolve_nested_section`), so the
+    walk, `describe()`, `extra_policy`, and `load()` never disagree about
+    which fields are sections.
 
     Raises:
         ValueError: If recursion reaches a class already on the current path
@@ -493,31 +512,75 @@ def leaf_fields(
         ancestors=(config_cls,),
         recursive=recursive,
         include_nested_sections=include_nested_sections,
+        parent_policies=parent_policies,
     )
 
 
-def is_nested_config_type(field_type: object) -> TypeIs[type[DotEnvConfig]]:
-    """Return whether *field_type* is a plain nested `DotEnvConfig` section.
+def resolve_nested_section(
+    field_type: TypeForm[Any],
+) -> tuple[type[DotEnvConfig], bool] | None:
+    """Resolve *field_type* to a nested `DotEnvConfig` section, when it is one.
 
-    The single nested-section predicate shared by the schema walk (describe /
-    `.env.example` rendering), runtime loading (`_process_field`), and the
-    override/clone walks. Type aliases are expanded first, so
-    `type DbAlias = Database` names a section exactly like `Database` — the
-    same expansion loading performs before it loads one. A Union such as
-    `Optional[Nested]` is not a `type`, so it is not a section — callers treat
-    it as a scalar leaf / coerced value instead. An annotation whose aliases
-    cannot be expanded is reported as not-a-section here; that field's own load
-    raises the alias error.
+    The single nested-section predicate, shared by the schema walk (describe,
+    `.env.example` rendering, introspection, unknown-key detection), runtime
+    loading (`_process_field`), and the override/clone walks, so every path
+    always recognises the same tree. Two spellings declare a section: the plain
+    class (`nested: Section`) and an exactly-optional one (`nested: Section |
+    None`, `Optional[Section]`, or a type alias standing for either).
+
+    Every other annotation is not a section and is left to scalar coercion —
+    except a union that mixes a section with a second non-`None` member, which
+    cannot describe a loadable section and is rejected here rather than
+    silently resolving to its default. An annotation whose aliases cannot be
+    expanded is reported as not-a-section here; that field's own load or
+    schema walk raises the alias error.
+
+    Args:
+        field_type: The field's declared annotation. Type aliases are expanded
+            first, so `type MaybeSection = Section | None` resolves like the
+            union it stands for.
+
+    Returns:
+        `(section_cls, False)` for a plain nested section, `(section_cls,
+        True)` for an optional one, and `None` when the annotation is not a
+        section.
+
+    Raises:
+        TypeError: If the annotation is a union that mixes a nested section
+            with any other type besides `None`.
     """
     try:
-        resolved = resolve_type_aliases(field_type)
+        resolved_type = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
-        return False
+        return None
     # Function-local import: config.py imports this module at module scope,
     # so a module-level config import here would be circular.
     from dotenvmodel.config import DotEnvConfig
 
-    return isinstance(resolved, type) and issubclass(resolved, DotEnvConfig)
+    if isinstance(resolved_type, type) and issubclass(resolved_type, DotEnvConfig):
+        return resolved_type, False
+
+    origin = get_origin(resolved_type)
+    if origin is not types.UnionType and origin is not Union:
+        return None
+    members = get_args(resolved_type)
+    section_cls = next(
+        (
+            member
+            for member in members
+            if isinstance(member, type) and issubclass(member, DotEnvConfig)
+        ),
+        None,
+    )
+    if section_cls is None:
+        return None
+    if len(members) == 2 and type(None) in members:
+        return section_cls, True
+    names = ", ".join(getattr(member, "__name__", str(member)) for member in members)
+    raise TypeError(
+        f"a DotEnvConfig section cannot be combined with other types in a union ({names}); "
+        f"declare the field as {section_cls.__name__} or Optional[{section_cls.__name__}] instead"
+    )
 
 
 def _walk(
@@ -531,6 +594,7 @@ def _walk(
     ignored_vars: set[str] | None = None,
     ignored_prefixes: set[str] | None = None,
     unprefixed_field_names: set[str] | None = None,
+    optional_sections: tuple[str, ...] = (),
     parent_policies: SectionPolicies | None = None,
 ) -> Iterator[FieldSpec]:
     """Yield leaves, descending into nested config sections when recursing."""
@@ -547,28 +611,32 @@ def _walk(
     policies = resolve_section_policies(config_cls, parent_policies)
     for field_name, (field_type, field_info) in config_cls._fields.items():
         resolved_type = resolve_type_aliases(field_type)
-        nested_section = is_nested_config_type(resolved_type)
-        if nested_section and recursive:
-            if resolved_type in ancestors:
-                chain = " -> ".join(cls.__name__ for cls in (*ancestors, resolved_type))
+        section = resolve_nested_section(resolved_type)
+        if section is not None and recursive:
+            section_cls, optional = section
+            if section_cls in ancestors:
+                chain = " -> ".join(cls.__name__ for cls in (*ancestors, section_cls))
                 raise ValueError(
                     f"cyclic nested configuration: {chain}; a DotEnvConfig class "
                     "cannot contain itself directly or indirectly"
                 )
             yield from _walk(
-                resolved_type,
+                section_cls,
                 path=(*path, field_name),
-                ancestors=(*ancestors, resolved_type),
+                ancestors=(*ancestors, section_cls),
                 recursive=recursive,
                 include_nested_sections=include_nested_sections,
                 prefixes=prefixes,
                 ignored_vars=ignored_vars,
                 ignored_prefixes=ignored_prefixes,
                 unprefixed_field_names=unprefixed_field_names,
+                optional_sections=(
+                    (*optional_sections, field_name) if optional else optional_sections
+                ),
                 parent_policies=policies,
             )
             continue
-        if nested_section and not include_nested_sections:
+        if section is not None and not include_nested_sections:
             continue
         dotted_name = ".".join((*path, field_name))
         # A field with no alias (including the legacy `alias=""`, which
@@ -586,4 +654,5 @@ def _walk(
             ),
             section_cls=config_cls,
             strip_strings=policies.strip_strings,
+            optional_sections=optional_sections,
         )

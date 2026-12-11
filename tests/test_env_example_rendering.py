@@ -1799,3 +1799,43 @@ class TestMultiAliasExampleRendering:
 
         assert "fallback_aliases" not in output
         assert any(line.startswith("# DATABASE_URL=") for line in output.splitlines())
+
+
+class TestOptionalNestedExampleRendering:
+    """An optional section renders its real leaves, and one uncomment activates it."""
+
+    def test_optional_section_leaves_are_rendered_with_their_defaults(self) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            port: int = Field(default=10)
+            label: str = Field(default="section-label")
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "APP_SECTION_PORT") == "10"
+        assert _generated_value(example, "APP_SECTION_LABEL") == '"section-label"'
+        # The section's own env var is never read, so it is not rendered as one.
+        assert not any(line.startswith("# APP_SECTION=") for line in example.splitlines())
+
+    def test_generated_leaves_round_trip_into_an_active_section(self, tmp_path: Path) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_SECTION_"
+            port: int = Field(default=10)
+            label: str = Field(default="section-label")
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        assert Config.load(env_dir=tmp_path, read_environ=False, load_local=False).section is None
+
+        _write_generated_env_file(tmp_path, Config.generate_env_example())
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.section is not None
+        assert loaded.section.port == 10
+        assert loaded.section.label == "section-label"

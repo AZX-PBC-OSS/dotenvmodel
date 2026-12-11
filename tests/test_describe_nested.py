@@ -149,17 +149,44 @@ class TestRecursiveDescribe:
         assert "# APP_SECTION=" in example
         assert "APP_SECTION_PORT" not in example
 
-    def test_optional_nested_section_stays_a_scalar_leaf(self) -> None:
-        """`Optional[Nested]` is a Union, so it is not a section at runtime either."""
-
+    def test_optional_nested_section_expands_into_its_leaves(self) -> None:
         class MaybeOuter(DotEnvConfig):
             env_prefix = "APP_"
             section: Section | None = Field(default=None)
 
         _, _, fields = describe_class(MaybeOuter)
 
-        assert [f.env_var for f in fields] == ["APP_SECTION"]
-        assert fields[0].type_name == "Section | None"
+        assert [f.env_var for f in fields] == ["APP_SECTION_PORT", "APP_SECTION_LABEL"]
+        assert [f.field_name for f in fields] == ["section.port", "section.label"]
+
+    def test_a_leaf_inside_an_optional_section_is_never_mandatory(self) -> None:
+        class RequiredLeafSection(DotEnvConfig):
+            env_prefix = "APP_REQ_"
+            token: str = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            maybe: RequiredLeafSection | None = Field(default=None)
+            always: RequiredLeafSection = Field(default_factory=RequiredLeafSection)
+
+        _, _, fields = describe_class(Root)
+
+        # `maybe.token` may legitimately never resolve: the section is absent.
+        # `always.token` is required exactly as the declaration says.
+        assert [(f.field_name, f.required) for f in fields] == [
+            ("maybe.token", False),
+            ("always.token", True),
+        ]
+
+    def test_optional_nested_section_is_one_opaque_row_when_shallow(self) -> None:
+        class MaybeOuter(DotEnvConfig):
+            env_prefix = "APP_"
+            section: Section | None = Field(default=None)
+
+        _, _, rows = describe_class(MaybeOuter, recursive=False)
+
+        assert [row.field_name for row in rows] == ["section"]
+        assert rows[0].type_name == "Section | None"
 
     def test_nested_leaf_uses_the_owning_classes_strip_default(self) -> None:
         class StrippingSection(DotEnvConfig):

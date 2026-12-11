@@ -185,6 +185,7 @@ class AliasDatabase(DotEnvConfig):
 
 
 type AliasDatabaseSection = AliasDatabase
+type MaybeAliasDatabase = AliasDatabaseSection | None
 
 
 class AliasApp(DotEnvConfig):
@@ -732,6 +733,18 @@ class TestJsonAliases:
 class TestAliasedNestedConfig:
     """An aliased nested section is loaded, walked, and described like a direct one."""
 
+    def test_aliased_optional_section_loads_only_when_a_leaf_is_set(self) -> None:
+        class OptionalAliasApp(DotEnvConfig):
+            env_prefix = "ALIAS_APP_"
+            db: MaybeAliasDatabase = Field(default=None)
+
+        assert OptionalAliasApp.load_from_dict({}).db is None
+
+        config = OptionalAliasApp.load_from_dict({"ALIAS_DB_PORT": "6000"})
+
+        assert isinstance(config.db, AliasDatabase)
+        assert config.db.port == 6000
+
     def test_aliased_section_loads_from_dict(self) -> None:
         config = AliasApp.load_from_dict({"ALIAS_DB_PORT": "6000"})
 
@@ -836,6 +849,16 @@ class TestAliasFailures:
 
         with pytest.raises(TypeCoercionError, match="cyclic type alias"):
             Config.load_from_dict({"VALUE": "1"})
+
+    def test_optional_section_reports_a_leaf_alias_failure_as_coercion_error(self) -> None:
+        class Section(DotEnvConfig):
+            value: TreeCycle = Field(default=None)
+
+        class Config(DotEnvConfig):
+            section: Section | None = Field(default=None)
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            Config.load_from_dict({})
 
     def test_strict_load_reports_alias_failure_as_coercion_error(self) -> None:
         class Config(DotEnvConfig):

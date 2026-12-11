@@ -341,8 +341,25 @@ class TestNestedTree:
 
         assert config.mid.inner.value == 42
 
-    def test_optional_nested_field_is_a_leaf_for_the_scan(self) -> None:
-        """Mirrors the loader: `Optional[Nested]` never loads, so its names are unknown."""
+    def test_optional_nested_section_is_recognised_by_the_scan(self) -> None:
+        """An optional section's leaves are part of the tree the loader reads."""
+
+        class Nested(DotEnvConfig):
+            env_prefix = "APP_NESTED_"
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            nested: Nested | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_NESTED_PORT": "2"})
+
+        assert config.nested is not None
+        assert config.nested.port == 2
+
+    def test_a_typo_in_an_optional_section_is_reported(self) -> None:
+        """The optional section's own prefix joins the scanned scope."""
 
         class Nested(DotEnvConfig):
             env_prefix = "APP_NESTED_"
@@ -354,9 +371,9 @@ class TestNestedTree:
             nested: Nested | None = Field(default=None)
 
         with pytest.raises(UnknownFieldError) as exc_info:
-            Root.load_from_dict({"APP_NESTED_PORT": "2"})
+            Root.load_from_dict({"APP_NESTED_PORT": "2", "APP_NESTED_PROT": "3"})
 
-        assert exc_info.value.env_var_name == "APP_NESTED_PORT"
+        assert exc_info.value.env_var_name == "APP_NESTED_PROT"
 
 
 class TestCandidateScope:
@@ -802,17 +819,23 @@ class TestEmptyPrefixUnprefixedLeaves:
 
         assert "legacy" in str(exc_info.value)
 
-    def test_optional_prefixed_child_is_an_unprefixed_leaf(self) -> None:
+    def test_optional_prefixed_child_supplies_the_scope(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         class Root(DotEnvConfig):
             env_prefix = ""
             extra_policy = "forbid"
             db: _DatabaseSection | None = Field(default=None)
             cache: _CacheSection = Field(default_factory=_CacheSection)
 
-        with pytest.raises(ValueError, match="prefix scope") as exc_info:
-            Root.load(read_dotfiles=False)
+        monkeypatch.delenv("DB_HOST", raising=False)
+        monkeypatch.delenv("DB_PORT", raising=False)
+        config = Root.load(read_dotfiles=False)
 
-        assert "db" in str(exc_info.value)
+        # Both leaves live under a prefixed section, so the empty-prefix root
+        # has a scope and the absent optional section resolves to None.
+        assert config.db is None
+        assert config.cache.ttl == 60
 
 
 class TestEmptyPrefixWithoutAnyScope:
@@ -1364,8 +1387,8 @@ class TestIgnoredVarsNestedTree:
 
         assert config.db.host == "db"
 
-    def test_optional_nested_allowlist_is_not_collected(self) -> None:
-        """Mirrors the walk: `Optional[Nested]` is a leaf, so its allowlist is inert."""
+    def test_optional_nested_allowlist_joins_the_root_scan(self) -> None:
+        """An optional section is walked, so its allowlist reaches the root scan."""
 
         class Nested(DotEnvConfig):
             env_prefix = "APP_NESTED_"
@@ -1377,10 +1400,10 @@ class TestIgnoredVarsNestedTree:
             extra_policy = "forbid"
             nested: Nested | None = Field(default=None)
 
-        with pytest.raises(UnknownFieldError) as exc_info:
-            Root.load_from_dict({"APP_NESTED_RUNTIME_FLAG": "on"})
+        config = Root.load_from_dict({"APP_NESTED_PORT": "2", "APP_NESTED_RUNTIME_FLAG": "on"})
 
-        assert exc_info.value.env_var_name == "APP_NESTED_RUNTIME_FLAG"
+        assert config.nested is not None
+        assert config.nested.port == 2
 
 
 class TestIgnoredVarsDeclaration:
@@ -1598,8 +1621,8 @@ class TestIgnoredPrefixesAllowlist:
 
         assert Nested.load_from_dict({"APP_DB_OTEL_TRACE": "on"}).host == "localhost"
 
-    def test_optional_nested_prefixes_are_not_collected(self) -> None:
-        """Mirrors the walk: `Optional[Nested]` is a leaf, so its prefixes are inert."""
+    def test_optional_nested_prefixes_join_the_root_scan(self) -> None:
+        """An optional section is walked, so its prefix exemptions reach the root scan."""
 
         class Nested(DotEnvConfig):
             env_prefix = "APP_NESTED_"
@@ -1611,10 +1634,10 @@ class TestIgnoredPrefixesAllowlist:
             extra_policy = "forbid"
             nested: Nested | None = Field(default=None)
 
-        with pytest.raises(UnknownFieldError) as exc_info:
-            Root.load_from_dict({"APP_NESTED_OTEL_TRACE": "on"})
+        config = Root.load_from_dict({"APP_NESTED_PORT": "2", "APP_NESTED_OTEL_TRACE": "on"})
 
-        assert exc_info.value.env_var_name == "APP_NESTED_OTEL_TRACE"
+        assert config.nested is not None
+        assert config.nested.port == 2
 
     def test_prefixes_do_not_supply_prefix_scope(self) -> None:
         """An exemption narrows the scan; it never declares a namespace to scan."""

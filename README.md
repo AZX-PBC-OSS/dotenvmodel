@@ -1409,9 +1409,39 @@ settings.oidc.session_max_age_seconds  # 3600 (overridden)
 settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 ```
 
-Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)). See [Known Limitations](#known-limitations) for `Optional[NestedConfig]`.
+Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)).
 
 The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) if you have nested sections under a root config that sets non-default policies.
+
+#### Conditional Sections
+
+An optional nested section (`NestedConfig | None` / `Optional[NestedConfig]`) is loaded only when at least one of its own leaf variables has a usable value:
+
+```python
+class FeatureFlags(DotEnvConfig):
+    env_prefix = "WARDEN_FLAGS_"
+    new_checkout: bool = Field(default=False)
+    rollout_percent: int = Field(default=0, ge=0, le=100)
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "WARDEN_"
+    service_name: str = Field(default="warden")
+    flags: FeatureFlags | None = Field(default=None)
+
+
+Settings.load_from_dict({}).flags  # None — nothing to load
+Settings.load_from_dict({"WARDEN_FLAGS_ROLLOUT_PERCENT": "10"}).flags.rollout_percent  # 10
+```
+
+- **Activation is value-based, not presence-based.** A missing leaf value, an explicit empty value (`WARDEN_FLAGS_ROLLOUT_PERCENT=`), or a whitespace-only value for a type where whitespace means unset (`int`, `bool`, `Literal`, …) all leave the section off, so a template that emits optional keys as empty does not switch it on.
+- **The usual precedence decides.** Each leaf's winning value comes from the same process-environment / `.env` rule as any other field, so `os.environ["WARDEN_FLAGS_ROLLOUT_PERCENT"]=""` suppresses a `.env` value and keeps the section off under `override=False`.
+- **An inactive section is `None`**, or the field's declared `default` / `default_factory`. A `default_factory` that only constructs the section is hydrated through a normal empty load, so its own field defaults are populated rather than leaking an all-`None` instance.
+- **An active section is a real load**: required leaves, constraints, validators, inherited policies, and `post_load()` all run exactly as for a plain nested section, and `reload()` switches cleanly between `None` and a loaded section as the environment changes.
+- **`Required` means “must be populated”**: an optional nested field declared with the `Required` sentinel raises `MissingFieldError` when no leaf has a value.
+- **Everything schema-aware follows the same tree**: `describe()`, `generate_env_example()`, `iter_fields()`, `env_var_names()`, `env_prefixes()`, `iter_sensitive_values()`, `extra_policy`, and `find_unknown_env_vars()` treat the optional section's leaves as real fields. In `describe()`/`iter_fields()` those leaves are never reported as required, because the section itself may be absent.
+
+A union that mixes a nested section with any other non-`None` type (for example `OIDCSettings | dict`) is not a loadable nested field and is rejected with a `TypeError` naming the supported spellings.
 
 ## Error Handling
 
@@ -1725,23 +1755,7 @@ config = Config.load()
 value_as_int = int(config.value) if config.value.isdigit() else config.value
 ```
 
-### Optional Nested Configuration
-
-`Optional[NestedConfig]` / `NestedConfig | None` fields are **not** supported the way a plain `nested: NestedConfig = Field(default_factory=NestedConfig)` field is — an Optional-typed nested field falls through to ordinary Optional-scalar handling and silently resolves to `None`, discarding any env vars set at the nested prefix:
-
-```python
-class Config(DotEnvConfig):
-    env_prefix = "APP_"
-    nested: NestedConfig | None = Field(default=None)
-
-
-config = Config.load_from_dict({"APP_NESTED_PORT": "8080"})
-config.nested  # None — the override above is silently ignored
-```
-
-**Workaround**: give the nested field a non-Optional type with `default_factory`, as in [Nested Configuration](#nested-configuration) above. If the nested config is conditionally absent in your app, model that with a `bool`/enum field inside the nested config itself rather than making the field Optional.
-
-Because the field is a Union rather than a nested section, `describe()` renders it as a single scalar row instead of expanding the nested class's fields, and the unknown-key schema walk treats it as a leaf too: `extra_policy = "warn"`/`"forbid"` does not recognise the Optional nested class's own variables, so they are reported as unknown when they fall inside a prefix the tree scans.
+A nested `DotEnvConfig` section follows the same rule: it must be declared as `Section` or `Optional[Section]`. Combining it with another type (for example `Section | dict`) is rejected with a `TypeError` at load and schema-walk time rather than silently resolving the field's default.
 
 ### Strict `extra_policy` and Interpolation Helpers
 

@@ -162,7 +162,10 @@ class MissingFieldError(ValidationError):
     Attributes:
         field_name: Name of the missing field
         env_var_name: The primary environment variable name that should be set
-        fallback_env_var_names: Any fallback aliases, in priority order
+        fallback_env_var_names: Any fallback aliases, in priority order. A
+            required optional nested section that is inactive reports its
+            leaf environment variables here: the section's own variable is
+            never read, so its leaves are what can activate it.
         field_type: The expected type (or None)
 
     Example:
