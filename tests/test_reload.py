@@ -39,6 +39,30 @@ class ReloadRoot(DotEnvConfig):
     section: ReloadSection = Field(default_factory=ReloadSection)
 
 
+class ReloadDeepLeaf(DotEnvConfig):
+    """Module-level leaf section for two-level nested override replay tests."""
+
+    env_prefix = "RLD_DEEP_LEAF_"
+    port: int = Field(default=10)
+    host: str = Field(default="localhost")
+
+
+class ReloadDeepMiddle(DotEnvConfig):
+    """Module-level middle section for two-level nested override replay tests."""
+
+    env_prefix = "RLD_DEEP_MID_"
+    label: str = Field(default="mid")
+    leaf: ReloadDeepLeaf = Field(default_factory=ReloadDeepLeaf)
+
+
+class ReloadDeepRoot(DotEnvConfig):
+    """Module-level root for two-level nested override replay and pickle tests."""
+
+    env_prefix = "RLD_DEEP_ROOT_"
+    name: str = Field(default="root")
+    middle: ReloadDeepMiddle = Field(default_factory=ReloadDeepMiddle)
+
+
 class TestReload:
     """Test configuration reload functionality."""
 
@@ -1262,14 +1286,15 @@ class TestReloadOverrides:
 
     def test_invalid_override_tree_fails_before_reading_dotfiles(self, tmp_path: Path) -> None:
         config = ReloadRoot.load(env_dir=tmp_path, overrides={"name": "first"})
-        recorded = config._load_overrides
 
         with pytest.raises(ValueError, match="unknown override field 'unknown'"):
             config.reload(env_dir=tmp_path / "missing", overrides={"unknown": 1})
 
         assert config.is_loaded is True
         assert config.name == "first"
-        assert config._load_overrides is recorded
+        config.reload()
+        assert config.name == "first"
+        assert config.field_sources["name"] == "override"
 
     @pytest.mark.parametrize(
         "overrides",
@@ -1282,7 +1307,6 @@ class TestReloadOverrides:
         self, tmp_path: Path, overrides: object
     ) -> None:
         config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "first"})
-        recorded = config._load_overrides
 
         with pytest.raises(TypeError):
             config.reload(
@@ -1292,7 +1316,9 @@ class TestReloadOverrides:
             )
 
         assert config.name == "first"
-        assert config._load_overrides is recorded
+        config.reload()
+        assert config.name == "first"
+        assert config.field_sources["name"] == "override"
 
     def test_replay_ignores_later_mutation_of_the_callers_mapping(self) -> None:
         tags = ["one"]
@@ -1348,7 +1374,6 @@ class TestReloadOverrides:
                 return None
 
         config = Strict.load(read_dotfiles=False, overrides={"name": "first"})
-        recorded = config._load_overrides
         loaded_with = config.loaded_with()
         monkeypatch.setenv("RLD_POST_LOAD_RECORD_NAME", "reject")
 
@@ -1358,16 +1383,15 @@ class TestReloadOverrides:
         assert config.name == "first"
         assert config.field_sources["name"] == "override"
         assert config.loaded_with() is loaded_with
-        assert config._load_overrides is recorded
         monkeypatch.delenv("RLD_POST_LOAD_RECORD_NAME")
         config.reload()
         assert config.name == "first"
+        assert config.field_sources["name"] == "override"
 
     def test_io_failure_preserves_the_previous_record_and_load_parameters(
         self, tmp_path: Path
     ) -> None:
         config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "first"})
-        recorded = config._load_overrides
         loaded_with = config.loaded_with()
 
         with pytest.raises(FileNotFoundError):
@@ -1378,10 +1402,10 @@ class TestReloadOverrides:
             )
 
         assert config.name == "first"
-        assert config._load_overrides is recorded
         assert config.loaded_with() is loaded_with
         config.reload()
         assert config.name == "first"
+        assert config.field_sources["name"] == "override"
         assert config.loaded_with() == loaded_with
 
     def test_clearing_a_required_override_rolls_back_when_the_field_is_missing(self) -> None:
@@ -1390,16 +1414,15 @@ class TestReloadOverrides:
             host: str = Field()
 
         config = Required.load(read_dotfiles=False, overrides={"host": "from-override"})
-        recorded = config._load_overrides
 
         with pytest.raises(MissingFieldError):
             config.reload(overrides={})
 
         assert config.host == "from-override"
         assert config.field_sources["host"] == "override"
-        assert config._load_overrides is recorded
         config.reload()
         assert config.host == "from-override"
+        assert config.field_sources["host"] == "override"
 
     def test_bare_reload_replays_an_exact_string_override_through_the_hooks(self) -> None:
         class Hooked(DotEnvConfig):
@@ -1422,3 +1445,97 @@ class TestReloadOverrides:
         # The raw string is replayed, not the decorated "LOWER!" (which would
         # become "LOWER!!" if the post-hook value had been recorded).
         assert config.text == "LOWER!"
+
+    def test_nested_section_reload_replays_recorded_overrides_from_load(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = ReloadRoot.load(
+            read_dotfiles=False,
+            overrides={"name": "layered", "section": {"port": 5433}},
+        )
+        assert config.section.port == 5433
+        assert dict(config.section.field_sources) == {"host": "default", "port": "override"}
+
+        monkeypatch.setenv("RLD_SECTION_HOST", "db.internal")
+        config.section.reload(read_dotfiles=False)
+
+        assert config.section.port == 5433
+        assert config.section.host == "db.internal"
+        assert dict(config.section.field_sources) == {"host": "environ", "port": "override"}
+
+    def test_nested_section_reload_replays_overrides_applied_via_with_overrides(self) -> None:
+        config = ReloadRoot.load(
+            read_dotfiles=False,
+            overrides={"section": {"host": "pinned"}},
+        )
+        copy = config.with_overrides({"section": {"port": 5433}})
+
+        copy.section.reload(read_dotfiles=False)
+
+        assert copy.section.host == "pinned"
+        assert copy.section.port == 5433
+        assert dict(copy.section.field_sources) == {"host": "override", "port": "override"}
+
+        # Source section was never mutated and still replays only its own override.
+        config.section.reload(read_dotfiles=False)
+        assert config.section.host == "pinned"
+        assert config.section.port == 10
+        assert dict(config.section.field_sources) == {"host": "override", "port": "default"}
+
+    def test_direct_nested_section_with_overrides_replays_on_section_reload(self) -> None:
+        config = ReloadRoot.load(read_dotfiles=False)
+        section_copy = config.section.with_overrides(port=5433)
+
+        section_copy.reload(read_dotfiles=False)
+
+        assert section_copy.port == 5433
+        assert dict(section_copy.field_sources) == {"host": "default", "port": "override"}
+
+        config.section.reload(read_dotfiles=False)
+        assert config.section.port == 10
+        assert config.section.field_sources["port"] == "default"
+
+    def test_deeply_nested_section_reload_replays_and_clearing_resets_all_levels(self) -> None:
+        config = ReloadDeepRoot.load(
+            read_dotfiles=False,
+            overrides={"middle": {"label": "custom", "leaf": {"port": 9000}}},
+        )
+
+        # Direct reload at middle replays both middle and leaf overrides, and
+        # keeps leaf's own record intact for a subsequent direct leaf reload.
+        config.middle.reload(read_dotfiles=False)
+        assert config.middle.label == "custom"
+        assert config.middle.leaf.port == 9000
+        assert config.middle.leaf.field_sources["port"] == "override"
+
+        config.middle.leaf.reload(read_dotfiles=False)
+        assert config.middle.leaf.port == 9000
+        assert config.middle.leaf.field_sources["port"] == "override"
+
+        # Nested section with recorded overrides refuses pickling just like root.
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(config.middle)
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(config.middle.leaf)
+
+        # Clearing on root recursively clears every nested section's record so
+        # direct nested reloads no longer replay stale overrides and sections
+        # become picklable again.
+        config.reload(overrides={})
+        config.middle.reload(read_dotfiles=False)
+        config.middle.leaf.reload(read_dotfiles=False)
+
+        assert config.middle.label == "mid"
+        assert config.middle.field_sources["label"] == "default"
+        assert config.middle.leaf.port == 10
+        assert config.middle.leaf.field_sources["port"] == "default"
+        assert pickle.loads(pickle.dumps(config.middle.leaf)).port == 10
+
+    def test_root_only_override_keeps_untouched_nested_section_picklable(self) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "only-root"})
+
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(config)
+        restored_section = pickle.loads(pickle.dumps(config.section))
+        assert restored_section.port == 10
+        assert restored_section.host == "localhost"

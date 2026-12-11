@@ -1,6 +1,7 @@
 """DotEnvConfig base class for configuration management."""
 
 import builtins
+import gc
 import inspect
 import logging
 import os
@@ -10,12 +11,29 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType, MemberDescriptorType
-from typing import Any, ClassVar, Literal, NoReturn, Self, cast, get_args, get_origin
+from types import (
+    CodeType,
+    FrameType,
+    FunctionType,
+    MappingProxyType,
+    MemberDescriptorType,
+    ModuleType,
+    TracebackType,
+)
+from typing import Any, ClassVar, Literal, Self, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
+from dotenvmodel._overrides import (
+    _RecordedOverrides,
+    merge_override_updates,
+    merge_recorded_overrides,
+    nested_section_class,
+    partition_override_mapping,
+    record_overrides,
+    validated_overrides,
+)
 from dotenvmodel._schema import (
     ConfigEnvSchema,
     FieldSpec,
@@ -669,7 +687,7 @@ def _names_section_container(cls: "type[DotEnvConfig]", field_name: str) -> bool
     """Whether *field_name* is a dotted path of nested section containers.
 
     Depth-aware, so ``"a.b"`` is recognised when ``b`` is a section too, and
-    `_nested_section_class()` expands type aliases exactly as loading does. A
+    `nested_section_class()` expands type aliases exactly as loading does. A
     fieldless section is a container as well: it has no leaves to name, but it
     still is not a value.
     """
@@ -678,7 +696,7 @@ def _names_section_container(cls: "type[DotEnvConfig]", field_name: str) -> bool
         entry = section_cls._fields.get(part)
         if entry is None:
             return False
-        nested = _nested_section_class(entry[0])
+        nested = nested_section_class(entry[0])
         if nested is None:
             return False
         section_cls = nested
@@ -700,7 +718,7 @@ def _enclosing_section_chain(
         # A leaf's path intermediates are sections by construction: the schema
         # walk produces a dotted path only by descending into one.
         sections.append(
-            cast("type[DotEnvConfig]", _nested_section_class(sections[-1]._fields[name][0]))
+            cast("type[DotEnvConfig]", nested_section_class(sections[-1]._fields[name][0]))
         )
     return tuple(sections[:-1])
 
@@ -1056,14 +1074,49 @@ def _clear_staging_instance(staging: "DotEnvConfig") -> None:
             object.__delattr__(staging, name)
 
 
-def _clone_nested_sections(instance: "DotEnvConfig", clones: list["DotEnvConfig"]) -> None:
+# Objects that never hold instance-owned references to a cloned nested section
+# (or whose referents belong to global interpreter/module state rather than the
+# returned copy).
+_NON_TRAVERSED_REFERENT_TYPES = (
+    type,
+    ModuleType,
+    FrameType,
+    CodeType,
+    TracebackType,
+    str,
+    bytes,
+    bytearray,
+    int,
+    float,
+    complex,
+    bool,
+    type(None),
+)
+
+
+def _bound_field_value(instance: "DotEnvConfig", field_name: str) -> object:
+    """Read *field_name* from *instance* without triggering a custom ``__getattr__``."""
+    try:
+        return object.__getattribute__(instance, field_name)
+    except AttributeError:
+        return None
+
+
+def _clone_nested_sections(
+    instance: "DotEnvConfig",
+    clones: list["DotEnvConfig"],
+    cloned_bindings: list[tuple["DotEnvConfig", str, "DotEnvConfig"]],
+) -> None:
     """Detach every declared field value and nested section from its source.
 
     `_clone_staging_instance()` copies attribute bindings shallowly. Override
     hooks may mutate field containers in place as well as assign to sections,
     so leaf values use the same smart deep copy as per-load defaults and every
     nested section is cloned in turn. *clones* records each allocation for
-    failure cleanup without relying on attributes a hook may have changed.
+    failure cleanup without relying on attributes a hook may have changed, and
+    *cloned_bindings* records each ``(parent, field_name, child_clone)`` edge
+    in preorder so the success path can verify untouched trees without walking
+    the object graph.
     """
     for field_name, (field_type, _field_info) in type(instance)._fields.items():
         if not is_nested_config_type(field_type):
@@ -1077,328 +1130,71 @@ def _clone_nested_sections(instance: "DotEnvConfig", clones: list["DotEnvConfig"
             continue
         clone = _clone_staging_instance(section)
         clones.append(clone)
-        _clone_nested_sections(clone, clones)
+        cloned_bindings.append((instance, field_name, clone))
+        _clone_nested_sections(clone, clones, cloned_bindings)
         setattr(instance, field_name, clone)
 
 
-def _clear_detached_section_clones(instance: "DotEnvConfig", clones: list["DotEnvConfig"]) -> None:
-    """Clear nested clones a successful override hook removed from the result.
+def _clear_detached_section_clones(
+    instance: "DotEnvConfig",
+    clones: list["DotEnvConfig"],
+    cloned_bindings: list[tuple["DotEnvConfig", str, "DotEnvConfig"]],
+) -> None:
+    """Clear nested clones a successful override hook detached from the result.
 
-    A clone that remains reachable from the returned object stays intact,
-    including through custom attributes, slots, and built-in containers
-    (``list``/``tuple``/``set``/``frozenset`` elements, mapping keys and values). One
-    that was deleted or replaced must not later run its finalizer with custom
-    attributes borrowed from the source instance.
+    A clone still reachable from *instance* — through its declared fields,
+    custom attributes, slots, closures, bound methods, built-in containers, or
+    arbitrary wrapper objects (such as `SimpleNamespace` or slotted classes) —
+    stays completely intact. Only a clone no longer reachable from *instance*
+    is cleared, so its finalizer cannot release resources borrowed from the
+    source config when the dropped clone is garbage collected.
     """
+    if len(clones) <= 1:
+        return
+
+    # Fast path: when every cloned section is still bound to its original
+    # parent field, no hook detached a section and no graph walk is needed.
+    attached: set[int] = {id(instance)}
+    for parent, field_name, child in cloned_bindings:
+        if id(parent) in attached and _bound_field_value(parent, field_name) is child:
+            attached.add(id(child))
+    if len(attached) == len(clones):
+        return
+
+    # A hook deleted or replaced at least one section attribute. Walk outgoing
+    # runtime references via `gc.get_referents` (CPython's `tp_traverse`, which
+    # descends through any object's __dict__, __slots__, containers, closures,
+    # and C-extension wrappers without invoking user properties or __getattr__),
+    # skipping types, modules, frames/code, primitives, and function __globals__.
+    target_ids = {id(staged) for staged in clones[1:]}
+    seen: set[int] = set()
     retained: set[int] = set()
     pending: list[object] = [instance]
-    while pending:
+    while pending and len(retained) < len(target_ids):
         current = pending.pop()
-        if id(current) in retained:
+        current_id = id(current)
+        if current_id in seen:
             continue
-        retained.add(id(current))
-        if isinstance(current, DotEnvConfig):
-            values = list(object.__getattribute__(current, "__dict__").values())
-            for name in _iter_slot_names(type(current)):
-                try:
-                    values.append(object.__getattribute__(current, name))
-                except AttributeError:
-                    continue
-        elif isinstance(current, Mapping):
-            values = [*current.keys(), *current.values()]
-        elif isinstance(current, (list, tuple, set, frozenset)):
-            values = list(current)
-        else:
+        seen.add(current_id)
+        if current_id in target_ids:
+            retained.add(current_id)
+        if isinstance(current, _NON_TRAVERSED_REFERENT_TYPES):
             continue
-        pending.extend(values)
+        if isinstance(current, FunctionType):
+            if current.__closure__ is not None:
+                pending.extend(current.__closure__)
+            if current.__defaults__ is not None:
+                pending.append(current.__defaults__)
+            if current.__kwdefaults__ is not None:
+                pending.append(current.__kwdefaults__)
+            if current.__dict__:
+                pending.append(current.__dict__)
+            continue
+        pending.extend(gc.get_referents(current))
 
     for staged in reversed(clones[1:]):
         if id(staged) not in retained:
             _clear_staging_instance(staged)
-
-
-def _merge_override_updates(
-    overrides: Mapping[str, object] | None,
-    updates: Mapping[str, object],
-) -> dict[str, object]:
-    """Combine `with_overrides()`'s positional mapping with its keyword updates.
-
-    Args:
-        overrides: The positional-only override mapping, or None when absent.
-        updates: The keyword updates collected by `**updates`.
-
-    Returns:
-        One mapping of field name to override value.
-
-    Raises:
-        TypeError: If *overrides* is not a mapping, or a field is named both
-            positionally and as a keyword argument (an ambiguity the caller
-            must resolve rather than one silently winning).
-    """
-    if overrides is None:
-        return dict(updates)
-    if not isinstance(overrides, Mapping):
-        raise TypeError(
-            "with_overrides() takes a mapping of field names as its positional "
-            f"argument, got {type(overrides).__name__}"
-        )
-    duplicates = overrides.keys() & updates.keys()
-    if duplicates:
-        raise TypeError(
-            "override field(s) given both positionally and as keyword arguments: "
-            f"{', '.join(sorted(duplicates))}"
-        )
-    return {**overrides, **updates}
-
-
-def _unknown_override_key_message(cls: "type[DotEnvConfig]", key: object) -> str:
-    """Diagnostic for an override key that names no field of *cls*.
-
-    Keys are Python field names. An environment variable name is resolved
-    from the environment rather than stated as an override, and a dotted path
-    (``"db.port"``) is not a field, so both are rejected with the accepted
-    spelling. The field list keeps the message actionable without echoing any
-    override value.
-    """
-    dotted_hint = (
-        "; nest a mapping keyed by field name instead of a dotted path"
-        if isinstance(key, str) and "." in key
-        else ""
-    )
-    available = ", ".join(sorted(cls._fields)) or "none"
-    return (
-        f"unknown override field {key!r} for {cls.__name__}{dotted_hint}; "
-        f"override keys are Python field names: {available}"
-    )
-
-
-def _non_mapping_section_message(cls: "type[DotEnvConfig]", key: object, value: object) -> str:
-    """Diagnostic for a nested section overridden with a non-mapping value."""
-    return (
-        f"override for nested section {key!r} on {cls.__name__} must be "
-        f"a mapping of field names, got {type(value).__name__}"
-    )
-
-
-def _nested_section_class(field_type: object) -> "type[DotEnvConfig] | None":
-    """The section class a nested-section annotation names, else None.
-
-    `is_nested_config_type()` already expands type aliases to decide whether a
-    field is a section. Expanding again here hands the override walk a class to
-    read `_fields` from, rather than the alias object the annotation holds.
-    """
-    if not is_nested_config_type(field_type):
-        return None
-    return cast("type[DotEnvConfig]", resolve_type_aliases(field_type))
-
-
-def _partition_override_mapping(
-    cls: "type[DotEnvConfig]", overrides: Mapping[str, object]
-) -> tuple[list[str], dict[str, Mapping[str, object]]]:
-    """Validate one section's override keys and split leaves from sections.
-
-    The single classification step shared by `with_overrides()` (which then
-    applies the values) and by `load()` / `reload()` (which only validate the
-    tree before reading any dotfile).
-
-    Args:
-        cls: The class the mapping's keys must belong to.
-        overrides: Field name to override value for this section.
-
-    Returns:
-        The leaf field names in mapping order, and the nested section field
-        names mapped to their own override mappings.
-
-    Raises:
-        ValueError: If a key names no field of *cls*.
-        TypeError: If a nested section is overridden with a non-mapping
-            (including a whole `DotEnvConfig` instance).
-    """
-    leaf_keys: list[str] = []
-    nested: dict[str, Mapping[str, object]] = {}
-    for key, value in overrides.items():
-        if key not in cls._fields:
-            raise ValueError(_unknown_override_key_message(cls, key))
-        if _nested_section_class(cls._fields[key][0]) is not None:
-            if not isinstance(value, Mapping):
-                raise TypeError(_non_mapping_section_message(cls, key, value))
-            nested[key] = value
-        else:
-            leaf_keys.append(key)
-    return leaf_keys, nested
-
-
-def _validate_override_tree(cls: "type[DotEnvConfig]", overrides: Mapping[str, object]) -> bool:
-    """Reject an invalid override tree and report whether it names any leaves.
-
-    Walks the mapping against the class schema recursively, so an unknown key,
-    a dotted path, an environment variable name, or a non-mapping nested value
-    surfaces as `ValueError` / `TypeError` even when the load would otherwise
-    fail on an unreadable directory or a missing file. Values themselves are
-    not adopted here: coercion needs the loaded layers for a blank-value
-    default fallback. Empty nested mappings are valid no-ops and do not count
-    as overrides to record.
-    """
-    leaf_keys, nested = _partition_override_mapping(cls, overrides)
-    has_overrides = bool(leaf_keys)
-    for key, child_overrides in nested.items():
-        # Partitioning only routes a key here when the annotation is a section.
-        child_cls = cast("type[DotEnvConfig]", _nested_section_class(cls._fields[key][0]))
-        if _validate_override_tree(child_cls, child_overrides):
-            has_overrides = True
-    return has_overrides
-
-
-def _validated_overrides(
-    cls: "type[DotEnvConfig]",
-    overrides: Mapping[str, object] | None,
-    *,
-    subject: str,
-) -> Mapping[str, object] | None:
-    """Validate `load()` / `reload()` overrides ahead of any dotfile I/O.
-
-    Args:
-        cls: The class the overrides will be layered onto.
-        overrides: The caller's mapping, or None when the call passed none.
-        subject: The public call being made, used in the container diagnostic.
-
-    Returns:
-        None for absent or empty overrides, including nested mappings that name
-        no leaf fields, so an override-free load records no snapshot and stays
-        pickleable.
-
-    Raises:
-        TypeError: If *overrides* is not a mapping, or a nested section is
-            overridden with a non-mapping.
-        ValueError: If a key names no field of the section it applies to.
-    """
-    if overrides is None:
-        return None
-    if not isinstance(overrides, Mapping):
-        raise TypeError(
-            f"{subject} overrides must be a mapping of field names, got {type(overrides).__name__}"
-        )
-    if not overrides:
-        return None
-    if not _validate_override_tree(cls, overrides):
-        return None
-    return overrides
-
-
-def _snapshot_override_value(value: object) -> object:
-    """Copy one override value so later caller mutation cannot reach a snapshot.
-
-    Mappings become plain dicts — including a read-only `MappingProxyType`,
-    which `copy.deepcopy` cannot handle — which is the shape the nested-section
-    contract validates against. Everything else uses `smart_deepcopy`, so
-    lists, sets, tuples, and custom containers are isolated while exact-type
-    immutable values (`SecretStr`, DSNs, scalars) are shared unchanged.
-    """
-    if isinstance(value, Mapping):
-        return {key: _snapshot_override_value(item) for key, item in value.items()}
-    return smart_deepcopy(value)
-
-
-def _override_leaf_paths(
-    cls: "type[DotEnvConfig]",
-    overrides: Mapping[str, object],
-    prefix: str = "",
-) -> tuple[str, ...]:
-    """Dotted leaf field paths of an override tree, for a value-free diagnostic.
-
-    The schema distinguishes a nested section from a container-typed leaf, so a
-    ``dict``-valued override renders as its own field name (``labels``) instead
-    of leaking its keys as if they were nested fields. Every key belongs to a
-    validated tree, so it names a field of the class being walked.
-    """
-    paths: list[str] = []
-    for key, value in overrides.items():
-        path = f"{prefix}{key}"
-        child_cls = _nested_section_class(cls._fields[key][0])
-        if child_cls is not None and isinstance(value, Mapping):
-            paths.extend(_override_leaf_paths(child_cls, value, f"{path}."))
-        else:
-            paths.append(path)
-    return tuple(paths)
-
-
-def _merge_recorded_overrides(
-    cls: "type[DotEnvConfig]",
-    recorded: Mapping[str, object],
-    applied: Mapping[str, object],
-) -> dict[str, object]:
-    """Layer newly applied overrides over an existing recorded snapshot.
-
-    Only a nested section merges recursively; a container-typed leaf such as a
-    ``dict`` field replaces its recorded value wholesale, exactly as
-    `with_overrides()` applied it. Both mappings were validated against the
-    same schema, so every key is a field of *cls*.
-    """
-    merged = dict(recorded)
-    for key, value in applied.items():
-        existing = recorded.get(key)
-        child_cls = _nested_section_class(cls._fields[key][0])
-        if child_cls is not None and isinstance(existing, Mapping) and isinstance(value, Mapping):
-            merged[key] = _merge_recorded_overrides(child_cls, existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
-class _RecordedOverrides:
-    """Value-free snapshot of the override tree a load applied.
-
-    `load(..., overrides=...)` and `reload(..., overrides=...)` record the
-    overrides they applied, so a later bare `reload()` replays them instead of
-    silently dropping back to the environment cascade. `with_overrides()`
-    layers its applied overrides onto the same snapshot, so a `reload()` on its
-    copy keeps them.
-
-    Override values are caller-supplied and retained in their original Python
-    form rather than a schema-masked representation (a plain ``str`` passed for
-    a ``sensitive=True`` field, for example). The snapshot is therefore
-    secret-safe by construction:
-
-    - it stores a defensive copy of the tree, so mutating the mapping or a
-      nested container the caller passed cannot change what a `reload()` replays;
-    - `__repr__` renders field paths only, so rendering the snapshot in debug
-      output or a log line never prints its retained values (the containing
-      instance's own fields still hold the applied values);
-    - `__reduce__` refuses to pickle, so a config carrying recorded overrides
-      is never silently serialized into a cache, a task queue, or a log. Call
-      `reload(overrides={})` to clear the snapshot and restore pickleability.
-
-    There are no mutators: the only consumers read the tree for a replay or
-    merge it into a new snapshot.
-    """
-
-    __slots__ = ("_field_paths", "_values")
-
-    def __init__(self, cls: "type[DotEnvConfig]", overrides: Mapping[str, object]) -> None:
-        self._values: Mapping[str, object] = MappingProxyType(
-            {key: _snapshot_override_value(value) for key, value in overrides.items()}
-        )
-        self._field_paths = _override_leaf_paths(cls, self._values)
-
-    def values(self) -> Mapping[str, object]:
-        """The recorded override tree, for read-only replay."""
-        return self._values
-
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}({', '.join(self._field_paths)})"
-
-    def __reduce__(self) -> NoReturn:
-        _raise_without_context(
-            TypeError(
-                "a config instance with recorded overrides cannot be pickled: override "
-                "values can hold secrets and pickling would serialize them unmasked. "
-                "Call reload(overrides={}) to clear the recorded overrides first."
-            )
-        )
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> "_RecordedOverrides":
-        # Immutable in use, so a deep copy of the owning config can share it.
-        return self
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -1710,6 +1506,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     "cannot contain itself directly or indirectly"
                 )
             nested = field_type()
+            # Record this section's own override subtree before _load_fields()
+            # runs, so direct nested `reload()` replays it and nested
+            # `post_load()` observes the same load state as the root.
+            nested._load_overrides = record_overrides(field_type, nested_overrides)
             nested._load_fields(
                 env_source,
                 validate=validate,
@@ -1970,9 +1770,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         not name from this load's own cascade. Every other field hands the
         value to `_process_override()`.
         """
-        if _nested_section_class(field_type) is not None:
+        if nested_section_class(field_type) is not None:
             # The value is a mapping: load()/reload() validate the whole tree
-            # before any dotfile is read (`_validated_overrides()`), and a
+            # before any dotfile is read (`validated_overrides()`), and a
             # reload replay comes from a snapshot of that validated tree.
             nested_overrides = cast("Mapping[str, object]", override_value)
             return self._process_field(
@@ -2514,7 +2314,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # Validate the override tree before resolve_load_params() and before any
         # dotfile is read, so a malformed tree fails the same way whatever the
         # environment looks like.
-        overrides = _validated_overrides(cls, overrides, subject="load()")
+        overrides = validated_overrides(cls, overrides, subject="load()")
 
         params = resolve_load_params(
             env,
@@ -2536,8 +2336,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         logger.debug(f"Processing {len(cls._fields)} field(s)")
         # Record the applied overrides before the fields load, matching how
         # `_field_sources` and `_loaded` are committed before post_load() runs.
-        if overrides is not None:
-            instance._load_overrides = _RecordedOverrides(cls, overrides)
+        instance._load_overrides = record_overrides(cls, overrides)
 
         instance._load_fields(
             None,
@@ -2725,12 +2524,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # Validate before resolve_load_params() and any dotfile read, so a
             # malformed tree fails fast and leaves the recorded overrides as
             # they were.
-            applied_overrides = _validated_overrides(self.__class__, overrides, subject="reload()")
-            recorded_overrides = (
-                _RecordedOverrides(self.__class__, applied_overrides)
-                if applied_overrides is not None
-                else None
-            )
+            applied_overrides = validated_overrides(self.__class__, overrides, subject="reload()")
+            recorded_overrides = record_overrides(self.__class__, applied_overrides)
 
         recorded = self._load_params
         if recorded is not None:
@@ -2869,12 +2664,19 @@ class DotEnvConfig(metaclass=ConfigMeta):
             changes the source; assign a new attribute value instead when the
             source must keep its own.
 
-            The copy also records the applied overrides, layered over any the
-            source already recorded, so `copy.reload()` keeps them instead of
-            dropping back to the environment cascade. Clear them with
-            `copy.reload(overrides={})`, which also restores pickleability — the
-            recorded values may hold secrets, so a config holding them refuses
-            to be pickled (see `SECURITY.md`).
+            The copy also records the applied overrides (and each changed nested
+            section records its own subtree), layered over any the source
+            already recorded, so `copy.reload()` — or a direct
+            `copy.<section>.reload()` — keeps them instead of dropping back to
+            the environment cascade. Clear them with `reload(overrides={})`,
+            which also restores pickleability — the recorded values may hold
+            secrets, so a config holding them refuses to be pickled (see
+            `SECURITY.md`).
+
+            Because `post_load()` re-runs on the cloned copy (and on each
+            changed nested section), hooks that delete or replace attributes on
+            `self` should be idempotent if `with_overrides()` will be called on
+            the loaded instance.
 
         Args:
             overrides: Positional-only mapping of field name to override value.
@@ -2931,39 +2733,26 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 "instance produced by load(), load_from_dict(), reload(), or a loaded "
                 "nested section"
             )
-        merged = _merge_override_updates(overrides, updates)
+        merged = merge_override_updates(overrides, updates)
 
         clone = _clone_staging_instance(self)
         clones = [clone]
+        cloned_bindings: list[tuple[DotEnvConfig, str, DotEnvConfig]] = []
         changed_sections: list[DotEnvConfig] = []
         try:
-            _clone_nested_sections(clone, clones)
-            changed = clone._apply_overrides(
+            _clone_nested_sections(clone, clones, cloned_bindings)
+            clone._apply_overrides(
                 merged,
                 validate=validate,
                 read_environ=self._read_environ,
                 parent_policies=_resolve_parent_policies(clone._parent_section_chain),
                 changed_sections=changed_sections,
             )
-            if changed:
-                # An applied leaf (or a section containing one) always makes
-                # `merged` non-empty. Merge over the source's snapshot by field
-                # so a container-typed leaf replaces its recorded value while a
-                # nested section layers its own leaves.
-                recorded = clone._load_overrides
-                clone._load_overrides = _RecordedOverrides(
-                    type(clone),
-                    _merge_recorded_overrides(
-                        type(clone),
-                        recorded.values() if recorded is not None else {},
-                        merged,
-                    ),
-                )
             # Bottom-up: each list entry is a changed section whose descendants
             # are already earlier in the list, and the root always runs last.
             for section in (*changed_sections, clone):
                 _raise_collected(section.post_load())
-            _clear_detached_section_clones(clone, clones)
+            _clear_detached_section_clones(clone, clones, cloned_bindings)
         except BaseException as error:
             # Nothing here is visible to the caller yet. Clear the allocated
             # clones themselves: a failing hook may have deleted or replaced the
@@ -2986,6 +2775,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         read_environ: bool,
         parent_policies: SectionPolicies | None,
         changed_sections: list["DotEnvConfig"],
+        _path_prefix: str = "",
     ) -> bool:
         """Apply one section's override mapping, recursively, without committing hooks.
 
@@ -2995,7 +2785,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         a child's `post_load()` — observes the updated state. Nested sections
         are walked after the parent's leaves, and the caller records each
         changed child after the child's own changed descendants, so a bottom-up
-        `post_load()` order falls out of the walk.
+        `post_load()` order falls out of the walk. Each changed section also
+        records its own merged override subtree so direct nested `reload()`
+        replays it.
 
         Args:
             overrides: Field name to override value for this section.
@@ -3006,18 +2798,23 @@ class DotEnvConfig(metaclass=ConfigMeta):
             changed_sections: Accumulates the sections whose `post_load()` must
                 run, deepest first. The calling section records a changed child
                 here; this method never records itself.
+            _path_prefix: Dotted field path prefix leading to this section, for
+                actionable errors when a nested section attribute is missing or
+                replaced.
 
         Returns:
             Whether any value in this section's subtree changed.
 
         Raises:
-            ValueError: If a key names no field of this section.
+            ValueError: If a key names no field of this section, or if a
+                targeted nested section attribute was deleted, replaced with a
+                non-section object, or is unloaded.
             TypeError: If a nested section is overridden with a non-mapping.
             ValidationError: If an override fails coercion or validation.
         """
         cls = self.__class__
         fields = cls._fields
-        leaf_keys, nested = _partition_override_mapping(cls, overrides)
+        leaf_keys, nested = partition_override_mapping(cls, overrides)
 
         policies = resolve_section_policies(cls, parent_policies)
         sources: dict[str, FieldSource] = dict(self._field_sources or {})
@@ -3031,7 +2828,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
             env_var_name = get_env_var_name(key, resolved_info.alias, cls.env_prefix)
             # dotenv_layer=None and override=False: this copy reads no files, so
-            # A blank-string fallback resolves its default against the source
+            # a blank-string fallback resolves its default against the source
             # load's environ policy alone, never an unrelated cascade.
             processed = self._process_override(
                 key,
@@ -3059,18 +2856,47 @@ class DotEnvConfig(metaclass=ConfigMeta):
             self._loaded = True
 
         for key, child_overrides in nested.items():
-            child = getattr(self, key)
+            child_cls = cast("type[DotEnvConfig]", nested_section_class(fields[key][0]))
+            child = getattr(self, key, None)
+            section_path = f"{_path_prefix}{key}"
+            if not isinstance(child, child_cls):
+                raise ValueError(
+                    f"cannot apply overrides to nested section {section_path!r} on "
+                    f"{cls.__name__}: expected a loaded {child_cls.__name__} instance, "
+                    f"got {type(child).__name__}"
+                )
+            if not child.is_loaded:
+                raise ValueError(
+                    f"cannot apply overrides to nested section {section_path!r} on "
+                    f"{cls.__name__}: section is not loaded"
+                )
             if child._apply_overrides(
                 child_overrides,
                 validate=validate,
                 read_environ=read_environ,
                 parent_policies=policies,
                 changed_sections=changed_sections,
+                _path_prefix=f"{section_path}.",
             ):
                 # Recorded after the child's own descendants, which keeps the
                 # list ordered deepest-first for the caller's post_load() pass.
                 changed_sections.append(child)
                 changed = True
+
+        if changed:
+            # An applied leaf (or a section containing one) always makes
+            # `overrides` non-empty. Merge over the source's snapshot by field
+            # so a container-typed leaf replaces its recorded value while a
+            # nested section layers its own leaves.
+            recorded = self._load_overrides
+            self._load_overrides = _RecordedOverrides(
+                cls,
+                merge_recorded_overrides(
+                    cls,
+                    recorded.values() if recorded is not None else {},
+                    overrides,
+                ),
+            )
 
         return changed
 

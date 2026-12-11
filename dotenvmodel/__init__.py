@@ -34,7 +34,10 @@ Public API:
       `DotEnvConfig.fields_set`: Read-only load state and leaf-local value
       provenance, visible inside `post_load()`
     - `DotEnvConfig.with_overrides`: Derive an independent loaded copy with
-      selective, validated field overrides
+      selective, validated field overrides (and `overrides=` on `load()` /
+      `reload()` layers overrides above the environment cascade)
+    - `DotEnvConfig.load_field`: Resolve, coerce, and validate one leaf field
+      (top-level or dotted nested path) without loading the rest of the config
     - `FieldSource`: The literal set of value origins a field's provenance
       can report (`"environ"`, `"dotenv"`, `"dict"`, `"override"`,
       `"default"`)

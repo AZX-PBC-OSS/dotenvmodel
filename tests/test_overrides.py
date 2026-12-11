@@ -18,7 +18,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -520,6 +520,126 @@ class TestImmutability:
         assert copy.saved_sections[0].port == 11
         assert copy.saved_sections[0].host == "localhost"
         assert config.section.port == 11
+
+    def test_successful_hook_preserves_sections_referenced_by_wrapper_objects(self) -> None:
+        class SlottedWrapper:
+            __slots__ = ("section",)
+
+            def __init__(self, section: Section) -> None:
+                self.section = section
+
+        class NamespaceHolder(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_NS_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    self.saved = SimpleNamespace(section=self.section)
+                    del self.section
+
+        class SlottedHolder(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_SLOTTED_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    self.saved = SlottedWrapper(self.section)
+                    del self.section
+
+        ns_config = NamespaceHolder.load_from_dict({"OVR_SECTION_PORT": "11"})
+        ns_copy = ns_config.with_overrides(remove=True)
+
+        assert ns_copy.saved.section.port == 11
+        assert ns_copy.saved.section.host == "localhost"
+        assert ns_copy.saved.section.is_loaded is True
+        assert ns_config.section.port == 11
+
+        slotted_config = SlottedHolder.load_from_dict({"OVR_SECTION_PORT": "22"})
+        slotted_copy = slotted_config.with_overrides(remove=True)
+
+        assert slotted_copy.saved.section.port == 22
+        assert slotted_copy.saved.section.host == "localhost"
+        assert slotted_copy.saved.section.is_loaded is True
+        assert slotted_config.section.port == 22
+
+    def test_successful_hook_preserves_section_captured_by_closure(self) -> None:
+        class ClosureHolder(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_CLOSURE_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    captured = self.section
+                    self.get_section = lambda: captured
+                    del self.section
+
+        config = ClosureHolder.load_from_dict({"OVR_SECTION_PORT": "33"})
+
+        copy = config.with_overrides(remove=True)
+
+        assert copy.get_section().port == 33
+        assert copy.get_section().is_loaded is True
+        assert config.section.port == 33
+
+    def test_nested_override_rejects_deleted_or_replaced_section(self) -> None:
+        class DeletedSectionRoot(DotEnvConfig):
+            env_prefix = "OVR_DEL_SEC_"
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if hasattr(self, "section") and self.section is not None:
+                    del self.section
+
+        class ReplacedSectionRoot(DotEnvConfig):
+            env_prefix = "OVR_REPL_SEC_"
+            replacement: str = Field(default="string")
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.replacement == "none":
+                    self.section = cast(Any, None)
+                elif self.replacement == "secret":
+                    self.section = cast(Any, SecretStr("s3cr3t-section-val"))
+                elif self.replacement == "unloaded":
+                    self.section = Section()
+                else:
+                    self.section = cast(Any, "not-a-section")
+
+        class DeepDeletedRoot(DotEnvConfig):
+            env_prefix = "OVR_DEEP_DEL_"
+            outer: DeletedSectionRoot = Field(default_factory=DeletedSectionRoot)
+
+        deleted = DeletedSectionRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType") as del_exc:
+            deleted.with_overrides({"section": {"port": 5433}})
+        assert "_apply_overrides" not in str(del_exc.value)
+
+        replaced_str = ReplacedSectionRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'section'.*str") as str_exc:
+            replaced_str.with_overrides({"section": {"port": 5433}})
+        assert "not-a-section" not in str(str_exc.value)
+
+        replaced_none = ReplacedSectionRoot.load_from_dict({"OVR_REPL_SEC_REPLACEMENT": "none"})
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType"):
+            replaced_none.with_overrides({"section": {"port": 5433}})
+
+        replaced_secret = ReplacedSectionRoot.load_from_dict({"OVR_REPL_SEC_REPLACEMENT": "secret"})
+        with pytest.raises(ValueError, match=r"nested section 'section'.*SecretStr") as sec_exc:
+            replaced_secret.with_overrides({"section": {"port": 5433}})
+        assert "s3cr3t-section-val" not in str(sec_exc.value)
+
+        replaced_unloaded = ReplacedSectionRoot.load_from_dict(
+            {"OVR_REPL_SEC_REPLACEMENT": "unloaded"}
+        )
+        with pytest.raises(ValueError, match=r"nested section 'section'.*not loaded"):
+            replaced_unloaded.with_overrides({"section": {"port": 5433}})
+
+        deep_deleted = DeepDeletedRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'outer\.section'.*NoneType"):
+            deep_deleted.with_overrides({"outer": {"section": {"port": 5433}}})
 
     def test_successful_hook_preserves_a_section_referenced_by_a_mapping_key(self) -> None:
         class Mutating(DotEnvConfig):
@@ -1054,6 +1174,22 @@ class TestTypedAdoption:
         assert config.with_overrides(empty=()).empty == ()
         with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
             config.with_overrides(empty=("not-empty",))
+
+    def test_loaded_fixed_tuple_round_trips_through_with_overrides(self) -> None:
+        class FixedTuple(DotEnvConfig):
+            env_prefix = "OVR_FIXED_TUPLE_"
+            pair: tuple[int, str] = Field(default=(0, ""))
+
+        config = FixedTuple.load_from_dict({"OVR_FIXED_TUPLE_PAIR": "5,6"})
+        assert config.pair == (5, "6")
+
+        copy = config.with_overrides(pair=config.pair)
+        assert copy.pair == (5, "6")
+        assert copy.field_sources["pair"] == "override"
+
+        raw_copy = config.with_overrides(pair="7,seven")
+        assert raw_copy.pair == (7, "seven")
+        assert raw_copy.field_sources["pair"] == "override"
 
     def test_mapping_override_adopts_keys_and_values(self) -> None:
         class Mappings(DotEnvConfig):
@@ -1822,15 +1958,14 @@ class TestRecordedOverrides:
             port: int = Field(default=1, ge=1, le=100)
 
         config = Bounded.load(read_dotfiles=False, overrides={"port": 50})
-        recorded = config._load_overrides
 
         with pytest.raises(ConstraintViolationError):
             config.with_overrides(port=500)
 
         assert config.port == 50
-        assert config._load_overrides is recorded
         config.reload()
         assert config.port == 50
+        assert config.field_sources["port"] == "override"
 
     def test_copy_replays_the_raw_override_rather_than_the_hook_result(self) -> None:
         class Hooked(DotEnvConfig):

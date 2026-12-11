@@ -782,7 +782,7 @@ def coerce_value(
 
     Supported types:
         - Basic: `str`, `int`, `float`, `bool`, `Path`
-        - Collections: `list[T]`, `set[T]`, `tuple[T, ...]`, `dict[K, V]`
+        - Collections: `list[T]`, `set[T]`, `tuple[T, ...]`, `tuple[T1, T2, ...]`, `dict[K, V]`
         - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
         - Special: `SecretStr`, `BaseDsn` subclasses (including `HttpUrl`,
           `PostgresDsn`, and `RedisDsn`), `Json[T]`
@@ -1252,29 +1252,33 @@ def _coerce_generic(
     field_info: "FieldInfo | None" = None,
 ) -> Any:
     """Coerce a value to a generic type (list, dict, set, tuple)."""
+    args = get_args(field_type)
+
+    if origin is tuple:
+        return _coerce_tuple(
+            field_name,
+            "" if value is None else value,
+            args,
+            env_var_name,
+            separator,
+            field_info,
+        )
+
     if value is None or value == "":
         # Return empty collection for generic types
         if origin is list:
             return []
         if origin is set:
             return set()
-        if origin is tuple:
-            return ()
         if origin is dict:
             return {}
         return None
-
-    # Get the type arguments
-    args = get_args(field_type)
 
     if origin is list:
         return _coerce_list(field_name, value, args, env_var_name, separator, field_info)
 
     if origin is set:
         return _coerce_set(field_name, value, args, env_var_name, separator, field_info)
-
-    if origin is tuple:
-        return _coerce_tuple(field_name, value, args, env_var_name, separator, field_info)
 
     if origin is dict:
         return _coerce_dict(field_name, value, args, env_var_name, separator, field_info)
@@ -1375,16 +1379,119 @@ def _coerce_set(
 def _coerce_tuple(
     field_name: str,
     value: str,
-    args: tuple[type, ...],
+    args: tuple[Any, ...],
     env_var_name: str,
     separator: str = ",",
     field_info: "FieldInfo | None" = None,
 ) -> tuple[Any, ...]:
-    """Coerce a separated string to a tuple."""
-    list_result = _coerce_list(
-        field_name, value, args, env_var_name, separator, field_info, container_type=tuple
+    """Coerce a separated string to a variadic or fixed-length tuple.
+
+    - ``tuple[T, ...]`` (``args == (T, Ellipsis)``): homogeneous variadic tuple,
+      matching `_coerce_list()` semantics.
+    - ``tuple[()]`` (``args == ()``): fixed empty tuple — accepts only ``""``.
+    - ``tuple[T1, T2, ...]``: fixed-length positional tuple — enforces exact
+      element count and coerces each element against its positional type.
+    """
+    if len(args) == 2 and args[1] is Ellipsis:
+        list_result = _coerce_list(
+            field_name,
+            value,
+            (args[0],),
+            env_var_name,
+            separator,
+            field_info,
+            container_type=tuple,
+        )
+        return tuple(list_result)
+
+    items = [item.strip() for item in value.split(separator)] if value else []
+    sensitive = bool(field_info and field_info.sensitive) or any(
+        contains_sensitive_type(arg) for arg in args
     )
-    return tuple(list_result)
+
+    if len(items) != len(args):
+        mismatch = TypeCoercionError(
+            field_name=field_name,
+            value=_REDACTED_VALUE if sensitive else value,
+            error_msg=(
+                f"a fixed-length tuple declared with {len(args)} element(s) received {len(items)}"
+            ),
+            field_type=tuple,
+            env_var_name=env_var_name,
+        )
+        if sensitive:
+            _raise_without_context(mismatch)
+        raise mismatch
+
+    result: list[Any] = []
+    for index, (item, element_type) in enumerate(zip(items, args, strict=True)):
+        elem_sensitive = contains_sensitive_type(element_type)
+        value_free_error_msg: str | None = None
+        redacted_element_failure = False
+        coerced: Any = None
+        try:
+            coerced = coerce_value(field_name, item, element_type, env_var_name, field_info)
+        except TypeCoercionError as e:
+            if _is_value_free_coercion_error(e):
+                value_free_error_msg = e.error_msg
+            elif sensitive and not elem_sensitive:
+                # A non-sensitive position's error message or __cause__ could
+                # quote a secret misplaced into this slot (e.g. "hunter2,5" for
+                # tuple[int, SecretStr]). Redact and detach the chain.
+                redacted_element_failure = True
+            else:
+                reported_item = SENSITIVE_MASK if sensitive else item
+                raise TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE if sensitive else value,
+                    error_msg=f"Failed to coerce tuple element '{reported_item}': {e.error_msg}",
+                    field_type=tuple,
+                    env_var_name=env_var_name,
+                ) from e
+
+        if value_free_error_msg is not None:
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=None,
+                    error_msg=(
+                        f"Failed to coerce tuple element at index {index}: {value_free_error_msg}"
+                    ),
+                    field_type=tuple,
+                    env_var_name=env_var_name,
+                )
+            )
+        if redacted_element_failure:
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE,
+                    error_msg=(
+                        f"Failed to coerce tuple element at index {index}: "
+                        "value was redacted because the field is sensitive"
+                    ),
+                    field_type=tuple,
+                    env_var_name=env_var_name,
+                )
+            )
+        if coerced is None and element_type is not str and not is_optional_type(element_type):
+            blank_error = TypeCoercionError(
+                field_name=field_name,
+                value=_REDACTED_VALUE if sensitive else value,
+                error_msg=(
+                    f"Failed to coerce tuple element at index {index}: "
+                    f"empty value is not valid for {_declared_type_name(element_type)}"
+                ),
+                field_type=tuple,
+                env_var_name=env_var_name,
+            )
+            if sensitive:
+                _raise_without_context(blank_error)
+            raise blank_error
+
+        result.append(coerced)
+
+    return tuple(result)
 
 
 def _coerce_dict(

@@ -105,7 +105,7 @@ assert dict(config.field_sources) == {"port": "environ"}
 assert config.fields_set == frozenset({"port"})
 ```
 
-The map is **leaf-local**: only this instance's own fields appear. A nested section container field is never listed on its parent — the section is a loaded instance and publishes its own `field_sources` and `fields_set`. Both views are read-only (mutating `field_sources` raises `TypeError`), `fields_set` is derived from `field_sources` so the two cannot disagree, and `reload()` commits them atomically with the values: a failed reload leaves the previous mappings untouched. Plain config instances (bare or loaded, nested sections included) survive `pickle.dumps()` / `pickle.loads()` with their provenance intact.
+The map is **leaf-local**: only this instance's own fields appear. A nested section container field is never listed on its parent — the section is a loaded instance and publishes its own `field_sources` and `fields_set`. Both views are read-only (mutating `field_sources` raises `TypeError`), `fields_set` is derived from `field_sources` so the two cannot disagree, and `reload()` commits them atomically with the values: a failed reload leaves the previous mappings untouched. `field_sources` records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()` or later code. Plain config instances (bare or loaded, nested sections included) survive `pickle.dumps()` / `pickle.loads()` with their provenance intact.
 
 `FieldSource` is exported from `dotenvmodel` for annotating that provenance:
 
