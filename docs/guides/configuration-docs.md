@@ -560,7 +560,7 @@ Defaults render in the format dotenvmodel itself parses, so uncommenting a defau
 
 ## Documenting Multiple Configurations
 
-Use `describe_configs()` to document multiple config classes in a single output. Each class is shown as a separate section.
+Use `describe_configs()` to document multiple config classes in a single output. Each class is shown as a separate section. It accepts any sequence of classes — a list, a tuple, or a custom `Sequence` — read in order and never modified.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, describe_configs

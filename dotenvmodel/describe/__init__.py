@@ -219,7 +219,7 @@ def describe_single(
 
 
 def describe_configs(
-    config_classes: list[type[DotEnvConfig]],
+    config_classes: Sequence[type[DotEnvConfig]],
     output_format: OutputFormat = "table",
     output: str | Path | None = None,
     line_ending: str | None = None,
@@ -233,7 +233,9 @@ def describe_configs(
     """Generate documentation for multiple config classes.
 
     Args:
-        config_classes: List of DotEnvConfig subclasses to describe
+        config_classes: The DotEnvConfig subclasses to describe, as any
+            sequence (a list, tuple, or custom `Sequence`); the classes are
+            read in order and the sequence is not modified
         output_format: Output format - "table", "markdown", "json", "html", or "dotenv"
         output: Optional file path to save the output to
         line_ending: Line ending to use. If None, uses platform default

@@ -550,7 +550,7 @@ Two paths deliberately deviate from the full tier walk: `reload()` on an instanc
 
 ## Loading from a Dictionary
 
-Use `load_from_dict()` for testing or when you have config values from a non-environment source. This bypasses `.env` file loading entirely.
+Use `load_from_dict()` for testing or when you have config values from a non-environment source. This bypasses `.env` file loading entirely. Any `Mapping[str, str]` is accepted — including a read-only view such as `types.MappingProxyType` — and is neither copied nor mutated.
 
 ```python
 # Load from dictionary for testing
@@ -577,7 +577,7 @@ config = AppConfig.load_from_dict(data, validate=False)
 
 !!! note "No hermetic-template mode here"
 
-    `load_from_dict()` has no `read_dotfiles` / `read_environ` knobs: its values come from the dict, and a string default's `${VAR}` template resolves against the process environment — documented behavior, unchanged. Callers wanting a hermetic template load (no dotfiles, no process environment in the interpolation base) should use `load(read_dotfiles=False, read_environ=False)` instead.
+    `load_from_dict()` has no `read_dotfiles` / `read_environ` knobs: its values come from the mapping, and a string default's `${VAR}` template resolves against the process environment — documented behavior, unchanged. Callers wanting a hermetic template load (no dotfiles, no process environment in the interpolation base) should use `load(read_dotfiles=False, read_environ=False)` instead.
 
 !!! warning "Use `load()` in production"
 

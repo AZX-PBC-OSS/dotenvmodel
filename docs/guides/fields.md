@@ -45,7 +45,7 @@ class Config(DotEnvConfig):
 | `starts_with` | `str \| None` | Required string prefix. For `str` and `SecretStr`. |
 | `ends_with` | `str \| None` | Required string suffix. For `str` and `SecretStr`. |
 | `strip` | `bool \| str \| re.Pattern \| None` | Strip mode applied to the raw string before coercion. `None` inherits the class-level `strip_strings`; `True` strips whitespace; `False` disables; a non-empty `str` is a char set (`value.strip(chars)`); a compiled pattern removes every match. |
-| `choices` | `list[Any] \| None` | List of allowed values (validated after type coercion). |
+| `choices` | `Sequence[Any] \| None` | Allowed values, as a list, tuple, or any other sequence (validated after type coercion). Stored as a `list` snapshot on `FieldInfo.choices`, so mutating the sequence afterwards does not change the field's allowed values. `str`/`bytes`-like, set, dict, generator, and scalar values are rejected with `TypeError`. |
 | `case_sensitive` | `bool` | Whether plain-string matching for `choices` and `Literal[...]` is case-sensitive. `False` matches inputs with `str.casefold()` and normalizes them to the declared spelling. Default: `True`. See [Case-Insensitive Matching](#case-insensitive-matching). |
 | `validator` | `Callable[[Any, ValidatorContext], Any] \| None` | Custom hook receiving the coerced, validated value plus context; its return value becomes the final value. |
 | `min_items` | `int \| None` | Minimum items in a collection (`list`, `set`, `tuple`, `dict`). |

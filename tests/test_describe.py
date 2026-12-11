@@ -2,11 +2,11 @@
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from decimal import Decimal
 from enum import StrEnum
 from itertools import pairwise
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, SupportsIndex, overload
 
 import pytest
 
@@ -43,6 +43,27 @@ type _AliasedPort = int
 def _table_cells(line: str) -> list[str]:
     """Split one rendered ASCII table row into its stripped cell values."""
     return [cell.strip() for cell in line.strip().strip("|").split("|")]
+
+
+class _ConfigClasses(Sequence[type[DotEnvConfig]]):
+    """A custom config-class sequence, exercising the parameter beyond built-ins."""
+
+    def __init__(self, *classes: type[DotEnvConfig]) -> None:
+        self._classes = classes
+
+    @overload
+    def __getitem__(self, index: SupportsIndex, /) -> type[DotEnvConfig]: ...
+
+    @overload
+    def __getitem__(self, index: slice, /) -> Sequence[type[DotEnvConfig]]: ...
+
+    def __getitem__(
+        self, index: SupportsIndex | slice, /
+    ) -> type[DotEnvConfig] | Sequence[type[DotEnvConfig]]:
+        return self._classes[index]
+
+    def __len__(self) -> int:
+        return len(self._classes)
 
 
 class TestFormatTypeName:
@@ -1216,6 +1237,40 @@ class TestDescribeConfigs:
         """Test describing empty list of classes."""
         output = describe_configs([])
         assert "No configuration classes provided" in output
+
+    def test_accepts_a_tuple_of_config_classes(self) -> None:
+        class AppConfig(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        class DbConfig(DotEnvConfig):
+            db_url: str = Field(default="sqlite://")
+
+        data = json.loads(describe_configs((AppConfig, DbConfig), output_format="json"))
+
+        assert [entry["class_name"] for entry in data] == ["AppConfig", "DbConfig"]
+
+    def test_accepts_a_list_of_subclasses(self) -> None:
+        """A `list[type[SubCfg]]` is accepted without widening it to the base class."""
+
+        class Base(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        class Derived(Base):
+            port: int = Field(default=8000)
+
+        subclasses: list[type[Base]] = [Derived]
+
+        data = json.loads(describe_configs(subclasses, output_format="json"))
+
+        assert [entry["class_name"] for entry in data] == ["Derived"]
+
+    def test_accepts_a_custom_sequence_of_config_classes(self) -> None:
+        class AppConfig(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        output = describe_configs(_ConfigClasses(AppConfig))
+
+        assert "AppConfig" in output
 
     def test_layout_controls_forward_to_every_configuration(self) -> None:
         class Database(DotEnvConfig):

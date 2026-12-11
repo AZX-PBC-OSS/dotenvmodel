@@ -3,7 +3,8 @@
 import math
 import sys
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
+from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, ForwardRef, Literal
 
 import pytest
@@ -15,6 +16,7 @@ from dotenvmodel import (
     MissingFieldError,
     Required,
     TypeCoercionError,
+    UnknownFieldError,
 )
 
 type LogLevelSetting = Literal["DEBUG", "INFO"]
@@ -538,6 +540,86 @@ def test_empty_string_becomes_none_for_optional_str():
 
     config = Config.load_from_dict({"NAME": ""})
     assert config.name is None
+
+
+class TestLoadFromDictMappingInputs:
+    """`load_from_dict()` reads any read-only `Mapping` as-is."""
+
+    def test_read_only_mapping_supplies_top_level_fields(self) -> None:
+        class Config(DotEnvConfig):
+            name: str = Field(default="unset")
+            port: int = Field(default=80)
+
+        data = MappingProxyType({"NAME": "service", "PORT": "8080"})
+
+        config = Config.load_from_dict(data)
+
+        assert (config.name, config.port) == ("service", 8080)
+
+    def test_read_only_mapping_supplies_nested_sections(self) -> None:
+        class Database(DotEnvConfig):
+            env_prefix = "DB_"
+            host: str = Field(default="localhost")
+            port: int = Field(default=5432)
+
+        class App(DotEnvConfig):
+            env_prefix = "APP_"
+            debug: bool = Field(default=False)
+            database: Database = Field(default_factory=Database)
+
+        data = MappingProxyType({"APP_DEBUG": "true", "DB_HOST": "db.internal", "DB_PORT": "6543"})
+
+        config = App.load_from_dict(data)
+
+        assert config.debug is True
+        assert (config.database.host, config.database.port) == ("db.internal", 6543)
+
+    def test_read_only_mapping_supplies_fallback_aliases(self) -> None:
+        class Config(DotEnvConfig):
+            region: str = Field(alias=["NEW_REGION", "OLD_REGION"], default="us-east-1")
+
+        config = Config.load_from_dict(MappingProxyType({"OLD_REGION": "eu-west-1"}))
+
+        assert config.region == "eu-west-1"
+
+    def test_mapping_is_read_on_demand_without_materializing_unused_values(self) -> None:
+        class ReadTrackingMapping(Mapping[str, str]):
+            def __init__(self, values: dict[str, str]) -> None:
+                self._values = values
+                self.read_keys: list[str] = []
+
+            def __getitem__(self, key: str) -> str:
+                self.read_keys.append(key)
+                return self._values[key]
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(self._values)
+
+            def __len__(self) -> int:
+                return len(self._values)
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=80)
+
+        data = ReadTrackingMapping({"PORT": "8080", "UNUSED": "do-not-read"})
+
+        config = Config.load_from_dict(data)
+
+        assert config.port == 8080
+        assert set(data.read_keys) == {"PORT"}
+
+    def test_read_only_mapping_keys_are_checked_by_a_forbid_policy(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            port: int = Field(default=1)
+
+        data = MappingProxyType({"APP_PORT": "2", "APP_PROT": "9000"})
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict(data)
+
+        assert exc_info.value.env_var_name == "APP_PROT"
 
 
 def test_empty_string_with_default():

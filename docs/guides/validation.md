@@ -245,7 +245,9 @@ class Config(DotEnvConfig):
 
 ## Choice Validation
 
-The `choices` parameter restricts a field to a list of allowed values. Validation happens **after** type coercion, so the coerced value must be in the list.
+The `choices` parameter restricts a field to a fixed set of allowed values. Validation happens **after** type coercion, so the coerced value must be in the list.
+
+`choices` accepts any `Sequence` — a list, a tuple, or a custom sequence — and snapshots it into `FieldInfo.choices` as a `list`. Mutating the sequence you passed after the field is declared therefore cannot change the allowed values or introduce a casefold collision for a `case_sensitive=False` field. A `str`, `bytes`, `bytearray`, or `memoryview` is rejected even though it is a `Sequence` (it would read as one member per character), as is any set, dict, generator, or scalar, with a `TypeError` naming the value's type and never echoing an entry.
 
 ```python
 class Config(DotEnvConfig):

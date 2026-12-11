@@ -533,6 +533,43 @@ def _bounds_conflict(lower: BoundValue, upper: BoundValue, *, inclusive: bool) -
 _FORBIDDEN_EXAMPLE_CHARACTERS: re.Pattern[str] = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 
 
+def _normalize_choices(choices: Sequence[Any] | None) -> list[Any] | None:
+    """Validate a declared `choices` argument and snapshot it into a list.
+
+    A declaration is a sequence of allowed values, never a single
+    string/bytes value: iterating one of those would silently turn it into a
+    per-character member list. Sets and other non-sequences are rejected for
+    the same reason — there is no ordered member list to validate against —
+    and every accepted sequence is copied so later mutation of the caller's
+    container cannot change the declared members or introduce a casefold
+    collision after construction.
+
+    The rejection message carries the type name only, never an entry: the
+    values may belong to a sensitive field, and `Field()` runs before the
+    metaclass knows the field annotation.
+
+    Args:
+        choices: The declared allowed values, or `None` when none are declared.
+
+    Returns:
+        An independent `list` snapshot, or `None`.
+
+    Raises:
+        TypeError: If *choices* is a `str`, `bytes`, `bytearray`, or
+            `memoryview`, or is not a `Sequence`.
+    """
+    if choices is None:
+        return None
+    if isinstance(choices, (str, bytes, bytearray, memoryview)) or not isinstance(
+        choices, Sequence
+    ):
+        raise TypeError(
+            "choices must be a Sequence of allowed values (such as a list or tuple), "
+            f"got {type(choices).__name__}"
+        )
+    return list(choices)
+
+
 def _validate_example(example: str | None) -> str | None:
     """Validate an author-declared example placeholder and return it.
 
@@ -601,7 +638,9 @@ class FieldInfo:
         starts_with: Required string prefix
         ends_with: Required string suffix
         strip: Strip mode for raw string and date values (bool, char-set str, or re.Pattern)
-        choices: List of allowed values
+        choices: Snapshot of the declared allowed values, stored as a `list`
+            so later mutation of the caller's sequence cannot change the
+            declared members. `None` when no choices were declared
         case_sensitive: Whether plain-string matching (``Literal[...]`` members
             and ``choices`` entries) is case-sensitive (default True). When
             False, inputs match via ``str.casefold()`` and normalize to the
@@ -699,7 +738,7 @@ class FieldInfo:
         # String processing
         strip: bool | str | re.Pattern[str] | None = None,
         # General validation
-        choices: list[Any] | None = None,
+        choices: Sequence[Any] | None = None,
         # Case-insensitive plain-string member matching
         case_sensitive: bool = True,
         # Custom validation
@@ -850,14 +889,18 @@ class FieldInfo:
         if not isinstance(case_sensitive, bool):
             raise TypeError(f"case_sensitive must be bool, got {type(case_sensitive).__name__}")
 
+        # Validate and snapshot the declared choices before anything reads
+        # them, so every later check and consumer sees the stored list.
+        normalized_choices = _normalize_choices(choices)
+
         # A case-insensitive match normalizes a matching input to one declared
         # spelling, so two plain-str choices indistinguishable under casefold
         # would make that canonical spelling depend on declaration order.
         # Report only the colliding positions (never the values): `Field()`
         # runs before the metaclass sees the field annotation, so a SecretStr
         # or other sensitive field can never leak a secret through this error.
-        if not case_sensitive and choices is not None:
-            colliding_indices = casefold_collision_indices(choices)
+        if not case_sensitive and normalized_choices is not None:
+            colliding_indices = casefold_collision_indices(normalized_choices)
             if colliding_indices is not None:
                 first_idx, second_idx = colliding_indices
                 raise ValueError(
@@ -944,7 +987,7 @@ class FieldInfo:
         self.strip = strip
 
         # General constraints
-        self.choices = choices
+        self.choices = normalized_choices
         self.case_sensitive = case_sensitive
 
         # Custom validation hook
@@ -1242,7 +1285,7 @@ def Field(
     starts_with: str | None = None,
     ends_with: str | None = None,
     strip: bool | str | re.Pattern[str] | None = None,
-    choices: list[Any] | None = None,
+    choices: Sequence[Any] | None = None,
     case_sensitive: bool = True,
     validator: Callable[[Any, ValidatorContext], Any] | None = None,
     min_items: int | None = None,
@@ -1355,8 +1398,14 @@ def Field(
             - `re.Pattern`: remove every match (`pattern.sub("", value)`)
 
             Example: `strip=True` or `strip=",'\""`
-        choices: List of allowed values. The env var value must be in this list
-            (after type coercion). Example: `choices=["dev", "test", "prod"]`
+        choices: Allowed values, in any `Sequence` (a list, tuple, or custom
+            sequence). The env var value must be one of them (after type
+            coercion). The declaration is snapshotted into `FieldInfo.choices`
+            as a `list`, so mutating the sequence you passed afterwards cannot
+            change the field's allowed values. A `str`, `bytes`, `bytearray`,
+            `memoryview`, set, dict, generator, or scalar is rejected — none of
+            them is an ordered list of allowed values.
+            Example: `choices=["dev", "test", "prod"]`
         case_sensitive: Whether plain-string matching is case-sensitive.
             Default True: a `Literal[...]` member or `choices` entry must be
             spelled exactly. `False` matches plain-string inputs via
@@ -1442,6 +1491,8 @@ def Field(
             `example` contains a control character or a Unicode line separator
         TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
             Decimal, timedelta, datetime, or date (bool is rejected), if
+            `choices` is not a `Sequence` (a `str`, `bytes`, `bytearray`, or
+            `memoryview` is rejected even though it is one), if
             `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
             a bytes pattern is also rejected), if `alias` is not a str, an
