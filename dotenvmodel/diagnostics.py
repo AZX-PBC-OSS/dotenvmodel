@@ -34,7 +34,14 @@ from dotenvmodel._schema import (
     validate_strict_policy_scope,
 )
 from dotenvmodel.config import DotEnvConfig
-from dotenvmodel.loading import DotenvLayer, read_env_files, resolve_bool, resolve_load_params
+from dotenvmodel.loading import (
+    DotenvLayer,
+    _validate_dotenv_layer,
+    _validate_dotenv_layer_conflict,
+    read_env_files,
+    resolve_bool,
+    resolve_load_params,
+)
 
 # Where an unknown variable was found: a `.env` layer or the environment.
 type EnvVarSource = Literal["dotenv", "environ"]
@@ -175,11 +182,7 @@ def find_unknown_env_vars(
     )
     _validate_environ(environ)
     _validate_dotenv_layer(dotenv_layer)
-    if read_dotfiles is False and dotenv_layer is not None:
-        raise ValueError(
-            "read_dotfiles=False contradicts dotenv_layer: nothing would be read from "
-            "the layer. Omit one of them."
-        )
+    _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
     if read_environ is False and environ is not None:
         raise ValueError(
             "read_environ=False contradicts environ: nothing would be read from the "
@@ -270,7 +273,9 @@ def _require_bool(value: object, name: str) -> bool:
     output depend on Python truthiness rather than the documented switch.
     """
     if not isinstance(value, bool):
-        raise TypeError(f"{name} must be a bool, got {type(value).__name__}: {value!r}")
+        # Type name only: a mistyped flag may be a mapping that holds real
+        # environment values, so no `repr` of it may reach the message.
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
     return value
 
 
@@ -293,7 +298,9 @@ def _validate_ignore_entries(raw: Iterable[str], name: str) -> tuple[str, ...]:
         raise TypeError(f"{name} must be an iterable of str, got {type(raw).__name__}") from exc
     for item in entries:
         if not isinstance(item, str):
-            raise TypeError(f"{name} entries must be str, got {type(item).__name__}: {item!r}")
+            # Type name only: an accidentally passed mapping or environ.items()
+            # entry may contain real environment values.
+            raise TypeError(f"{name} entries must be str, got {type(item).__name__}")
         if not item.strip():
             raise ValueError(f"{name} entries must be non-empty strings, got {item!r}")
     return entries
@@ -320,16 +327,6 @@ def _validate_environ(environ: object) -> None:
                 "environ keys must be str (use os.environ rather than os.environb), "
                 f"got {type(name).__name__}"
             )
-
-
-def _validate_dotenv_layer(dotenv_layer: object) -> None:
-    """Reject a *dotenv_layer* that is not a `DotenvLayer`."""
-    if dotenv_layer is not None and not isinstance(dotenv_layer, DotenvLayer):
-        # No repr for the same reason as `_validate_environ`: a layer holds
-        # values that may be secrets.
-        raise TypeError(
-            f"dotenv_layer must be a DotenvLayer or None, got {type(dotenv_layer).__name__}"
-        )
 
 
 def _materialize_configs(configs: Iterable[type[DotEnvConfig]]) -> tuple[type[DotEnvConfig], ...]:

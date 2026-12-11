@@ -36,8 +36,14 @@ from dotenvmodel import (
     SecretStr,
     ValidatorContext,
     field_validator,
+    read_env_files,
 )
-from dotenvmodel.exceptions import ConstraintViolationError, TypeCoercionError, ValidationError
+from dotenvmodel.exceptions import (
+    ConstraintViolationError,
+    MissingFieldError,
+    TypeCoercionError,
+    ValidationError,
+)
 from tests.conftest import assert_secret_absent_from_chain
 
 
@@ -1987,6 +1993,61 @@ class TestOverridesStayOffOtherEntryPoints:
     Each call is cast to ``Any`` on purpose: the runtime signature is the subject,
     and the type checker rejects the very call the test asserts fails.
     """
+
+    def test_load_field_with_recorded_params_does_not_replay_the_recorded_tree(
+        self, tmp_path: Path
+    ) -> None:
+        """`LoadParams` records how to load, never the values a load adopted."""
+        (tmp_path / ".env").write_text("OVR_NAME=dotfile-name\nOVR_SECTION_PORT=7000\n")
+        config = Root.load(
+            env_dir=tmp_path,
+            read_environ=False,
+            overrides={"name": "override-name", "section": {"port": 9000}},
+        )
+        assert config.name == "override-name"
+        assert config.section.port == 9000
+
+        params = config.loaded_with()
+        layer = read_env_files(params=params)
+
+        assert Root.load_field("name", params=params, dotenv_layer=layer) == "dotfile-name"
+        assert Root.load_field("section.port", params=params, dotenv_layer=layer) == 7000
+        # A field the override tree never named still resolves its own default.
+        assert Root.load_field("section.host", params=params, dotenv_layer=layer) == "localhost"
+
+        # The provenance-returning lookup resolves the same cascade, never the
+        # recorded tree: `"override"` cannot appear here.
+        assert Root.load_field_with_source("name", params=params, dotenv_layer=layer) == (
+            "dotfile-name",
+            "dotenv",
+        )
+        assert Root.load_field_with_source("section.port", params=params, dotenv_layer=layer) == (
+            7000,
+            "dotenv",
+        )
+        assert Root.load_field_with_source("section.host", params=params, dotenv_layer=layer) == (
+            "localhost",
+            "default",
+        )
+
+    def test_require_explicit_does_not_count_a_recorded_override_as_external(
+        self, tmp_path: Path
+    ) -> None:
+        config = Root.load(
+            env_dir=tmp_path,
+            read_environ=False,
+            overrides={"name": "override-name"},
+        )
+        params = config.loaded_with()
+        layer = read_env_files(params=params)
+
+        with pytest.raises(MissingFieldError):
+            Root.load_field_with_source(
+                "name",
+                params=params,
+                dotenv_layer=layer,
+                require_explicit=True,
+            )
 
     def test_load_params_does_not_accept_overrides(self, tmp_path: Path) -> None:
         load_params = cast(Any, LoadParams)

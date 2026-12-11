@@ -33,7 +33,10 @@ _FALSY = frozenset(("false", "0", "no", "off"))
 
 @dataclass(frozen=True, kw_only=True)
 class LoadParams:
-    """Resolved load settings for one `load()` / `reload()` / `cached()` / `load_field()` call.
+    """Resolved load settings for a load or single-field lookup.
+
+    Shared by `load()` / `reload()` / `cached()` and the two single-field
+    entry points, `load_field()` and `load_field_with_source()`.
 
     Every behavior knob follows the same three-tier model: an explicit
     (non-`None`) argument wins, then the well-known environment variable,
@@ -105,6 +108,14 @@ class DotenvLayer:
 
         Reading a layer never mutates the process environment. The one
         write path is the explicit `export_to_environ()` call.
+
+        A `DotenvLayer` captures the already-merged, already-interpolated
+        snapshot produced by the reader — it does not store the
+        `read_environ` or `load_local` knobs used to build it. Consumers such
+        as `DotEnvConfig.load_field()` and `load_field_with_source()` use a
+        supplied layer verbatim: later lookup knobs do not re-read the
+        cascade, drop `.local` keys already merged into it, or rewrite/undo
+        interpolation already applied to `values`.
     """
 
     values: dict[str, str]
@@ -242,6 +253,55 @@ def _empty_layer(base_dir: Path) -> DotenvLayer:
     """
     empty: dict[str, str] = {}
     return DotenvLayer(values=empty, base_dir=base_dir, files=(), raw_values=empty)
+
+
+def _validate_load_params(params: object) -> None:
+    """Reject a *params* that is not a `LoadParams` record or `None`.
+
+    The one boundary check for every entry point that accepts an
+    already-resolved record (`read_env_files()`, `resolve_env_value()`,
+    `resolve_env_value_by_names()`, `DotEnvConfig.load_field()`, and
+    `DotEnvConfig.load_field_with_source()`). Type name only: a mistyped record
+    may be a mapping that holds real values, so no `repr` of it can appear in the
+    message.
+    """
+    if params is not None and not isinstance(params, LoadParams):
+        raise TypeError(
+            f"params must be a LoadParams instance or None, got {type(params).__name__}"
+        )
+
+
+def _validate_dotenv_layer(dotenv_layer: object) -> None:
+    """Reject a *dotenv_layer* that is not a `DotenvLayer` or `None`.
+
+    Shared by every entry point that accepts a pre-read layer
+    (`find_unknown_env_vars()`, `resolve_env_value()`,
+    `resolve_env_value_by_names()`, `DotEnvConfig.load_field()`, and
+    `DotEnvConfig.load_field_with_source()`). Type name only, for the same
+    secret-safety reason as `_validate_load_params()`:
+    a layer holds values that may be secrets.
+    """
+    if dotenv_layer is not None and not isinstance(dotenv_layer, DotenvLayer):
+        raise TypeError(
+            f"dotenv_layer must be a DotenvLayer or None, got {type(dotenv_layer).__name__}"
+        )
+
+
+def _validate_dotenv_layer_conflict(
+    read_dotfiles: bool | None, dotenv_layer: DotenvLayer | None
+) -> None:
+    """Reject an explicit ``read_dotfiles=False`` paired with a *dotenv_layer*.
+
+    Shared by `DotEnvConfig._load_field()` and `find_unknown_env_vars()`:
+    explicit ``False`` contradicts a supplied layer because nothing would be
+    read from it, whereas a recorded or ambient ``False`` yields to the
+    supplied layer.
+    """
+    if read_dotfiles is False and dotenv_layer is not None:
+        raise ValueError(
+            "read_dotfiles=False contradicts dotenv_layer: nothing would be read from "
+            "the layer. Omit one of them."
+        )
 
 
 def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) -> str:
@@ -490,6 +550,11 @@ def _resolve_env_value_with_source(
     if not names:
         raise ValueError("env_var_names must contain at least one environment-variable name")
 
+    # Boundary checks after the `env_var_names` one, so an invalid name list
+    # keeps reporting itself first whatever else the caller mistyped.
+    _validate_load_params(params)
+    _validate_dotenv_layer(dotenv_layer)
+
     effective_override = (
         override if override is not None else (params.override if params is not None else False)
     )
@@ -579,7 +644,10 @@ def resolve_env_value_by_names(
         so a missing-field error still reports the primary name.
 
     Raises:
-        TypeError: If *env_var_names* is a single string or not a sequence.
+        TypeError: If *env_var_names* is a single string or not a sequence,
+            *params* is not a `LoadParams` instance or None, or
+            *dotenv_layer* is not a `DotenvLayer` or None. The message names
+            only the offending type, never the value.
         ValueError: If *env_var_names* is empty.
     """
     resolved = _resolve_env_value_with_source(
@@ -652,6 +720,11 @@ def resolve_env_value(
 
     Returns:
         The winning raw value, or None when no layer has the variable.
+
+    Raises:
+        TypeError: If *params* is not a `LoadParams` instance or None, or
+            *dotenv_layer* is not a `DotenvLayer` or None. The message names
+            only the offending type, never the value.
 
     Example:
         ```python
@@ -1020,12 +1093,18 @@ def read_env_files(
             direct callers; per-field opt-outs read `raw_values` instead
             (see `resolve_env_value`)
         params: A resolved `LoadParams` record — typically
-            `config.loaded_with()` — supplying `env`, `env_dir`,
-            `load_local`, `read_environ`, and `read_dotfiles` for every
-            keyword left as `None`. `LoadParams.override` is not consulted:
-            precedence between the process environment and this layer is
-            applied by the consumer, not by the reader. *params* is
-            re-validated rather than trusted: `env` goes through
+            `config.loaded_with()` or
+            `resolve_load_params(env_selector_var=Config.env_selector_var)` —
+            supplying `env`, `env_dir`, `load_local`, `read_environ`, and
+            `read_dotfiles` for every keyword left as `None`. When assembling
+            a snapshot for `DotEnvConfig.load_field()` or
+            `load_field_with_source()`, pass the same `params` here and to the
+            lookup so the layer's merged `.local` files and interpolation base
+            match the lookup knobs (later lookup knobs never rewrite or undo
+            interpolation on an already-read `DotenvLayer`). `LoadParams.override`
+            is not consulted: precedence between the process environment and
+            this layer is applied by the consumer, not by the reader. *params*
+            is re-validated rather than trusted: `env` goes through
             `resolve_env_name()` and `env_dir` through `resolve_env_dir()`
 
     Returns:
@@ -1074,10 +1153,7 @@ def read_env_files(
         - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read one key from a layer, interpolated or as written.
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get a single env var by field name.
     """
-    if params is not None and not isinstance(params, LoadParams):
-        raise TypeError(
-            f"params must be a LoadParams instance or None, got {type(params).__name__}"
-        )
+    _validate_load_params(params)
     if params is not None:
         # A record fills only the knobs left unset, so one explicit keyword can
         # override a single recorded setting while the rest are reused.

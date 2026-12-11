@@ -9,6 +9,7 @@ atomicity lives in `test_reload.py` and nested-section load state in
 
 import pickle
 from enum import StrEnum
+from functools import reduce
 from pathlib import Path
 from typing import Any, Literal, get_args
 
@@ -16,7 +17,7 @@ import pytest
 
 import dotenvmodel
 from dotenvmodel import DotEnvConfig, Field, FieldSource, ValidatorContext
-from dotenvmodel.exceptions import ConstraintViolationError
+from dotenvmodel.exceptions import ConstraintViolationError, MissingFieldError
 
 
 class Section(DotEnvConfig):
@@ -549,3 +550,56 @@ class TestMultiAliasAndOptionalSectionProvenance:
         assert active.cache.fields_set == frozenset({"host", "port"})
         assert "cache" not in active.field_sources
         assert "cache" not in active.fields_set
+
+
+class TestSingleFieldSourceMatchesTheLoadMap:
+    """`load_field_with_source()` reports what `load()` records in `field_sources`."""
+
+    @pytest.mark.parametrize(
+        ("env_var", "raw_value"),
+        [
+            pytest.param("BLANK_NUMBER", "", id="int-blank"),
+            pytest.param("BLANK_NUMBER", "   ", id="int-whitespace"),
+            pytest.param("BLANK_FLAG", "", id="bool-blank"),
+            pytest.param("BLANK_TEXT", "", id="str-blank"),
+            pytest.param("BLANK_OPTIONAL_NUMBER", "", id="optional-blank"),
+            pytest.param("BLANK_ITEMS", "", id="collection-blank"),
+            pytest.param("BLANK_CHOICE", "", id="literal-blank-member"),
+            pytest.param("BLANK_MODE", "", id="enum-blank-member"),
+            pytest.param("BLANK_CHOICE", "   ", id="literal-whitespace-member"),
+            pytest.param("BLANK_MODE", "   ", id="enum-whitespace-member"),
+        ],
+    )
+    def test_blank_value_sources_match_the_full_load_across_field_kinds(
+        self, monkeypatch: pytest.MonkeyPatch, env_var: str, raw_value: str
+    ) -> None:
+        monkeypatch.setenv(env_var, raw_value)
+        loaded = Blanks.load(read_dotfiles=False)
+
+        for spec in Blanks.iter_fields():
+            value, source = Blanks.load_field_with_source(spec.field_name, read_dotfiles=False)
+
+            assert value == getattr(loaded, spec.field_name)
+            assert source == loaded.field_sources[spec.field_name]
+            if source == "default":
+                with pytest.raises(MissingFieldError):
+                    Blanks.load_field_with_source(
+                        spec.field_name, read_dotfiles=False, require_explicit=True
+                    )
+            else:
+                assert Blanks.load_field_with_source(
+                    spec.field_name, read_dotfiles=False, require_explicit=True
+                ) == (value, source)
+
+    def test_external_sources_match_the_load_map_across_sections(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_svc_cascade(tmp_path, monkeypatch)
+        loaded = SvcStackRoot.load(env_dir=tmp_path)
+
+        for spec in SvcStackRoot.iter_fields(recursive=True):
+            owner = reduce(getattr, spec.field_path[:-1], loaded)
+            value, source = SvcStackRoot.load_field_with_source(spec.dotted_name, env_dir=tmp_path)
+
+            assert value == reduce(getattr, spec.field_path, loaded), spec.dotted_name
+            assert source == owner.field_sources[spec.field_name], spec.dotted_name

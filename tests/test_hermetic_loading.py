@@ -28,8 +28,10 @@ from dotenvmodel.loading import (
     resolve_env_dir,
     resolve_env_name,
     resolve_env_value,
+    resolve_env_value_by_names,
     resolve_load_params,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestEnvironIsolationFixture:
@@ -192,6 +194,52 @@ class TestNonMutation:
         config = Config.cached(env_dir=tmp_path)
         assert config.value == "from_file"
         assert dict(os.environ) == before
+
+
+class TestSharedBoundaryValidation:
+    """Every resolver accepts a resolved record or layer and rejects a mistyped one.
+
+    The message names only the value's type: a mistyped argument may be a
+    mapping that holds real environment values, so it must never reach the
+    text of the error.
+    """
+
+    def test_resolve_env_value_rejects_a_non_load_params_record(self) -> None:
+        with pytest.raises(TypeError, match="params must be a LoadParams") as exc_info:
+            # Deliberately invalid: exercises the runtime guard.
+            resolve_env_value("VALUE", params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_resolve_env_value_rejects_a_non_layer(self) -> None:
+        with pytest.raises(TypeError, match="dotenv_layer must be a DotenvLayer") as exc_info:
+            # Deliberately invalid: exercises the runtime guard.
+            resolve_env_value("VALUE", dotenv_layer={"VALUE": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_resolve_env_value_by_names_rejects_a_non_load_params_record(self) -> None:
+        with pytest.raises(TypeError, match="params must be a LoadParams") as exc_info:
+            # Deliberately invalid: exercises the runtime guard.
+            resolve_env_value_by_names(["VALUE"], params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_resolve_env_value_by_names_rejects_a_non_layer(self) -> None:
+        with pytest.raises(TypeError, match="dotenv_layer must be a DotenvLayer") as exc_info:
+            # Deliberately invalid: exercises the runtime guard.
+            resolve_env_value_by_names(["VALUE"], dotenv_layer={"VALUE": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_env_var_names_validation_keeps_its_precedence(self) -> None:
+        """A bad name list reports itself, not a mistyped record passed alongside it."""
+        with pytest.raises(ValueError, match="env_var_names must contain at least one"):
+            resolve_env_value_by_names(
+                [],
+                params={"env": "dev"},  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                dotenv_layer=object(),  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
 
 
 class TestPrecedence:
