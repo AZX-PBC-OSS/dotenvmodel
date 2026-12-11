@@ -11,8 +11,12 @@ pulls Pydantic into the process.
 The hooks keep dotenvmodel's runtime contracts intact while making the types
 first-class Pydantic fields: Python-mode dumps keep the live wrapper instances,
 JSON-mode dumps mask secrets and round-trip DSNs losslessly, and validation
-errors never carry a DSN password in their message or chained cause (Pydantic's
-own echoed input is redacted too).
+errors raised inside these hooks never carry a secret or DSN password in their
+message, echoed input, or chained cause. A validator the host model composes
+after the type runs on the input Pydantic itself received, which is why such a
+model owns that echo: ``ConfigDict(hide_input_in_errors=True)`` keeps it out of
+the rendered message and ``errors(include_input=False)`` out of the structured
+form (see the Pydantic integration notes in ``docs/guides/types.md``).
 """
 
 from __future__ import annotations
@@ -58,7 +62,9 @@ class _RedactedTextInput(str):
     this wrapper rather than the original value, so a password or API key cannot
     surface through Pydantic's ``input_value`` even when the value has the wrong
     type or a ``SecretStr`` subclass or DSN constructor rejects it. ``raw`` keeps
-    the untouched input for construction or type rejection.
+    the untouched input for construction or type rejection. This covers every
+    error these hooks raise; a validator composed outside the type runs after the
+    hook succeeds and reports its own failure against the model input instead.
     """
 
     __slots__ = ("raw",)
@@ -113,7 +119,7 @@ def secret_str_core_schema(cls: type[SecretStr]) -> CoreSchema:
         else:
             raw = value
         if not isinstance(raw, str):
-            raise ValueError(f"{cls.__name__} must be constructed from str")
+            _raise_without_context(ValueError(f"{cls.__name__} must be constructed from str"))
         try:
             return cls(raw)
         except (TypeError, ValueError):
@@ -198,14 +204,21 @@ def _construct_dsn(cls: type[BaseDsn], value: object) -> BaseDsn:
     else:
         raw = value
     if not isinstance(raw, str):
-        raise ValueError(f"{cls.__name__} must be validated from a string or instance")
+        _raise_without_context(
+            ValueError(f"{cls.__name__} must be validated from a string or instance")
+        )
     try:
         return cls(raw)
-    except ValueError as exc:
-        # Built-in messages name only the scheme or a fixed validation rule. A
-        # custom subclass can quote the rejected connection string, so its
-        # diagnostic stays generic and its exception chain is detached.
-        message = str(exc) if cls in _BUILTIN_DSN_TYPES else f"Invalid {cls.__name__} value"
+    except (TypeError, ValueError) as exc:
+        # Built-in ValueError messages name only the scheme or a fixed
+        # validation rule. A custom subclass can quote the rejected connection
+        # string from either rejection type, so its diagnostic stays generic
+        # and its exception chain is detached.
+        message = (
+            str(exc)
+            if isinstance(exc, ValueError) and cls in _BUILTIN_DSN_TYPES
+            else f"Invalid {cls.__name__} value"
+        )
         _raise_without_context(ValueError(message))
 
 
@@ -239,16 +252,18 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
             if isinstance(data, cls):
                 return data
             if not isinstance(data, Mapping):
-                raise ValueError(
-                    f"{cls.__name__} must be validated from an instance or a "
-                    f"mapping of field names, got {type(data).__name__}"
+                _raise_without_context(
+                    ValueError(
+                        f"{cls.__name__} must be validated from an instance or a "
+                        f"mapping of field names, got {type(data).__name__}"
+                    )
                 )
             # Surface a non-mapping nested section as a pydantic validation error
             # instead of the raw TypeError load() raises for the same input, while
             # leaving every exception raised later (post_load and validators) alone.
             try:
                 validated_overrides(cls, data, subject="pydantic validation")
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
                 _raise_without_context(ValueError(str(exc)))
             try:
                 return cls.load(

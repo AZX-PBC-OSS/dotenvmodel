@@ -19,11 +19,11 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Annotated, Literal, NoReturn
 from uuid import UUID
 
 import pytest
-from pydantic import BaseModel, ValidationError, create_model
+from pydantic import AfterValidator, BaseModel, ConfigDict, ValidationError, create_model
 
 from dotenvmodel import (
     BaseDsn,
@@ -180,6 +180,39 @@ class TestSecretStrInterop:
         error_input = exc_info.value.errors()[0]["input"]
         assert not hasattr(error_input, "raw")
 
+    def test_non_string_error_detaches_preexisting_exception_context(self) -> None:
+        class Model(BaseModel):
+            key: SecretStr
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"key": b"hunter2-from-environb"})
+
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    def test_host_hide_input_in_errors_prevents_outer_validator_plaintext_leak(self) -> None:
+        def reject_key(value: SecretStr) -> SecretStr:
+            raise ValueError("key was rejected")
+
+        class Model(BaseModel):
+            model_config = ConfigDict(hide_input_in_errors=True)
+            key: Annotated[SecretStr, AfterValidator(reject_key)]
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"key": "hunter2"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+        assert "hunter2" not in exc_info.value.json(include_input=False)
+        assert "hunter2" not in repr(exc_info.value.errors(include_input=False))
+
     def test_subclass_rejection_does_not_leak_the_rejected_value(self) -> None:
         class StrictKey(SecretStr):
             def __init__(self, value: str) -> None:
@@ -293,6 +326,46 @@ class TestDsnInterop:
             @classmethod
             def _parse_url(cls, value: str) -> NoReturn:
                 raise ValueError(f"rejected connection string: {value}")
+
+        class Model(BaseModel):
+            dsn: RejectingDsn
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"dsn": "custom://user:supersecret@example.com/db"})
+
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert_secret_absent_from_chain(context_error, "supersecret")
+        error_input = error["input"]
+        assert not hasattr(error_input, "raw")
+
+    def test_non_string_error_detaches_preexisting_exception_context(self) -> None:
+        class Model(BaseModel):
+            dsn: PostgresDsn
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"dsn": b"postgresql://dbuser:supersecret@example.com/db"})
+
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    def test_custom_subclass_type_error_is_redacted_and_reported_as_validation(self) -> None:
+        class RejectingDsn(BaseDsn):
+            @classmethod
+            def _parse_url(cls, value: str) -> NoReturn:
+                raise TypeError(f"rejected connection string: {value}")
 
         class Model(BaseModel):
             dsn: RejectingDsn
@@ -486,6 +559,29 @@ class TestDotEnvConfigInterop:
 
         with pytest.raises(ValidationError, match="instance or a mapping"):
             Model.model_validate({"cfg": "not-a-config"})
+
+    @pytest.mark.parametrize(
+        "input_value",
+        ["not-a-config", {**FLAT_INPUT, "bogus": 1}],
+        ids=["non-mapping", "unknown-field"],
+    )
+    def test_input_error_detaches_preexisting_exception_context(self, input_value: object) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": input_value})
+
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
 
     def test_programming_error_in_post_load_propagates(self) -> None:
         class BrokenConfig(DotEnvConfig):

@@ -590,10 +590,10 @@ class Config(DotEnvConfig):
 
 Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
 `_validate_authority` for scheme or authority rules beyond the built-ins. A
-construction failure (`ValueError`) on a custom subclass is reported with the
-value masked and a generic `Invalid <Type> value` diagnostic: the subclass's own
-error message is never surfaced, because it may quote the credential-bearing
-input.
+construction failure (`TypeError` or `ValueError`) on a custom subclass is
+reported with the value masked and a generic `Invalid <Type> value` diagnostic:
+the subclass's own error message is never surfaced, because it may quote the
+credential-bearing input.
 
 ---
 
@@ -896,6 +896,17 @@ dotenvmodel diagnostic, and Pydantic's echoed `input_value` is a value-free
 placeholder rather than the mapping. An exception dotenvmodel does not
 translate — a programming error inside `post_load()`, for example — propagates
 unchanged.
+
+Every error these hooks raise replaces the input Pydantic would echo with the
+shared mask, so a rejected `SecretStr` or DSN value never appears in
+`input_value`, `errors()[...]["input"]`, or an exception chain. A validator the
+host model composes *outside* the type — `Annotated[SecretStr,
+AfterValidator(...)]`, `@field_validator`, `@model_validator` — runs after the
+hook has succeeded, and Pydantic reports it against the input the model itself
+received, exactly as it does for Pydantic's own `SecretStr`. Such a model owns
+that echo: declare `ConfigDict(hide_input_in_errors=True)` to keep it out of
+the rendered message, and read `errors()` / `json()` with
+`include_input=False` when the structured form is logged.
 
 ---
 
