@@ -36,7 +36,8 @@ Public API:
       environment, unknown-key handling, and the exact-name allowlist that
       exempts known non-field variables from that scan
     - `SecretStr`: String type that hides values in logs
-    - `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with validation
+    - `BaseDsn`, `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with
+      validation and parsed components, including immutable query parameters
     - `Json`: Type for parsing JSON strings
     - `LoadParams`: Frozen record of resolved load parameters (env, override,
       env_dir, read_dotfiles, read_environ, load_local), as returned by
@@ -55,7 +56,9 @@ Public API:
       cascade, no `DOTENV_*` knobs, and no process-environment values by
       default
     - `DotenvLayer`: The layer record (values, base_dir, files, raw_values)
-      returned by `read_env_files()` and `read_env_file()`
+      returned by `read_env_files()` and `read_env_file()`. Call its
+      `export_to_environ()` to opt into writing merged values into
+      `os.environ` (or another mapping)
     - `describe_configs`: Generate docs for multiple config classes
     - `generate_env_example`: Generate .env.example files
     - `configure_logging`, `disable_logging`: Logging utilities
@@ -95,6 +98,7 @@ from dotenvmodel.loading import (
 )
 from dotenvmodel.logging_config import configure_logging, disable_logging
 from dotenvmodel.types import (
+    BaseDsn,
     HttpUrl,
     Json,
     PostgresDsn,
@@ -104,6 +108,7 @@ from dotenvmodel.types import (
 
 __all__ = [
     "LOGGER_NAME",
+    "BaseDsn",
     "ConstraintViolationError",
     "DotEnvConfig",
     "DotEnvModelError",

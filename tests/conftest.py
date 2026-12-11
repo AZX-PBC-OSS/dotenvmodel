@@ -176,12 +176,20 @@ def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None
     contract, and a module whose private copy drifts silently stops detecting
     the leak it exists to catch.
     """
-    current: BaseException | None = error
-    while current is not None:
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
         for needle in needles:
             assert needle not in str(current)
             assert needle not in repr(current)
             assert needle not in repr(getattr(current, "value", ""))
             assert needle not in str(getattr(current, "error_msg", ""))
             assert needle not in str(getattr(current, "constraint", ""))
-        current = current.__cause__ or current.__context__
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)

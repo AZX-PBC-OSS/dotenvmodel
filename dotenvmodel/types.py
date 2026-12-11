@@ -4,12 +4,14 @@ import inspect
 import ipaddress
 import json
 import re
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from itertools import zip_longest
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args, get_origin, override
-from urllib.parse import ParseResult, unquote, urlparse
+from urllib.parse import ParseResult, parse_qs, unquote, urlparse
 from uuid import UUID
 
 from typing_extensions import TypeForm
@@ -22,7 +24,11 @@ from dotenvmodel._typing import (
     unwrap_optional,
     unwrap_type_alias,
 )
-from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
+from dotenvmodel.exceptions import (
+    TypeAliasResolutionError,
+    TypeCoercionError,
+    _raise_without_context,
+)
 
 # Fixed URL-validation messages. They carry no part of the rejected value, so a
 # credential pasted into a DSN cannot surface through a construction error.
@@ -181,6 +187,23 @@ def _split_scheme_authority(value: str) -> tuple[str, str, str] | None:
     return scheme, rest, ""
 
 
+def _extract_malformed_scheme(value: str) -> str | None:
+    """Return a scheme-position token before `://` when `urlparse` left `scheme` empty.
+
+    Only returns a non-empty prefix containing no URI delimiters (`:`, `/`, `?`,
+    `#`, `@`), so a scheme-less URL whose userinfo, path, query, or fragment
+    later contains `://` (for example `db_user:secret@host/db?next=https://...`)
+    is never mistaken for a scheme or echoed in a diagnostic.
+    """
+    split = _split_scheme_authority(value)
+    if split is None:
+        return None
+    raw_scheme = split[0]
+    if not raw_scheme or any(char in ":/?#@" for char in raw_scheme):
+        return None
+    return raw_scheme.lower()
+
+
 def _has_unsafe_url_characters(value: str) -> bool:
     """True when `value` has surrounding whitespace or an ASCII control character.
 
@@ -212,9 +235,14 @@ class BaseDsn(str):
         - When you need a custom DSN type with specific scheme validation
         - When you need parsed URL components as properties
 
-    Subclasses can override two protected classmethod hooks:
+    Subclasses can override four protected classmethod hooks:
         - `_parse_url`: turn the raw string into a `ParseResult` (default:
           `urllib.parse.urlparse`)
+        - `_is_allowed_scheme`: decide whether a parsed scheme is accepted
+          (default: membership in `allowed_schemes`)
+        - `_validate_scheme`: reject a scheme the type does not accept (default:
+          an `allowed_schemes` message); override together with
+          `_is_allowed_scheme` to name any extra accepted scheme forms
         - `_validate_authority`: validate the parsed authority (default: one
           host when `require_host` is true, no host lists, and a valid port)
 
@@ -238,6 +266,8 @@ class BaseDsn(str):
             endpoint's port for a multi-host `PostgresDsn`)
         path: URL path
         query: URL query string
+        query_params: Parsed query parameters as an immutable mapping of
+            repeated values
         username: URL username (or None)
         password: URL password, URL-decoded (or None)
 
@@ -258,14 +288,17 @@ class BaseDsn(str):
 
         # Check for scheme
         if not parsed.scheme:
+            malformed_scheme = _extract_malformed_scheme(value)
+            if malformed_scheme is not None:
+                cls._validate_scheme(malformed_scheme)
+                # Bare BaseDsn (empty allowed_schemes) or a permissive subclass
+                # cannot accept a scheme token that urllib.parse rejected.
+                raise ValueError(f"Invalid URL scheme: {malformed_scheme}")
             schemes_str = " or ".join(cls.allowed_schemes)
-            raise ValueError(f"URL must have a scheme ({schemes_str})")
+            expected = f" ({schemes_str})" if schemes_str else ""
+            raise ValueError(f"URL must have a scheme{expected}")
 
-        # Validate scheme
-        if cls.allowed_schemes and parsed.scheme not in cls.allowed_schemes:
-            schemes_str = " or ".join(cls.allowed_schemes)
-            raise ValueError(f"URL scheme must be {schemes_str}, got: {parsed.scheme}")
-
+        cls._validate_scheme(parsed.scheme)
         cls._validate_authority(parsed)
 
         return str.__new__(cls, value)
@@ -288,6 +321,29 @@ class BaseDsn(str):
         if parsed is None:
             raise ValueError(_MALFORMED_URL)
         return parsed
+
+    @classmethod
+    def _is_allowed_scheme(cls, scheme: str) -> bool:
+        """Return whether `scheme` is accepted by this DSN type.
+
+        The default accepts any member of `allowed_schemes`, and an empty
+        `allowed_schemes` accepts every scheme. A subclass that accepts extra
+        scheme forms overrides this and `_validate_scheme` together, so
+        construction and parsing always agree on what is valid.
+        """
+        return not cls.allowed_schemes or scheme in cls.allowed_schemes
+
+    @classmethod
+    def _validate_scheme(cls, scheme: str) -> None:
+        """Raise `ValueError` when `scheme` is not accepted.
+
+        The message echoes only the scheme, never the rest of the value. A
+        subclass that accepts more than `allowed_schemes` overrides this to
+        name those forms in the diagnostic.
+        """
+        if not cls._is_allowed_scheme(scheme):
+            schemes_str = " or ".join(cls.allowed_schemes)
+            raise ValueError(f"URL scheme must be {schemes_str}, got: {scheme}")
 
     @classmethod
     def _validate_authority(cls, parsed: ParseResult) -> None:
@@ -370,6 +426,27 @@ class BaseDsn(str):
         return self.parsed.query
 
     @property
+    def query_params(self) -> Mapping[str, tuple[str, ...]]:
+        """Get the parsed URL query parameters as a read-only mapping.
+
+        Values are decoded with `urllib.parse.parse_qs` (percent escapes
+        decoded, `+` read as a space) and kept in URL order; repeated keys are
+        collected into a tuple and blank values are preserved, so `?flag=&k=v`
+        becomes `{"flag": ("",), "k": ("v",)}`. A parameter without `=`
+        (`?flag`) is also kept with an empty value. Both the mapping and its value
+        tuples are immutable, so callers cannot mutate a DSN's parsed view.
+
+        `PostgresDsn` resolves connection endpoints per libpq in `.hosts`;
+        this view follows the standard form-encoding rules instead.
+        """
+        return MappingProxyType(
+            {
+                key: tuple(values)
+                for key, values in parse_qs(self.query, keep_blank_values=True).items()
+            }
+        )
+
+    @property
     def username(self) -> str | None:
         """Get the URL username."""
         return self.parsed.username
@@ -423,6 +500,16 @@ class HttpUrl(BaseDsn):
 # The built-in PostgreSQL endpoint port and the fallback when a subclass sets
 # `default_port` to None.
 _POSTGRES_DEFAULT_PORT = 5432
+
+# SQLAlchemy selects a dialect driver with a `postgresql+<driver>` scheme
+# (`postgresql+asyncpg`); `urllib.parse` lowercases it like any other scheme.
+_POSTGRES_DRIVER_SCHEME_PREFIX = "postgresql+"
+
+# SQLAlchemy 2.x splits the dialect on `+` and then on `-`, so a driver is a
+# single lowercase alphanumeric word starting with a letter (`asyncpg`,
+# `psycopg2`, `psycopg2cffi`). Underscores are outside the URL scheme grammar
+# and dashes would be read as a second dialect separator.
+_POSTGRES_DRIVER_NAME = re.compile(r"[a-z][a-z0-9]*")
 
 
 def _recover_libpq_multi_host(value: str) -> ParseResult | None:
@@ -756,8 +843,9 @@ class PostgresDsn(BaseDsn):
 
     Validates PostgreSQL connection strings, including libpq's
     comma-separated multi-host form and endpoint query parameters. Accepts
-    both `postgresql://` and `postgres://` schemes. Default port is 5432 for
-    any endpoint that omits one.
+    `postgresql://` and `postgres://` schemes, plus SQLAlchemy's
+    `postgresql+<driver>://` form. Default port is 5432 for any endpoint that
+    omits one.
 
     When to use:
         - For PostgreSQL connection strings
@@ -768,7 +856,10 @@ class PostgresDsn(BaseDsn):
           (`?host=/cloudsql/proj:region:inst`), or an address override
           (`?hostaddr=`)
 
-    Allowed schemes: `postgresql`, `postgres`
+    Allowed schemes: `postgresql`, `postgres`, and `postgresql+<driver>`
+        (SQLAlchemy drivers such as `postgresql+asyncpg`). A driver suffix is a
+        single lowercase alphanumeric word starting with a letter; it cannot
+        be empty, contain a second `+`, `-`, `_`, or start with a digit.
     Default port: 5432
 
     Query endpoint parameters (libpq §34.1.1.2):
@@ -785,6 +876,8 @@ class PostgresDsn(BaseDsn):
 
     Additional Properties:
         database: Database name extracted from the URL path
+        driver: SQLAlchemy driver name (`"asyncpg"`), or `None` for a plain
+            `postgresql://` / `postgres://` DSN
         hosts: Every endpoint as an ordered tuple of `(host, port)` pairs, one
             for a single-host DSN and one per comma-separated entry otherwise
         host: The primary (first) endpoint's host
@@ -801,6 +894,7 @@ class PostgresDsn(BaseDsn):
         print(config.database_url.hosts)     # (('primary', 5432), ('replica', 5432))
         print(config.database_url.host)      # primary
         print(config.database_url.port)      # 5432
+        print(config.database_url.driver)    # None (a plain libpq scheme)
         print(config.database_url.database)  # mydb
         print(config.database_url.username)  # user
         print(config.database_url.password)  # pass (URL-decoded)
@@ -823,6 +917,34 @@ class PostgresDsn(BaseDsn):
 
     @classmethod
     @override
+    def _is_allowed_scheme(cls, scheme: str) -> bool:
+        """Accept the libpq schemes and SQLAlchemy's `postgresql+<driver>` form."""
+        if scheme in cls.allowed_schemes:
+            return True
+        return (
+            scheme.startswith(_POSTGRES_DRIVER_SCHEME_PREFIX)
+            and _POSTGRES_DRIVER_NAME.fullmatch(scheme[len(_POSTGRES_DRIVER_SCHEME_PREFIX) :])
+            is not None
+        )
+
+    @classmethod
+    @override
+    def _validate_scheme(cls, scheme: str) -> None:
+        """Reject schemes outside the libpq and SQLAlchemy driver forms.
+
+        The message keeps the libpq scheme names first so existing callers and
+        documentation that match on them keep working, and names the accepted
+        driver form so a `postgres+asyncpg://` typo points at the fix.
+        """
+        if cls._is_allowed_scheme(scheme):
+            return
+        schemes_str = " or ".join(cls.allowed_schemes)
+        raise ValueError(
+            f"URL scheme must be {schemes_str} (or postgresql+<driver>), got: {scheme}"
+        )
+
+    @classmethod
+    @override
     def _parse_url(cls, value: str) -> ParseResult:
         """Parse a single- or multi-host PostgreSQL URL.
 
@@ -841,7 +963,7 @@ class PostgresDsn(BaseDsn):
             # typos (`postgresql:/db?host=...`) that parse with an empty netloc.
             scheme_prefix = f"{parsed.scheme}://"
             if (
-                parsed.scheme in cls.allowed_schemes
+                cls._is_allowed_scheme(parsed.scheme)
                 and value[: len(scheme_prefix)].lower() != scheme_prefix
                 and any(
                     parameter is not None
@@ -887,6 +1009,18 @@ class PostgresDsn(BaseDsn):
         entry without a port resolves to this DSN's `default_port`.
         """
         return self._resolve_endpoints()[0]
+
+    @property
+    def driver(self) -> str | None:
+        """Get the SQLAlchemy driver name, or `None` for a plain libpq scheme.
+
+        `postgresql+asyncpg://...` reports `"asyncpg"`; `postgresql://` and
+        `postgres://` report `None`.
+        """
+        scheme = self.scheme
+        if scheme.startswith(_POSTGRES_DRIVER_SCHEME_PREFIX):
+            return scheme[len(_POSTGRES_DRIVER_SCHEME_PREFIX) :]
+        return None
 
     @property
     @override
@@ -1578,7 +1712,13 @@ def coerce_json[T](
         Parsed JSON object
 
     Raises:
-        TypeCoercionError: If parsing fails or type doesn't match
+        TypeCoercionError: If parsing fails or the parsed root container does
+            not match ``expected_type``. The error never carries the raw JSON
+            text — ``value`` is ``None``, and the raise happens outside the
+            ``except`` block with ``from None`` so neither ``__cause__`` nor
+            ``__context__`` retains ``JSONDecodeError.doc``, which holds the
+            whole payload. Parser line/column detail and the expected
+            container type are kept in ``error_msg``.
     """
     # Resolve the declared shape before parsing so malformed external input
     # cannot bypass an alias failure or its fail-closed value redaction.
@@ -1596,37 +1736,45 @@ def coerce_json[T](
             ) from exc
         shape = get_origin(resolved_expected) or resolved_expected
 
+    parsed: Any = None
+    json_error: str | None = None
     try:
         parsed = json.loads(value)
     except json.JSONDecodeError as e:
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=value,
-            error_msg=f"Invalid JSON format. Error: {e}",
-            field_type=expected_type or dict,
-            env_var_name=env_var_name,
-        ) from e
+        # Capture only position metadata; e.doc keeps the entire payload, so it
+        # must not survive on the exception chain.
+        json_error = f"{e.msg}: line {e.lineno} column {e.colno} (char {e.pos})"
+
+    if json_error is not None:
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=None,
+                error_msg=f"Invalid JSON format. Error: {json_error}",
+                field_type=expected_type,
+                env_var_name=env_var_name,
+            )
+        )
 
     # Basic shape validation if expected_type provided. A parameterized inner
     # type (Json[dict[str, bool]], Json[list[str]]) is a generic alias, so
     # normalize to its origin before comparing; element types stay unchecked.
     # An aliased inner type resolves to the same shape.
     if expected_type is not None:
+        expected_container: str | None = None
         if shape is dict and not isinstance(parsed, dict):
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=value,
-                error_msg=f"Expected JSON object (dict), got {type(parsed).__name__}",
-                field_type=dict,
-                env_var_name=env_var_name,
-            )
+            expected_container = "object (dict)"
         elif shape is list and not isinstance(parsed, list):
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=value,
-                error_msg=f"Expected JSON array (list), got {type(parsed).__name__}",
-                field_type=list,
-                env_var_name=env_var_name,
+            expected_container = "array (list)"
+        if expected_container is not None:
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=None,
+                    error_msg=f"Expected JSON {expected_container}, got {type(parsed).__name__}",
+                    field_type=expected_type,
+                    env_var_name=env_var_name,
+                )
             )
 
     return parsed  # type: ignore[return-value]

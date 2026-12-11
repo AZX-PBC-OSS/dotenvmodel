@@ -1,6 +1,6 @@
 # Logging
 
-dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors surface on stderr via Python's last-resort handler — for example, the `No .env files found` warning or a within-file `Duplicate key` warning. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.
+dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors surface on stderr via Python's last-resort handler — for example, a within-file `Duplicate key` warning. A load that finds no `.env` files is normal for configuration injected entirely by the process environment, so it logs at `INFO` rather than `WARNING`. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.
 
 ## Enabling Logging
 
@@ -29,7 +29,7 @@ configure_logging("DEBUG")
 # INFO - Shows file loading and configuration status
 configure_logging("INFO")
 
-# WARNING - Only shows warnings (e.g., missing .env files, duplicate keys in a file)
+# WARNING - Only shows warnings (e.g., duplicate keys in a file)
 configure_logging("WARNING")
 
 # ERROR - Only shows errors

@@ -169,6 +169,23 @@ class TestSensitiveConstraintErrors:
         assert err.__context__ is None
         _assert_no_secret(err, "hunter2-resolved")
 
+    def test_sensitive_constraint_drops_preexisting_exception_context(self) -> None:
+        """A masked constraint failure must not retain the caller's active exception."""
+        config_cls = _config_class(str, sensitive=True, min_length=100)
+
+        try:
+            raise ValueError("hunter2-ambient")
+        except ValueError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                config_cls.load_from_dict({"SECRET": "hunter2-field"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        _assert_no_secret(err, "hunter2-ambient")
+        _assert_no_secret(err, "hunter2-field")
+
     def test_aggregated_errors_mask_every_value(self) -> None:
         """``MultipleValidationErrors`` carries only masked values."""
 

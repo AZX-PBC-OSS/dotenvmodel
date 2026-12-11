@@ -524,7 +524,7 @@ class TestResolveEnvValue:
 
 
 class TestReadDotfilesFalse:
-    """read_dotfiles=False skips the cascade entirely: no probing, no warning, no missing-dir error."""
+    """read_dotfiles=False skips the cascade entirely: no probing, no report, no missing-dir error."""
 
     def test_missing_env_dir_does_not_raise(self, monkeypatch) -> None:
         monkeypatch.delenv("VALUE", raising=False)
@@ -535,17 +535,31 @@ class TestReadDotfilesFalse:
         config = Config.load(env_dir=Path("/nonexistent/hermetic"), read_dotfiles=False)
         assert config.value == "default"
 
-    def test_no_env_files_found_warning_is_suppressed(self, tmp_path: Path, caplog) -> None:
-        """An empty-but-existing dir would warn if dotfiles were read; read_dotfiles=False must not."""
+    def test_dotenv_read_dotfiles_false_skips_a_missing_env_dir(self, monkeypatch) -> None:
+        """The env-var tier reaches the reader the same way the explicit argument does."""
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+        monkeypatch.delenv("VALUE", raising=False)
 
         class Config(DotEnvConfig):
             value: str = Field(default="default")
 
-        with caplog.at_level("WARNING", logger="dotenvmodel"):
+        config = Config.load(env_dir=Path("/nonexistent/hermetic"))
+
+        assert config.value == "default"
+        assert config.loaded_with().read_dotfiles is False
+
+    def test_no_env_files_found_message_is_suppressed(self, tmp_path: Path, caplog) -> None:
+        """An empty-but-existing dir would log INFO if dotfiles were read; this load must not."""
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="default")
+
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
             config = Config.load(env_dir=tmp_path, read_dotfiles=False)
 
         assert config.value == "default"
         assert not any("No .env files found" in r.message for r in caplog.records)
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
     def test_values_come_from_env_and_defaults_only(self, tmp_path: Path, monkeypatch) -> None:
         (tmp_path / ".env").write_text("VALUE=from_file\n")
@@ -679,7 +693,7 @@ class TestEnvVarTier:
         class Config(DotEnvConfig):
             value: str = Field(default="default")
 
-        with caplog.at_level("WARNING", logger="dotenvmodel"):
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
             config = Config.load(env_dir=tmp_path)
 
         assert config.value == "default"
@@ -1212,13 +1226,23 @@ class TestReadEnvFilesUnits:
         with pytest.raises(FileNotFoundError, match="does not exist"):
             read_env_files(env="dev", env_dir=Path("/nonexistent/hermetic"))
 
-    def test_no_files_found_warns_and_returns_empty_layer(self, tmp_path: Path, caplog) -> None:
-        with caplog.at_level("WARNING", logger="dotenvmodel"):
+    def test_no_files_found_logs_at_info_and_returns_empty_layer(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        """Config supplied entirely by the process environment is a normal deployment.
+
+        Under Python's default WARNING logging the absence must stay silent; the
+        record still exists at INFO, symmetric with the success message.
+        """
+        with caplog.at_level(logging.INFO, logger="dotenvmodel"):
             layer = read_env_files(env="dev", env_dir=tmp_path)
 
         assert layer.values == {}
         assert layer.files == ()
-        assert any("No .env files found" in r.message for r in caplog.records)
+        missing = [r for r in caplog.records if "No .env files found" in r.message]
+        assert len(missing) == 1
+        assert missing[0].levelno == logging.INFO
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
 
     def test_load_local_false_skips_local_probes(self, tmp_path: Path) -> None:
         (tmp_path / ".env").write_text("A=base\n")
@@ -1272,6 +1296,234 @@ class TestReadEnvFilesUnits:
         assert any(
             r.levelno == logging.INFO and str(env_file) in r.getMessage() for r in caplog.records
         )
+
+
+class TestReadEnvFilesLoadParams:
+    """read_env_files() accepts resolved LoadParams and its own read_dotfiles knob."""
+
+    @staticmethod
+    def _params(
+        env_dir: Path,
+        *,
+        env: str = "dev",
+        read_dotfiles: bool = True,
+        read_environ: bool = True,
+        load_local: bool = False,
+    ) -> LoadParams:
+        """A resolved record carrying the reader-relevant settings for one test."""
+        return LoadParams(
+            env=env,
+            override=False,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+        )
+
+    def test_params_supply_env_env_dir_and_load_local(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("A=base\n")
+        (tmp_path / ".env.local").write_text("B=local\n")
+        (tmp_path / ".env.ci").write_text("C=ci\n")
+
+        layer = read_env_files(params=self._params(tmp_path, env="ci", load_local=True))
+
+        assert layer.base_dir == tmp_path
+        assert layer.values == {"A": "base", "B": "local", "C": "ci"}
+        assert layer.files == (
+            tmp_path / ".env",
+            tmp_path / ".env.local",
+            tmp_path / ".env.ci",
+        )
+
+    def test_params_supply_read_environ_false(self, tmp_path: Path, monkeypatch) -> None:
+        """A recorded read_environ=False keeps the process env out of interpolation."""
+        monkeypatch.setenv("HOST", "db.internal")
+        (tmp_path / ".env").write_text("URL=postgres://${HOST}/app\n")
+
+        layer = read_env_files(params=self._params(tmp_path, read_environ=False))
+
+        assert layer.values["URL"] == "postgres:///app"
+
+    def test_explicit_keywords_beat_params(self, tmp_path: Path) -> None:
+        """An explicit keyword overrides one recorded setting; the rest still come from params."""
+        params_dir = tmp_path / "from_params"
+        params_dir.mkdir()
+        (params_dir / ".env").write_text("A=params\n")
+        explicit_dir = tmp_path / "explicit"
+        explicit_dir.mkdir()
+        (explicit_dir / ".env").write_text("A=explicit\n")
+
+        params = self._params(params_dir, read_dotfiles=False)
+
+        assert read_env_files(params=params).values == {}
+        layer = read_env_files(params=params, env_dir=explicit_dir, read_dotfiles=True)
+        assert layer.base_dir == explicit_dir
+        assert layer.values == {"A": "explicit"}
+
+    def test_explicit_env_load_local_and_read_environ_beat_params(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOST", "from-process")
+        (tmp_path / ".env").write_text("BASE=base\nURL=${HOST}\n")
+        (tmp_path / ".env.local").write_text("LOCAL=excluded\n")
+        (tmp_path / ".env.recorded").write_text("SOURCE=recorded\n")
+        (tmp_path / ".env.explicit").write_text("SOURCE=explicit\n")
+        params = self._params(tmp_path, env="recorded", load_local=True, read_environ=False)
+
+        layer = read_env_files(params=params, env="explicit", load_local=False, read_environ=True)
+
+        assert layer.values == {
+            "BASE": "base",
+            "URL": "from-process",
+            "SOURCE": "explicit",
+        }
+        assert layer.files == (tmp_path / ".env", tmp_path / ".env.explicit")
+
+    @pytest.mark.parametrize(
+        ("ambient", "recorded", "explicit", "expected"),
+        [
+            ("false", True, None, True),
+            ("true", False, None, False),
+            ("false", False, True, True),
+            ("true", True, False, False),
+        ],
+        ids=[
+            "params_true_beats_ambient_false",
+            "params_false_beats_ambient_true",
+            "explicit_true_beats_params_and_ambient_false",
+            "explicit_false_beats_params_and_ambient_true",
+        ],
+    )
+    def test_read_dotfiles_precedence_across_params_and_ambient_tiers(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        ambient: str,
+        recorded: bool,
+        explicit: bool | None,
+        expected: bool,
+    ) -> None:
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", ambient)
+        (tmp_path / ".env").write_text("A=file\n")
+        params = self._params(tmp_path, read_dotfiles=recorded)
+
+        layer = read_env_files(params=params, read_dotfiles=explicit)
+
+        assert layer.values == ({"A": "file"} if expected else {})
+
+    def test_ambient_read_dotfiles_false_is_honoured(
+        self, tmp_path: Path, monkeypatch, caplog
+    ) -> None:
+        """Without a kwarg or params, the reader honours DOTENV_READ_DOTFILES itself."""
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+        missing_dir = tmp_path / "missing"
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            layer = read_env_files(env="dev", env_dir=missing_dir)
+
+        assert layer.values == {}
+        assert layer.files == ()
+        assert layer.base_dir == missing_dir
+        skip_records = [r for r in caplog.records if "Dotfile reading disabled" in r.message]
+        assert [r.levelno for r in skip_records] == [logging.DEBUG]
+
+    def test_read_dotfiles_false_returns_empty_layer_with_shared_views(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("A=x\n")
+
+        layer = read_env_files(env="dev", env_dir=tmp_path, read_dotfiles=False)
+
+        assert layer.values == {}
+        assert layer.files == ()
+        assert layer.values is layer.raw_values
+
+    @pytest.mark.parametrize("kind", ["missing", "file"])
+    def test_read_dotfiles_false_skips_the_directory_check(self, tmp_path: Path, kind: str) -> None:
+        """A dotfile-free deployment may point env_dir at anything; neither case raises."""
+        if kind == "missing":
+            env_dir = tmp_path / "missing"
+        else:
+            env_dir = tmp_path / ".env"
+            env_dir.write_text("A=x\n")
+
+        layer = read_env_files(env_dir=env_dir, read_dotfiles=False)
+
+        assert layer.values == {}
+        assert layer.files == ()
+        assert layer.base_dir == env_dir
+
+    def test_read_dotfiles_false_performs_no_filesystem_checks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".env").write_text("A=file\n")
+
+        def _unexpected_filesystem_access(path: Path) -> bool:
+            raise AssertionError(f"Unexpected filesystem access for {path}")
+
+        for method_name in ("is_dir", "exists", "is_file", "is_fifo"):
+            monkeypatch.setattr(Path, method_name, _unexpected_filesystem_access)
+
+        layer = read_env_files(env_dir=tmp_path, read_dotfiles=False)
+
+        assert layer.values == {}
+        assert layer.files == ()
+        assert layer.values is layer.raw_values
+
+    def test_non_load_params_is_rejected(self, tmp_path: Path) -> None:
+        """An untyped caller (JSON, a config loader) must fail loudly, not misbehave."""
+        with pytest.raises(TypeError, match="LoadParams"):
+            read_env_files(env_dir=tmp_path, params={"env": "dev"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately invalid: exercises the runtime guard.
+
+    def test_params_env_name_is_revalidated(self, tmp_path: Path) -> None:
+        params = self._params(tmp_path, env="../etc", read_dotfiles=False)
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            read_env_files(params=params)
+
+    def test_params_relative_env_dir_is_absolutized(self, tmp_path: Path, monkeypatch) -> None:
+        """params.env_dir is re-resolved, so a relative spelling follows the cwd."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "conf").mkdir()
+        (tmp_path / "conf" / ".env").write_text("A=x\n")
+
+        layer = read_env_files(params=self._params(Path("conf")))
+
+        assert layer.base_dir == tmp_path / "conf"
+        assert layer.values == {"A": "x"}
+
+    def test_loaded_with_round_trips_into_read_env_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """read_env_files(params=cfg.loaded_with()) reproduces the config's dotfile layer."""
+        monkeypatch.setenv("AMBIENT_HOST", "from-process")
+        (tmp_path / ".env").write_text("BASE=base\nURL=https://${AMBIENT_HOST}/api\n")
+        (tmp_path / ".env.local").write_text("LOCAL=ignored\n")
+        (tmp_path / ".env.staging").write_text("STAGE=staging\n")
+
+        class Config(DotEnvConfig):
+            base: str = Field()
+            stage: str = Field()
+            url: str = Field()
+
+        cfg = Config.load(
+            env="staging",
+            env_dir=tmp_path,
+            load_local=False,
+            read_environ=False,
+        )
+
+        layer = read_env_files(params=cfg.loaded_with())
+
+        assert layer.base_dir == tmp_path
+        assert layer.files == (tmp_path / ".env", tmp_path / ".env.staging")
+        assert layer.values == {
+            "BASE": cfg.base,
+            "STAGE": cfg.stage,
+            "URL": cfg.url,
+        }
+        assert cfg.url == "https:///api"
+        assert "LOCAL" not in layer.values
 
 
 class TestDuplicateKeyWarnings:
@@ -2380,13 +2632,12 @@ class TestStrEnvDirAcceptance:
 class TestEnvDirIsADirectory:
     """env_dir must be a directory: a file path is a distinct error, not an empty layer.
 
-    Guarding with ``exists()`` lets a regular file through, so a load with
-    ``DOTENV_DIR`` pointed at ``.env`` itself (rather than its parent) builds
-    an empty layer and warns "No .env files found" — the exact diagnostic
-    ambiguity issue #59 called out, where a misconfigured directory is
-    indistinguishable from a correctly-configured empty one. A required
-    field then fails as MissingFieldError, naming the field instead of the
-    real cause.
+    ``is_dir()`` is the check, not ``exists()``: a regular file passes an
+    existence check, so a load with ``DOTENV_DIR`` pointed at ``.env`` itself
+    (rather than its parent) would build an empty layer and log "No .env
+    files found" — a misconfigured directory indistinguishable from a
+    correctly-configured empty one, and a required field then failing as
+    MissingFieldError naming the field instead of the real cause.
     """
 
     def test_reader_raises_not_a_directory_for_a_file_env_dir(self, tmp_path: Path) -> None:
@@ -2418,13 +2669,13 @@ class TestEnvDirIsADirectory:
         with pytest.raises(NotADirectoryError, match="is not a directory"):
             Config.load()
 
-    def test_file_env_dir_does_not_warn_about_missing_files(self, tmp_path: Path, caplog) -> None:
+    def test_file_env_dir_does_not_log_no_files_found(self, tmp_path: Path, caplog) -> None:
         """The failure must not masquerade as an ordinary empty-directory load."""
         env_file = tmp_path / ".env"
         env_file.write_text("VALUE=from_file\n")
 
         with (
-            caplog.at_level("WARNING", logger="dotenvmodel"),
+            caplog.at_level(logging.INFO, logger="dotenvmodel"),
             pytest.raises(NotADirectoryError),
         ):
             read_env_files(env_dir=env_file)
@@ -2515,6 +2766,139 @@ class TestDotenvLayerRepr:
 
         assert layer.raw_values["SECRET"] == "${UNRESOLVED}"
         assert "${UNRESOLVED}" not in repr(layer)
+
+
+class TestExportToEnviron:
+    """DotenvLayer.export_to_environ(): the explicit opt-in write into an environment mapping."""
+
+    def test_exports_interpolated_values_in_write_order(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("HOST=db.internal\nURL=postgres://${HOST}/app\n")
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+        target: dict[str, str] = {}
+
+        written = layer.export_to_environ(environ=target)
+
+        assert written == ("HOST", "URL")
+        assert target == {"HOST": "db.internal", "URL": "postgres://db.internal/app"}
+
+    def test_existing_keys_win_by_default_including_empty_strings(self) -> None:
+        """``override=False`` treats a present empty value as set, like the load cascade."""
+        layer = DotenvLayer(
+            values={"EMPTY": "file", "KEPT": "file", "NEW": "file"},
+            base_dir=Path("/srv"),
+            files=(),
+        )
+        target = {"EMPTY": "", "KEPT": "existing"}
+
+        written = layer.export_to_environ(environ=target)
+
+        assert written == ("NEW",)
+        assert target == {"EMPTY": "", "KEPT": "existing", "NEW": "file"}
+
+    def test_override_true_replaces_existing_keys(self) -> None:
+        layer = DotenvLayer(values={"A": "file"}, base_dir=Path("/srv"), files=())
+        target = {"A": ""}
+
+        written = layer.export_to_environ(override=True, environ=target)
+
+        assert written == ("A",)
+        assert target == {"A": "file"}
+
+    def test_keys_allowlist_skips_absent_names(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("A=1\nB=2\n")
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+        target: dict[str, str] = {}
+
+        written = layer.export_to_environ(keys=["B", "MISSING"], environ=target)
+
+        assert written == ("B",)
+        assert target == {"B": "2"}
+
+    def test_keys_accepts_a_single_pass_iterable(self) -> None:
+        """A generator must be materialized during validation, not exhausted by it."""
+        layer = DotenvLayer(values={"A": "1", "B": "2"}, base_dir=Path("/srv"), files=())
+        target: dict[str, str] = {}
+
+        written = layer.export_to_environ(keys=(name for name in ("A", "B")), environ=target)
+
+        assert written == ("A", "B")
+        assert target == {"A": "1", "B": "2"}
+
+    def test_interpolate_false_exports_the_raw_text(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("HOST=db.internal\nURL=postgres://${HOST}/app\n")
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+        target: dict[str, str] = {}
+
+        layer.export_to_environ(interpolate=False, environ=target)
+
+        assert target["URL"] == "postgres://${HOST}/app"
+
+    def test_hand_built_layer_without_raw_values_falls_back_to_values(self) -> None:
+        """Parity with resolve_env_value(): an omitted raw snapshot leaves values as the literal view."""
+        layer = DotenvLayer(values={"A": "${B}"}, base_dir=Path("/srv"), files=())
+        target: dict[str, str] = {}
+
+        layer.export_to_environ(interpolate=False, environ=target)
+
+        assert target == {"A": "${B}"}
+
+    def test_defaults_to_the_process_environment(self, monkeypatch) -> None:
+        key = "DOTENVMODEL_EXPORT_TARGET"
+        monkeypatch.delenv(key, raising=False)
+        layer = DotenvLayer(values={key: "value"}, base_dir=Path("/srv"), files=())
+
+        written = layer.export_to_environ()
+
+        assert written == (key,)
+        assert os.environ[key] == "value"
+
+    def test_logs_written_key_names_only_at_debug(self, tmp_path: Path, caplog) -> None:
+        (tmp_path / ".env").write_text("SECRET=hunter2\nSKIPPED=file\n")
+        layer = read_env_files(env="dev", env_dir=tmp_path)
+        target = {"SKIPPED": "existing"}
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            written = layer.export_to_environ(keys=["SECRET", "SKIPPED", "MISSING"], environ=target)
+
+        assert written == ("SECRET",)
+        assert target == {"SKIPPED": "existing", "SECRET": "hunter2"}
+        export_records = [r for r in caplog.records if "Exported" in r.message]
+        assert len(export_records) == 1
+        assert export_records[0].levelno == logging.DEBUG
+        assert export_records[0].message == "Exported 1 key(s): SECRET"
+        assert "hunter2" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("argument", "value", "match"),
+        [
+            ("override", 1, "override"),
+            ("interpolate", 0, "interpolate"),
+            ("keys", "AB", "keys"),
+            ("keys", b"AB", "keys"),
+            ("keys", bytearray(b"AB"), "keys"),
+            ("keys", ["A", 1], "keys"),
+            ("keys", [""], "non-empty"),
+        ],
+    )
+    def test_invalid_arguments_are_rejected_before_any_write(
+        self, argument: str, value: object, match: str
+    ) -> None:
+        """Atomic validation: a rejected call leaves the target mapping untouched."""
+        layer = DotenvLayer(values={"A": "1"}, base_dir=Path("/srv"), files=())
+        target = {"EXISTING": ""}
+        options: dict[str, object] = {argument: value}
+
+        with pytest.raises(TypeError, match=match):
+            layer.export_to_environ(environ=target, **options)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately invalid: exercises the pre-write guards.
+
+        assert target == {"EXISTING": ""}
+
+    def test_empty_layer_exports_nothing(self) -> None:
+        layer = DotenvLayer(values={}, base_dir=Path("/srv"), files=())
+        target: dict[str, str] = {}
+
+        assert layer.export_to_environ(keys=["ANY"], environ=target) == ()
+        assert target == {}
 
 
 class TestGetEnvVarUnits:

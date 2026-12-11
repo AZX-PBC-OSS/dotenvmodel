@@ -4,6 +4,7 @@ import builtins
 import inspect
 import logging
 import os
+import sys
 from collections import ChainMap
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
@@ -51,6 +52,8 @@ from dotenvmodel.exceptions import (
     TypeCoercionError,
     UnknownFieldError,
     ValidationError,
+    _has_empty_exception_chain,
+    _raise_without_context,
 )
 from dotenvmodel.fields import FieldInfo, ValidatorContext, _validator_name
 from dotenvmodel.loading import (
@@ -121,12 +124,14 @@ def _coerce_field_value(
     Coercion errors quote the offending text (``invalid literal for int()
     with base 10: 'supersecret'``), so a sensitive field replaces the reported
     value with the shared mask and the diagnostic with a generic message. The
-    masked error is raised outside the ``except`` block so the original exception is not
-    attached as ``__context__`` and no plaintext survives in the chain.
+    masked error is raised via ``_raise_without_context`` so neither the
+    original coercion exception nor an ambient caller exception is attached as
+    ``__context__`` and no plaintext survives in the chain.
 
-    DSN fields are excluded: their declared type already redacts the URL
-    password on display, and the scheme/host diagnostic is what the caller
-    needs to fix the value.
+    DSN fields are excluded: coercion already masks their reported value with
+    a redacted ``SecretStr``, keeps credential-free scheme/host diagnostics for
+    built-in DSN types, and uses a generic ``Invalid <Type> value`` diagnostic
+    for custom ``BaseDsn`` subclasses.
     """
     if not field_info.sensitive or _is_dsn_field(field_type):
         return coerce_value(field_name, value, field_type, env_var_name, field_info)
@@ -139,13 +144,15 @@ def _coerce_field_value(
         failed = True
 
     if failed:
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=SENSITIVE_MASK,
-            error_msg="value was redacted because the field is sensitive",
-            field_type=field_type,
-            env_var_name=env_var_name,
-        ) from None
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=SENSITIVE_MASK,
+                error_msg="value was redacted because the field is sensitive",
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
+        )
     return result
 
 
@@ -171,6 +178,27 @@ def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info:
     )
 
 
+def _curated_sensitive_message(exc: Exception) -> str | None:
+    """Return a sensitive-validator failure's opted-in message, or ``None``.
+
+    A hook author may opt in with ``safe_message=True`` to surface a curated,
+    actionable diagnostic for a sensitive field. The claim is honoured only
+    for an *exact* built-in ``ValidationError``/``ConstraintViolationError``
+    (never a subclass, whose extra semantics this policy cannot vouch for),
+    with ``value=None`` and a non-blank message. Anything else may embed the
+    plaintext secret or a URL password, so it stays masked.
+    """
+    if not isinstance(exc, (ValidationError, ConstraintViolationError)):
+        return None
+    if type(exc) not in (ValidationError, ConstraintViolationError):
+        return None
+    if exc.safe_message is not True or exc.value is not None:
+        return None
+    if not isinstance(exc.error_msg, str) or exc.error_msg.strip() == "":
+        return None
+    return exc.error_msg
+
+
 def _run_sensitive_validator(
     field_name: str,
     value: Any,
@@ -186,18 +214,24 @@ def _run_sensitive_validator(
 ) -> Any:
     """Run a validator hook under the sensitive-field error policy.
 
-    Any hook failure (``ConstraintViolationError`` or any other ``Exception``)
-    is masked: nothing from the hook exception — message, ``constraint``, or
-    any other text, any of which may embed the plaintext secret or a URL
-    password — is carried into the raised error, which uses a generic
-    ``validator=<name>`` constraint and message. The masked error is raised
-    outside the ``except`` block with ``__cause__``/``__context__`` cleared
-    (an empty chain). ``report_value`` is what appears as the error's value —
-    a self-masking wrapper, or the shared mask for a plain-typed sensitive
-    field. For declared ``SecretStr``/DSN fields, a plain-``str`` return value
-    is re-wrapped so the secret stays masked in ``repr``; opt-in plain fields
-    pass it through unchanged. ``rewrap_result`` is False for ``mode="before"``
-    decorator hooks whose raw-string result must flow on to strip/coercion.
+    Any hook failure is masked by default: the raised error uses a generic
+    ``validator=<name>`` constraint and message, reports the shared mask as
+    its ``value``, and is raised via ``_raise_without_context`` with
+    ``__cause__``/``__context__`` cleared (an empty chain), so nothing from
+    the hook exception — message, ``constraint``, or any other text, any of
+    which may embed the plaintext secret or a URL password — reaches the
+    caller. An exact built-in ``ValidationError``/``ConstraintViolationError``
+    may opt in with ``safe_message=True`` to contribute its ``error_msg``, but
+    only when it also carries ``value=None``; the message is re-attached to a
+    freshly constructed error, so its ``constraint``, ``value``, and other
+    attributes are still replaced with ``validator=<name>`` and the shared
+    mask. ``report_value`` is what a ``None`` return on a non-Optional field
+    reports — a self-masking wrapper, or the shared mask for a plain-typed
+    sensitive field. For declared ``SecretStr``/DSN fields, a plain-``str``
+    return value is re-wrapped so the secret stays masked in ``repr``; opt-in
+    plain fields pass it through unchanged. ``rewrap_result`` is False for
+    ``mode="before"`` decorator hooks whose raw-string result must flow on to
+    strip/coercion.
 
     Note:
         Traceback frame locals across the load path still reference the live
@@ -207,6 +241,7 @@ def _run_sensitive_validator(
     """
     failed = False
     result: Any = None
+    curated_error_msg: str | None = None
     try:
         result = validator(value, context)
         # Only declared SecretStr/DSN types re-wrap a bare str. Opt-in plain
@@ -218,20 +253,27 @@ def _run_sensitive_validator(
             sensitive_type = cast(type[Any], unwrapped_type)
             if not isinstance(result, sensitive_type):
                 result = sensitive_type(result)
-    except Exception:
-        # Carry nothing over from the hook exception — message, constraint, or
-        # any other text may embed the plaintext secret. Raising the masked
-        # error outside the except keeps __context__ None.
+    except Exception as exc:
+        # Carry nothing over from the hook exception by default — message,
+        # constraint, or any other text may embed the plaintext secret. Raising
+        # via _raise_without_context below clears __context__ (ambient included).
+        curated_error_msg = _curated_sensitive_message(exc)
         failed = True
 
     if failed:
-        raise ConstraintViolationError(
-            field_name=field_name,
-            value=report_value,
-            constraint=f"validator={name}",
-            error_msg=f"validator={name} rejected the value",
-            env_var_name=env_var_name,
-        ) from None
+        _raise_without_context(
+            ConstraintViolationError(
+                field_name=field_name,
+                value=SENSITIVE_MASK,
+                constraint=f"validator={name}",
+                error_msg=(
+                    curated_error_msg
+                    if curated_error_msg is not None
+                    else f"validator={name} rejected the value"
+                ),
+                env_var_name=env_var_name,
+            )
+        )
 
     # A None return is only valid for Optional fields.
     if result is None and not is_optional:
@@ -321,7 +363,9 @@ def _run_field_validator(
     ``BaseDsn``, a collection holding either, or ``sensitive=True``) any hook
     failure is masked generically with the secret appearing nowhere in the
     error or its chain; for non-sensitive
-    fields ``ValueError``/``TypeError`` text is embedded and chained.
+    fields ``ValueError``/``TypeError`` text is embedded and chained. An exact
+    built-in validation error can opt into a curated sensitive-field message
+    under the four-guard policy implemented by ``_curated_sensitive_message``.
 
     Raises:
         ConstraintViolationError: If the hook raises, or returns ``None`` for a
@@ -432,6 +476,36 @@ def _typed_before_hook_result(
     )
 
 
+def _iter_exception_graph(errors: list[ValidationError]) -> Generator[BaseException, None, None]:
+    """Yield every distinct error reachable through cause/context links."""
+    pending: list[BaseException] = [*errors]
+    seen: set[int] = set()
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        yield error
+        if error.__cause__ is not None:
+            pending.append(error.__cause__)
+        if error.__context__ is not None:
+            pending.append(error.__context__)
+
+
+def _requires_detached_raise(error: BaseException) -> bool:
+    """Whether propagation must not acquire the caller's ambient exception."""
+    if _has_empty_exception_chain(error):
+        return True
+    if not isinstance(error, ValidationError):
+        return False
+    # Sensitive constraint/coercion paths already replace the value with a
+    # self-masking object or the shared plain mask. Reuse that boundary signal
+    # rather than reimplementing detachment at every constraint raise site.
+    return is_sensitive_value(error.value) or (
+        type(error.value) is str and error.value == SENSITIVE_MASK
+    )
+
+
 def _raise_collected(errors: list[ValidationError] | None) -> None:
     """Raise collected validation errors, preserving single-error types.
 
@@ -451,25 +525,36 @@ def _raise_collected(errors: list[ValidationError] | None) -> None:
     if not errors:
         return
     if len(errors) == 1:
-        raise errors[0]
-    raise MultipleValidationErrors(errors)
+        error = errors[0]
+        if any(_requires_detached_raise(item) for item in _iter_exception_graph([error])):
+            # Re-raising would otherwise attach an exception active in the
+            # caller, undoing the sensitive diagnostic's empty-chain policy.
+            _raise_without_context(error)
+        raise error
+    aggregate = MultipleValidationErrors(errors)
+    if any(_requires_detached_raise(item) for item in _iter_exception_graph(errors)):
+        ambient = sys.exception()
+        if ambient is not None:
+            for error in _iter_exception_graph(errors):
+                if error.__context__ is ambient:
+                    # Ordinary siblings and their explicit causes can acquire
+                    # the caller's exception. Do not let an aggregate entry
+                    # reintroduce it beside a safe diagnostic.
+                    error.__context__ = None
+        _raise_without_context(aggregate)
+    raise aggregate
 
 
-def _layer_for(params: LoadParams) -> DotenvLayer | None:
-    """Read the merged dotfile layer for *params*, or ``None`` when dotfiles are skipped.
+def _layer_for(params: LoadParams) -> DotenvLayer:
+    """Read the merged dotfile layer for *params*.
 
     Shared by ``load()`` and ``reload()``: both resolve the same layer from
     the same resolved parameters, differing only in their surrounding
-    logging and bookkeeping.
+    logging and bookkeeping. ``read_env_files()`` owns the
+    ``read_dotfiles=False`` case, returning an empty layer without probing
+    the filesystem.
     """
-    if not params.read_dotfiles:
-        return None
-    return read_env_files(
-        env=params.env,
-        env_dir=params.env_dir,
-        load_local=params.load_local,
-        read_environ=params.read_environ,
-    )
+    return read_env_files(params=params)
 
 
 def _resolve_default_value(
@@ -494,8 +579,9 @@ def _resolve_default_value(
     references resolve at load time through interpolate_value, the same entry
     point the .env file layer uses, against the fully merged dotfile layer over
     os.environ — every merged key visible to every reference, unlike the file
-    layer's progressive merged-key order (os.environ alone when no layer was
-    read, e.g. read_dotfiles=False) — independent of the override knob.
+    layer's progressive merged-key order (with an empty layer when
+    read_dotfiles=False, or os.environ alone on a dictionary load where
+    dotenv_layer is None) — independent of the override knob.
     read_environ=False excludes os.environ from this base too: the merged
     dotfile values when a layer was read, an empty mapping when none was (so
     references resolve to "" or the :- default). In every mode default_factory
@@ -566,20 +652,23 @@ def _resolve_default_value(
             # sensitive types (e.g. BaseDsn subclasses), because prior to
             # successful wrapping ``value`` is still a plain str. Carry no
             # upstream coercion text (which can quote fragments or escaped
-            # forms of the resolved secret), and raise outside the ``except``
-            # block so both ``__cause__`` and ``__context__`` stay ``None``.
+            # forms of the resolved secret), and raise via
+            # ``_raise_without_context`` below so both ``__cause__`` and
+            # ``__context__`` stay ``None`` even during caller error handling.
             coercion_failed = False
             try:
                 value = coerce_value(field_name, value, field_type, env_var_name, field_info)
             except TypeCoercionError:
                 coercion_failed = True
             if coercion_failed:
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=template,
-                    field_type=field_type,
-                    env_var_name=env_var_name,
-                    error_msg="resolved template value was redacted because coercion failed",
+                _raise_without_context(
+                    TypeCoercionError(
+                        field_name=field_name,
+                        value=template,
+                        field_type=field_type,
+                        env_var_name=env_var_name,
+                        error_msg="resolved template value was redacted because coercion failed",
+                    )
                 )
     return value, template
 
@@ -651,7 +740,8 @@ def _check_unknown_env_vars(
     Args:
         cls: The root config class whose policy governs this load.
         env_source: The dict of a `load_from_dict()` call, else None.
-        dotenv_layer: The merged dotfile layer, or None when none was read.
+        dotenv_layer: The merged dotfile layer, or None when the load has no
+            file layer (a dict load).
         read_environ: Whether `os.environ` joins the candidate set — an
             environment load only; a dict load's candidates are its own keys.
         errors: The root load's collected errors; `forbid` appends to it.
@@ -1330,13 +1420,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
             validate: Whether to perform validation (default True). Also
                 gates `extra_policy` enforcement: a `validate=False` load
                 neither warns about nor rejects unknown keys.
-            dotenv_layer: The merged .env cascade for this load, or None
-                when no dotfiles were read (dict loads, or
-                read_dotfiles=False). Only consulted when env_source is
-                None: each field resolves process env first unless
-                `override`, falling back to the other layer. A field whose
-                effective `interpolate` is False reads the layer's verbatim
-                merged text instead of its interpolated values.
+            dotenv_layer: The merged .env cascade for this load. A
+                `read_dotfiles=False` load passes an empty layer rather than
+                None, so a dotfile-free load takes the same resolution path
+                with nothing to fall back to. None means no layer at all —
+                only a dict load. Only consulted when env_source is None:
+                each field resolves process env first unless `override`,
+                falling back to the other layer. A field whose effective
+                `interpolate` is False reads the layer's verbatim merged text
+                instead of its interpolated values.
             override: Whether the dotfile layer beats the process
                 environment (only meaningful alongside a dotenv_layer, with
                 env_source None).
@@ -1525,7 +1617,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 accepted and converted to a `Path`. If None, uses
                 the `DOTENV_DIR` environment variable or current working directory
             read_dotfiles: If False, skip the .env cascade entirely — no files
-                are probed, no "No .env files found" warning is logged, and a
+                are probed, no `No .env files found` message is logged, and a
                 missing `env_dir` does not raise; fields resolve from the
                 process environment and defaults only (`override` becomes moot)
             read_environ: If False, `os.environ` is excluded as a value source:
@@ -1568,9 +1660,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 an unprefixed, unaliased variable).
 
         Note:
-            `load()` never mutates `os.environ`; code that wants dotfile
-            values injected into the process environment should call
-            python-dotenv's `load_dotenv()` directly.
+            `load()` never mutates `os.environ`. Code that wants dotfile
+            values injected into the process environment can opt in with
+            [`DotenvLayer.export_to_environ()`][dotenvmodel.loading.DotenvLayer.export_to_environ]
+            on a layer from `read_env_files()`, or call python-dotenv's
+            `load_dotenv()` directly.
 
         Example:
             ```python

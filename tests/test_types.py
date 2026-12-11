@@ -803,3 +803,15 @@ class TestContainsSensitiveType:
 
         assert contains_sensitive_type(_PlainToken) is False
         assert contains_sensitive_type(_PlainBox[int]) is False
+
+
+class TestRootTypeExports:
+    """The package root re-exports the public DSN base type."""
+
+    def test_base_dsn_is_exported_from_package_root(self) -> None:
+        """`from dotenvmodel import BaseDsn` resolves to the same class."""
+        import dotenvmodel
+        from dotenvmodel import BaseDsn as RootBaseDsn
+
+        assert RootBaseDsn is BaseDsn
+        assert "BaseDsn" in dotenvmodel.__all__

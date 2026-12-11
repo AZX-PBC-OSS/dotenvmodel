@@ -1,5 +1,6 @@
 """Tests for the Field(validator=...) custom validation/transformation hook."""
 
+from collections.abc import Callable
 from typing import Annotated, Any
 
 import pytest
@@ -12,9 +13,12 @@ from dotenvmodel import (
     PostgresDsn,
     SecretStr,
     TypeCoercionError,
+    ValidationError,
 )
 from dotenvmodel.fields import FieldInfo, ValidatorContext
 from tests.conftest import assert_secret_absent_from_chain
+
+CURATED_MESSAGE = "API key must start with 'sk-'"
 
 
 def check_starts_sk(value: Any, ctx: ValidatorContext) -> Any:
@@ -33,6 +37,66 @@ def _config_with_validator(
         "payload": Field(validator=validator, **field_kwargs),
     }
     return type("Config", (DotEnvConfig,), namespace)
+
+
+class _CustomValidationError(ValidationError):
+    """A user-defined ``ValidationError`` subclass."""
+
+
+class _CustomConstraintViolationError(ConstraintViolationError):
+    """A user-defined ``ConstraintViolationError`` subclass."""
+
+
+def _curated_constraint_hook() -> Callable[[Any, ValidatorContext], Any]:
+    """An opted-in hook whose message is safe to show, with hook-owned metadata."""
+
+    def curated_check(value: Any, ctx: ValidatorContext) -> Any:
+        raise ConstraintViolationError(
+            field_name="hook-field",
+            value=None,
+            constraint="custom-rule",
+            error_msg=CURATED_MESSAGE,
+            env_var_name="HOOK_ENV",
+            safe_message=True,
+        )
+
+    return curated_check
+
+
+def _curated_validation_hook() -> Callable[[Any, ValidatorContext], Any]:
+    """An opted-in hook raising the base ``ValidationError`` class."""
+
+    def curated_validation(value: Any, ctx: ValidatorContext) -> Any:
+        raise ValidationError(
+            field_name="hook-field",
+            value=None,
+            error_msg=CURATED_MESSAGE,
+            env_var_name="HOOK_ENV",
+            safe_message=True,
+        )
+
+    return curated_validation
+
+
+def _custom_validation_error(ctx: ValidatorContext) -> Exception:
+    return _CustomValidationError(
+        field_name=ctx.field_name,
+        value=None,
+        error_msg="leaked hunter2-secret",
+        env_var_name=ctx.env_var_name,
+        safe_message=True,
+    )
+
+
+def _custom_constraint_error(ctx: ValidatorContext) -> Exception:
+    return _CustomConstraintViolationError(
+        field_name=ctx.field_name,
+        value=None,
+        constraint="custom-rule",
+        error_msg="leaked hunter2-secret",
+        env_var_name=ctx.env_var_name,
+        safe_message=True,
+    )
 
 
 class TestValidatorTransform:
@@ -618,6 +682,246 @@ class TestValidatorSensitiveHardening:
         assert "got" not in str(err)
         assert err.__cause__ is None
         assert err.__context__ is None
+
+
+class TestSensitiveValidatorCuratedMessage:
+    """An explicit ``safe_message`` opt-in surfaces a value-free diagnostic."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "external_data", "field_kwargs"),
+        [
+            pytest.param(SecretStr, {"PAYLOAD": "hunter2-secret"}, {}, id="secretstr"),
+            pytest.param(
+                PostgresDsn,
+                {"PAYLOAD": "postgresql://user:hunter2-secret@host/db"},
+                {},
+                id="dsn",
+            ),
+            pytest.param(
+                str, {"PAYLOAD": "hunter2-secret"}, {"sensitive": True}, id="sensitive-plain"
+            ),
+            pytest.param(
+                list[SecretStr],
+                {"PAYLOAD": "hunter2-a,hunter2-b"},
+                {},
+                id="secret-collection",
+            ),
+        ],
+    )
+    def test_curated_message_is_surfaced(
+        self,
+        field_type: Any,
+        external_data: dict[str, str],
+        field_kwargs: dict[str, Any],
+    ) -> None:
+        config_cls = _config_with_validator(field_type, _curated_constraint_hook(), **field_kwargs)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict(external_data)
+
+        err = exc_info.value
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.constraint == "validator=curated_check"
+        # The call site owns the identity, not the hook's own metadata.
+        assert err.field_name == "payload"
+        assert err.env_var_name == "PAYLOAD"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2", "custom-rule", "hook-field", "HOOK_ENV")
+
+    def test_curated_message_drops_preexisting_exception_context(self) -> None:
+        """Caller error handling must not attach its exception to the curated failure."""
+        config_cls = _config_with_validator(SecretStr, _curated_constraint_hook())
+
+        try:
+            raise ValueError("hunter2-secret")
+        except ValueError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-secret")
+
+    def test_base_validation_error_opt_in_is_honoured(self) -> None:
+        """The base ``ValidationError`` qualifies, not only ``ConstraintViolationError``."""
+        config_cls = _config_with_validator(SecretStr, _curated_validation_hook())
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.constraint == "validator=curated_validation"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2", "hook-field", "HOOK_ENV")
+
+    def test_reconstruction_drops_hook_owned_attributes(self) -> None:
+        """Only the curated message survives; the original error object does not."""
+        hook_error = ConstraintViolationError(
+            field_name="hook-field",
+            value=None,
+            constraint="custom-rule",
+            error_msg=CURATED_MESSAGE,
+            safe_message=True,
+        )
+        # Dynamic attribute simulates metadata attached by an application hook.
+        setattr(hook_error, "internal_detail", "hunter2-secret")  # noqa: B010
+
+        def hook(value: Any, ctx: ValidatorContext) -> Any:
+            raise hook_error
+
+        config_cls = _config_with_validator(SecretStr, hook)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err is not hook_error
+        assert not hasattr(err, "internal_detail")
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-secret", "internal_detail")
+
+    def test_hook_constraint_is_replaced_even_when_opted_in(self) -> None:
+        """The opt-in carries only ``error_msg``; a hook constraint is never copied."""
+
+        def hook(value: Any, ctx: ValidatorContext) -> Any:
+            raise ConstraintViolationError(
+                field_name=ctx.field_name,
+                value=None,
+                constraint=f"must_not_equal={value.get_secret_value()}",
+                error_msg=CURATED_MESSAGE,
+                env_var_name=ctx.env_var_name,
+                safe_message=True,
+            )
+
+        config_cls = _config_with_validator(SecretStr, hook)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.error_msg == CURATED_MESSAGE
+        assert err.constraint == "validator=hook"
+        assert "must_not_equal" not in str(err)
+        assert_secret_absent_from_chain(err, "hunter2-secret")
+
+
+class TestSensitiveValidatorMaskedFallback:
+    """Every failure short of the full opt-in contract stays generically masked."""
+
+    @pytest.mark.parametrize(
+        "exception_factory",
+        [
+            pytest.param(
+                lambda ctx: ValidationError(
+                    field_name=ctx.field_name,
+                    value=None,
+                    error_msg="leaked hunter2-secret",
+                    env_var_name=ctx.env_var_name,
+                ),
+                id="unmarked-validation-error",
+            ),
+            pytest.param(
+                lambda ctx: ConstraintViolationError(
+                    field_name=ctx.field_name,
+                    value=None,
+                    constraint="custom-rule",
+                    error_msg="leaked hunter2-secret",
+                    env_var_name=ctx.env_var_name,
+                ),
+                id="unmarked-constraint-violation",
+            ),
+            pytest.param(
+                lambda ctx: ValidationError(
+                    field_name=ctx.field_name,
+                    value="hunter2-secret",
+                    error_msg="leaked hunter2-secret",
+                    env_var_name=ctx.env_var_name,
+                    safe_message=True,
+                ),
+                id="validation-error-with-value",
+            ),
+            pytest.param(
+                lambda ctx: ConstraintViolationError(
+                    field_name=ctx.field_name,
+                    value="hunter2-secret",
+                    constraint="custom-rule",
+                    error_msg="leaked hunter2-secret",
+                    env_var_name=ctx.env_var_name,
+                    safe_message=True,
+                ),
+                id="constraint-violation-with-value",
+            ),
+            pytest.param(
+                lambda ctx: ValidationError(
+                    field_name=ctx.field_name,
+                    value=None,
+                    error_msg="   ",
+                    env_var_name=ctx.env_var_name,
+                    safe_message=True,
+                ),
+                id="whitespace-message",
+            ),
+            pytest.param(
+                lambda ctx: ValidationError(
+                    field_name=ctx.field_name,
+                    value=None,
+                    error_msg="",
+                    env_var_name=ctx.env_var_name,
+                    safe_message=True,
+                ),
+                id="empty-message",
+            ),
+            pytest.param(
+                lambda ctx: ValidationError(
+                    field_name=ctx.field_name,
+                    value=None,
+                    error_msg=None,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately invalid: exercises the runtime guard.
+                    env_var_name=ctx.env_var_name,
+                    safe_message=True,
+                ),
+                id="non-string-message",
+            ),
+            pytest.param(_custom_validation_error, id="validation-error-subclass"),
+            pytest.param(_custom_constraint_error, id="constraint-violation-subclass"),
+            pytest.param(
+                lambda ctx: ValueError("leaked hunter2-secret and hook prose"),
+                id="value-error",
+            ),
+            pytest.param(
+                lambda ctx: TypeError("leaked hunter2-secret and hook prose"),
+                id="type-error",
+            ),
+        ],
+    )
+    def test_non_qualifying_failure_is_masked(
+        self, exception_factory: Callable[[ValidatorContext], Exception]
+    ) -> None:
+        def rejecting_hook(value: Any, ctx: ValidatorContext) -> Any:
+            raise exception_factory(ctx)
+
+        config_cls = _config_with_validator(SecretStr, rejecting_hook)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.error_msg == "validator=rejecting_hook rejected the value"
+        assert err.constraint == "validator=rejecting_hook"
+        assert err.value == "**********"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(
+            err, "hunter2-secret", "leaked", "hook prose", "custom-rule"
+        )
 
 
 class TestValidatorSensitiveCollections:

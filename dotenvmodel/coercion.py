@@ -24,10 +24,18 @@ from dotenvmodel._typing import (
     resolve_type_aliases,
     unwrap_optional,
 )
-from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
+from dotenvmodel.exceptions import (
+    TypeAliasResolutionError,
+    TypeCoercionError,
+    _has_empty_exception_chain,
+    _raise_without_context,
+)
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
+    HttpUrl,
+    PostgresDsn,
+    RedisDsn,
     SecretStr,
     _json_inner_type,
     contains_sensitive_type,
@@ -45,6 +53,11 @@ _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
 _BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset(("true", "1", "yes", "on", "t", "y"))
 _BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset(("false", "0", "no", "off", "f", "n"))
 
+# Built-in DSN types raise fixed, credential-free construction messages. A
+# user-defined BaseDsn subclass is arbitrary code whose exception prose may
+# embed the rejected value, so it gets a generic diagnostic instead.
+_BUILTIN_DSN_TYPES: Final[frozenset[type[Any]]] = frozenset((HttpUrl, PostgresDsn, RedisDsn))
+
 # Scalar types whose empty external value ("") means "unset" rather than a
 # value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
 # IntEnum is an int) and a custom str subclass keep their own coercion of a
@@ -59,6 +72,11 @@ def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
     if value is not None and contains_sensitive_type(field_type):
         return _REDACTED_VALUE
     return value
+
+
+def _is_value_free_coercion_error(error: TypeCoercionError) -> bool:
+    """Whether *error* deliberately detached its input and exception chain."""
+    return error.value is None and _has_empty_exception_chain(error)
 
 
 def is_string_like_type(field_type: TypeForm[Any]) -> bool:
@@ -251,7 +269,8 @@ def coerce_value(
         - Basic: `str`, `int`, `float`, `bool`, `Path`
         - Collections: `list[T]`, `set[T]`, `tuple[T, ...]`, `dict[K, V]`
         - Advanced: `UUID`, `Decimal`, `datetime`, `timedelta`
-        - Special: `SecretStr`, `HttpUrl`, `PostgresDsn`, `RedisDsn`, `Json[T]`
+        - Special: `SecretStr`, `BaseDsn` subclasses (including `HttpUrl`,
+          `PostgresDsn`, and `RedisDsn`), `Json[T]`
         - Optional: `T | None`, `Optional[T]`
         - Literal: `Literal["a", "b"]` plus non-string members matched by
           exact type (`Literal[1, 2]`, `Literal[True, False]`,
@@ -449,27 +468,29 @@ def coerce_value(
                 value = unquote(value)
             return dotenv_types.SecretStr(value)
 
-        case type() if field_type in (
-            dotenv_types.HttpUrl,
-            dotenv_types.PostgresDsn,
-            dotenv_types.RedisDsn,
-        ):
-            # The value is a connection string, so it may carry a password in
-            # the userinfo or even in the port position. Keep the construction
-            # error's message (BaseDsn sanitizes the only message that could
-            # quote one) but report the value masked, with an empty exception
-            # chain: neither the raw DSN nor the original __context__ may reach
-            # the caller.
+        case type() if issubclass(field_type, BaseDsn):
+            # A DSN is a connection string, so it may carry a password in the
+            # userinfo or even in the port position. A construction failure
+            # (`ValueError`, BaseDsn's contract) is reported with the value
+            # masked and raised outside the `except` block, so neither the raw
+            # value nor the original exception is attached to the caller's
+            # error.
+            error_msg = f"Invalid {field_type.__name__} value"
             try:
                 return field_type(value)
             except ValueError as e:
-                error_msg = str(e)
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=_REDACTED_VALUE,
-                error_msg=error_msg,
-                field_type=field_type,
-                env_var_name=env_var_name,
+                if field_type in _BUILTIN_DSN_TYPES:
+                    # Built-ins never quote the value; redaction is defence in
+                    # depth for their scheme/host diagnostics.
+                    error_msg = redact_url_password(str(e))
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE,
+                    error_msg=error_msg,
+                    field_type=field_type,
+                    env_var_name=env_var_name,
+                )
             )
 
         case type() if (json_inner := _json_inner_type(field_type)) is not _NOT_JSON:
@@ -779,6 +800,8 @@ def _coerce_list(
     env_var_name: str,
     separator: str = ",",
     field_info: "FieldInfo | None" = None,
+    *,
+    container_type: type[Any] = list,
 ) -> list[Any]:
     """Coerce a separated string to a list."""
     if not value:
@@ -794,7 +817,8 @@ def _coerce_list(
     element_type = args[0]
     sensitive = contains_sensitive_type(element_type)
     result = []
-    for item in items:
+    for index, item in enumerate(items):
+        value_free_error_msg: str | None = None
         try:
             coerced = coerce_value(field_name, item, element_type, env_var_name, field_info)
             # Skip None values for non-optional types (empty items in non-str lists)
@@ -804,14 +828,36 @@ def _coerce_list(
                 continue
             result.append(coerced)
         except TypeCoercionError as e:
-            reported_item = SENSITIVE_MASK if sensitive else item
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=_REDACTED_VALUE if sensitive else value,
-                error_msg=f"Failed to coerce list element '{reported_item}': {e.error_msg}",
-                field_type=list,
-                env_var_name=env_var_name,
-            ) from e
+            if _is_value_free_coercion_error(e):
+                # JSON failures own no input; keep only a payload-free index
+                # locator and raise via _raise_without_context below so no
+                # payload or exception chain attaches.
+                value_free_error_msg = e.error_msg
+            else:
+                reported_item = SENSITIVE_MASK if sensitive else item
+                raise TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE if sensitive else value,
+                    error_msg=(
+                        f"Failed to coerce {container_type.__name__} element "
+                        f"'{reported_item}': {e.error_msg}"
+                    ),
+                    field_type=container_type,
+                    env_var_name=env_var_name,
+                ) from e
+        if value_free_error_msg is not None:
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=None,
+                    error_msg=(
+                        f"Failed to coerce {container_type.__name__} element at index "
+                        f"{index}: {value_free_error_msg}"
+                    ),
+                    field_type=container_type,
+                    env_var_name=env_var_name,
+                )
+            )
 
     return result
 
@@ -825,7 +871,9 @@ def _coerce_set(
     field_info: "FieldInfo | None" = None,
 ) -> set[Any]:
     """Coerce a separated string to a set."""
-    list_result = _coerce_list(field_name, value, args, env_var_name, separator, field_info)
+    list_result = _coerce_list(
+        field_name, value, args, env_var_name, separator, field_info, container_type=set
+    )
     return set(list_result)
 
 
@@ -838,7 +886,9 @@ def _coerce_tuple(
     field_info: "FieldInfo | None" = None,
 ) -> tuple[Any, ...]:
     """Coerce a separated string to a tuple."""
-    list_result = _coerce_list(field_name, value, args, env_var_name, separator, field_info)
+    list_result = _coerce_list(
+        field_name, value, args, env_var_name, separator, field_info, container_type=tuple
+    )
     return tuple(list_result)
 
 
@@ -861,7 +911,7 @@ def _coerce_dict(
     value_type = args[1] if len(args) >= 2 else str
     sensitive = contains_sensitive_type(key_type) or contains_sensitive_type(value_type)
 
-    for pair in pairs:
+    for entry_index, pair in enumerate(pairs):
         if "=" not in pair:
             reported_pair = SENSITIVE_MASK if sensitive else pair
             raise TypeCoercionError(
@@ -876,8 +926,11 @@ def _coerce_dict(
         key_str = key_str.strip()
         val_str = val_str.strip()
 
+        value_free_failure: tuple[str, str] | None = None
+        part = "key"
         try:
             coerced_key = coerce_value(field_name, key_str, key_type, env_var_name, field_info)
+            part = "value"
             coerced_val = coerce_value(field_name, val_str, value_type, env_var_name, field_info)
 
             # Skip None keys (empty keys for non-str types) - this would be invalid
@@ -887,13 +940,33 @@ def _coerce_dict(
             # For values, we allow None if value_type is Optional
             result[coerced_key] = coerced_val
         except TypeCoercionError as e:
-            reported_pair = SENSITIVE_MASK if sensitive else pair
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=_REDACTED_VALUE if sensitive else value,
-                error_msg=f"Failed to coerce dict pair '{reported_pair}': {e.error_msg}",
-                field_type=dict,
-                env_var_name=env_var_name,
-            ) from e
+            if _is_value_free_coercion_error(e):
+                # Keep only a payload-free entry locator (never raw key/value
+                # text) and raise via _raise_without_context below.
+                value_free_failure = (part, e.error_msg)
+            else:
+                reported_pair = SENSITIVE_MASK if sensitive else pair
+                raise TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE if sensitive else value,
+                    error_msg=f"Failed to coerce dict pair '{reported_pair}': {e.error_msg}",
+                    field_type=dict,
+                    env_var_name=env_var_name,
+                ) from e
+
+        if value_free_failure is not None:
+            failed_part, child_error_msg = value_free_failure
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=None,
+                    error_msg=(
+                        f"Failed to coerce dict {failed_part} at entry {entry_index}: "
+                        f"{child_error_msg}"
+                    ),
+                    field_type=dict,
+                    env_var_name=env_var_name,
+                )
+            )
 
     return result

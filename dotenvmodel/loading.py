@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -92,6 +92,9 @@ class DotenvLayer:
         values — merged values may be secrets, including process-env values
         pulled in via `${VAR}` interpolation. Access `values` directly when
         you need them.
+
+        Reading a layer never mutates the process environment. The one
+        write path is the explicit `export_to_environ()` call.
     """
 
     values: dict[str, str]
@@ -106,6 +109,129 @@ class DotenvLayer:
             f"DotenvLayer(values=<{len(self.values)} keys: {keys}>, "
             f"base_dir={self.base_dir!r}, files={self.files!r})"
         )
+
+    def export_to_environ(
+        self,
+        *,
+        override: bool = False,
+        keys: Iterable[str] | None = None,
+        environ: MutableMapping[str, str] | None = None,
+        interpolate: bool = True,
+    ) -> tuple[str, ...]:
+        """Write this layer's values into a mutable mapping — the explicit opt-in export.
+
+        `load()`, `read_env_files()`, and `read_env_file()` never touch
+        `os.environ`; this method is the only place dotenvmodel writes an
+        environment mapping, and only when a caller asks. Use it when another
+        part of the process — a third-party SDK, a child process, a library
+        that reads `os.environ` directly — must see the merged dotfile values.
+
+        Argument validation finishes before the first write, so a call
+        rejected for invalid `override`, `interpolate`, or `keys` leaves
+        *environ* exactly as it was.
+
+        When to use:
+            - Seeding `os.environ` for an SDK or child process that reads it directly
+            - Copying selected cascade values into a per-call mapping
+
+        Args:
+            override: Whether to replace a key already present in *environ*
+                (default `False`). With `False`, an existing key — including
+                an existing empty string — is preserved and skipped.
+            keys: An allowlist of names to export, or `None` (the default)
+                for every entry. Names absent from the selected view are
+                skipped silently, so a caller can request a fixed set from a
+                layer that may be empty. A bare `str`/`bytes`/`bytearray` is
+                rejected — it is almost always a mistake for a one-name list.
+            environ: The mapping to write (default `os.environ`).
+            interpolate: Which view to export: the interpolated `values`
+                (default `True`) or the pre-interpolation `raw_values`
+                (`False`). For a hand-built layer that omitted `raw_values`,
+                `values` is the fallback literal view, matching
+                `resolve_env_value()`; a layer read with
+                `read_env_files(interpolate=False)` holds the literal text in
+                both views.
+
+        Returns:
+            The names actually written, in write order — never the values,
+            which may be secrets.
+
+        Raises:
+            TypeError: If `override` or `interpolate` is not a `bool`, if
+                `keys` is a bare `str`/`bytes`/`bytearray`, or if an item in
+                `keys` is not a non-empty `str`. Raised before any write.
+
+        Example:
+            ```python
+            from dotenvmodel import read_env_files
+
+            layer = read_env_files(env="dev")
+            layer.export_to_environ()                       # existing keys win
+            layer.export_to_environ(override=True)          # dotfiles win
+            layer.export_to_environ(keys=["DATABASE_URL"])  # allowlist
+            ```
+
+        Note:
+            Only entries stored in this layer are exported; the process
+            environment itself is not merged into the target. Only written
+            key names are logged, at `DEBUG`; values never reach a log record.
+
+        See Also:
+            - [`read_env_files`][dotenvmodel.loading.read_env_files]: The merged cascade this layer came from.
+            - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: The same interpolated/raw view rule, for one key.
+        """
+        if not isinstance(override, bool):
+            raise TypeError(f"override must be a bool, got {type(override).__name__}")
+        if not isinstance(interpolate, bool):
+            raise TypeError(f"interpolate must be a bool, got {type(interpolate).__name__}")
+        allowlist: frozenset[str] | None = None
+        if keys is not None:
+            if isinstance(keys, (str, bytes, bytearray)):
+                raise TypeError(
+                    "keys must be an iterable of str environment-variable names, "
+                    f"not a single {type(keys).__name__}"
+                )
+            # Materialize once: a single-pass iterable (a generator) must not be
+            # consumed by validation and then found empty by the write loop.
+            requested = tuple(keys)
+            for key in requested:
+                if not isinstance(key, str):
+                    raise TypeError(
+                        "keys must contain str environment-variable names, "
+                        f"got {type(key).__name__}"
+                    )
+                if not key:
+                    raise TypeError("keys must contain non-empty environment-variable names")
+            allowlist = frozenset(requested)
+
+        source = self.values if interpolate else self.raw_values or self.values
+        target = os.environ if environ is None else environ
+
+        written: list[str] = []
+        for key, value in source.items():
+            if allowlist is not None and key not in allowlist:
+                continue
+            if not override and key in target:
+                continue
+            target[key] = value
+            written.append(key)
+
+        if written:
+            logger.debug(f"Exported {len(written)} key(s): {', '.join(written)}")
+        return tuple(written)
+
+
+def _empty_layer(base_dir: Path) -> DotenvLayer:
+    """An empty layer whose `values` and `raw_values` are the same empty dict.
+
+    The shape both absent-dotfile paths return: `read_env_files()` with
+    `read_dotfiles=False` and `read_env_file(..., missing_ok=True)` for a
+    missing file. `DotenvLayer` declares both fields as `dict[str, str]`, and
+    `config.py` hands `values` to `collections.ChainMap`, so an empty dict —
+    not an immutable mapping proxy — is the correct empty value.
+    """
+    empty: dict[str, str] = {}
+    return DotenvLayer(values=empty, base_dir=base_dir, files=(), raw_values=empty)
 
 
 def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) -> str:
@@ -649,7 +775,9 @@ def read_env_files(
     env_dir: Path | str | None = None,
     load_local: bool | None = None,
     read_environ: bool | None = None,
+    read_dotfiles: bool | None = None,
     interpolate: bool = True,
+    params: LoadParams | None = None,
 ) -> DotenvLayer:
     """Read the cascading .env files and merge them — purely, without touching os.environ.
 
@@ -657,7 +785,17 @@ def read_env_files(
     returned instead. Files are probed in Node.js-style cascade order and merged
     with later (more specific) files winning, regardless of any override
     policy — the override policy is applied later, once, against the whole
-    merged layer (see `DotEnvConfig.load()`).
+    merged layer (see `DotEnvConfig.load()`). To write the merged values into
+    `os.environ` (or another mapping), call the returned layer's
+    `export_to_environ()` explicitly.
+
+    `params` carries the resolved settings a `load()`/`reload()` call already
+    holds, so a caller using `loaded_with()` reads the cascade exactly as that
+    load did instead of restating every knob. Each explicit keyword still wins
+    over the record, which wins over the ambient `ENV` / `DOTENV_*` variable
+    and default tiers. `read_dotfiles=False` — explicit, from *params*, or via
+    `DOTENV_READ_DOTFILES=false` — skips all filesystem probing and returns an
+    empty layer, so a dotfile-free deployment never needs a usable `env_dir`.
 
     Interpolation happens once, after the merge, and progressively in
     merged-key order: a `${VAR}` reference in a file value sees the keys
@@ -731,6 +869,14 @@ def read_env_files(
             `DOTENV_READ_ENVIRON` itself) still resolves from the process
             environment, since `read_environ` excludes it as a value
             source only
+        read_dotfiles: Whether to read any dotfiles at all. If None (the
+            default), it falls back to `params.read_dotfiles` when *params*
+            is supplied, then to `DOTENV_READ_DOTFILES` (default `True`).
+            When it resolves False, no file is probed and the `env_dir`
+            directory check is skipped — a missing directory, or one that is
+            a file, does not raise — and an empty layer is returned with
+            `files == ()` and `values is raw_values`. The environment name is
+            still validated
         interpolate: Whether to run the `${VAR}` interpolation pass over the
             merged layer at all (default `True`). When False, `values` holds
             the merged text exactly as the files wrote it; `raw_values`
@@ -738,6 +884,14 @@ def read_env_files(
             pass left for it to seed. This is a whole-cascade switch for
             direct callers; per-field opt-outs read `raw_values` instead
             (see `resolve_env_value`)
+        params: A resolved `LoadParams` record — typically
+            `config.loaded_with()` — supplying `env`, `env_dir`,
+            `load_local`, `read_environ`, and `read_dotfiles` for every
+            keyword left as `None`. `LoadParams.override` is not consulted:
+            precedence between the process environment and this layer is
+            applied by the consumer, not by the reader. *params* is
+            re-validated rather than trusted: `env` goes through
+            `resolve_env_name()` and `env_dir` through `resolve_env_dir()`
 
     Returns:
         A `DotenvLayer` with the merged values, the base directory, the
@@ -745,12 +899,15 @@ def read_env_files(
         merged text
 
     Raises:
+        TypeError: If *params* is supplied and is not a `LoadParams` instance
         ValueError: If `env` contains invalid characters (only alphanumeric,
             hyphens, and underscores allowed — prevents path traversal)
-        FileNotFoundError: If the resolved base directory doesn't exist
-        NotADirectoryError: If the resolved base directory exists but is not
-            a directory — typically `DOTENV_DIR` or `env_dir` pointed at a
-            `.env` file itself rather than the directory containing it
+        FileNotFoundError: If dotfiles are read and the resolved base
+            directory doesn't exist
+        NotADirectoryError: If dotfiles are read and the resolved base
+            directory exists but is not a directory — typically `DOTENV_DIR`
+            or `env_dir` pointed at a `.env` file itself rather than the
+            directory containing it
 
     Example:
         ```python
@@ -766,22 +923,52 @@ def read_env_files(
 
         # Keep the file text verbatim for every key
         layer = read_env_files(env="prod", interpolate=False)
+
+        # Reuse a previous load's resolved settings
+        from dotenvmodel import resolve_load_params
+        layer = read_env_files(params=resolve_load_params(env="prod"))
+
+        # Skip all filesystem probing (config comes from the process env)
+        layer = read_env_files(read_dotfiles=False)
         ```
 
     See Also:
         - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Loads config, applying its override policy against this layer.
+        - [`DotenvLayer.export_to_environ`][dotenvmodel.loading.DotenvLayer.export_to_environ]: Opt into writing the merged values into a mapping.
         - [`read_env_file`][dotenvmodel.loading.read_env_file]: Read one explicit file, hermetically.
         - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read one key from a layer, interpolated or as written.
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get a single env var by field name.
     """
+    if params is not None and not isinstance(params, LoadParams):
+        raise TypeError(
+            f"params must be a LoadParams instance or None, got {type(params).__name__}"
+        )
+    if params is not None:
+        # A record fills only the knobs left unset, so one explicit keyword can
+        # override a single recorded setting while the rest are reused.
+        env = params.env if env is None else env
+        env_dir = params.env_dir if env_dir is None else env_dir
+        load_local = params.load_local if load_local is None else load_local
+        read_environ = params.read_environ if read_environ is None else read_environ
+        read_dotfiles = params.read_dotfiles if read_dotfiles is None else read_dotfiles
+
     resolved_env = resolve_env_name(env)
     logger.info(f"Loading configuration for environment: {resolved_env}")
 
     base_dir = resolve_env_dir(env_dir)
     logger.debug(f"Base directory for .env files: {base_dir}")
 
+    # Same tier resolution as load(): explicit argument > params >
+    # DOTENV_READ_DOTFILES > default True.
+    resolved_read_dotfiles = resolve_bool(read_dotfiles, "DOTENV_READ_DOTFILES", default=True)
+    if not resolved_read_dotfiles:
+        # Skip every filesystem probe, including the directory check below:
+        # a dotfile-free deployment may have no readable env_dir at all.
+        logger.debug(f"Dotfile reading disabled; skipping .env files in {base_dir}")
+        return _empty_layer(base_dir)
+
     # is_dir(), not exists(): a regular file passes an existence check but
-    # yields an empty cascade and a "No .env files found" warning that names
+    # yields an empty cascade and a "No .env files found" message that names
     # the file itself — a misconfigured env_dir indistinguishable from a
     # correctly-configured empty one. Pointing DOTENV_DIR at .env rather than
     # its parent is the common spelling of that mistake.
@@ -869,7 +1056,10 @@ def read_env_files(
             f"{', '.join(str(f) for f in loaded_files)}"
         )
     else:
-        logger.warning(f"No .env files found in {base_dir}")
+        # Symmetric with the success message above and silent under the
+        # default WARNING level: configuration injected by the process
+        # environment alone is a normal deployment, not a warning.
+        logger.info(f"No .env files found in {base_dir}")
 
     return DotenvLayer(
         values=values, base_dir=base_dir, files=tuple(loaded_files), raw_values=raw_values
@@ -1008,11 +1198,10 @@ def read_env_file(
             logger.error(f"Environment file not found: {resolved_path}")
             raise
         # `missing_ok` suppresses absence only; every other OSError above
-        # keeps propagating. One emptied dict in both views keeps
-        # `values is raw_values` true for the returned layer.
+        # keeps propagating. The shared empty layer keeps `values is
+        # raw_values` true for the returned layer.
         logger.debug(f"Environment file not found (missing_ok=True): {resolved_path}")
-        empty: dict[str, str] = {}
-        return DotenvLayer(values=empty, base_dir=resolved_path.parent, files=(), raw_values=empty)
+        return _empty_layer(resolved_path.parent)
 
     values = _interpolated_view(raw_values, read_environ=read_environ, interpolate=interpolate)
     return DotenvLayer(

@@ -12,6 +12,7 @@ The package exports the following public API:
 - [`ValidatorContext`][dotenvmodel.fields.ValidatorContext]: Context passed to `Field(validator=...)` hooks
 - [`field_validator`][dotenvmodel.fields.field_validator]: Decorator attaching a custom validator hook to a field by name, with `mode="before"`/`"after"` control
 - [`SecretStr`][dotenvmodel.types.SecretStr]: String type that hides secrets in logs
+- [`BaseDsn`][dotenvmodel.types.BaseDsn]: Base class for URL/DSN types, for defining custom DSNs with validated schemes and parsed components
 - [`HttpUrl`][dotenvmodel.types.HttpUrl]: HTTP/HTTPS URL type
 - [`PostgresDsn`][dotenvmodel.types.PostgresDsn]: PostgreSQL DSN type
 - [`RedisDsn`][dotenvmodel.types.RedisDsn]: Redis DSN type
@@ -21,9 +22,9 @@ The package exports the following public API:
 - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Apply the process-env / dotfile / default precedence rule to one variable without loading a config (reading either interpolated or raw dotfile values)
 - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata, as returned by `DotEnvConfig.get_fields()`
 - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's env var name, honouring its alias and prefix
-- [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the merged `.env` cascade without touching `os.environ`
+- [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the merged `.env` cascade without touching `os.environ`, optionally reusing a load's `LoadParams` and skipping dotfiles entirely
 - [`read_env_file`][dotenvmodel.loading.read_env_file]: Read one explicit `.env` file hermetically — no sibling cascade, no `DOTENV_*` knobs, and no process-environment values by default
-- [`DotenvLayer`][dotenvmodel.loading.DotenvLayer]: The layer record (values, base_dir, files, raw_values) returned by `read_env_files()` and `read_env_file()`
+- [`DotenvLayer`][dotenvmodel.loading.DotenvLayer]: The layer record (values, base_dir, files, raw_values) returned by `read_env_files()` and `read_env_file()`; its `export_to_environ()` is the explicit opt-in write into an environment mapping
 - [`describe_configs`][dotenvmodel.describe.describe_configs]: Document multiple configs
 - [`generate_env_example`][dotenvmodel.describe.generate_env_example]: Generate .env.example
 - [`configure_logging`][dotenvmodel.logging_config.configure_logging]: Enable logging

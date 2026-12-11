@@ -251,8 +251,50 @@ class TestDsnCoercionErrorRedaction:
         assert err.__context__ is None
         self._assert_password_masked(err)
 
-    def test_unsupported_custom_dsn_subclass_masks_password(self) -> None:
-        """An unsupported BaseDsn subclass still masks its raw input on coercion error."""
+    def test_unsupported_sensitive_str_subclass_masks_secret(self) -> None:
+        """An unsupported SecretStr subclass still masks its raw input on coercion error."""
+
+        class CustomSecret(SecretStr):
+            pass
+
+        class Config(DotEnvConfig):
+            token: CustomSecret = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"TOKEN": SECRET})
+
+        err = exc_info.value
+        assert "Unsupported type" in err.error_msg
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_custom_dsn_subclass_error_never_echoes_its_prose(self) -> None:
+        """A custom DSN's diagnostic is generic, so its own exception prose cannot leak."""
+
+        class LeakyDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+            @classmethod
+            def _parse_url(cls, value: str) -> Any:
+                raise ValueError(f"cannot parse {value}")
+
+        class Config(DotEnvConfig):
+            endpoint: LeakyDsn = Field()
+
+        bad = f"custom://dbuser:{SECRET}@db.example.com/appdb"
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": bad})
+
+        err = exc_info.value
+        assert err.error_msg == "Invalid LeakyDsn value"
+        assert err.value == SecretStr("**********")
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_custom_dsn_error_drops_preexisting_exception_context(self) -> None:
+        """A caller's active exception cannot carry credentials into the DSN error."""
 
         class CustomDsn(BaseDsn):
             allowed_schemes = ("custom",)
@@ -260,12 +302,95 @@ class TestDsnCoercionErrorRedaction:
         class Config(DotEnvConfig):
             endpoint: CustomDsn = Field()
 
-        bad = f"custom://dbuser:{SECRET}/appdb"
-        with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"ENDPOINT": bad})
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({"ENDPOINT": "https://db.example.com/appdb"})
 
         err = exc_info.value
-        assert "Unsupported type" in err.error_msg
+        assert err.error_msg == "Invalid CustomDsn value"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_nested_custom_dsn_error_drops_preexisting_exception_context(self) -> None:
+        """Collection wrapping must not reattach the caller's exception around a safe child."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            endpoints: list[CustomDsn] = Field()
+
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({"ENDPOINTS": "https://db.example.com/appdb"})
+
+        self._assert_password_masked(exc_info.value)
+
+    def test_aggregated_nested_custom_dsn_errors_drop_preexisting_context(self) -> None:
+        """Aggregation must recognise a detached diagnostic below collection wrappers."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        class Config(DotEnvConfig):
+            primary: list[CustomDsn] = Field()
+            replica: list[CustomDsn] = Field()
+
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(MultipleValidationErrors) as exc_info:
+                Config.load_from_dict(
+                    {
+                        "PRIMARY": "https://primary.example.com/appdb",
+                        "REPLICA": "https://replica.example.com/appdb",
+                    }
+                )
+
+        assert_secret_absent_from_chain(exc_info.value, SECRET)
+        for error in exc_info.value.errors:
+            assert_secret_absent_from_chain(error, SECRET)
+
+    @pytest.mark.parametrize(
+        ("bad", "expected_message"),
+        [
+            (
+                f"postgres+asyncpg://dbuser:{SECRET}@db.example.com/appdb",
+                "URL scheme must be postgresql or postgres",
+            ),
+            (
+                f"postgresql+asyncpg:/dbuser:{SECRET}@db.example.com/appdb"
+                "?host=/var/run/postgresql",
+                "URL is malformed",
+            ),
+            (
+                f"postgresql+asyncpg://dbuser:{SECRET}@[::1:5432/appdb",
+                "URL is malformed",
+            ),
+        ],
+        ids=["invalid-driver-base", "missing-authority-slash", "malformed-ipv6"],
+    )
+    def test_invalid_driver_dsn_coercion_masks_password(
+        self, bad: str, expected_message: str
+    ) -> None:
+        """Rejected driver DSNs keep credentials out of the real config error surface."""
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"DATABASE_URL": bad})
+
+        err = exc_info.value
+        assert expected_message in err.error_msg
+        assert err.value == SecretStr("**********")
+        assert err.__cause__ is None
+        assert err.__context__ is None
         self._assert_password_masked(err)
 
     def test_enum_with_dsn_members_masks_passwords_on_coercion_error(self) -> None:
@@ -510,12 +635,22 @@ class TestEmptyAuthorityDsnRedaction:
             "postgresql://user:p@ss@/db?host=/var/run/postgresql",
             "postgresql://user:***@/db?host=/var/run/postgresql",
         ),
+        (
+            "postgresql+asyncpg:///taskq?host=/var/run/postgresql&password=secret",
+            "postgresql+asyncpg:///taskq?host=/var/run/postgresql&password=***",
+        ),
     )
 
     @pytest.mark.parametrize(
         ("url", "masked"),
         CASES,
-        ids=["three-slash", "empty-authority", "userinfo", "at-sign-password"],
+        ids=[
+            "three-slash",
+            "empty-authority",
+            "userinfo",
+            "at-sign-password",
+            "driver-scheme",
+        ],
     )
     def test_loaded_dsn_masks_password_and_keeps_structure(self, url: str, masked: str) -> None:
         class Config(DotEnvConfig):
@@ -530,7 +665,13 @@ class TestEmptyAuthorityDsnRedaction:
     @pytest.mark.parametrize(
         ("url", "masked"),
         CASES,
-        ids=["three-slash", "empty-authority", "userinfo", "at-sign-password"],
+        ids=[
+            "three-slash",
+            "empty-authority",
+            "userinfo",
+            "at-sign-password",
+            "driver-scheme",
+        ],
     )
     def test_default_dsn_masked_in_describe_and_env_example(self, url: str, masked: str) -> None:
         class Config(DotEnvConfig):
@@ -545,7 +686,8 @@ class TestEmptyAuthorityDsnRedaction:
         assert url not in described_table
         assert masked in described_table
         assert url not in described_markdown
-        assert masked.replace("***", r"\*\*\*") in described_markdown
+        markdown_masked = masked.replace("+", r"\+").replace("***", r"\*\*\*")
+        assert markdown_masked in described_markdown
 
     @pytest.mark.parametrize(
         "bad",
@@ -781,6 +923,10 @@ class TestRedactionHelper:
                 "postgresql:/dbuser:S3CR3T@host/db?password=qsec&sslmode=require",
                 "postgresql:/dbuser:***@host/db?password=***&sslmode=require",
             ),
+            (
+                "postgresql+asyncpg:/dbuser:S3CR3T@host/db",
+                "postgresql+asyncpg:/dbuser:***@host/db",
+            ),
         ],
         ids=[
             "basic",
@@ -788,6 +934,7 @@ class TestRedactionHelper:
             "userinfo-no-extra-slash",
             "multi-host-ipv6",
             "with-query-secret",
+            "driver-scheme",
         ],
     )
     def test_one_slash_scheme_typo_masks_userinfo(self, url: str, expected: str) -> None:
@@ -993,6 +1140,9 @@ class TestRedactionInternals:
         out = redact_url_password("postgresql://user:s3cret@[::1:5432/db")
         assert "s3cret" not in out
         assert "***" in out
+        driver_out = redact_url_password("postgresql+asyncpg://user:s3cret@[::1:5432/db")
+        assert "s3cret" not in driver_out
+        assert "***" in driver_out
 
     def test_unparseable_url_still_masks_query_secret(self) -> None:
         # Malformed URL (bad IPv6) that also carries a query secret must not
@@ -1194,6 +1344,40 @@ class TestSecretStrExceptionChain:
 
     def test_no_plaintext_anywhere_in_chain(self) -> None:
         assert_secret_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
+
+
+class TestSecretChainAssertionHelper:
+    """Positive controls proving the shared chain helper traverses both links."""
+
+    def test_detects_secret_in_context_when_explicit_cause_is_clean(self) -> None:
+        outer = ValueError("clean outer error")
+        try:
+            raise ValueError(f"context leaked {SECRET}")
+        except ValueError:
+            try:
+                raise outer from ValueError("clean explicit cause")
+            except ValueError as caught:
+                err = caught
+
+        assert err.__cause__ is not None
+        assert err.__context__ is not None
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(err, SECRET)
+
+    def test_detects_secret_in_explicit_cause_when_context_is_clean(self) -> None:
+        outer = ValueError("clean outer error")
+        try:
+            raise ValueError("clean ambient context")
+        except ValueError:
+            try:
+                raise outer from ValueError(f"cause leaked {SECRET}")
+            except ValueError as caught:
+                err = caught
+
+        assert err.__cause__ is not None
+        assert err.__context__ is not None
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(err, SECRET)
 
 
 type _TokenAlias = SecretStr

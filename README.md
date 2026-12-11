@@ -8,7 +8,7 @@
 
 - **Minimal Dependencies**: Two dependency-free runtime libraries (`python-dotenv`, `typing-extensions`)
 - **Type Safety**: Full type hint support with automatic type coercion
-- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
+- **Rich Type Support**: UUID, Decimal, datetime, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
 - **Developer Experience**: Intuitive Pydantic-style API
 - **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
@@ -563,7 +563,7 @@ Semantics to know:
 - Built-in constraints are **not** re-run on a transformed value.
 - A plain `str` result from a hook is re-wrapped in a declared `SecretStr`/DSN type so the secret stays masked in `repr`; a `Field(sensitive=True)` plain-type field — and a collection field — keeps its declared type (the mask is display-only).
 - Returning `None` on a non-`Optional` field raises `TypeCoercionError`.
-- For sensitive fields, **any** exception from the hook is masked to a generic `ConstraintViolationError` with no exception chaining — the hook's message is never embedded, so a carelessly written hook can't leak the secret. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
+- For sensitive fields, **any** exception from the hook is masked by default to a generic `ConstraintViolationError` with no exception chaining — the hook's message is never embedded, so a carelessly written hook can't leak the secret. A hook that can produce a secret-free message opts in by raising an exact `ValidationError`/`ConstraintViolationError` with `safe_message=True` and `value=None`; only its `error_msg` is surfaced. For non-sensitive fields, `str(e)` is embedded in the error message and the original exception is chained.
 - Raise `ConstraintViolationError` directly for a fully custom message on non-sensitive fields (it passes through untouched).
 
 Longer logic, several hooks per field, or normalization of the raw string before coercion? The `@field_validator("field_name")` decorator attaches hooks by name with `mode="before"`/`"after"` — see the [validation guide](docs/guides/validation.md#decorator-validators-field_validator) for modes, ordering, callable forms, and inheritance.
@@ -644,7 +644,7 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 Five behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
-- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md) shows one-line replacements (`read_env_files()` or python-dotenv `load_dotenv()`) — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
+- **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md#exporting-to-the-process-environment) shows the opt-in `DotenvLayer.export_to_environ()` (existing keys win unless `override=True`) and python-dotenv's `load_dotenv()` — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
 - **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).
@@ -744,7 +744,7 @@ config = AppConfig.load_from_dict(data, validate=False)
 
 ## Logging
 
-dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors still surface on stderr via Python's last-resort handler — for example, the `No .env files found` warning. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.
+dotenvmodel logs through Python's standard `logging` module under the `"dotenvmodel"` logger. With no logging setup, warnings and errors still surface on stderr via Python's last-resort handler — for example, a within-file `Duplicate key` warning. A load that finds no `.env` files is normal when configuration comes from the process environment, so it logs at `INFO`. Call `configure_logging()` for the INFO/DEBUG detail (which files were read, how each field resolved) and formatted output.
 
 ### Enable Logging
 

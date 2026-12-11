@@ -1,6 +1,6 @@
 """Exception types for dotenvmodel."""
 
-from typing import Any
+from typing import Any, NoReturn
 
 from typing_extensions import TypeForm
 
@@ -58,6 +58,9 @@ class ValidationError(DotEnvModelError):
         error_msg: Human-readable error description
         field_type: The expected type (or None)
         env_var_name: The environment variable name for error messages
+        safe_message: Whether ``error_msg`` is secret-free and may be shown
+            verbatim when this error is raised from a validator on a sensitive
+            field. Defaults to ``False``.
 
     Example:
         ```python
@@ -81,12 +84,37 @@ class ValidationError(DotEnvModelError):
         error_msg: str,
         field_type: TypeForm[Any] | None = None,
         env_var_name: str | None = None,
+        *,
+        safe_message: bool = False,
     ) -> None:
+        """Create a validation error.
+
+        Args:
+            field_name: Name of the field that failed validation.
+            value: The value that failed validation.
+            error_msg: Human-readable error description.
+            field_type: The expected type (or None).
+            env_var_name: The environment variable name for error messages.
+            safe_message: Opt-in claim that ``error_msg`` contains no secret and
+                may therefore be shown verbatim for a sensitive field. The
+                sensitive-validator policy honours it only for an exact
+                ``ValidationError``/``ConstraintViolationError`` with
+                ``value=None`` and a non-blank message; every other hook
+                failure stays generically masked. Must be a strict ``bool``.
+
+        Raises:
+            TypeError: If ``safe_message`` is not a ``bool``.
+        """
+        # A truthy non-bool here would turn a security gate into a fail-open
+        # check, so the flag is validated rather than read for truthiness.
+        if not isinstance(safe_message, bool):
+            raise TypeError(f"safe_message must be a bool, got {type(safe_message).__name__}")
         self.field_name = field_name
         self.value = value
         self.error_msg = error_msg
         self.field_type = field_type
         self.env_var_name = env_var_name or field_name.upper()
+        self.safe_message = safe_message
         super().__init__(self._format_message())
 
     def _format_message(self) -> str:
@@ -99,6 +127,25 @@ class ValidationError(DotEnvModelError):
         msg += f"  Error: {self.error_msg}\n"
         msg += f"  Environment variable: {self.env_var_name}"
         return msg
+
+
+def _has_empty_exception_chain(error: BaseException) -> bool:
+    """Whether *error* explicitly opted out of both exception-chain links."""
+    return error.__suppress_context__ and error.__cause__ is None and error.__context__ is None
+
+
+def _raise_without_context(error: BaseException) -> NoReturn:
+    """Raise *error* without a cause or context, including an ambient caller exception.
+
+    ``raise ... from None`` suppresses context display but still attaches an
+    exception already being handled by the caller. Clearing the context in a
+    ``finally`` block runs after Python has installed that ambient exception
+    and before the new error leaves this frame.
+    """
+    try:
+        raise error from None
+    finally:
+        error.__context__ = None
 
 
 class MissingFieldError(ValidationError):
@@ -214,6 +261,9 @@ class ConstraintViolationError(ValidationError):
         constraint: The constraint that was violated (e.g., "ge=1")
         error_msg: Human-readable constraint error
         env_var_name: The environment variable name
+        safe_message: Whether ``error_msg`` is secret-free and may be shown
+            verbatim when this error is raised from a validator on a sensitive
+            field. Defaults to ``False``.
 
     Example:
         ```python
@@ -236,13 +286,31 @@ class ConstraintViolationError(ValidationError):
         constraint: str,
         error_msg: str,
         env_var_name: str | None = None,
+        *,
+        safe_message: bool = False,
     ) -> None:
+        """Create a constraint violation error.
+
+        Args:
+            field_name: Name of the field that violated a constraint.
+            value: The value that violated the constraint.
+            constraint: The constraint that was violated (e.g., ``"ge=1"``).
+            error_msg: Human-readable constraint error.
+            env_var_name: The environment variable name for error messages.
+            safe_message: Opt-in claim that ``error_msg`` contains no secret and
+                may therefore be shown verbatim for a sensitive field. Must be
+                a strict ``bool``.
+
+        Raises:
+            TypeError: If ``safe_message`` is not a ``bool``.
+        """
         self.constraint = constraint
         super().__init__(
             field_name=field_name,
             value=value,
             error_msg=error_msg,
             env_var_name=env_var_name,
+            safe_message=safe_message,
         )
 
     def _format_message(self) -> str:

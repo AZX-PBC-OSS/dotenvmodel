@@ -1,15 +1,28 @@
 """Tests for URL and DSN types (HttpUrl, PostgresDsn, RedisDsn)."""
 
+from typing import Any
+
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
-from dotenvmodel.types import BaseDsn, HttpUrl, PostgresDsn, RedisDsn
+from dotenvmodel import DotEnvConfig, Field, SecretStr, TypeCoercionError
+from dotenvmodel.types import (
+    BaseDsn,
+    HttpUrl,
+    PostgresDsn,
+    RedisDsn,
+    contains_sensitive_type,
+    is_sensitive_type,
+)
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class CustomDsn(BaseDsn):
     """A custom DSN type exercising the base class's default parse and validation."""
 
     allowed_schemes = ("custom",)
+
+
+type AliasedCustomDsn = CustomDsn
 
 
 class TestHttpUrl:
@@ -152,6 +165,171 @@ class TestPostgresDsn:
             Config.load_from_dict({"DATABASE_URL": "mysql://localhost/mydb"})
 
         assert "URL scheme must be postgresql or postgres" in str(exc_info.value)
+        assert "(or postgresql+<driver>)" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("url", "expected_driver"),
+        [
+            ("postgresql://localhost/mydb", None),
+            ("postgres://localhost/mydb", None),
+            ("postgresql+asyncpg://localhost/mydb", "asyncpg"),
+            ("postgresql+psycopg://localhost/mydb", "psycopg"),
+            ("postgresql+psycopg2://localhost/mydb", "psycopg2"),
+            ("postgresql+pg8000://localhost/mydb", "pg8000"),
+            ("POSTGRESQL+ASYNCPG://localhost/mydb", "asyncpg"),
+        ],
+        ids=[
+            "postgresql",
+            "postgres",
+            "asyncpg",
+            "psycopg",
+            "psycopg2",
+            "pg8000",
+            "uppercase-scheme",
+        ],
+    )
+    def test_sqlalchemy_driver_scheme(self, url: str, expected_driver: str | None) -> None:
+        """SQLAlchemy driver schemes are accepted and expose their driver name."""
+        dsn = PostgresDsn(url)
+
+        assert dsn.driver == expected_driver
+        assert str(dsn) == url
+
+    def test_driver_scheme_preserves_multi_host_sockets_and_redaction(self) -> None:
+        """Driver schemes keep every multi-host, socket, and redaction guarantee."""
+        secret = "driver-s3cr3t-pw"
+        url = f"postgresql+psycopg://dbuser:{secret}@primary.db:5432,replica.db:5433/appdb"
+
+        dsn = PostgresDsn(url)
+
+        assert dsn.driver == "psycopg"
+        assert dsn.hosts == (("primary.db", 5432), ("replica.db", 5433))
+        assert dsn.username == "dbuser"
+        assert dsn.password == secret
+        assert str(dsn) == url
+        assert secret not in repr(dsn)
+
+        socket_url = "postgresql+asyncpg://taskq:taskq@/taskq?host=/var/run/postgresql"
+        socket_dsn = PostgresDsn(socket_url)
+
+        assert socket_dsn.driver == "asyncpg"
+        assert socket_dsn.hosts == (("/var/run/postgresql", 5432),)
+        assert socket_dsn.password == "taskq"
+
+    def test_driver_scheme_with_ipv6_host_list_loads_through_config(self) -> None:
+        """Driver schemes use the IPv6 multi-host recovery path through real coercion."""
+        secret = "driver-ipv6-secret"
+        url = (
+            f"postgresql+asyncpg://dbuser:{secret}@"
+            "[::1]:5432,[2001:db8::1]:5433/appdb?sslmode=require"
+        )
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        dsn = Config.load_from_dict({"DATABASE_URL": url}).database_url
+
+        assert dsn.driver == "asyncpg"
+        assert dsn.hosts == (("::1", 5432), ("2001:db8::1", 5433))
+        assert str(dsn) == url
+        assert secret not in repr(dsn)
+
+    @pytest.mark.parametrize(
+        ("url", "message"),
+        [
+            ("postgres+asyncpg://localhost/db", "URL scheme must be postgresql or postgres"),
+            ("postgresql+://localhost/db", "URL scheme must be postgresql or postgres"),
+            ("postgresql+a+b://localhost/db", "URL scheme must be postgresql or postgres"),
+            ("postgresql+a-b://localhost/db", "URL scheme must be postgresql or postgres"),
+            ("postgresql+1abc://localhost/db", "URL scheme must be postgresql or postgres"),
+            (
+                "postgresql+a_b://localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a_b",
+            ),
+            (
+                "postgresql+a b://localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a b",
+            ),
+            (
+                "postgresql+asyncpg:/db?host=/var/run/postgresql",
+                "URL is malformed",
+            ),
+        ],
+        ids=[
+            "short-scheme-driver",
+            "empty-driver",
+            "multiple-drivers",
+            "dash-in-driver",
+            "leading-digit-driver",
+            "underscore-in-driver",
+            "space-in-driver",
+            "missing-authority-slash",
+        ],
+    )
+    def test_invalid_driver_scheme_rejected(self, url: str, message: str) -> None:
+        """Every driver form outside the strict grammar fails at construction."""
+        with pytest.raises(ValueError, match=message) as exc_info:
+            PostgresDsn(url)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("url", "expected_message"),
+        [
+            (
+                "postgresql+a_b://dbuser:s3cr3t-pw@localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a_b",
+            ),
+            (
+                "postgresql+a b://dbuser:s3cr3t-pw@localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a b",
+            ),
+        ],
+        ids=["underscore-with-credentials", "space-with-credentials"],
+    )
+    def test_malformed_driver_scheme_with_credentials_never_leaks_password(
+        self, url: str, expected_message: str
+    ) -> None:
+        """Malformed scheme tokens report the bad scheme without leaking credentials."""
+        with pytest.raises(ValueError, match=expected_message) as exc_info:
+            PostgresDsn(url)
+
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        with pytest.raises(TypeCoercionError, match=expected_message) as coercion_exc:
+            Config.load_from_dict({"DATABASE_URL": url})
+
+        assert coercion_exc.value.__cause__ is None
+        assert coercion_exc.value.__context__ is None
+        assert_secret_absent_from_chain(coercion_exc.value, "s3cr3t-pw")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "localhost/db",
+            "://localhost/db",
+            "db_user:s3cr3t-pw@localhost/db?next=https://example.com",
+        ],
+        ids=["host-path-only", "empty-scheme-before-delimiter", "schemeless-with-redirect"],
+    )
+    def test_schemeless_urls_report_missing_scheme_without_leaking_credentials(
+        self, url: str
+    ) -> None:
+        """Genuinely scheme-less URLs keep the missing-scheme error and never echo creds."""
+        with pytest.raises(
+            ValueError, match=r"^URL must have a scheme \(postgresql or postgres\)$"
+        ) as exc_info:
+            PostgresDsn(url)
+
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
 
     def test_postgres_dsn_no_host(self) -> None:
         """Test PostgreSQL DSN without host."""
@@ -882,6 +1060,123 @@ class TestRedisDsn:
         assert UnsetPortRedisDsn("redis://localhost/0").port == 6379
 
 
+class TestQueryParams:
+    """BaseDsn.query_params exposes a deeply immutable parsed query view."""
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url", "expected"),
+        [
+            pytest.param(HttpUrl, "https://example.test/path", {}, id="empty"),
+            pytest.param(
+                HttpUrl,
+                "https://example.test/path?token=abc",
+                {"token": ("abc",)},
+                id="single",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://example.test/path?k=v&k=w",
+                {"k": ("v", "w")},
+                id="repeated",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://example.test/path?flag=&k=v",
+                {"flag": ("",), "k": ("v",)},
+                id="blank-value",
+            ),
+            pytest.param(
+                HttpUrl,
+                "https://example.test/path?name=a%20b&sym=%2B&plus=a+b",
+                {"name": ("a b",), "sym": ("+",), "plus": ("a b",)},
+                id="percent-encoded",
+            ),
+            pytest.param(RedisDsn, "redis://localhost/0?db=1", {"db": ("1",)}, id="redis"),
+            pytest.param(
+                PostgresDsn,
+                "postgresql://localhost/db?sslmode=require",
+                {"sslmode": ("require",)},
+                id="postgres",
+            ),
+            pytest.param(
+                PostgresDsn,
+                "postgresql+asyncpg://localhost/db?ssl=require",
+                {"ssl": ("require",)},
+                id="postgres-driver",
+            ),
+            pytest.param(
+                CustomDsn,
+                "custom://example.test/path?a=1&a=2",
+                {"a": ("1", "2")},
+                id="custom-subclass",
+            ),
+        ],
+    )
+    def test_query_params_parsed(
+        self, dsn_type: type[BaseDsn], url: str, expected: dict[str, tuple[str, ...]]
+    ) -> None:
+        """Query parameters are decoded with repeated and blank values preserved."""
+        assert dsn_type(url).query_params == expected
+
+    def test_query_params_are_deeply_immutable(self) -> None:
+        """Neither the mapping nor its value tuples can be mutated."""
+        params = HttpUrl("https://example.test/path?k=v&k=w&flag=").query_params
+
+        assert params["k"] == ("v", "w")
+        assert params["flag"] == ("",)
+
+        mutation_target: Any = params
+        with pytest.raises(TypeError):
+            mutation_target["k"] = ("mutated",)
+
+
+class TestCustomDsnSubclass:
+    """A user-defined BaseDsn subclass is a first-class config field type."""
+
+    def test_custom_dsn_loads_from_environment(self) -> None:
+        """Custom DSN subclasses coerce like the built-in DSN types."""
+
+        class Config(DotEnvConfig):
+            endpoint: CustomDsn = Field()
+
+        config = Config.load_from_dict(
+            {"ENDPOINT": "custom://user:pass@example.test:8080/app?mode=ro"}
+        )
+
+        assert isinstance(config.endpoint, CustomDsn)
+        assert config.endpoint.scheme == "custom"
+        assert config.endpoint.host == "example.test"
+        assert config.endpoint.port == 8080
+        assert config.endpoint.password == "pass"
+        assert config.endpoint.query_params == {"mode": ("ro",)}
+
+    def test_pep695_alias_to_custom_dsn_coerces_and_masks_as_sensitive(self) -> None:
+        """A PEP 695 alias to a custom BaseDsn subclass stays sensitive and coerces cleanly."""
+        assert is_sensitive_type(AliasedCustomDsn) is True
+        assert contains_sensitive_type(AliasedCustomDsn) is True
+        assert contains_sensitive_type(list[AliasedCustomDsn]) is True
+
+        class Config(DotEnvConfig):
+            endpoint: AliasedCustomDsn = Field()
+
+        config = Config.load_from_dict(
+            {"ENDPOINT": "custom://user:hunter2-dsn@example.test:8080/app?mode=ro"}
+        )
+        assert isinstance(config.endpoint, CustomDsn)
+        assert config.endpoint.password == "hunter2-dsn"
+        assert "hunter2-dsn" not in repr(config)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"ENDPOINT": "https://user:hunter2-dsn@example.test/app"})
+
+        err = exc_info.value
+        assert err.error_msg == "Invalid CustomDsn value"
+        assert err.value == SecretStr("**********")
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-dsn")
+
+
 class TestUrlDsnProperties:
     """Test URL/DSN property access."""
 
@@ -1188,6 +1483,29 @@ class TestUnsafeUrlCharacters:
 
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
+
+    def test_bare_base_dsn_missing_scheme_error_names_no_scheme(self) -> None:
+        """Bare BaseDsn accepts any scheme, so its missing-scheme error names none."""
+        with pytest.raises(ValueError) as exc_info:
+            BaseDsn("example.test/path")
+
+        assert str(exc_info.value) == "URL must have a scheme"
+
+    def test_bare_base_dsn_rejects_malformed_scheme_token(self) -> None:
+        """Bare BaseDsn rejects a scheme:// token that urllib.parse could not parse."""
+        with pytest.raises(ValueError) as exc_info:
+            BaseDsn("foo_bar://user:s3cr3t-pw@example.test/path")
+
+        assert str(exc_info.value) == "Invalid URL scheme: foo_bar"
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
+
+    def test_http_url_rejects_malformed_scheme_token(self) -> None:
+        """HttpUrl reports an unparseable scheme:// token as an invalid scheme."""
+        with pytest.raises(ValueError) as exc_info:
+            HttpUrl("http_s://user:s3cr3t-pw@example.test/path")
+
+        assert str(exc_info.value) == "URL scheme must be http or https, got: http_s"
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
 
     @pytest.mark.parametrize(
         ("dsn_type", "url"),
