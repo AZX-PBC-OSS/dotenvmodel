@@ -642,13 +642,14 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 
 ### Load Behavior Knobs
 
-Five behaviors worth knowing before your first `load()`:
+Six behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
 - **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md#exporting-to-the-process-environment) shows the opt-in `DotenvLayer.export_to_environ()` (existing keys win unless `override=True`) and python-dotenv's `load_dotenv()` — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
 - **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).
+- **Programmatic overrides layer above everything.** `load(overrides={"db": {"port": 5433}})` beats the environment cascade and the defaults without mutating `os.environ`; keys are Python field names, a nested section takes a nested mapping, and the tree is validated before any dotfile is read. A bare `reload()` replays the recorded overrides, and `reload(overrides={})` clears them; see [Layered Overrides](docs/guides/loading.md#layered-overrides).
 
 Every load behavior knob resolves through argument > environment variable > default:
 
@@ -904,7 +905,7 @@ config.reload(env="prod")  # Switch to production environment
 The `reload()` method:
 
 - Reloads all fields from environment variables and .env files
-- By default, reuses the same six recorded parameters (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) from the original `load()` call
+- By default, reuses the same six recorded parameters (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) from the original `load()` call and replays any overrides it recorded; `reload(overrides={...})` replaces them and `reload(overrides={})` clears them
 - Allows overriding any parameter by passing new values
 - Validates all fields and raises errors if validation fails
 - Fails atomically: a reload that raises leaves every field binding, custom-attribute binding, `__slots__` binding, and recorded parameter unchanged — the reload is staged on a clone and committed only after `post_load()` succeeds (see [Reloading Configuration](docs/guides/loading.md#reloading-configuration) for the shared-object boundary)

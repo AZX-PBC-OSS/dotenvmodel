@@ -1,18 +1,24 @@
-"""Behavioural tests for immutable `with_overrides()` copies.
+"""Behavioural tests for immutable `with_overrides()` copies and layered load overrides.
 
 Covers the override contract end to end: the accepted argument forms and
 field-name-only key rule, independent cloning of the instance and every nested
 section, selective validation and bottom-up `post_load()` ordering, exact-`str`
 versus already-typed adoption (including collections, paths, secrets, and DSNs),
-leaf-local provenance updates, and sensitive-value masking.
+leaf-local provenance updates, and sensitive-value masking. Also covers
+`load(overrides=...)` layering above the environment/dotfile cascade, its
+pre-I/O validation, and the secret-safe `_RecordedOverrides` snapshot a layered
+load keeps for `reload()`.
 """
 
+import copy
 import gc
 import logging
+import pickle
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -24,6 +30,7 @@ from dotenvmodel import (
     Field,
     HttpUrl,
     Json,
+    LoadParams,
     PostgresDsn,
     SecretStr,
     ValidatorContext,
@@ -70,6 +77,26 @@ class AliasedRoot(DotEnvConfig):
 
 def _loaded_root() -> Root:
     return Root.load_from_dict({"OVR_NAME": "base", "OVR_SECTION_PORT": "11"})
+
+
+class LayeredSection(DotEnvConfig):
+    """Nested section whose siblings must stay on the environment cascade."""
+
+    env_prefix = "LAYERED_SECTION_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=10)
+    region: str = Field(default="local")
+
+
+class LayeredRoot(DotEnvConfig):
+    """Root covering scalars, a sensitive plain string, a dict, and a section."""
+
+    env_prefix = "LAYERED_"
+    name: str = Field(default="root")
+    debug: bool = Field(default=False)
+    token: str = Field(default="default-token", sensitive=True)
+    labels: dict[str, str] = Field(default_factory=dict)
+    section: LayeredSection = Field(default_factory=LayeredSection)
 
 
 class TestArgumentForms:
@@ -1267,3 +1294,397 @@ class TestProvenanceAndPostLoad:
             config.with_overrides({"strict": {"port": 0}})
 
         assert config.strict.port == 10
+
+
+class TestLayeredLoadOverrides:
+    """`load(overrides=...)` layers above the environment/dotfile cascade."""
+
+    @pytest.mark.parametrize("layer_policy", [False, True], ids=["env-first", "dotfiles-first"])
+    def test_overrides_beat_both_cascade_layers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layer_policy: bool
+    ) -> None:
+        monkeypatch.setenv("LAYERED_NAME", "from-env")
+        (tmp_path / ".env").write_text("LAYERED_NAME=from-file\n")
+
+        config = LayeredRoot.load(
+            env_dir=tmp_path, override=layer_policy, overrides={"name": "from-override"}
+        )
+
+        assert config.name == "from-override"
+        assert config.field_sources["name"] == "override"
+        assert config.fields_set == frozenset({"name"})
+
+    def test_partial_nested_override_leaves_siblings_on_their_own_layers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LAYERED_SECTION_HOST", "env-host")
+        monkeypatch.setenv("LAYERED_SECTION_PORT", "2222")
+        (tmp_path / ".env").write_text("LAYERED_SECTION_REGION=eu\n")
+
+        config = LayeredRoot.load(env_dir=tmp_path, overrides={"section": {"port": 5433}})
+
+        assert config.section.port == 5433
+        assert config.section.host == "env-host"
+        assert config.section.region == "eu"
+        assert dict(config.section.field_sources) == {
+            "host": "environ",
+            "port": "override",
+            "region": "dotenv",
+        }
+        # Leaf-local: the section container field appears on neither map.
+        assert dict(config.field_sources) == {
+            "name": "default",
+            "debug": "default",
+            "token": "default",
+            "labels": "default",
+        }
+
+    def test_exact_string_override_takes_the_raw_string_pipeline(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"section": {"port": "5433"}})
+
+        assert config.section.port == 5433
+        assert config.section.field_sources["port"] == "override"
+
+    def test_exact_string_override_runs_before_and_after_hooks(self) -> None:
+        seen: list[str] = []
+
+        class Hooked(DotEnvConfig):
+            env_prefix = "LAYERED_HOOK_"
+            text: str = Field(default="default")
+
+            @field_validator("text", mode="before")
+            def record_before(self, value: str, ctx: ValidatorContext) -> str:
+                seen.append(value)
+                return value.upper()
+
+            @field_validator("text")
+            def record_after(self, value: str, ctx: ValidatorContext) -> str:
+                seen.append(f"after:{value}")
+                return f"{value}!"
+
+        config = Hooked.load(read_dotfiles=False, overrides={"text": "lower"})
+
+        assert config.text == "LOWER!"
+        assert seen == ["lower", "after:LOWER"]
+        assert config.field_sources["text"] == "override"
+
+    def test_typed_override_skips_before_hooks_and_runs_after_hooks(self) -> None:
+        class Hooked(DotEnvConfig):
+            env_prefix = "LAYERED_TYPED_"
+            number: int = Field(default=1)
+
+            @field_validator("number", mode="before")
+            def reject_non_strings(self, value: str, ctx: ValidatorContext) -> str:
+                # Raises AttributeError if an already-typed value reaches it.
+                return value.strip()
+
+            @field_validator("number")
+            def double(self, value: int, ctx: ValidatorContext) -> int:
+                return value * 2
+
+        config = Hooked.load(read_dotfiles=False, overrides={"number": 7})
+
+        assert config.number == 14
+        assert config.field_sources["number"] == "override"
+
+    def test_blank_override_falls_back_to_the_field_default(self) -> None:
+        class Numbers(DotEnvConfig):
+            env_prefix = "LAYERED_BLANK_"
+            number: int = Field(default=5)
+
+        config = Numbers.load(read_dotfiles=False, overrides={"number": ""})
+
+        assert config.number == 5
+        assert config.field_sources["number"] == "default"
+        assert config.fields_set == frozenset()
+
+    def test_blank_override_resolves_a_template_default_from_the_load_layer(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("BASE_PORT=7000\n")
+
+        class Templated(DotEnvConfig):
+            env_prefix = "LAYERED_TEMPLATE_"
+            port: int = Field(default="${BASE_PORT}")
+
+        config = Templated.load(env_dir=tmp_path, overrides={"port": ""})
+
+        assert config.port == 7000
+        assert config.field_sources["port"] == "default"
+
+    def test_override_satisfies_a_required_field(self) -> None:
+        class Required(DotEnvConfig):
+            env_prefix = "LAYERED_REQUIRED_"
+            host: str = Field()
+
+        config = Required.load(read_dotfiles=False, overrides={"host": "from-override"})
+
+        assert config.host == "from-override"
+        assert config.field_sources["host"] == "override"
+
+    def test_post_load_sees_the_override_provenance(self) -> None:
+        seen: list[dict[str, str]] = []
+
+        class Observed(DotEnvConfig):
+            env_prefix = "LAYERED_OBS_"
+            port: int = Field(default=1)
+
+            def post_load(self) -> None:
+                seen.append(dict(self.field_sources))
+
+        Observed.load(read_dotfiles=False, overrides={"port": 9000})
+
+        assert seen == [{"port": "override"}]
+
+    def test_typed_override_still_runs_built_in_constraints(self) -> None:
+        class Bounded(DotEnvConfig):
+            env_prefix = "LAYERED_BOUNDED_"
+            port: int = Field(default=1, ge=1, le=100)
+
+        with pytest.raises(ConstraintViolationError):
+            Bounded.load(read_dotfiles=False, overrides={"port": 500})
+
+
+class TestLayeredOverrideValidation:
+    """A malformed override tree fails before any dotfile is read."""
+
+    def test_unknown_key_fails_before_reading_dotfiles(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="unknown override field 'missing'"):
+            LayeredRoot.load(env_dir=tmp_path / "missing", overrides={"missing": 1})
+
+    def test_dotted_path_fails_before_reading_dotfiles(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="dotted path"):
+            LayeredRoot.load(env_dir=tmp_path / "missing", overrides={"section.port": 1})
+
+    def test_unknown_nested_key_fails_before_reading_dotfiles(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="unknown override field 'wrong'"):
+            LayeredRoot.load(env_dir=tmp_path / "missing", overrides={"section": {"wrong": 1}})
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            pytest.param("nested", id="str"),
+            pytest.param(3, id="int"),
+            pytest.param(LayeredSection(), id="section-instance"),
+        ],
+    )
+    def test_non_mapping_section_fails_before_reading_dotfiles(
+        self, tmp_path: Path, value: object
+    ) -> None:
+        with pytest.raises(TypeError, match="section"):
+            LayeredRoot.load(env_dir=tmp_path / "missing", overrides={"section": value})
+
+    def test_non_mapping_overrides_fails_before_reading_dotfiles(self, tmp_path: Path) -> None:
+        with pytest.raises(TypeError, match="list"):
+            LayeredRoot.load(
+                env_dir=tmp_path / "missing",
+                overrides=cast(Any, [("name", "positional")]),
+            )
+
+
+class TestOverridesStayOffOtherEntryPoints:
+    """Only `load()` and `reload()` layer overrides.
+
+    Each call is cast to ``Any`` on purpose: the runtime signature is the subject,
+    and the type checker rejects the very call the test asserts fails.
+    """
+
+    def test_load_params_does_not_accept_overrides(self, tmp_path: Path) -> None:
+        load_params = cast(Any, LoadParams)
+
+        with pytest.raises(TypeError, match="overrides"):
+            load_params(
+                env="dev",
+                override=False,
+                env_dir=tmp_path,
+                read_dotfiles=True,
+                load_local=True,
+                read_environ=True,
+                overrides={},
+            )
+
+    def test_cached_does_not_accept_overrides(self) -> None:
+        cached = cast(Any, LayeredRoot.cached)
+
+        with pytest.raises(TypeError, match="overrides"):
+            cached(overrides={})
+
+    def test_load_from_dict_does_not_accept_overrides(self) -> None:
+        load_from_dict = cast(Any, LayeredRoot.load_from_dict)
+
+        with pytest.raises(TypeError, match="overrides"):
+            load_from_dict({}, overrides={})
+
+
+class TestRecordedOverrides:
+    """The snapshot a layered load keeps for `reload()` is value-free and copyable."""
+
+    def test_repr_renders_field_paths_and_never_values(self) -> None:
+        config = LayeredRoot.load(
+            read_dotfiles=False,
+            overrides={"token": "s3cr3t-token", "section": {"port": 5433}},
+        )
+
+        rendered = repr(config._load_overrides)
+
+        assert "s3cr3t-token" not in rendered
+        assert "5433" not in rendered
+        assert "token" in rendered
+        assert "section.port" in rendered
+
+        with pytest.raises(TypeError, match="recorded overrides") as exc_info:
+            pickle.dumps(config)
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-token")
+
+    def test_pickle_guard_detaches_an_ambient_exception(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"token": "s3cr3t-token"})
+
+        try:
+            raise ValueError("ambient failure containing s3cr3t-token")
+        except ValueError:
+            with pytest.raises(TypeError, match="recorded overrides") as exc_info:
+                pickle.dumps(config)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-token")
+
+    def test_repr_does_not_descend_into_a_container_valued_leaf(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"labels": {"secret-key": "1"}})
+
+        rendered = repr(config._load_overrides)
+
+        assert "labels" in rendered
+        assert "secret-key" not in rendered
+
+    def test_deepcopy_preserves_values_and_replays_the_record(self) -> None:
+        config = LayeredRoot.load(
+            read_dotfiles=False, overrides={"name": "over", "section": {"port": 5433}}
+        )
+
+        clone = copy.deepcopy(config)
+
+        assert clone is not config
+        assert clone.name == "over"
+        assert clone.section.port == 5433
+        clone.reload()
+        assert clone.name == "over"
+        assert clone.section.port == 5433
+
+    def test_copy_records_its_own_overrides_for_reload(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False)
+
+        clone = config.with_overrides(name="derived")
+
+        # Only the copy holds a snapshot, so it is the one that refuses pickling.
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(clone)
+        assert pickle.loads(pickle.dumps(config)).name == "root"
+        clone.reload()
+        assert clone.name == "derived"
+        assert config.name == "root"
+
+    def test_copy_layers_nested_overrides_onto_the_recorded_load(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"section": {"port": 5433}})
+
+        clone = config.with_overrides({"section": {"host": "derived-host"}})
+
+        assert clone.section.port == 5433
+        assert clone.section.host == "derived-host"
+        rendered = repr(clone._load_overrides)
+        assert "section.port" in rendered
+        assert "section.host" in rendered
+        clone.reload()
+        assert clone.section.port == 5433
+        assert clone.section.host == "derived-host"
+        assert config.section.host == "localhost"
+
+    def test_override_free_copy_keeps_the_source_record(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"name": "loaded"})
+
+        clone = config.with_overrides()
+
+        clone.reload()
+        assert clone.name == "loaded"
+        assert config.name == "loaded"
+
+    def test_dict_typed_override_replaces_its_recorded_value(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"labels": {"a": "1"}})
+
+        clone = config.with_overrides({"labels": {"b": "2"}})
+
+        assert clone.labels == {"b": "2"}
+        clone.reload()
+        assert clone.labels == {"b": "2"}
+
+    def test_nested_empty_override_tree_does_not_block_pickling(self) -> None:
+        config = LayeredRoot.load(read_dotfiles=False, overrides={"section": {}})
+
+        restored = pickle.loads(pickle.dumps(config))
+
+        assert restored.section.port == 10
+        assert restored.section.host == "localhost"
+
+    def test_failed_copy_override_preserves_the_source_record(self) -> None:
+        class Bounded(DotEnvConfig):
+            env_prefix = "LAYERED_COPY_BOUNDED_"
+            port: int = Field(default=1, ge=1, le=100)
+
+        config = Bounded.load(read_dotfiles=False, overrides={"port": 50})
+        recorded = config._load_overrides
+
+        with pytest.raises(ConstraintViolationError):
+            config.with_overrides(port=500)
+
+        assert config.port == 50
+        assert config._load_overrides is recorded
+        config.reload()
+        assert config.port == 50
+
+    def test_copy_replays_the_raw_override_rather_than_the_hook_result(self) -> None:
+        class Hooked(DotEnvConfig):
+            env_prefix = "LAYERED_COPY_HOOK_"
+            text: str = Field(default="default")
+
+            @field_validator("text", mode="before")
+            def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+            @field_validator("text")
+            def decorate(self, value: str, ctx: ValidatorContext) -> str:
+                return f"{value}!"
+
+        config = Hooked.load(read_dotfiles=False)
+        clone = config.with_overrides(text="lower")
+        assert clone.text == "LOWER!"
+
+        clone.reload()
+
+        assert clone.text == "LOWER!"
+        assert config.text == "default!"
+
+    def test_read_only_mappings_are_accepted_and_replayed(self) -> None:
+        overrides = MappingProxyType(
+            {"name": "read-only", "section": MappingProxyType({"port": 5433})}
+        )
+
+        config = LayeredRoot.load(read_dotfiles=False, overrides=overrides)
+
+        assert config.name == "read-only"
+        assert config.section.port == 5433
+        config.reload()
+        assert config.name == "read-only"
+        assert config.section.port == 5433
+
+    def test_secret_collection_override_is_snapshotted_without_pickling(self) -> None:
+        class Secrets(DotEnvConfig):
+            env_prefix = "LAYERED_SECRETS_"
+            tokens: list[SecretStr] = Field(default_factory=list)
+
+        config = Secrets.load(read_dotfiles=False, overrides={"tokens": [SecretStr("s3cr3t")]})
+
+        # The snapshot deep-copies the list, which reaches each SecretStr's own
+        # deepcopy; a pickle-based copy would trip its anti-serialization guard.
+        assert repr(config._load_overrides) == "_RecordedOverrides(tokens)"
+        config.reload()
+        assert [token.get_secret_value() for token in config.tokens] == ["s3cr3t"]

@@ -11,10 +11,16 @@ Each instance also reports its load state through the read-only `is_loaded`
 boolean, its leaf-local `field_sources` mapping (each direct field's
 [`FieldSource`][dotenvmodel.config.FieldSource]), and `fields_set` — the leaf
 fields an external source supplied. The three are visible inside `post_load()`,
-are committed atomically by `reload()`, and are preserved by pickling.
+are committed atomically by `reload()`, and survive pickle round trips whenever
+the instance's field values are otherwise picklable.
 
 `with_overrides()` derives an independent copy of a loaded instance with only
 the named fields changed, keeping untouched values and provenance and running
 `post_load()` on the copy.
+
+`load(overrides=...)` and `reload(overrides=...)` layer a partial programmatic
+override tree above the environment/dotfile cascade and the field defaults,
+validating its shape before any dotfile is read. The applied tree is recorded
+privately and replayed by a bare `reload()`; `reload(overrides={})` clears it.
 
 ::: dotenvmodel.config

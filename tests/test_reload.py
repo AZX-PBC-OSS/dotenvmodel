@@ -1,7 +1,9 @@
 """Tests for config reload functionality."""
 
 import gc
+import pickle
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -17,6 +19,24 @@ from dotenvmodel import (
 )
 from dotenvmodel.types import PostgresDsn, SecretStr
 from tests.conftest import assert_secret_absent_from_chain
+
+
+class ReloadSection(DotEnvConfig):
+    """Nested section for the override-replay behaviour."""
+
+    env_prefix = "RLD_SECTION_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=10)
+
+
+class ReloadRoot(DotEnvConfig):
+    """Module-level, picklable root for the recorded-overrides contract."""
+
+    env_prefix = "RLD_"
+    name: str = Field(default="root")
+    debug: bool = Field(default=False)
+    tags: list[str] = Field(default_factory=list)
+    section: ReloadSection = Field(default_factory=ReloadSection)
 
 
 class TestReload:
@@ -1122,3 +1142,283 @@ class TestReloadSensitiveCollectionAtomicity:
         monkeypatch.setenv("REPLICAS", "primary=postgresql://db:pw-three@standby.example.com/app")
         assert config.reload() is config
         assert config.replicas == {"primary": "postgresql://db:pw-three@standby.example.com/app"}
+
+
+class TestReloadOverrides:
+    """`reload(overrides=...)` retention, replacement, clearing, and rollback."""
+
+    def test_bare_reload_replays_the_recorded_overrides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("RLD_NAME", "from-env")
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "from-override"})
+
+        monkeypatch.setenv("RLD_NAME", "changed-env")
+        config.reload()
+
+        assert config.name == "from-override"
+        assert config.field_sources["name"] == "override"
+
+    def test_bare_reload_still_refreshes_non_overridden_fields(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "from-override"})
+
+        monkeypatch.setenv("RLD_DEBUG", "true")
+        config.reload()
+
+        assert config.debug is True
+        assert config.field_sources["debug"] == "environ"
+        assert config.name == "from-override"
+
+    def test_bare_reload_replays_a_partial_nested_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("RLD_SECTION_HOST", "env-host")
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"section": {"port": 9000}})
+
+        config.reload()
+
+        assert config.section.port == 9000
+        assert config.section.host == "env-host"
+        assert dict(config.section.field_sources) == {"host": "environ", "port": "override"}
+
+    def test_bare_reload_replays_a_typed_override_through_the_hooks(self) -> None:
+        class Hooked(DotEnvConfig):
+            env_prefix = "RLD_HOOK_"
+            number: int = Field(default=1)
+
+            @field_validator("number", mode="before")
+            def reject_non_strings(self, value: str, ctx: ValidatorContext) -> str:
+                return value.strip()
+
+            @field_validator("number")
+            def double(self, value: int, ctx: ValidatorContext) -> int:
+                return value * 2
+
+        config = Hooked.load(read_dotfiles=False, overrides={"number": 7})
+        assert config.number == 14
+
+        config.reload()
+
+        # The raw override is replayed, not the post-hook value doubled again.
+        assert config.number == 14
+
+    def test_empty_overrides_clear_the_record_and_restore_pickling(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("RLD_NAME", "from-env")
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "from-override"})
+        with pytest.raises(TypeError, match="recorded overrides"):
+            pickle.dumps(config)
+
+        config.reload(overrides={})
+
+        assert config.name == "from-env"
+        assert config.field_sources["name"] == "environ"
+        restored = pickle.loads(pickle.dumps(config))
+        assert restored.name == "from-env"
+
+    def test_new_overrides_replace_the_record_atomically(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("RLD_NAME=from-file\n")
+        config = ReloadRoot.load(env_dir=tmp_path, overrides={"name": "first"})
+
+        config.reload(overrides={"section": {"port": 9000}})
+
+        assert config.name == "from-file"
+        assert config.section.port == 9000
+        assert config.section.host == "localhost"
+        config.reload()
+        assert config.name == "from-file"
+        assert config.section.port == 9000
+
+    def test_failed_reload_keeps_values_provenance_and_record(self) -> None:
+        class Strict(DotEnvConfig):
+            env_prefix = "RLD_STRICT_"
+            port: int = Field(default=1, ge=1, le=100)
+
+        config = Strict.load(read_dotfiles=False, overrides={"port": 50})
+        loaded_with = config.loaded_with()
+
+        with pytest.raises(ConstraintViolationError):
+            config.reload(overrides={"port": 500})
+
+        assert config.port == 50
+        assert config.field_sources["port"] == "override"
+        assert config.loaded_with() == loaded_with
+        config.reload()
+        assert config.port == 50
+
+    def test_failed_adoption_of_a_new_tree_keeps_the_previous_record(self) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "first"})
+
+        with pytest.raises(TypeCoercionError):
+            config.reload(overrides={"section": {"port": "not-a-number"}})
+
+        assert config.name == "first"
+        assert config.section.port == 10
+        config.reload()
+        assert config.name == "first"
+
+    def test_invalid_override_tree_fails_before_reading_dotfiles(self, tmp_path: Path) -> None:
+        config = ReloadRoot.load(env_dir=tmp_path, overrides={"name": "first"})
+        recorded = config._load_overrides
+
+        with pytest.raises(ValueError, match="unknown override field 'unknown'"):
+            config.reload(env_dir=tmp_path / "missing", overrides={"unknown": 1})
+
+        assert config.is_loaded is True
+        assert config.name == "first"
+        assert config._load_overrides is recorded
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param([], id="root-list"),
+            pytest.param({"section": 3}, id="nested-scalar"),
+        ],
+    )
+    def test_invalid_override_containers_fail_before_reading_dotfiles(
+        self, tmp_path: Path, overrides: object
+    ) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "first"})
+        recorded = config._load_overrides
+
+        with pytest.raises(TypeError):
+            config.reload(
+                env_dir=tmp_path / "missing",
+                read_dotfiles=True,
+                overrides=cast(Any, overrides),
+            )
+
+        assert config.name == "first"
+        assert config._load_overrides is recorded
+
+    def test_replay_ignores_later_mutation_of_the_callers_mapping(self) -> None:
+        tags = ["one"]
+        overrides: dict[str, Any] = {"tags": tags, "section": {"port": 5433}}
+        config = ReloadRoot.load(read_dotfiles=False, overrides=overrides)
+
+        tags.append("late")
+        overrides["name"] = "late"
+        cast(dict[str, Any], overrides["section"])["port"] = 9999
+
+        config.reload()
+
+        assert config.tags == ["one"]
+        assert config.name == "root"
+        assert config.section.port == 5433
+
+    @pytest.mark.parametrize("overrides", [None, {}], ids=["absent", "empty"])
+    def test_override_free_config_remains_picklable(
+        self, overrides: dict[str, object] | None
+    ) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides=overrides)
+
+        restored = pickle.loads(pickle.dumps(config))
+
+        assert restored.is_loaded is True
+        assert restored.name == "root"
+        assert restored.section.is_loaded is True
+
+    def test_nested_empty_replacement_clears_the_record_and_restores_pickling(self) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "from-override"})
+
+        config.reload(overrides={"section": {}})
+
+        assert config.name == "root"
+        assert config.section.port == 10
+        assert pickle.loads(pickle.dumps(config)).name == "root"
+
+    @pytest.mark.parametrize(
+        "replacement", [{"name": "reject"}, {}], ids=["replacement", "clearing"]
+    )
+    def test_post_load_failure_preserves_the_previous_record(
+        self, monkeypatch: pytest.MonkeyPatch, replacement: dict[str, object]
+    ) -> None:
+        class Strict(DotEnvConfig):
+            env_prefix = "RLD_POST_LOAD_RECORD_"
+            name: str = Field(default="default")
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.name == "reject":
+                    return [
+                        ValidationError(field_name="name", value=self.name, error_msg="rejected")
+                    ]
+                return None
+
+        config = Strict.load(read_dotfiles=False, overrides={"name": "first"})
+        recorded = config._load_overrides
+        loaded_with = config.loaded_with()
+        monkeypatch.setenv("RLD_POST_LOAD_RECORD_NAME", "reject")
+
+        with pytest.raises(ValidationError, match="rejected"):
+            config.reload(overrides=replacement)
+
+        assert config.name == "first"
+        assert config.field_sources["name"] == "override"
+        assert config.loaded_with() is loaded_with
+        assert config._load_overrides is recorded
+        monkeypatch.delenv("RLD_POST_LOAD_RECORD_NAME")
+        config.reload()
+        assert config.name == "first"
+
+    def test_io_failure_preserves_the_previous_record_and_load_parameters(
+        self, tmp_path: Path
+    ) -> None:
+        config = ReloadRoot.load(read_dotfiles=False, overrides={"name": "first"})
+        recorded = config._load_overrides
+        loaded_with = config.loaded_with()
+
+        with pytest.raises(FileNotFoundError):
+            config.reload(
+                env_dir=tmp_path / "missing",
+                read_dotfiles=True,
+                overrides={"name": "second"},
+            )
+
+        assert config.name == "first"
+        assert config._load_overrides is recorded
+        assert config.loaded_with() is loaded_with
+        config.reload()
+        assert config.name == "first"
+        assert config.loaded_with() == loaded_with
+
+    def test_clearing_a_required_override_rolls_back_when_the_field_is_missing(self) -> None:
+        class Required(DotEnvConfig):
+            env_prefix = "RLD_REQUIRED_RECORD_"
+            host: str = Field()
+
+        config = Required.load(read_dotfiles=False, overrides={"host": "from-override"})
+        recorded = config._load_overrides
+
+        with pytest.raises(MissingFieldError):
+            config.reload(overrides={})
+
+        assert config.host == "from-override"
+        assert config.field_sources["host"] == "override"
+        assert config._load_overrides is recorded
+        config.reload()
+        assert config.host == "from-override"
+
+    def test_bare_reload_replays_an_exact_string_override_through_the_hooks(self) -> None:
+        class Hooked(DotEnvConfig):
+            env_prefix = "RLD_STR_HOOK_"
+            text: str = Field(default="default")
+
+            @field_validator("text", mode="before")
+            def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+            @field_validator("text")
+            def decorate(self, value: str, ctx: ValidatorContext) -> str:
+                return f"{value}!"
+
+        config = Hooked.load(read_dotfiles=False, overrides={"text": "lower"})
+        assert config.text == "LOWER!"
+
+        config.reload()
+
+        # The raw string is replayed, not the decorated "LOWER!" (which would
+        # become "LOWER!!" if the post-hook value had been recorded).
+        assert config.text == "LOWER!"

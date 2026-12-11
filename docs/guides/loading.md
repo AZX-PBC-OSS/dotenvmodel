@@ -44,6 +44,37 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
     load_dotenv("/app/config/.env", override=True)
     ```
 
+## Layered Overrides
+
+`load()` takes an `overrides` mapping that is layered **above** the environment cascade and the field defaults, without mutating `os.environ`:
+
+```python
+config = AppConfig.load(overrides={"debug": True, "db": {"port": 5433}})
+```
+
+Precedence becomes `overrides > process environment / .env cascade > field default`, whatever `override` and `read_environ` resolve to. Keys are **Python field names** — never environment variable names, and never dotted paths. A nested section takes a nested mapping, and only the fields it names are overridden, so its siblings keep resolving from the cascade with their own provenance:
+
+```python
+class Database(DotEnvConfig):
+    env_prefix = "APP_DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    db: Database = Field(default_factory=Database)
+
+
+config = AppConfig.load(overrides={"db": {"port": 5433}})
+assert config.db.port == 5433
+assert dict(config.db.field_sources) == {"host": "default", "port": "override"}
+```
+
+An override value is either an exact `str` — which takes the full raw-string pipeline (`mode="before"` hooks, strip, URL unquoting, coercion, the blank-value default fallback, constraints, and `mode="after"` hooks) — or an already-typed value adopted strictly: `SecretStr` and DSN values stay wrapped, `bool` never satisfies an `int` field, `None` needs an `Optional` field, and collections are copied element by element. This is the same value contract [`with_overrides()`](testing.md#derived-fixtures-with-with_overrides) documents. A blank value that falls back to a `${VAR}` string default resolves it against the same layer this load read, exactly as a load without the override would.
+
+The override tree is validated **before any dotfile is read**, so an unknown key, a dotted path such as `"db.port"`, or a non-mapping section raises `ValueError` / `TypeError` even when `env_dir` does not exist. Overrides are a property of `load()` and `reload()` only: `load_from_dict()`, `cached()`, and `LoadParams` take no `overrides` argument.
+
 ## Inspecting Load State and Provenance
 
 Every instance exposes read-only load state, so callers — and `post_load()` hooks — can tell what was loaded without re-deriving precedence:
@@ -588,9 +619,34 @@ config.reload(override=False)
 config.reload(read_dotfiles=False)
 ```
 
+### Overrides Across Reloads
+
+Layered overrides are recorded on the instance they were applied to, so a bare `reload()` replays them the same way it replays the six load parameters — a hot-reloaded config keeps its programmatic layer instead of silently dropping back to the environment cascade:
+
+```python
+config = AppConfig.load(overrides={"db": {"port": 5433}})
+
+# ... APP_DB_HOST changes in the environment ...
+config.reload()
+assert config.db.port == 5433  # the override is still applied
+assert config.db.host != "localhost"  # its siblings are refreshed
+```
+
+A `reload()` that passes `overrides` replaces the whole tree once it succeeds; `reload(overrides={})` clears it explicitly and reloads from the cascade and defaults alone.
+
+```python
+# Replace the recorded overrides
+config.reload(overrides={"debug": True})
+
+# Drop them and go back to the cascade
+config.reload(overrides={})
+```
+
+Override values are held privately and render as field paths only (`_RecordedOverrides(db.port)`), never as values. Because the snapshot retains caller-supplied values in their original Python form, including plain strings for sensitive fields, a config that has recorded overrides refuses to be pickled: `pickle.dumps(config)` raises `TypeError` until `reload(overrides={})` clears them. Without recorded overrides, this guard does not apply; existing type-specific restrictions such as `SecretStr`'s pickle guard are unchanged. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
+
 !!! info "A failed reload is atomic for instance state"
 
-    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, recorded load parameters, and provenance (`is_loaded`, `field_sources`, `fields_set`) are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
+    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, recorded load parameters, recorded overrides, and provenance (`is_loaded`, `field_sources`, `fields_set`) are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
 
     Both instance-bound `@field_validator` methods and `post_load()` execute against that temporary staging clone during `reload()`, not your live instance, and the clone's attributes are cleared once `reload()` completes. Hooks must not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks — register the instance after `load()` or `reload()` returns instead.
 

@@ -80,9 +80,7 @@ schema:
 
 ```python
 def test_worker_uses_the_configured_pool_size() -> None:
-    settings = Settings.load_from_dict(
-        {"DATABASE_URL": "sqlite:///:memory:", "PORT": "9000"}
-    )
+    settings = Settings.load_from_dict({"DATABASE_URL": "sqlite:///:memory:", "PORT": "9000"})
 
     small_pool = settings.with_overrides(port=9100)
 

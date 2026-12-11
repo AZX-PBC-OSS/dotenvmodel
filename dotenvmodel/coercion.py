@@ -437,7 +437,7 @@ def _adopt_override_value(
     Exact ``str`` values reach this function only as collection elements or
     mapping keys, where they must match the declared element type (a ``str``
     element is valid for ``list[str]``, never for ``list[SecretStr]``). A
-    top-level override value is routed by `with_overrides()` first: an exact
+    top-level override value is routed by `_process_override()` first: an exact
     ``str`` takes the raw-string pipeline in `_process_field()` instead.
 
     Args:
