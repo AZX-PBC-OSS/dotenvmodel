@@ -930,6 +930,40 @@ class TestScopeGuards:
 
         assert "_UnprefixedConfig" in str(exc_info.value)
 
+    def test_rejection_never_suggests_the_class_level_scope_setting(self, tmp_path: Path) -> None:
+        """The scan owns its sources, so it points at them, not at a class knob."""
+        with pytest.raises(ValueError, match="has no env_prefix") as exc_info:
+            find_unknown_env_vars([_UnprefixedConfig], env_dir=tmp_path / "missing")
+
+        assert "extra_policy_scope" not in str(exc_info.value)
+
+    def test_dotenv_scoped_class_is_still_scanned_in_the_ambient_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A class's `extra_policy_scope` narrows its own load, not this scan."""
+
+        class DotenvOnly(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        monkeypatch.setenv("APP_PROT", "9090")
+
+        reports = find_unknown_env_vars([DotenvOnly], read_dotfiles=False)
+
+        assert [report.name for report in reports] == ["APP_PROT"]
+
+    def test_dotenv_scope_does_not_relax_the_ambient_scan_scope_guard(self) -> None:
+        class DotenvOnly(DotEnvConfig):
+            extra_policy_scope = "dotenv"
+            name: str = Field(default="app")
+
+        with pytest.raises(ValueError, match="has no env_prefix") as exc_info:
+            find_unknown_env_vars([DotenvOnly], read_dotfiles=False)
+
+        assert "extra_policy_scope" not in str(exc_info.value)
+
     def test_every_root_is_validated_independently(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

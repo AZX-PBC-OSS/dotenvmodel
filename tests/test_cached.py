@@ -48,6 +48,21 @@ class TestCached:
 
         assert first is second
 
+    def test_cold_cache_loads_an_unprefixed_dotenv_scoped_config(self, monkeypatch) -> None:
+        """A dotenv-only scope lets an unprefixed config be cache-loaded."""
+
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=8000)
+
+        monkeypatch.setenv("PORT_TYPO", "1")
+
+        config = Config.cached(read_dotfiles=False)
+
+        assert config.port == 8000
+        assert Config.cached() is config
+
     def test_env_read_only_once(self, monkeypatch) -> None:
         """cached() does not re-read the environment after the first call."""
 

@@ -504,7 +504,7 @@ A `ClassVar` declaration behaves as ordinary Python class state:
 
 ### Overriding the Built-in Class-Level Knobs
 
-`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_ignored_vars`, and `extra_ignored_prefixes` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
+`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, and `extra_ignored_prefixes` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
 
 ```python
 from typing import ClassVar, Literal
@@ -515,6 +515,7 @@ from dotenvmodel import DotEnvConfig
 class Config(DotEnvConfig):
     env_prefix = "APP_"
     extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "forbid"
+    extra_policy_scope: ClassVar[Literal["all", "dotenv"]] = "dotenv"
 ```
 
 The instance-attribute spelling (`env_prefix: str = "APP_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. Use one of the two forms above so the override stays type-checked.

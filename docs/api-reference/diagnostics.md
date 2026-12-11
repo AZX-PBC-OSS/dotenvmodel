@@ -45,7 +45,10 @@ prefixed one.
 When the scan reads the unbounded ambient process environment (the default),
 every scanned root must bring its own prefix scope, exactly as a strict
 `extra_policy` load requires. Pass an explicit `environ` mapping, or
-`read_environ=False`, to scan a caller-bounded source instead.
+`read_environ=False`, to scan a caller-bounded source instead. The classes'
+`extra_policy_scope` does not apply here: a load can narrow its own scan to the
+dotfiles, but this function always checks the sources its arguments select, so
+`read_environ=False` is the equivalent control.
 
 ## Fail-fast validation
 

@@ -174,7 +174,7 @@ The curated `error_msg` is surfaced on a freshly constructed `ConstraintViolatio
 
 ## UnknownFieldError
 
-Raised when a class with `extra_policy = "forbid"` finds an environment variable in its prefix scope that no field in the config tree reads and no `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix exempts. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
+Raised when a class with `extra_policy = "forbid"` finds an environment variable the load's `extra_policy_scope` checks that no field in the config tree reads and no `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix exempts. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, UnknownFieldError
@@ -226,6 +226,8 @@ class AppConfig(DotEnvConfig):
 ```
 
 Both allowlists match literally and case-sensitively, so genuine typos still raise. A prefix exemption narrows the scan only: it never supplies the prefix scope a strict policy requires. See [Exempting Known Variables](prefixes.md#exempting-known-variables) and [Exempting a Whole Namespace](prefixes.md#exempting-a-whole-namespace) for the matching, inheritance, nested-section, and validation rules.
+
+If the stray variables come from the ambient process environment rather than the application's own `.env` files, narrow the scan instead of listing them: `extra_policy_scope = "dotenv"` checks only the dotfiles (and a `load_from_dict()` dict's keys), so an unprefixed config can keep `read_environ=True` for values while enforcing `forbid` on the variables it owns. See [Checking Only the Config's Own Dotfiles](prefixes.md#checking-only-the-configs-own-dotfiles).
 
 In an application composed of several config classes with overlapping prefix scopes, loading one class with `forbid` can report a sibling's variables as unknown. Run [`find_unknown_env_vars()`](../api-reference/diagnostics.md) across the whole set first and report the names it returns — it uses the same rules, returns `UnknownEnvVar` reports instead of raising, and attributes each name to the source it came from. Prefer it over catching `UnknownFieldError` for a multi-config pre-flight check.
 
@@ -352,7 +354,7 @@ except DotEnvModelError as e:
     sys.exit(1)
 ```
 
-Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environment name (path-traversal protection), and a strict `extra_policy` on a load that reads the process environment without usable prefix scope — no `env_prefix` anywhere in the config tree, or an empty-prefix root container with leaves that would read unprefixed variables — raise plain built-in `ValueError`s, so `except DotEnvModelError` does not catch them.
+Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environment name (path-traversal protection), and a strict `extra_policy` on a load that reads the process environment into its scan (`extra_policy_scope = "all"`) without usable prefix scope — no `env_prefix` anywhere in the config tree, or an empty-prefix root container with leaves that would read unprefixed variables — raise plain built-in `ValueError`s, so `except DotEnvModelError` does not catch them. Those load-time messages also suggest `extra_policy_scope='dotenv'` as the way to keep `read_environ=True` and check only the dotfiles; `find_unknown_env_vars()` never offers that hint, because its sources are its own arguments.
 
 !!! tip "Catching order"
 

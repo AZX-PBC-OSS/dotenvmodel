@@ -518,6 +518,7 @@ def validate_strict_policy_scope(
     schema: ConfigEnvSchema,
     *,
     subject: str,
+    suggest_dotenv_scope: bool = False,
 ) -> None:
     """Reject a tree whose namespace check has no prefix scope to bound it.
 
@@ -531,10 +532,11 @@ def validate_strict_policy_scope(
     prefixed section or declares a non-empty alias).
 
     Callers decide *whether* the check applies — a dotfile-only load and a
-    dict load have caller-bounded candidates — and pass *subject* to say why
-    the scope is required in their own terms, so one predicate serves both a
-    strict `extra_policy` load and a namespace inspection without either
-    misreporting the other's reason.
+    dict load have caller-bounded candidates, and an `extra_policy_scope`
+    restricted to dotfiles excludes the unbounded ambient layer — and pass
+    *subject* to say why the scope is required in their own terms, so one
+    predicate serves both a strict `extra_policy` load and a namespace
+    inspection without either misreporting the other's reason.
 
     Args:
         cls: The root config class whose tree is being loaded or inspected.
@@ -542,6 +544,11 @@ def validate_strict_policy_scope(
         subject: The predicate clause that follows the class name, explaining
             why the tree needs scope — for example
             `"sets extra_policy='forbid'"`.
+        suggest_dotenv_scope: Whether to append a hint naming
+            `extra_policy_scope='dotenv'` as the way to keep reading the
+            process environment for values while checking only the config's
+            own dotfiles. A namespace inspection never sets it, because that
+            scan is controlled by its own arguments rather than by the class.
 
     Raises:
         ValueError: If *cls* has no `env_prefix` and the tree declares either
@@ -549,14 +556,20 @@ def validate_strict_policy_scope(
     """
     if cls.env_prefix:
         return
+    hint = (
+        " To check only the config's own .env files while still reading the process "
+        "environment for values, set extra_policy_scope='dotenv'."
+        if suggest_dotenv_scope
+        else ""
+    )
     if not schema.prefixes:
         raise ValueError(
             f"{cls.__name__} {subject} but has no env_prefix. Unknown-key handling "
             "needs a non-empty env_prefix somewhere in the config tree whenever "
             f"read_environ=True: set it on {cls.__name__} itself (for example "
             "env_prefix='APP_') or on the nested config sections that hold its "
-            "fields; only caller-bounded candidates (a dict load, or "
-            "read_environ=False) can be checked without one."
+            "fields; caller-bounded candidates (a dict load, or "
+            f"read_environ=False) can be checked without one.{hint}"
         )
     if schema.unprefixed_field_names:
         unprefixed = ", ".join(schema.unprefixed_field_names)
@@ -565,7 +578,7 @@ def validate_strict_policy_scope(
             "but these fields would read unprefixed environment variables, so there is "
             f"no prefix scope for them: {unprefixed}. Give each one an explicit alias, "
             "move them into a nested config section with its own env_prefix, or set a "
-            "root env_prefix."
+            f"root env_prefix.{hint}"
         )
 
 

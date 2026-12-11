@@ -995,6 +995,7 @@ def _unknown_env_var_names(
     env_source: Mapping[str, str] | None,
     dotenv_layer: DotenvLayer | None,
     read_environ: bool,
+    extra_policy_scope: Literal["all", "dotenv"],
 ) -> list[str]:
     """Candidate keys in scope that no field in the tree recognises, sorted.
 
@@ -1004,23 +1005,29 @@ def _unknown_env_var_names(
     uses. A dict load's candidates are exactly its keys, before prefix-scope
     filtering; each leaf's Python name is also recognised there, matching
     `load_from_dict()`'s documented field-name fallback. An environment load
-    inspects both value layers — `os.environ` (only when `read_environ`) and
-    the merged dotfile values — even though `override` picks only one as the
-    value source: a key that would be ignored today is still a typo worth
-    reporting.
+    inspects the merged dotfile values and, unless *extra_policy_scope* is
+    `"dotenv"`, the process environment (only when *read_environ*) — even
+    though `override` picks only one of them as the value source: a key that
+    would be ignored today is still a typo worth reporting.
+
+    The scope only narrows which sources are *checked*; it never changes which
+    sources supply field values, so a `"dotenv"` load still reads the process
+    environment for a field with no dotfile value and for `${VAR}` references.
 
     A tree with no boundary of its own has no scope to filter by, so every
     candidate is in scope: either it declares no `env_prefix` anywhere, or its
     empty-prefix root keeps a leaf that reads an unprefixed variable next to
     prefixed child sections. Both cases are reachable for the application's
-    own dotfiles with `read_environ=False` and for validating dict loads
-    (whose candidates the caller's dict bounds); loads that read the process
-    environment are gated by `_check_strict_policy_scope`.
+    own dotfiles with `read_environ=False`, for a `"dotenv"`-scoped load, and
+    for validating dict loads (whose candidates the caller's dict bounds);
+    loads that read the ambient process environment are gated by
+    `_check_strict_policy_scope`.
     """
     if env_source is not None:
         candidates = set(env_source) - schema.dict_field_names
     else:
-        candidates = set(os.environ) if read_environ else set()
+        include_environ = read_environ and extra_policy_scope == "all"
+        candidates = set(os.environ) if include_environ else set()
         if dotenv_layer is not None:
             candidates.update(dotenv_layer.values)
     return filter_unknown_env_vars(candidates, schema)
@@ -1047,7 +1054,9 @@ def _check_unknown_env_vars(
     `extra_ignored_prefixes` are recognised and never reported.
 
     Args:
-        cls: The root config class whose policy governs this load.
+        cls: The root config class whose policy and `extra_policy_scope` govern
+            this load. The scope selects which layers are checked and never
+            changes value loading.
         env_source: The dict of a `load_from_dict()` call, else None.
         dotenv_layer: The merged dotfile layer, or None when the load has no
             file layer (a dict load).
@@ -1055,9 +1064,9 @@ def _check_unknown_env_vars(
             environment load only; a dict load's candidates are its own keys.
         errors: The root load's collected errors; `forbid` appends to it.
         schema: The tree's already-computed `ConfigEnvSchema`, when the caller
-            has one: `load()` / `reload()` compute it once for strict
-            prefix-scope validation and hand it on. `None` computes it here,
-            as a dict load does (an ignored policy returns before either).
+            has one: `load()` / `reload()` compute it once for a strict policy
+            and hand it on. `None` computes it here, as a dict load does (an
+            ignored policy returns before either).
     """
     policy = cls.extra_policy
     if policy == "ignore":
@@ -1075,6 +1084,7 @@ def _check_unknown_env_vars(
         env_source=env_source,
         dotenv_layer=dotenv_layer,
         read_environ=read_environ,
+        extra_policy_scope=cls.extra_policy_scope,
     )
     if not unknown:
         return
@@ -1092,30 +1102,32 @@ def _check_unknown_env_vars(
 def _check_strict_policy_scope(
     cls: "type[DotEnvConfig]", *, read_environ: bool
 ) -> ConfigEnvSchema | None:
-    """Reject a strict `extra_policy` whose load has no prefix scope to check against.
+    """Build a strict load's schema and reject an unscoped ambient scan.
 
-    Only guards process-environment loads (`load()` / `reload()` with
-    `read_environ=True`): `os.environ` is a shared, unbounded namespace, so
-    without a prefix scope every unrelated variable would be reported as
-    unknown. A dotfile-only load is config-owned and needs no prefix, and a
-    dict load's candidates are bounded by the caller's dict.
+    Only guards process-environment scans (`load()` / `reload()` with
+    `read_environ=True` and `extra_policy_scope="all"`): `os.environ` is a
+    shared, unbounded namespace, so without a prefix scope every unrelated
+    variable would be reported as unknown. A dotfile-only load is config-owned
+    and needs no prefix, a dict load's candidates are bounded by the caller's
+    dict, and an `extra_policy_scope="dotenv"` load checks only the dotfiles
+    while still reading the process environment for values.
 
     Args:
         cls: The root config class being loaded.
         read_environ: Whether this load reads the process environment.
 
     Returns:
-        The tree's `ConfigEnvSchema` when strict validation ran and passed, so
-        the caller can reuse it for unknown-key scanning without a second tree
-        walk. `None` when no validation ran — an ignored policy or a
-        `read_environ=False` load.
+        The tree's `ConfigEnvSchema` for every strict policy, so the caller can
+        reuse it for unknown-key scanning without a second tree walk. `None`
+        for an ignored policy.
 
     Raises:
         ValueError: If *cls* sets `extra_policy` to `warn`/`forbid`, the load
-            reads the process environment, and the tree has no prefix scope
-            covering every leaf (see `validate_strict_policy_scope`).
+            reads the process environment, `extra_policy_scope` is `"all"`,
+            and the tree has no prefix scope covering every leaf (see
+            `validate_strict_policy_scope`).
     """
-    if cls.extra_policy == "ignore" or not read_environ:
+    if cls.extra_policy == "ignore":
         return None
     # Cyclic configs raise their existing ValueError from this walk, before
     # any dotfile I/O — the same fail-fast point as the scope check itself.
@@ -1125,7 +1137,13 @@ def _check_strict_policy_scope(
         # _load_fields() reports the bad annotation through _process_field(),
         # preserving the public TypeCoercionError and redacted field value.
         return None
-    validate_strict_policy_scope(cls, schema, subject=f"sets extra_policy={cls.extra_policy!r}")
+    if read_environ and cls.extra_policy_scope == "all":
+        validate_strict_policy_scope(
+            cls,
+            schema,
+            subject=f"sets extra_policy={cls.extra_policy!r}",
+            suggest_dotenv_scope=True,
+        )
     return schema
 
 
@@ -1407,11 +1425,27 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `"ignore"`). `"warn"` logs one names-only warning per load;
             `"forbid"` raises an `UnknownFieldError` per key, aggregated like
             any other validation error. The root class's setting governs its
-            whole nested tree, and whenever the load reads the process
-            environment, `warn`/`forbid` require either a non-empty root
-            `env_prefix`, or an empty-prefix root container with at least one
-            prefixed child section where every leaf sits under a prefixed
-            section or declares a non-empty `alias`.
+            whole nested tree, and whenever the scan includes the process
+            environment (the default `extra_policy_scope="all"`), `warn` /
+            `forbid` require either a non-empty root `env_prefix`, or an
+            empty-prefix root container with at least one prefixed child
+            section where every leaf sits under a prefixed section or
+            declares a non-empty `alias`.
+        extra_policy_scope: Which sources the `extra_policy` scan checks
+            (default `"all"`). `"all"` checks the process environment (when
+            the load reads it) and the merged `.env` values; `"dotenv"`
+            checks only the `.env` values and the keys of a
+            `load_from_dict()` dict, leaving ambient process variables out of
+            the scan. Values are unaffected either way: with
+            `read_environ=True`, process environment values, `override`,
+            `${VAR}` interpolation, and field provenance load exactly as they
+            do under `"all"`. This is what lets an unprefixed config enforce
+            `warn`/`forbid` on its own dotfiles without the prefix scope an
+            ambient scan requires. The root class's setting governs its whole
+            load; a nested section's own value is inert until that section is
+            loaded directly. `find_unknown_env_vars()` deliberately ignores
+            it — that scan's sources are its own `read_environ` /
+            `read_dotfiles` arguments.
         extra_ignored_vars: Exact environment variable names to exempt from
             the `extra_policy` scan (default `frozenset()`, no exemptions).
             Entries are used exactly as written — full, exact, and
@@ -1535,6 +1569,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # Unknown-key policy for this class's load; the root class's value governs
     # its whole nested tree.
     extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "ignore"
+    # Which sources the extra_policy scan checks. "all" (the default) checks
+    # the process environment and the dotfiles; "dotenv" checks only the
+    # dotfiles, so an unprefixed config can keep read_environ=True and still
+    # enforce a strict policy on its own .env files. The root class's setting
+    # governs its whole load, and it never changes which sources supply values.
+    extra_policy_scope: ClassVar[Literal["all", "dotenv"]] = "all"
     # Exact env var names exempted from the extra_policy scan. Used as written
     # (full, exact, case-sensitive) and accumulated across the nested tree;
     # the metaclass validates the declaration at class-definition time.
@@ -2277,8 +2317,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 root, so it covers the whole nested tree without duplicate
                 warnings or errors.
             root_schema: The root tree's `ConfigEnvSchema`, when `load()` /
-                `reload()` already computed it for strict prefix-scope
-                validation. Reused for the unknown-key scan instead of walking
+                `reload()` already computed it for a strict policy. Reused for
+                the unknown-key scan instead of walking
                 the tree again; `None` (dict loads, ignored policy, nested
                 calls) computes it only if the policy actually scans.
             parent_policies: The enclosing section's resolved policies, or
@@ -2594,8 +2634,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 protection), if an override key names no field of the section
                 it applies to (an unknown name, a dotted path such as
                 `"db.port"`, or an environment variable name), or if
-                `extra_policy` is `"warn"`/`"forbid"`, the load reads the
-                process environment, and no prefix scope covers every leaf:
+                `extra_policy` is `"warn"`/`"forbid"`, the default
+                `extra_policy_scope="all"` scans the process environment, and
+                no prefix scope covers every leaf:
                 the root class has no `env_prefix` and the tree declares no
                 nested `env_prefix` (or some leaf would still read an
                 unprefixed, unaliased variable).
@@ -2650,10 +2691,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ=read_environ,
             load_local=load_local,
         )
-        # Reject an unscoped strict policy before any file I/O: with no
-        # prefix scope every process environment variable would look unknown.
-        # The returned schema is the tree walk that check just performed, so
-        # the unknown-key scan below reuses it instead of walking again.
+        # Build a strict load's schema before any file I/O, rejecting an
+        # unscoped ambient scan before every process variable can look unknown.
+        # The unknown-key scan below reuses the schema instead of walking again.
         root_schema = _check_strict_policy_scope(cls, read_environ=params.read_environ)
         dotenv_layer = _layer_for(params)
 
@@ -2807,8 +2847,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             MultipleValidationErrors: If multiple validation errors are collected
             ValueError: If an override key names no field of the section it
                 applies to (see `load()`), or if `extra_policy` is
-                `"warn"`/`"forbid"`, the reload reads the process environment,
-                and no prefix scope covers every leaf (see `load()`)
+                `"warn"`/`"forbid"`, the default `extra_policy_scope="all"`
+                scans the process environment, and no prefix scope covers every
+                leaf (see `load()`)
 
         Example:
             ```python
@@ -3905,8 +3946,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 (only on first call)
             ValueError: If the resolved `env` contains invalid characters (path
                 traversal protection), or if `extra_policy` is `warn`/`forbid`,
-                the load reads the process environment, and no prefix scope
-                covers every leaf (see `load()`) (only on first call)
+                the default `extra_policy_scope="all"` scans the process
+                environment, and no prefix scope covers every leaf (see `load()`)
+                (only on first call)
             RuntimeError: If `cached()` is called reentrantly for the same
                 class from within that class's own `load()` / `post_load()` /
                 field `validator` hooks. The internal lock is reentrant, so

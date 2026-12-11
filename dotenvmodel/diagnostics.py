@@ -107,8 +107,10 @@ def find_unknown_env_vars(
     candidate while still comparing exemptions against every declared prefix.
 
     The process environment and the merged `.env` files are both inspected,
-    even when `override` makes only one of them the value source: a key that
-    would be ignored today is still a typo worth reporting.
+    as *read_environ* and *read_dotfiles* select: a key that would be ignored
+    today is still a typo worth reporting. A class's `extra_policy_scope`
+    narrows a `load()` scan only; pass `read_environ=False` here to leave the
+    ambient environment out of this one.
 
     Args:
         configs: The config classes whose combined surface defines what is

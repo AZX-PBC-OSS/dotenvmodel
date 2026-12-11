@@ -15,6 +15,7 @@ from dotenvmodel import (
     Field,
     MissingFieldError,
     TypeCoercionError,
+    UnknownFieldError,
     ValidationError,
     ValidatorContext,
     field_validator,
@@ -1698,3 +1699,41 @@ class TestReloadOptionalSectionOverrides:
         assert activated.cache.host == "from-with-overrides"
         assert activated.cache.field_sources["host"] == "override"
         assert inactive.cache is None
+
+
+class TestReloadExtraPolicyScope:
+    """A dotenv-only unknown-key scan is replayed and rolled back by reload()."""
+
+    def test_reload_does_not_scan_new_ambient_keys(self, tmp_path: Path, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text("PORT=8000\n")
+        config = Config.load(env_dir=tmp_path)
+
+        monkeypatch.setenv("PORT_TYPO", "1")
+        dotenv_path.write_text("PORT=9000\n")
+        config.reload()
+
+        assert config.port == 9000
+
+    def test_reload_rolls_back_when_a_dotfile_typo_appears(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text("PORT=8000\n")
+        config = Config.load(env_dir=tmp_path)
+        before = dict(vars(config))
+
+        dotenv_path.write_text("PORT=9000\nPORT_TYPO=1\n")
+        with pytest.raises(UnknownFieldError):
+            config.reload()
+
+        assert vars(config) == before
+        assert config.port == 8000

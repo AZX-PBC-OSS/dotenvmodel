@@ -211,19 +211,34 @@ _BOOL_CLASS_SETTINGS = (
     "interpolate_values",
     "allow_non_finite",
 )
+# The class-level settings declaring a closed set of strings, with the values
+# each accepts. A typo ("forbide") would otherwise fall through to an
+# unintended branch — the strictest one, for extra_policy.
+_STRING_CLASS_SETTINGS: Final[Mapping[str, tuple[str, ...]]] = {
+    "extra_policy": ("ignore", "warn", "forbid"),
+    "extra_policy_scope": ("all", "dotenv"),
+}
 _CLASS_SETTINGS = frozenset(
     (
         "env_prefix",
         "env_selector_var",
-        "extra_policy",
         "extra_ignored_vars",
         "extra_ignored_prefixes",
+        *_STRING_CLASS_SETTINGS,
         *_BOOL_CLASS_SETTINGS,
     )
 )
 # The class-level allowlists the unknown-key scan consults. Both are validated
 # by the same rules, so the declaration contract has one implementation.
 _EXTRA_IGNORED_SETTINGS = ("extra_ignored_vars", "extra_ignored_prefixes")
+
+
+def _render_allowed_values(allowed: tuple[str, ...]) -> str:
+    """Render a closed set of accepted settings values for an error message."""
+    quoted = [repr(value) for value in allowed]
+    if len(quoted) <= 2:
+        return " or ".join(quoted)
+    return f"{', '.join(quoted[:-1])}, or {quoted[-1]}"
 
 
 def _validate_extra_ignored_entries(setting_name: str, raw: object) -> None:
@@ -1003,19 +1018,6 @@ class ConfigMeta(type):
                     f"{type(selector).__name__}: {selector!r}"
                 )
 
-        # extra_policy drives whether an unknown key warns, raises, or is
-        # ignored; a typo ("forbide") would otherwise fall through to the
-        # strictest branch and reject keys the author meant to allow.
-        if "extra_policy" in namespace and namespace["extra_policy"] not in (
-            "ignore",
-            "warn",
-            "forbid",
-        ):
-            raise TypeError(
-                f"extra_policy must be 'ignore', 'warn', or 'forbid', got "
-                f"{namespace['extra_policy']!r}"
-            )
-
         # extra_ignored_vars / extra_ignored_prefixes are the exemptions for
         # extra_policy's scan. Validate them even under the default "ignore"
         # policy: each declaration is a class contract, so a malformed one must
@@ -1099,16 +1101,25 @@ class ConfigMeta(type):
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
-        # Validate the effective class-level boolean settings after MRO
-        # assembly. A plain policy mixin's value is inherited without passing
-        # through ConfigMeta itself, so checking only this class's namespace
-        # would let a truthy string silently bypass the declaration contract.
+        # Validate the effective class-level settings after MRO assembly. A
+        # plain policy mixin's value is inherited without passing through
+        # ConfigMeta itself, so checking only this class's namespace would let
+        # a truthy string or a misspelled policy silently bypass the
+        # declaration contract.
         for setting in _BOOL_CLASS_SETTINGS:
-            if setting not in namespace and not any(hasattr(base, setting) for base in bases):
-                continue
             value = getattr(cls, setting)
             if not isinstance(value, bool):
                 raise TypeError(f"{setting} must be a bool, got {type(value).__name__}: {value!r}")
+
+        for setting, allowed in _STRING_CLASS_SETTINGS.items():
+            value = getattr(cls, setting)
+            # `isinstance` first: an unhashable or non-str value must fail with
+            # this clean TypeError rather than an incidental comparison error.
+            if not isinstance(value, str) or value not in allowed:
+                raise TypeError(
+                    f"{setting} must be {_render_allowed_values(allowed)}, got "
+                    f"{type(value).__name__}: {value!r}"
+                )
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         _reject_mismatched_bound_families(name, fields, own_fields)

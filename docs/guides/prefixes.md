@@ -177,11 +177,43 @@ The rules:
 
 - **The root class's policy governs the whole nested tree.** Loading `AppConfig` above checks every nested class's prefix too, using the nested fields' own env-var names. A nested class's own `extra_policy` applies only when it is loaded directly; nested loads never warn or raise a second time.
 - **Recognised names are the declared field-input surface plus any `extra_ignored_vars` entries and `extra_ignored_prefixes` prefixes**: every leaf field's env-var name at every level, including every absolute alias. Dictionary loads also recognise each leaf's Python field name, matching `load_from_dict()`'s documented fallback. A variable used only as a `${VAR}` interpolation reference is not a declared field input and is not exempt unless its exact name is listed in `extra_ignored_vars`, or an `extra_ignored_prefixes` entry at least as specific as the section it sits in covers it; otherwise keep such helper variables outside the checked prefixes or declare a matching field. The root class's `env_selector_var` is exempt because it is load-control configuration rather than a field. A nested class's selector is inert during a parent load, so it is not exempt there; it becomes the root selector when that nested class is loaded directly.
-- **Candidate scope** is the union of non-empty `env_prefix` values in the tree — plus the bare namespace itself when the root class has an empty `env_prefix` but still declares a leaf that reads an unprefixed variable, since such a mixed root has no boundary of its own. A variable outside every one of those is invisible to the check, so unrelated process variables cannot trip it. When the tree has no scope at all — no prefix anywhere, or that mixed root — every candidate is in scope: all keys of a dotfile-only load (`read_environ=False`), or all keys of a dictionary load (`load_from_dict()`), which the caller's dict bounds. Under a non-empty root prefix, a prefix-less nested class's unprefixed variables sit outside the union — they are neither scanned nor reported. For loads that read the process environment, that tolerance belongs to prefixed roots only: an empty-prefix root under a strict policy must instead give every leaf prefix scope or a non-empty alias (see [Empty-Prefix Root Containers](#empty-prefix-root-containers) below).
-- **Both environment layers are inspected**: `os.environ` (when `read_environ=True`) and the merged `.env` files, even when `override` makes only one of them the value source.
-- **Prefix scope is required** when the policy is `warn`/`forbid` and the load reads the process environment (`read_environ=True`, the default for `load()` / `reload()`): `os.environ` is a shared, unbounded namespace, and without a prefix every unrelated process variable would be reported as unknown. The scope can come from either a non-empty root `env_prefix` or an empty-prefix root container whose leaves all sit under prefixed child sections (see [Empty-Prefix Root Containers](#empty-prefix-root-containers) below). Dotfile-only loads (`read_environ=False`) and dictionary loads (`load_from_dict()`, bounded by the caller's dict) need no prefix. The check runs at load time, not class-definition time (so a reusable `StrictBase` mixin can exist without a prefix), and raises `ValueError` before any dotfile I/O when the tree has no prefix scope at all or an unprefixed, unaliased leaf would read a bare variable.
+- **Candidate scope** is the union of non-empty `env_prefix` values in the tree — plus the bare namespace itself when the root class has an empty `env_prefix` but still declares a leaf that reads an unprefixed variable, since such a mixed root has no boundary of its own. A variable outside every one of those is invisible to the check, so unrelated process variables cannot trip it. When the tree has no scope at all — no prefix anywhere, or that mixed root — every candidate is in scope: all keys of a dotfile-only load (`read_environ=False`), the dotfile keys of an `extra_policy_scope = "dotenv"` load, or all keys of a dictionary load (`load_from_dict()`), which the caller's dict bounds. Under a non-empty root prefix, a prefix-less nested class's unprefixed variables sit outside the union — they are neither scanned nor reported. For loads whose scan includes the process environment (the default `extra_policy_scope = "all"`), that tolerance belongs to prefixed roots only: an empty-prefix root under a strict policy must instead give every leaf prefix scope or a non-empty alias (see [Empty-Prefix Root Containers](#empty-prefix-root-containers) below).
+- **Both environment layers are inspected by default**: `os.environ` (when `read_environ=True`) and the merged `.env` files, even when `override` makes only one of them the value source. Set `extra_policy_scope = "dotenv"` to check only the dotfiles (see [Checking Only the Config's Own Dotfiles](#checking-only-the-configs-own-dotfiles) below).
+- **Prefix scope is required** when the policy is `warn`/`forbid` and the load reads the process environment into the scan (`read_environ=True` with the default `extra_policy_scope = "all"`): `os.environ` is a shared, unbounded namespace, and without a prefix every unrelated process variable would be reported as unknown. The scope can come from either a non-empty root `env_prefix` or an empty-prefix root container whose leaves all sit under prefixed child sections (see [Empty-Prefix Root Containers](#empty-prefix-root-containers) below). Dotfile-only loads (`read_environ=False`), `extra_policy_scope = "dotenv"` loads, and dictionary loads (`load_from_dict()`, bounded by the caller's dict) need no prefix. The check runs at load time, not class-definition time (so a reusable `StrictBase` mixin can exist without a prefix), and raises `ValueError` before any dotfile I/O when the tree has no prefix scope at all or an unprefixed, unaliased leaf would read a bare variable; the message names `extra_policy_scope='dotenv'` as the way to keep reading the process environment for values.
 - **`load_from_dict(validate=False)` performs no unknown-key enforcement**, so a test dict with extra keys loads unchanged.
 - **Warnings and errors are values-free**: only key names appear, so a secret that happens to sit in an unknown variable never reaches a log line or an exception.
+
+### Checking Only the Config's Own Dotfiles
+
+The scan and the value sources are separate decisions. `extra_policy_scope` narrows *what `extra_policy` checks*; it never changes what the load reads into fields. That lets an unprefixed config — one whose tree declares no `env_prefix` at all, so it has no boundary an ambient scan could use — enforce a strict policy on the variables it owns in `.env*` while still reading the process environment for values:
+
+```python
+class AppConfig(DotEnvConfig):
+    extra_policy = "forbid"
+    extra_policy_scope = "dotenv"  # check .env* only; still read os.environ
+
+    port: int = Field(default=8000)
+    url: str = Field(default="${BASE_URL}/api")
+
+
+# .env holds PORT=9000 and PORT_TYPO=1
+config = AppConfig.load()  # UnknownFieldError: PORT_TYPO
+# os.environ still supplies values the dotfiles do not, `${BASE_URL}` still
+# resolves from the process environment, `override` still works, and
+# `field_sources` still records which layer each value came from.
+```
+
+| `extra_policy_scope` | What `extra_policy` checks |
+|----------------------|----------------------------|
+| `"all"` (default) | The process environment (when `read_environ=True`) and the merged `.env` values |
+| `"dotenv"` | The merged `.env` values only — plus the caller's dict keys for `load_from_dict()` |
+
+- **Only the checked sources change.** With `read_environ=True`, process environment values, `override`, `${VAR}` interpolation, and field provenance behave exactly as they do under `"all"`. Ambient keys that happen to match no field are simply not reported.
+- **Ambient keys never leak into the scan.** `extra_policy_scope = "dotenv"` is why an unprefixed tree needs no prefix scope for a strict policy: the unbounded process environment is not inspected. A `read_dotfiles=False` load under this scope is therefore a clean no-op — nothing to check, and no disk probe.
+- **Dictionary loads are unchanged.** `load_from_dict()` checks the caller's own dict keys under either scope, because that dict is a bounded candidate set rather than an ambient namespace; `validate=False` still opts out.
+- **The root class owns it.** The setting on the class you load governs its whole nested tree; a nested section's own `extra_policy_scope` is inert until that section is loaded directly, exactly like `extra_policy`.
+- **It is validated at class-definition time**, like the other knobs: any value other than `"all"` or `"dotenv"` — including a non-`str` or an unhashable value from a reused mixin — raises `TypeError` where the class is defined, even when `extra_policy = "ignore"`.
+- **`find_unknown_env_vars()` does not read it.** That scan's sources are its own `read_environ` / `read_dotfiles` arguments, so pass `read_environ=False` to leave the ambient environment out of a pre-flight check.
 
 ### Checking Several Configs at Once
 
@@ -314,9 +346,11 @@ class Strict(DotEnvConfig):
 Strict.load()  # ValueError: Strict sets extra_policy='forbid' but has no env_prefix
 ```
 
+That message — and the one for unprefixed leaves on an empty-prefix root — also names `extra_policy_scope='dotenv'` as the way to keep `read_environ=True` and check only the dotfiles. That hint belongs to a strict `load()` / `reload()`; `find_unknown_env_vars()` raises the same base message without it, because its sources are its own arguments.
+
 ## See Also
 
-- [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix`, `env_selector_var`, `extra_policy`, `extra_ignored_vars`, and `extra_ignored_prefixes` attributes, `load()`, `load_from_dict()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `env_prefix`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, and `extra_ignored_prefixes` attributes, `load()`, `load_from_dict()`
 - [Diagnostics](../api-reference/diagnostics.md) — `find_unknown_env_vars()` checks several config classes at once with the same rules
 - [Error Handling](error-handling.md) — `UnknownFieldError` and the rest of the exception hierarchy
 - [Field Definitions](fields.md) — `Field()` and `alias` parameter

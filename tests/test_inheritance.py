@@ -252,6 +252,7 @@ _KNOB_OVERRIDES: dict[str, object] = {
     "allow_non_finite": False,
     "env_selector_var": "APP_ENV",
     "extra_policy": "forbid",
+    "extra_policy_scope": "dotenv",
     "extra_ignored_vars": frozenset({"APP_LEGACY_FLAG"}),
     "extra_ignored_prefixes": frozenset({"APP_OTEL_"}),
 }
@@ -277,6 +278,7 @@ def _config_with_unannotated_knobs() -> type[_KnobSampleFields]:
         allow_non_finite = False
         env_selector_var = "APP_ENV"
         extra_policy = "forbid"
+        extra_policy_scope = "dotenv"
         extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
         extra_ignored_prefixes = frozenset({"APP_OTEL_"})
 
@@ -294,6 +296,7 @@ def _config_with_classvar_knobs() -> type[_KnobSampleFields]:
         allow_non_finite: ClassVar[bool] = False
         env_selector_var: ClassVar[str | None] = "APP_ENV"
         extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "forbid"
+        extra_policy_scope: ClassVar[Literal["all", "dotenv"]] = "dotenv"
         extra_ignored_vars: ClassVar[frozenset[str]] = frozenset({"APP_LEGACY_FLAG"})
         extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset({"APP_OTEL_"})
 
@@ -367,6 +370,21 @@ class TestClassLevelKnobOverrides:
         assert loaded.name == "prod"
         assert loaded.template == "${APP_NAME}/v1"
         assert loaded.loaded_with().env == "prod"
+
+    @pytest.mark.parametrize("build_config", _KNOB_OVERRIDE_BUILDERS)
+    def test_extra_policy_scope_keeps_ambient_keys_out_of_the_scan(
+        self,
+        build_config: Callable[[], type[_KnobSampleFields]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config_cls = build_config()
+        monkeypatch.setenv("APP_UNMODELLED", "1")
+
+        # The strict policy still runs, but the overridden scope leaves the
+        # ambient key out of it, so the load succeeds.
+        loaded = config_cls.load(read_dotfiles=False)
+
+        assert loaded.name == ""
 
     def test_legacy_instance_annotated_override_still_applies(self) -> None:
         """The earlier instance-annotated spelling still loads at runtime.

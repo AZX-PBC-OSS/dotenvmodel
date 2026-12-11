@@ -48,11 +48,12 @@ Public API:
       can report (`"environ"`, `"dotenv"`, `"dict"`, `"override"`,
       `"default"`)
     - `DotEnvConfig.env_prefix` / `DotEnvConfig.env_selector_var` /
-      `DotEnvConfig.extra_policy` / `DotEnvConfig.extra_ignored_vars` /
+      `DotEnvConfig.extra_policy` / `DotEnvConfig.extra_policy_scope` /
+      `DotEnvConfig.extra_ignored_vars` /
       `DotEnvConfig.extra_ignored_prefixes`: Class-level settings for env-var
-      prefixing, choosing the cascade environment, unknown-key handling, and
-      the exact-name and prefix exemptions that keep known non-field variables
-      out of that scan
+      prefixing, choosing the cascade environment, unknown-key handling, which
+      sources that handling checks, and the exact-name and prefix exemptions
+      that keep known non-field variables out of that scan
     - `SecretStr`: String type that hides values in logs
     - `BaseDsn`, `HttpUrl`, `PostgresDsn`, `RedisDsn`: URL/DSN types with
       validation and parsed components, including immutable query parameters
