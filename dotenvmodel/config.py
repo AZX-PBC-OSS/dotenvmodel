@@ -753,10 +753,12 @@ def _resolve_environ_input(
     return resolved.env_var_name, resolved.raw_value, resolved.source or "default"
 
 
-def _leaf_spec(cls: "type[DotEnvConfig]", field_name: str) -> FieldSpec:
+def _leaf_spec(
+    cls: "type[DotEnvConfig]", field_name: str, *, method_name: str = "load_field"
+) -> FieldSpec:
     """Resolve a Python field path to the schema leaf it names.
 
-    `load_field()`'s fail-fast lookup, backed by the one schema walk
+    The single-field engine's fail-fast lookup, backed by the one schema walk
     (`iter_fields(recursive=True)`) that describes the leaves `load()` reads.
     The path is resolved before any dotfile I/O, so a typo fails the same way
     whatever the environment or `env_dir` looks like.
@@ -765,6 +767,8 @@ def _leaf_spec(cls: "type[DotEnvConfig]", field_name: str) -> FieldSpec:
         cls: The config class whose schema is searched.
         field_name: A top-level leaf name (``"port"``) or an exact dotted
             nested leaf path (``"db.port"``).
+        method_name: The public method the caller used, so a path error names
+            the method that was actually called.
 
     Returns:
         The matching `FieldSpec`.
@@ -779,11 +783,15 @@ def _leaf_spec(cls: "type[DotEnvConfig]", field_name: str) -> FieldSpec:
     for spec in specs:
         if spec.dotted_name == field_name:
             return spec
-    raise _unknown_leaf_path_error(cls, field_name, specs)
+    raise _unknown_leaf_path_error(cls, field_name, specs, method_name=method_name)
 
 
 def _unknown_leaf_path_error(
-    cls: "type[DotEnvConfig]", field_name: str, specs: list[FieldSpec]
+    cls: "type[DotEnvConfig]",
+    field_name: str,
+    specs: list[FieldSpec],
+    *,
+    method_name: str = "load_field",
 ) -> ValueError:
     """Build the actionable diagnostic for a path that names no leaf.
 
@@ -802,24 +810,24 @@ def _unknown_leaf_path_error(
             else "it declares no fields"
         )
         return ValueError(
-            f"{cls.__name__}.load_field() takes a leaf field path, but {field_name!r} is a "
+            f"{cls.__name__}.{method_name}() takes a leaf field path, but {field_name!r} is a "
             f"nested config section; {detail}"
         )
     for spec in specs:
         if field_name in spec.env_vars:
             return ValueError(
-                f"{cls.__name__}.load_field() takes a Python field path, but {field_name!r} is "
-                f"the environment variable name of {spec.dotted_name!r}; pass "
+                f"{cls.__name__}.{method_name}() takes a Python field path, but {field_name!r} "
+                f"is the environment variable name of {spec.dotted_name!r}; pass "
                 f"{spec.dotted_name!r} instead"
             )
     if not specs:
         return ValueError(
-            f"{cls.__name__}.load_field() found no leaf field path {field_name!r}; "
+            f"{cls.__name__}.{method_name}() found no leaf field path {field_name!r}; "
             "this schema declares no leaf fields"
         )
     available = ", ".join(spec.dotted_name for spec in specs)
     return ValueError(
-        f"{cls.__name__}.load_field() found no leaf field path {field_name!r}; "
+        f"{cls.__name__}.{method_name}() found no leaf field path {field_name!r}; "
         f"available leaf field paths: {available}"
     )
 
@@ -1530,6 +1538,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         raw_source: FieldSource,
         env_source: builtins.dict[str, str] | None = None,
         validate: bool = True,
+        require_explicit: bool = False,
         dotenv_layer: DotenvLayer | None = None,
         override: bool = False,
         read_environ: bool,
@@ -1561,6 +1570,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 Forwarded to nested `DotEnvConfig` fields so they resolve
                 from the same source as their parent.
             validate: Whether to perform validation (default: True)
+            require_explicit: Reject a value that would resolve from the
+                field's own default rather than an external layer. Both
+                `"default"` transition sites — an unset variable and a blank
+                value that falls back for a non-`Optional` field — raise
+                `MissingFieldError` before `default_factory`, a `${VAR}`
+                template, or default validation runs. Only
+                `load_field_with_source()` / `load_field()` set it; a
+                whole-config load keeps the default fallback.
             dotenv_layer: The merged dotfile layer passed to the enclosing
                 `_load_fields` call. Forwarded to nested `DotEnvConfig`
                 fields so they resolve file values through the same layers
@@ -1778,7 +1795,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         # Handle missing values
         if raw_value is None:
-            if field_info.required:
+            # An unset field would resolve from `default`; `require_explicit`
+            # rejects that before the default is built, so a factory never runs
+            # and a `${VAR}` template never reads os.environ.
+            if field_info.required or require_explicit:
                 raise MissingFieldError(
                     field_name=field_name,
                     field_type=field_type,
@@ -1892,6 +1912,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 and raw_value == ""
                 and not is_optional_type(field_type)
             ):
+                # The blank value lost to the field default: the one other
+                # `"default"` transition `require_explicit` rejects. Raise
+                # before the default is resolved, for the same reasons as the
+                # unset path above.
+                if require_explicit:
+                    raise MissingFieldError(
+                        field_name=field_name,
+                        field_type=field_type,
+                        env_var_name=primary_env_var_name,
+                        fallback_env_var_names=field_info.fallback_aliases,
+                    )
                 logger.debug(
                     f"{env_var_name}: empty value in winning layer, using the field default"
                 )
@@ -3301,6 +3332,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
         validate: bool = True,
+        require_explicit: bool = False,
     ) -> Any:
         """Resolve one typed, validated leaf field without loading the config.
 
@@ -3352,6 +3384,18 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `read_dotfiles=False` together with a *dotenv_layer* raises
         `ValueError` — that pair contradicts itself, because nothing would be
         read from the layer.
+
+        With `require_explicit=True` the lookup refuses to fall back to the
+        field's own default: an unset variable, or a blank value that would
+        resolve the default for a non-`Optional` field, raises
+        `MissingFieldError` before `default_factory`, a `${VAR}` default
+        template, or default validation runs. Any external value still
+        resolves — including a blank `""` that is the configured value for an
+        `Optional[T]`, a `str`, a collection, or a declared blank
+        `Literal`/`Enum` member — and the rule stays active with
+        `validate=False`. Use `load_field_with_source()` when the provenance is
+        part of the answer: it returns the same value together with the
+        `FieldSource` that supplied it.
 
         Diagnostics carry the same sensitive-value protection as `load()`: a
         `SecretStr`, DSN, or `Field(sensitive=True)` field masks its value in
@@ -3409,6 +3453,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             validate: Whether to enforce the field's built-in constraints
                 (default True). Custom hooks run either way, because they may
                 transform the value rather than only reject it.
+            require_explicit: If True, reject a value that would come from the
+                field's own default instead of an external source, raising
+                `MissingFieldError` for an unset variable or for a blank value
+                that would fall back for a non-`Optional` field. The check runs
+                before `default_factory`, a `${VAR}` default template, and
+                default validation, and stays active with `validate=False`. It
+                succeeds exactly when a full `load()` would count the field as
+                `fields_set`, including a blank `""` on an `Optional[T]` field
+                (`None` with external provenance) and a blank `""` on a `str`,
+                collection, or declared blank `Literal`/`Enum` member.
 
         Returns:
             The coerced, validated value, as `load()` resolves it for that leaf
@@ -3416,10 +3470,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             hook on the class or a section rewrites it.
 
         Raises:
-            TypeError: If *params* is not a `LoadParams` instance or None, or
-                *dotenv_layer* is not a `DotenvLayer` or None. The message
-                names only the offending type, never the value, so a mistyped
-                record or layer cannot leak a secret into a diagnostic.
+            TypeError: If *params* is not a `LoadParams` instance or None,
+                *dotenv_layer* is not a `DotenvLayer` or None, or
+                *require_explicit* is not a `bool`. The message names only the
+                offending type, never the value, so a mistyped record, layer,
+                or flag cannot leak a secret into a diagnostic.
             ValueError: If `field_name` is not a leaf field path of this schema
                 (an unknown name, an environment variable name, or a nested
                 section container), if `env` contains invalid characters, if
@@ -3427,7 +3482,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 explicit `read_dotfiles=False` is combined with a
                 *dotenv_layer*. The path check runs before any dotfile is read.
             MissingFieldError: If the field is required and no source supplies
-                it.
+                it, or if `require_explicit=True` and the only available value
+                is the field's own default.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded — the schema cannot be walked, so
                 no field path can be resolved at all.
@@ -3470,6 +3526,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         See Also:
             - [`load`][dotenvmodel.config.DotEnvConfig.load]: Load every field.
+            - [`load_field_with_source`][dotenvmodel.config.DotEnvConfig.load_field_with_source]:
+              The same lookup, also returning the layer that supplied the value.
             - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]:
               Enumerate the leaf paths this method accepts.
             - [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the
@@ -3488,8 +3546,118 @@ class DotEnvConfig(metaclass=ConfigMeta):
             params=params,
             dotenv_layer=dotenv_layer,
             validate=validate,
+            require_explicit=require_explicit,
+            method_name="load_field",
         )
         return value
+
+    @classmethod
+    def load_field_with_source(
+        cls,
+        field_name: str,
+        *,
+        env: str | None = None,
+        override: bool | None = None,
+        env_dir: Path | str | None = None,
+        read_dotfiles: bool | None = None,
+        read_environ: bool | None = None,
+        load_local: bool | None = None,
+        params: LoadParams | None = None,
+        dotenv_layer: DotenvLayer | None = None,
+        validate: bool = True,
+        require_explicit: bool = False,
+    ) -> tuple[Any, FieldSource]:
+        """Resolve one leaf like `load_field()`, also reporting where it came from.
+
+        Same field path, cascade, section policies, coercion, constraints,
+        validators, and knobs as `load_field()`; see that method for the full
+        contract. The difference is the return value: the resolved value paired
+        with the `FieldSource` that supplied it, so a caller can tell an
+        explicitly configured setting from one that was defaulted. Single-field
+        lookups emit `"environ"` for the process environment, `"dotenv"` for
+        the dotfile cascade, and `"default"` when the field's own default was
+        used — the same source `load()` records in `field_sources` for that
+        leaf, so a bootstrap read and a later full load agree.
+
+        `require_explicit=True` turns the provenance into an enforcement rule:
+        it raises `MissingFieldError` instead of returning a `"default"`
+        value, before `default_factory`, a `${VAR}` default template, or
+        default validation runs. A value from any external source still
+        resolves, including a blank `""` that is the external value for an
+        `Optional[T]`, `str`, collection, or declared blank `Literal`/`Enum`
+        member.
+
+        Args:
+            field_name: The leaf's Python field path — a top-level field name,
+                or the exact dotted path to a nested section's field. A path
+                error names this method.
+            env: Environment name, or None for the `env_selector_var` /
+                `ENV` / default tier.
+            override: Whether .env file values beat existing environment
+                variables, or None for the `DOTENV_OVERRIDE` tier.
+            env_dir: Custom base directory for .env files, or None for the
+                `DOTENV_DIR` / current-directory tier.
+            read_dotfiles: If False, skip the .env cascade entirely.
+            read_environ: If False, `os.environ` is not a value source.
+            load_local: Whether `.local` files join the cascade, or None for
+                the `DOTENV_LOAD_LOCAL` tier.
+            params: A resolved `LoadParams` record supplying every knob left
+                as None. Recorded `load()` overrides are never replayed.
+            dotenv_layer: An already-read `DotenvLayer` to resolve from,
+                skipping the cascade read entirely.
+            validate: Whether to enforce the field's built-in constraints.
+            require_explicit: If True, raise `MissingFieldError` rather than
+                return a value whose source would be `"default"`.
+
+        Returns:
+            The coerced, validated value and the `FieldSource` that supplied
+            it: `"environ"`, `"dotenv"`, or `"default"`.
+
+        Raises:
+            TypeError: If *params*, *dotenv_layer*, or *require_explicit* has
+                the wrong type; the message names only the type.
+            ValueError: If `field_name` names no leaf field path, if `env`
+                contains invalid characters, if the config tree contains a
+                cyclic nested section, or if an explicit `read_dotfiles=False`
+                is combined with a *dotenv_layer*.
+            MissingFieldError: If the field is required and no source supplies
+                it, or if `require_explicit=True` and the only available value
+                is the field's own default.
+            TypeCoercionError: If the resolved value cannot be coerced to the
+                field type, or a hook returns `None` for a non-optional field.
+            ConstraintViolationError: If the value fails a built-in constraint
+                or a validator hook.
+
+        Example:
+            ```python
+            value, source = AppConfig.load_field_with_source("db.port")
+            if source == "default":
+                print("APP_DB_PORT was not configured; using", value)
+
+            # Fail fast instead of falling back to a default.
+            port, _ = AppConfig.load_field_with_source("db.port", require_explicit=True)
+            ```
+
+        See Also:
+            - [`load_field`][dotenvmodel.config.DotEnvConfig.load_field]: The
+              same lookup when only the value is needed.
+            - [`field_sources`][dotenvmodel.config.DotEnvConfig.field_sources]:
+              The whole-config provenance map this source matches.
+        """
+        return cls._load_field(
+            field_name,
+            env=env,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+            params=params,
+            dotenv_layer=dotenv_layer,
+            validate=validate,
+            require_explicit=require_explicit,
+            method_name="load_field_with_source",
+        )
 
     @classmethod
     def _load_field(
@@ -3505,11 +3673,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
         validate: bool = True,
+        require_explicit: bool = False,
+        method_name: str = "load_field",
     ) -> tuple[Any, FieldSource]:
         """The shared single-field engine: the value and the layer that supplied it.
 
-        `load_field()` delegates here, so the resolution rules, boundary checks,
-        and error formatting live in one place.
+        `load_field()` and `load_field_with_source()` delegate here, so the
+        resolution rules, boundary checks, and error formatting live in one
+        place.
 
         Resolution follows the same four tiers for every knob — explicit
         keyword, then *params*, then the ambient `ENV` / `DOTENV_*` variable,
@@ -3537,26 +3708,37 @@ class DotEnvConfig(metaclass=ConfigMeta):
             params: The resolved record supplying the knobs left as None.
             dotenv_layer: An already-read snapshot to resolve from.
             validate: Whether built-in constraints run.
+            require_explicit: Reject a value that would come from the field's
+                own default, for both `"default"` transition sites.
+            method_name: The public method the caller used, so path errors name
+                it.
 
         Returns:
             The processed value and the `FieldSource` that supplied it —
             `"environ"`, `"dotenv"`, or `"default"` for a leaf.
 
         Raises:
-            TypeError: If *params* or *dotenv_layer* has the wrong type.
+            TypeError: If *params*, *dotenv_layer*, or *require_explicit* has
+                the wrong type.
             ValueError: If the path names no leaf, *env* is invalid, the schema
                 contains a cyclic section, or `read_dotfiles=False`
                 contradicts *dotenv_layer*.
         """
         _validate_load_params(params)
         _validate_dotenv_layer(dotenv_layer)
+        if not isinstance(require_explicit, bool):
+            # Type name only: a mistyped flag could be a container holding real
+            # values, so no `repr` of it may reach the message.
+            raise TypeError(
+                f"require_explicit must be a bool, got {type(require_explicit).__name__}"
+            )
         if read_dotfiles is False and dotenv_layer is not None:
             raise ValueError(
                 "read_dotfiles=False contradicts dotenv_layer: nothing would be read from "
                 "the layer. Omit one of them."
             )
 
-        spec = _leaf_spec(cls, field_name)
+        spec = _leaf_spec(cls, field_name, method_name=method_name)
         # A record fills only the knobs left unset, so one explicit keyword can
         # override a single recorded setting while the rest are reused.
         if params is not None:
@@ -3606,6 +3788,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 env_var_name,
                 raw_source=raw_source,
                 validate=validate,
+                require_explicit=require_explicit,
                 dotenv_layer=layer,
                 override=resolved.override,
                 read_environ=resolved.read_environ,

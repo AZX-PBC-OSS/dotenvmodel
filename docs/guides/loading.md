@@ -622,6 +622,26 @@ log_level = AppConfig.load_field("log_level", params=params, dotenv_layer=layer)
 db_port = AppConfig.load_field("db.port", params=params, dotenv_layer=layer)
 ```
 
+### Single-Field Provenance and Explicit Values
+
+`load_field_with_source()` is the same lookup, returning the resolved value together with the [`FieldSource`](../api-reference/config.md) that supplied it. A single-field lookup reports `"environ"` for the process environment, `"dotenv"` for the dotfile cascade, and `"default"` when the field's own default was used — the same source `load()` records in `field_sources` for that leaf:
+
+```python
+level, source = AppConfig.load_field_with_source("log_level")
+if source == "default":
+    print("APP_LOG_LEVEL was not configured; using", level)
+```
+
+Both methods accept `require_explicit=True`, which turns that provenance into an enforcement rule: instead of returning a `"default"` value, the lookup raises `MissingFieldError`. The check runs before `default_factory`, a `${VAR}` default template, and default validation, so an unconfigured secret-backed field fails without being resolved at all. Any value from an external source still passes, including a blank `""` that is itself the configured value for an `Optional[T]` field (`None`), a `str`, a collection, or a declared blank `Literal`/`Enum` member; a blank that would fall back for a non-`Optional` field raises instead. The rule stays active with `validate=False`:
+
+```python
+# Succeeds only when APP_DB_PORT came from the environment or a .env file.
+port, source = AppConfig.load_field_with_source("db.port", require_explicit=True)
+assert source in {"environ", "dotenv"}
+```
+
+A blank value is "explicit" exactly when a full `load()` would count the field in [`fields_set`](../api-reference/config.md), so the two entry points never disagree about what was configured. A mistyped `require_explicit` — anything that is not a `bool` — raises a `TypeError` naming only the argument's type, before the schema walk or any I/O, like the boundary checks on `params` and `dotenv_layer`.
+
 Only that field is touched. Nothing else is resolved or validated, so:
 
 - A missing unrelated required field does not matter.

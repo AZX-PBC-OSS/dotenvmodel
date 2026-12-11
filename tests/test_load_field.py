@@ -5,9 +5,13 @@ section policies, and field pipeline a full `load()` uses, but touches only
 that field: unrelated required fields, `extra_policy`, and `post_load()` never
 run. The path is a Python field path, and an unknown path, an environment
 variable name, or a nested section container fails before any dotfile I/O.
+`load_field_with_source()` is the same lookup returning the supplying
+`FieldSource` as well, and both accept `require_explicit=True` to reject a
+value that would fall back to the field's own default.
 """
 
 import logging
+from enum import StrEnum
 from functools import reduce
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +24,7 @@ from dotenvmodel import (
     DotEnvConfig,
     DotenvLayer,
     Field,
+    FieldSource,
     LoadParams,
     MissingFieldError,
     PostgresDsn,
@@ -69,6 +74,17 @@ class AliasedRoot(DotEnvConfig):
 def _leaf_value(instance: DotEnvConfig, dotted_name: str) -> object:
     """Read a loaded value by its dotted field path (the path `load_field()` took)."""
     return reduce(getattr, dotted_name.split("."), instance)
+
+
+def _leaf_owner(instance: DotEnvConfig, dotted_name: str) -> DotEnvConfig:
+    """The section instance that declares the leaf at *dotted_name*."""
+    *parents, _leaf = dotted_name.split(".")
+    return reduce(getattr, parents, instance)
+
+
+def _leaf_source(instance: DotEnvConfig, dotted_name: str) -> FieldSource:
+    """The `FieldSource` a full load recorded for the leaf at *dotted_name*."""
+    return _leaf_owner(instance, dotted_name).field_sources[dotted_name.split(".")[-1]]
 
 
 _stack_post_load_calls: list[str] = []
@@ -1310,3 +1326,582 @@ class TestLoadFieldMultiAliasOptionalAndPolicies:
         assert ModeConfig.load_field("mode", read_dotfiles=False) == "PROD"
         assert ModeConfig.load_field("tier", read_dotfiles=False) == "PRO"
         assert ModeConfig.load_field("tier", read_dotfiles=False, validate=False) == "PRO"
+
+
+class DeclaredBlank(StrEnum):
+    """An ``Enum`` that declares its own blank member, for blank-value provenance."""
+
+    empty = ""
+    active = "active"
+
+
+class SnapshotCache(DotEnvConfig):
+    env_prefix = "LSNAP_CACHE_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=6379, ge=1, le=65535)
+
+
+class SnapshotRoot(DotEnvConfig):
+    """Assembled schema for the single-snapshot workflow test.
+
+    Carries the pieces the combined contract needs at once: an
+    `env_selector_var`-chosen cascade over three layers, the process
+    environment, a nested section, a required leaf, and a defaulted leaf no
+    external source supplies (so `require_explicit` has something to reject).
+    """
+
+    env_prefix = "LSNAP_"
+    env_selector_var = "LSNAP_ENV"
+    service: str = Field()
+    workers: int = Field(default=2, ge=1)
+    region: str = Field(default="us-east")
+    feature_flag: bool = Field(default=False)
+    cache: SnapshotCache = Field(default_factory=SnapshotCache)
+
+
+def _write_snapshot_cascade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Layer the cascade so each leaf wins from a different place."""
+    (tmp_path / ".env").write_text(
+        "LSNAP_SERVICE=file-service\nLSNAP_WORKERS=6\nLSNAP_CACHE_HOST=file-host\n"
+    )
+    (tmp_path / ".env.prod").write_text("LSNAP_CACHE_PORT=6400\n")
+    (tmp_path / ".env.prod.local").write_text("LSNAP_WORKERS=7\n")
+    monkeypatch.setenv("LSNAP_ENV", "prod")
+    monkeypatch.setenv("LSNAP_SERVICE", "env-service")
+    monkeypatch.setenv("LSNAP_WORKERS", "9")
+    monkeypatch.setenv("LSNAP_FEATURE_FLAG", "true")
+    monkeypatch.setenv("LSNAP_CACHE_HOST", "env-host")
+    monkeypatch.setenv("LSNAP_CACHE_PORT", "6000")
+
+
+def _expected_snapshot_sources(dotfiles_enabled: bool) -> dict[str, FieldSource]:
+    """The source each leaf must report, given whether the cascade is read."""
+    external: FieldSource = "dotenv" if dotfiles_enabled else "environ"
+    return {
+        "service": external,
+        "workers": external,
+        "region": "default",
+        "feature_flag": "environ",
+        "cache.host": external,
+        "cache.port": external,
+    }
+
+
+class TestAssembledSnapshotWorkflow:
+    """The documented single-snapshot workflow, end to end, with provenance.
+
+    Resolves the knobs once, reads the cascade once, then serves value,
+    provenance, and `require_explicit` lookups from that one snapshot — under
+    both ambient states of `DOTENV_READ_DOTFILES`, so the supplied layer keeps
+    working in a container that disabled the read.
+    """
+
+    @pytest.mark.parametrize("dotfiles_enabled", [True, False], ids=["dotfiles-on", "dotfiles-off"])
+    def test_snapshot_workflow_matches_a_full_load_without_repeat_io(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dotfiles_enabled: bool
+    ) -> None:
+        _write_snapshot_cascade(tmp_path, monkeypatch)
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "true" if dotfiles_enabled else "false")
+
+        params = resolve_load_params(
+            env_dir=tmp_path, override=True, env_selector_var=SnapshotRoot.env_selector_var
+        )
+        layer = read_env_files(params=params)
+        loaded = SnapshotRoot.load(env_dir=tmp_path, override=True)
+
+        def _unexpected_filesystem_access(*args: object, **kwargs: object) -> bool:
+            raise AssertionError("Unexpected filesystem access after the snapshot was read")
+
+        # From here on the cascade must never be re-inspected or re-read.
+        for method_name in ("is_dir", "exists", "is_file", "is_fifo", "read_text"):
+            monkeypatch.setattr(Path, method_name, _unexpected_filesystem_access)
+
+        sources: dict[str, FieldSource] = {}
+        for spec in SnapshotRoot.iter_fields(recursive=True):
+            expected_value = _leaf_value(loaded, spec.dotted_name)
+
+            assert (
+                SnapshotRoot.load_field(spec.dotted_name, params=params, dotenv_layer=layer)
+                == expected_value
+            )
+            value, source = SnapshotRoot.load_field_with_source(
+                spec.dotted_name, params=params, dotenv_layer=layer
+            )
+            assert (value, source) == (expected_value, _leaf_source(loaded, spec.dotted_name))
+            sources[spec.dotted_name] = source
+
+            owner = _leaf_owner(loaded, spec.dotted_name)
+            assert (source != "default") is (spec.field_name in owner.fields_set)
+
+            if source == "default":
+                with pytest.raises(MissingFieldError):
+                    SnapshotRoot.load_field_with_source(
+                        spec.dotted_name,
+                        params=params,
+                        dotenv_layer=layer,
+                        require_explicit=True,
+                    )
+                with pytest.raises(MissingFieldError):
+                    SnapshotRoot.load_field(
+                        spec.dotted_name,
+                        params=params,
+                        dotenv_layer=layer,
+                        require_explicit=True,
+                    )
+            else:
+                assert (
+                    SnapshotRoot.load_field(
+                        spec.dotted_name,
+                        params=params,
+                        dotenv_layer=layer,
+                        require_explicit=True,
+                    )
+                    == expected_value
+                )
+
+        assert sources == _expected_snapshot_sources(dotfiles_enabled)
+
+
+class TestFieldSourceProvenance:
+    """`load_field_with_source()` reports the layer that supplied the value."""
+
+    def test_external_layers_report_their_source(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LF_LOG_LEVEL", "from-environ")
+        (tmp_path / ".env").write_text("LFD_PORT=6543\nLFC_URL=redis://cache:6379\n")
+
+        assert App.load_field_with_source("log_level", env_dir=tmp_path) == (
+            "from-environ",
+            "environ",
+        )
+        assert App.load_field_with_source("db.port", env_dir=tmp_path) == (6543, "dotenv")
+        assert App.load_field_with_source("cluster.cache.url", env_dir=tmp_path) == (
+            "redis://cache:6379",
+            "dotenv",
+        )
+
+    def test_unset_default_reports_the_default_source(self) -> None:
+        assert App.load_field_with_source("log_level", read_dotfiles=False, read_environ=False) == (
+            "INFO",
+            "default",
+        )
+
+    def test_multi_alias_fallback_reports_the_winning_layer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class AliasConfig(DotEnvConfig):
+            env_prefix = "LFA_"
+            port: int = Field(default=8000, alias=["LFA_PORT", "LFA_LEGACY_PORT"])
+
+        monkeypatch.setenv("LFA_LEGACY_PORT", "9090")
+        (tmp_path / ".env").write_text("LFA_PORT=8080\n")
+
+        assert AliasConfig.load_field_with_source("port", env_dir=tmp_path) == (9090, "environ")
+
+        monkeypatch.delenv("LFA_LEGACY_PORT")
+        assert AliasConfig.load_field_with_source("port", env_dir=tmp_path) == (8080, "dotenv")
+
+    def test_blank_dotfile_values_match_the_full_load_sources(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSRC_"
+            number: int = Field(default=5)
+            optional_number: int | None = Field(default=6)
+            text: str = Field(default="fallback")
+            items: list[int] = Field(default_factory=lambda: [1])
+            choice: Literal["", "set"] = Field(default="set")
+
+        (tmp_path / ".env").write_text(
+            "LFSRC_NUMBER=\nLFSRC_OPTIONAL_NUMBER=\nLFSRC_TEXT=\nLFSRC_ITEMS=\nLFSRC_CHOICE=\n"
+        )
+        loaded = Config.load(env_dir=tmp_path, read_environ=False)
+
+        for spec in Config.iter_fields():
+            value, source = Config.load_field_with_source(
+                spec.dotted_name, env_dir=tmp_path, read_environ=False
+            )
+            assert (value, source) == (
+                getattr(loaded, spec.field_name),
+                loaded.field_sources[spec.field_name],
+            ), spec.dotted_name
+
+        # The blank scalar falls back to its default while every blank value
+        # that is itself the configured value keeps its external provenance.
+        assert dict(loaded.field_sources) == {
+            "number": "default",
+            "optional_number": "dotenv",
+            "text": "dotenv",
+            "items": "dotenv",
+            "choice": "dotenv",
+        }
+
+
+class TestRequireExplicit:
+    """`require_explicit=True` refuses a value that is the field's own default."""
+
+    @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
+    def test_default_fallback_raises_with_the_primary_alias(
+        self, monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            port: int = Field(default=8000, alias=["LFRE_PORT", "LFRE_LEGACY_PORT"])
+
+        if raw_value is not None:
+            monkeypatch.setenv("LFRE_PORT", raw_value)
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            Config.load_field("port", read_dotfiles=False, require_explicit=True)
+
+        err = exc_info.value
+        assert err.field_name == "port"
+        assert err.env_var_name == "LFRE_PORT"
+        assert err.fallback_env_var_names == ("LFRE_LEGACY_PORT",)
+
+    @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
+    def test_default_factory_is_never_invoked(
+        self, monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+    ) -> None:
+        created: list[int] = []
+
+        def build() -> int:
+            created.append(1)
+            return 1
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            number: int = Field(default_factory=build)
+
+        if raw_value is not None:
+            monkeypatch.setenv("LFRE_NUMBER", raw_value)
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field("number", read_dotfiles=False, require_explicit=True)
+        assert created == []
+
+        # The unguarded lookup does build it, which is what the rule rejects.
+        assert Config.load_field("number", read_dotfiles=False) == 1
+        assert created == [1]
+
+    @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
+    def test_string_default_template_is_never_resolved(
+        self, monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            port: int = Field(default="${LFRE_SECRET_PORT}")
+
+        monkeypatch.setenv("LFRE_SECRET_PORT", "hunter2-not-a-port")
+        if raw_value is not None:
+            monkeypatch.setenv("LFRE_PORT", raw_value)
+
+        # Unguarded, the template resolves and its value fails coercion.
+        with pytest.raises(TypeCoercionError):
+            Config.load_field("port", read_dotfiles=False)
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            Config.load_field("port", read_dotfiles=False, require_explicit=True)
+        assert "hunter2" not in str(exc_info.value)
+
+    @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
+    def test_default_validation_never_runs(
+        self, monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            port: int = Field(default=0, ge=1)
+
+        if raw_value is not None:
+            monkeypatch.setenv("LFRE_PORT", raw_value)
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_field("port", read_dotfiles=False)
+        with pytest.raises(MissingFieldError):
+            Config.load_field("port", read_dotfiles=False, require_explicit=True)
+
+    def test_external_layer_values_pass(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            value: str = Field(default="fallback")
+
+        monkeypatch.setenv("LFRE_VALUE", "from-environ")
+        assert Config.load_field_with_source(
+            "value", read_dotfiles=False, require_explicit=True
+        ) == ("from-environ", "environ")
+
+        (tmp_path / ".env").write_text("LFRE_VALUE=from-file\n")
+        assert Config.load_field_with_source(
+            "value", env_dir=tmp_path, read_environ=False, require_explicit=True
+        ) == ("from-file", "dotenv")
+
+    def test_blank_optional_value_is_an_external_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            number: int | None = Field(default=5)
+
+        monkeypatch.setenv("LFRE_NUMBER", "")
+        assert Config.load_field_with_source(
+            "number", read_dotfiles=False, require_explicit=True
+        ) == (None, "environ")
+        assert Config.load_field("number", read_dotfiles=False, require_explicit=True) is None
+
+        (tmp_path / ".env").write_text("LFRE_NUMBER=\n")
+        assert Config.load_field_with_source(
+            "number", env_dir=tmp_path, read_environ=False, require_explicit=True
+        ) == (None, "dotenv")
+
+    def test_blank_required_optional_value_still_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            number: int | None = Field(...)
+
+        monkeypatch.setenv("LFRE_NUMBER", "")
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field("number", read_dotfiles=False, require_explicit=True)
+
+    def test_blank_string_is_an_external_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            text: str = Field(default="fallback")
+
+        monkeypatch.setenv("LFRE_TEXT", "")
+
+        assert Config.load_field_with_source(
+            "text", read_dotfiles=False, require_explicit=True
+        ) == (
+            "",
+            "environ",
+        )
+
+    def test_blank_collection_is_an_external_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            items: list[int] = Field(default_factory=lambda: [1])
+
+        monkeypatch.setenv("LFRE_ITEMS", "")
+
+        assert Config.load_field_with_source(
+            "items", read_dotfiles=False, require_explicit=True
+        ) == ([], "environ")
+
+    def test_declared_blank_literal_member_is_an_external_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            choice: Literal["", "set"] = Field(default="set")
+
+        monkeypatch.setenv("LFRE_CHOICE", "")
+
+        assert Config.load_field_with_source(
+            "choice", read_dotfiles=False, require_explicit=True
+        ) == ("", "environ")
+
+    def test_declared_blank_enum_member_is_an_external_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            mode: DeclaredBlank = Field(default=DeclaredBlank.active)
+
+        monkeypatch.setenv("LFRE_MODE", "")
+
+        assert Config.load_field_with_source(
+            "mode", read_dotfiles=False, require_explicit=True
+        ) == (DeclaredBlank.empty, "environ")
+
+    @pytest.mark.parametrize(
+        ("env_var", "raw_value", "field_name", "expected"),
+        [
+            pytest.param("LFRE_NUMBER", "", "number", 5, id="int-blank"),
+            pytest.param("LFRE_NUMBER", "   ", "number", 5, id="int-whitespace"),
+            pytest.param("LFRE_FLAG", "", "flag", True, id="bool-blank"),
+        ],
+    )
+    def test_blank_fallback_to_a_default_raises(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_var: str,
+        raw_value: str,
+        field_name: str,
+        expected: object,
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            number: int = Field(default=5)
+            flag: bool = Field(default=True)
+
+        monkeypatch.setenv(env_var, raw_value)
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field(field_name, read_dotfiles=False, require_explicit=True)
+
+        # Unguarded, the blank value falls back to the field default.
+        assert getattr(Config.load(read_dotfiles=False), field_name) == expected
+
+    @pytest.mark.parametrize("raw_value", ["", "   "], ids=["blank", "whitespace"])
+    @pytest.mark.parametrize(
+        ("env_var", "field_name", "expected"),
+        [
+            pytest.param("LFRE_CHOICE", "choice", "a", id="literal"),
+            pytest.param("LFRE_MODE", "mode", "active", id="enum"),
+        ],
+    )
+    def test_unmatched_blank_literal_or_enum_raises(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        env_var: str,
+        field_name: str,
+        expected: str,
+        raw_value: str,
+    ) -> None:
+        class Mode(StrEnum):
+            active = "active"
+            paused = "paused"
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            choice: Literal["a", "b"] = Field(default="a")
+            mode: Mode = Field(default=Mode.active)
+
+        monkeypatch.setenv(env_var, raw_value)
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field(field_name, read_dotfiles=False, require_explicit=True)
+
+        assert getattr(Config.load(read_dotfiles=False), field_name) == expected
+
+    @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
+    def test_rule_stays_active_with_validate_false(
+        self, monkeypatch: pytest.MonkeyPatch, raw_value: str | None
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFRE_"
+            port: int = Field(default=8000)
+
+        if raw_value is not None:
+            monkeypatch.setenv("LFRE_PORT", raw_value)
+
+        with pytest.raises(MissingFieldError):
+            Config.load_field(
+                "port",
+                read_dotfiles=False,
+                validate=False,
+                require_explicit=True,
+            )
+
+    def test_optional_section_leaf_stays_leaf_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[str] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "LFRE_SECTION_"
+            required_sibling: str = Field()
+            port: int = Field(default=5432)
+
+            def post_load(self) -> None:
+                calls.append("section")
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFRE_"
+            backend: Section | None = Field(default=None)
+
+            def post_load(self) -> None:
+                calls.append("root")
+
+        # The leaf's own default is the only value available, so the rule
+        # rejects it; the section's required sibling is never consulted.
+        with pytest.raises(MissingFieldError) as exc_info:
+            Root.load_field(
+                "backend.port",
+                read_dotfiles=False,
+                read_environ=False,
+                require_explicit=True,
+            )
+        assert exc_info.value.env_var_name == "LFRE_SECTION_PORT"
+
+        monkeypatch.setenv("LFRE_SECTION_PORT", "6543")
+        assert Root.load_field_with_source(
+            "backend.port", read_dotfiles=False, require_explicit=True
+        ) == (6543, "environ")
+        assert calls == []
+
+
+class TestRequireExplicitBoundary:
+    """The flag is checked at the boundary, before the schema walk or any I/O."""
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [1, 0, "true", None, {"port": "hunter2"}],
+        ids=["int-one", "int-zero", "str", "none", "dict"],
+    )
+    def test_non_bool_require_explicit_reports_only_the_type(self, invalid: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            App.load_field("log_level", read_dotfiles=False, require_explicit=invalid)
+
+        message = str(exc_info.value)
+        assert "require_explicit must be a bool" in message
+        assert type(invalid).__name__ in message
+        assert "hunter2" not in message
+
+    def test_companion_method_shares_the_check(self) -> None:
+        invalid: Any = "true"
+
+        with pytest.raises(TypeError, match="require_explicit must be a bool"):
+            App.load_field_with_source("log_level", read_dotfiles=False, require_explicit=invalid)
+
+    def test_boundary_check_precedes_the_schema_walk_and_io(self, tmp_path: Path) -> None:
+        invalid: Any = 1
+
+        with pytest.raises(TypeError, match="require_explicit must be a bool"):
+            App.load_field(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                require_explicit=invalid,
+            )
+
+
+class TestMethodAwarePathErrors:
+    """A path error names the public method the caller actually used."""
+
+    def test_companion_path_errors_name_the_called_method(self) -> None:
+        with pytest.raises(ValueError) as section_info:
+            App.load_field_with_source("db")
+        assert "App.load_field_with_source() takes a leaf field path" in str(section_info.value)
+
+        with pytest.raises(ValueError) as env_var_info:
+            App.load_field_with_source("LF_LOG_LEVEL")
+        assert "App.load_field_with_source() takes a Python field path" in str(env_var_info.value)
+
+        with pytest.raises(ValueError) as unknown_info:
+            App.load_field_with_source("missing")
+        assert "App.load_field_with_source() found no leaf field path" in str(unknown_info.value)
+
+    def test_fieldless_schema_error_names_the_called_method(self) -> None:
+        class Empty(DotEnvConfig):
+            env_prefix = "LFMW_"
+
+        class Root(DotEnvConfig):
+            env_prefix = "LFMW_"
+            empty: Empty = Field(default_factory=Empty)
+
+        with pytest.raises(ValueError) as exc_info:
+            Root.load_field_with_source("missing")
+
+        message = str(exc_info.value)
+        assert "Root.load_field_with_source() found no leaf field path" in message
+        assert "declares no leaf fields" in message
+
+    def test_load_field_errors_keep_their_original_wording(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            App.load_field("db")
+
+        message = str(exc_info.value)
+        assert "App.load_field() takes a leaf field path" in message
+        assert "load_field_with_source" not in message

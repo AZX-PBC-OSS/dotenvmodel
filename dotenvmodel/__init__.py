@@ -40,6 +40,10 @@ Public API:
       (top-level or dotted nested path) without loading the rest of the config,
       reusing one resolved `LoadParams` record and one `DotenvLayer` snapshot
       through `params=` and `dotenv_layer=`
+    - `DotEnvConfig.load_field_with_source`: The same single-field lookup,
+      returning the `FieldSource` that supplied the value alongside it; both
+      methods accept `require_explicit=True` to reject a value that would fall
+      back to the field's own default
     - `FieldSource`: The literal set of value origins a field's provenance
       can report (`"environ"`, `"dotenv"`, `"dict"`, `"override"`,
       `"default"`)

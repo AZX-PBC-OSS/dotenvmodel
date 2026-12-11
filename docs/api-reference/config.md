@@ -36,4 +36,17 @@ resolved snapshot and one cascade read. An explicit keyword still wins over the
 record, a supplied layer wins over a recorded or ambient `read_dotfiles=False`,
 and `params=config.loaded_with()` never replays the overrides a load adopted.
 
+`load_field_with_source()` takes the same keyword arguments and returns
+`(value, source)`, where `source` is the [`FieldSource`][dotenvmodel.config.FieldSource]
+that supplied the value: `"environ"`, `"dotenv"`, or `"default"` — matching
+what `load()` records in `field_sources` for that leaf. Both methods accept
+`require_explicit=True` to raise `MissingFieldError` rather than return a value
+whose source would be `"default"`; the check runs before `default_factory`, a
+`${VAR}` default template, or default validation, and stays active with
+`validate=False`. A blank `""` that is itself the configured value for an
+`Optional[T]`, `str`, collection, or declared blank `Literal`/`Enum` member
+still counts as explicit, so the rule succeeds exactly when a full `load()`
+would count the field in `fields_set`. Path errors raised by
+`load_field_with_source()` name that method.
+
 ::: dotenvmodel.config

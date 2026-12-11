@@ -2010,6 +2010,21 @@ class TestOverridesStayOffOtherEntryPoints:
         # A field the override tree never named still resolves its own default.
         assert Root.load_field("section.host", params=params, dotenv_layer=layer) == "localhost"
 
+        # The provenance-returning lookup resolves the same cascade, never the
+        # recorded tree: `"override"` cannot appear here.
+        assert Root.load_field_with_source("name", params=params, dotenv_layer=layer) == (
+            "dotfile-name",
+            "dotenv",
+        )
+        assert Root.load_field_with_source("section.port", params=params, dotenv_layer=layer) == (
+            7000,
+            "dotenv",
+        )
+        assert Root.load_field_with_source("section.host", params=params, dotenv_layer=layer) == (
+            "localhost",
+            "default",
+        )
+
     def test_load_params_does_not_accept_overrides(self, tmp_path: Path) -> None:
         load_params = cast(Any, LoadParams)
 
