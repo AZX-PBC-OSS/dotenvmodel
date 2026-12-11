@@ -219,13 +219,10 @@ def find_unknown_env_vars(
     if layer is None and params.read_dotfiles:
         # interpolate=False: a ${SECRET} reference in a scanned file must not
         # pull a secret value into memory for a scan that reports names only.
-        layer = read_env_files(
-            env=params.env,
-            env_dir=params.env_dir,
-            load_local=params.load_local,
-            read_environ=params.read_environ,
-            interpolate=False,
-        )
+        # Pass the resolved LoadParams record directly so an explicit
+        # read_dotfiles=True is preserved instead of falling back to an ambient
+        # DOTENV_READ_DOTFILES=false env var inside read_env_files().
+        layer = read_env_files(params=params, interpolate=False)
 
     keys_by_source: dict[EnvVarSource, set[str]] = {
         "dotenv": set(layer.values) if layer is not None else set(),

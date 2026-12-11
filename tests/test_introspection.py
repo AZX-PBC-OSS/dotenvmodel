@@ -18,6 +18,7 @@ from uuid import UUID
 import pytest
 
 from dotenvmodel import (
+    BaseDsn,
     DotEnvConfig,
     Field,
     FieldSpec,
@@ -576,6 +577,52 @@ class TestSensitiveValues:
             list(Config.load_from_dict({"DSN": "redis://cache:6379/0"}).iter_sensitive_values())
             == []
         )
+
+    def test_sqlalchemy_postgres_dsn_yields_raw_and_decoded_password(self) -> None:
+        class Config(DotEnvConfig):
+            single: PostgresDsn = Field()
+            multi: PostgresDsn = Field()
+
+        config = Config.load_from_dict(
+            {
+                "SINGLE": "postgresql+asyncpg://user:p%40ss@localhost:5432/app",
+                "MULTI": "postgresql+psycopg://user:s%23cret@primary:5432,replica:5433/app",
+            }
+        )
+
+        assert list(config.iter_sensitive_values()) == [
+            "p%40ss",
+            "p@ss",
+            "s%23cret",
+            "s#cret",
+        ]
+
+    def test_custom_base_dsn_subclass_follows_dsn_sensitivity_rules(self) -> None:
+        class AmqpDsn(BaseDsn):
+            allowed_schemes = ("amqp", "amqps")
+
+        class Config(DotEnvConfig):
+            broker: AmqpDsn = Field()
+            secret_broker: AmqpDsn = Field(sensitive=True)
+
+        specs = {spec.field_name: spec for spec in Config.iter_fields()}
+        assert specs["broker"].sensitive is True
+        assert specs["secret_broker"].sensitive is True
+
+        config = Config.load_from_dict(
+            {
+                "BROKER": "amqps://user:p%40ss@broker.example.com/vhost",
+                "SECRET_BROKER": "amqps://user:top%21secret@broker.example.com/token-path",
+            }
+        )
+
+        assert list(config.iter_sensitive_values()) == [
+            "p%40ss",
+            "p@ss",
+            "amqps://user:top%21secret@broker.example.com/token-path",
+            "top%21secret",
+            "top!secret",
+        ]
 
     def test_nested_section_values_follow_the_recursive_flag(self) -> None:
         class Section(DotEnvConfig):

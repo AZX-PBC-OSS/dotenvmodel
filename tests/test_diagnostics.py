@@ -337,6 +337,21 @@ class TestSourceAttribution:
 
         assert [(report.name, report.sources) for report in reports] == [("APP_PROT", ("dotenv",))]
 
+    def test_explicit_read_dotfiles_true_beats_a_dotfile_reading_env_var(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+        (tmp_path / ".env").write_text("APP_PROT=9090\n", encoding="utf-8")
+
+        reports = find_unknown_env_vars(
+            [_AppConfig],
+            env_dir=tmp_path,
+            read_dotfiles=True,
+            read_environ=False,
+        )
+
+        assert [(report.name, report.sources) for report in reports] == [("APP_PROT", ("dotenv",))]
+
     def test_explicit_mapping_beats_a_read_environ_env_var(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
