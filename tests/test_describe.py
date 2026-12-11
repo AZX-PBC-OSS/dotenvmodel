@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import pytest
 
@@ -3231,9 +3231,7 @@ class TestDescribeFinitenessOption:
         [Json[float], Json[Decimal], Json, Json[Any], Json[int], Json[str]],
         ids=["float", "decimal", "untyped", "any", "int", "str"],
     )
-    def test_strict_class_policy_shows_finite_for_scalar_json(
-        self, field_type: Any
-    ) -> None:
+    def test_strict_class_policy_shows_finite_for_scalar_json(self, field_type: Any) -> None:
         """Document the constraint enforced on a coerced JSON numeric value."""
         config_cls = type(
             "Config",
@@ -3303,3 +3301,51 @@ class TestDescribeFinitenessOption:
         _, _, fields = describe_class(Config, truncate=False)
 
         assert fields[0].constraints == "ge=0"
+
+
+class TestCaseInsensitiveDescribe:
+    """`case_sensitive=False` is surfaced in the constraints column."""
+
+    def test_format_constraints_renders_case_insensitive_next_to_choices(self) -> None:
+        field_info = FieldInfo(choices=["dev", "prod"], case_sensitive=False)
+
+        assert format_constraints(field_info, field_type=str) == (
+            "choices=[dev, prod], case_insensitive"
+        )
+
+    def test_default_case_sensitive_declaration_renders_nothing_extra(self) -> None:
+        field_info = FieldInfo(choices=["dev", "prod"])
+
+        assert format_constraints(field_info, field_type=str) == "choices=[dev, prod]"
+
+    def test_case_insensitive_literal_renders_the_flag_without_choices(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(default="INFO", case_sensitive=False)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "case_insensitive"
+
+    def test_json_and_env_example_surface_the_flag(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False)
+
+        assert "case_insensitive" in Config.describe(output_format="json")
+        assert "case_insensitive" in Config.generate_env_example()
+
+    def test_describe_json_keeps_the_eight_key_schema(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False)
+
+        field = json.loads(Config.describe(output_format="json"))["fields"][0]
+
+        assert set(field) == {
+            "env_var",
+            "field_name",
+            "type_name",
+            "required",
+            "default",
+            "description",
+            "constraints",
+            "separator",
+        }

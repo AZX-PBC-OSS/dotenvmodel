@@ -497,6 +497,12 @@ def format_constraints(
             choices_str = choices_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
         constraints.append(f"choices=[{choices_str}]")
 
+    # Case-insensitive matching is a property of the declared member list, not
+    # of the value, so it renders next to the choices it applies to (and on a
+    # Literal field, whose type column names the members).
+    if not field_info.case_sensitive:
+        constraints.append("case_insensitive")
+
     if field_info.min_items is not None:
         constraints.append(f"min_items={field_info.min_items}")
     if field_info.max_items is not None:
@@ -636,7 +642,7 @@ def _format_choice_value(
 
 
 class _ShadowedLiteralDefault(Exception):
-    """A ``Literal`` or ``Enum`` default's rendered spelling would not reload as that member.
+    """A ``Literal`` or ``Enum`` default's rendering would reload as a different value.
 
     Exact ``str`` precedence, an ambiguous multi-type match, a blank
     non-string member, or dotenv-significant syntax can capture or rewrite the
@@ -774,8 +780,9 @@ def _member_default_needs_placeholder(
     *,
     collection_item: bool = False,
     dotenv_quoted: bool = False,
+    case_sensitive: bool = True,
 ) -> bool:
-    """Whether a rendered ``Literal`` or ``Enum`` default would not reload as the same member.
+    """Whether a rendered ``Literal`` or ``Enum`` default would reload as a different value.
 
     Use the coercer's matchers so exact-string precedence, multi-type
     ambiguity, and ``Enum`` value/name resolution are judged exactly as they
@@ -791,11 +798,16 @@ def _member_default_needs_placeholder(
                 return True
             if not dotenv_quoted and _unquoted_dotenv_value_is_lossy(rendered):
                 return True
-            matches = _match_literal_members(get_args(union_member), rendered)
+            matches = _match_literal_members(
+                get_args(union_member), rendered, case_sensitive=case_sensitive
+            )
             if len(matches) != 1:
                 return True
             matched = matches[0]
-            if type(matched) is not type(value) or matched != value:
+            same_value = matched == value
+            if not case_sensitive and type(matched) is str and type(value) is str:
+                same_value = matched.casefold() == value.casefold()
+            if type(matched) is not type(value) or not same_value:
                 return True
         elif inspect.isclass(union_member) and issubclass(union_member, Enum):
             if (collection_item or is_optional_type(field_type)) and rendered == "":
@@ -834,7 +846,13 @@ def _render_quoted_dotenv_literal(
     if (
         reloaded is None
         or reloaded != rendered
-        or _member_default_needs_placeholder(field_type, reloaded, value, dotenv_quoted=True)
+        or _member_default_needs_placeholder(
+            field_type,
+            reloaded,
+            value,
+            dotenv_quoted=True,
+            case_sensitive=field_info.case_sensitive,
+        )
     ):
         return SET_PER_ENVIRONMENT
     return quoted
@@ -909,8 +927,8 @@ def _render_default_value(
     and to collection items and ``dict`` keys and values). ``Path``,
     ``Literal`` ``str``, and ``Literal`` ``bytes`` defaults escape ``${``
     when interpolation is active, and JSON-quote dotenv-significant characters;
-    a ``Literal`` default whose finished rendering would not round-trip back
-    to the exact declared member uses the placeholder instead.
+    a ``Literal`` default uses the placeholder when its finished rendering
+    would not round-trip to the same loaded value.
     """
     if value is None:
         # render_dotenv turns a None default into an empty value. A declared
@@ -1007,7 +1025,9 @@ def _render_default_value(
         # A str default for a non-str field is coerced at load (e.g.
         # list[str] splits it on the separator); quoting it would corrupt
         # the round trip (['"a', 'b"']), so render it unquoted.
-        if dotenv and _member_default_needs_placeholder(field_type, value, value):
+        if dotenv and _member_default_needs_placeholder(
+            field_type, value, value, case_sensitive=field_info.case_sensitive
+        ):
             return SET_PER_ENVIRONMENT
         if truncate and len(value) > TRUNCATE_THRESHOLD_SHORT:
             return value[: TRUNCATE_THRESHOLD_SHORT - 3] + "..."

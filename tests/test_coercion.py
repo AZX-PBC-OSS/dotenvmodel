@@ -528,6 +528,69 @@ class TestCoerceLiteral:
         assert "hunter2" not in str(err)
         assert "nope" not in str(err)
 
+    def test_case_sensitive_literal_matching_is_the_default(self) -> None:
+        """Without a case-insensitive field declaration, member spelling is exact."""
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value("field", "debug", _type_form(Literal["DEBUG"]), "ENV_VAR")
+
+    def test_case_insensitive_literal_returns_the_declared_spelling(self) -> None:
+        """A case-insensitive match normalizes to the member as declared."""
+        field_info = Field(case_sensitive=False)
+
+        result = coerce_value(
+            "field",
+            "debug",
+            _type_form(Literal["DEBUG", "INFO"]),
+            "ENV_VAR",
+            field_info,
+        )
+
+        assert result == "DEBUG"
+        assert type(result) is str
+
+    def test_case_insensitive_literal_matches_through_unicode_casefold(self) -> None:
+        """``str.casefold()`` — not ``lower()`` — decides the match."""
+        result = coerce_value(
+            "field",
+            "STRASSE",
+            _type_form(Literal["Straße"]),
+            "ENV_VAR",
+            Field(case_sensitive=False),
+        )
+
+        assert result == "Straße"
+
+    def test_case_insensitive_literal_keeps_non_string_members_matched_exactly(self) -> None:
+        """A mixed Literal folds only its plain-string members."""
+        field_type = _type_form(Literal[1, "auto"])
+        field_info = Field(case_sensitive=False)
+
+        assert coerce_value("field", "AUTO", field_type, "ENV_VAR", field_info) == "auto"
+        assert coerce_value("field", "1", field_type, "ENV_VAR", field_info) == 1
+
+    def test_case_insensitive_literal_survives_the_optional_unwrap(self) -> None:
+        """An Optional Literal keeps case-insensitive matching through the union path."""
+        result = coerce_value(
+            "field",
+            "debug",
+            _type_form(Literal["DEBUG", "INFO"] | None),
+            "ENV_VAR",
+            Field(case_sensitive=False),
+        )
+
+        assert result == "DEBUG"
+
+    def test_case_insensitive_literal_rejects_a_non_member(self) -> None:
+        """Casefolding widens the accepted spelling, not the accepted members."""
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            coerce_value(
+                "field",
+                "trace",
+                _type_form(Literal["DEBUG", "INFO"]),
+                "ENV_VAR",
+                Field(case_sensitive=False),
+            )
+
 
 class TestCoerceGeneric:
     """Tests for _coerce_generic function."""

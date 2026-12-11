@@ -45,6 +45,7 @@ class Config(DotEnvConfig):
 | `ends_with` | `str \| None` | Required string suffix. For `str` and `SecretStr`. |
 | `strip` | `bool \| str \| re.Pattern \| None` | Strip mode applied to the raw string before coercion. `None` inherits the class-level `strip_strings`; `True` strips whitespace; `False` disables; a non-empty `str` is a char set (`value.strip(chars)`); a compiled pattern removes every match. |
 | `choices` | `list[Any] \| None` | List of allowed values (validated after type coercion). |
+| `case_sensitive` | `bool` | Whether plain-string matching for `choices` and `Literal[...]` is case-sensitive. `False` matches inputs with `str.casefold()` and normalizes them to the declared spelling. Default: `True`. See [Case-Insensitive Matching](#case-insensitive-matching). |
 | `validator` | `Callable[[Any, ValidatorContext], Any] \| None` | Custom hook receiving the coerced, validated value plus context; its return value becomes the final value. |
 | `min_items` | `int \| None` | Minimum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `max_items` | `int \| None` | Maximum items in a collection (`list`, `set`, `tuple`, `dict`). |
@@ -58,7 +59,7 @@ class Config(DotEnvConfig):
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
-    The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
+    The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
 
 ---
 
@@ -383,6 +384,55 @@ class Config(DotEnvConfig):
 ```
 
 A rejected value raises `ConstraintViolationError` with `Constraint: finite`; `None` on an `Optional[float]`/`Optional[Decimal]` field still passes. A bounded numeric field always requires a finite value and rejects `finite=False` at `Field()` construction. A nested config section inherits `allow_non_finite` from its enclosing section unless it declares its own, the same rule [String Stripping](#string-stripping) and [Secret Value Fidelity](#secret-value-fidelity) follow. The full runtime and declaration rules are in the [Validation guide](validation.md#non-finite-numbers).
+
+---
+
+## Case-Insensitive Matching
+
+`Field(case_sensitive=False)` matches plain-string inputs against `choices` and `Literal[...]` members with `str.casefold()`, then returns the declared spelling. It suits values operators type by hand or by template — log levels, environment names, feature flags — without losing the canonical spelling your code compares against. `describe()` and generated `.env.example` comments render it as `case_insensitive` in the constraints.
+
+```python
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    log_level: Literal["DEBUG", "INFO", "WARNING"] = Field(
+        default="INFO", case_sensitive=False
+    )
+    environment: str = Field(
+        default="dev", choices=["dev", "staging", "prod"], case_sensitive=False
+    )
+
+
+config = Config.load_from_dict({"LOG_LEVEL": "debug", "ENVIRONMENT": "PROD"})
+config.log_level  # 'DEBUG' — the declared Literal member
+config.environment  # 'prod' — the declared choice
+```
+
+Normalization is part of loading, not validation: `load_from_dict(..., validate=False)` returns the same canonical value for a matching input, while a non-matching input is simply not normalized. `str.casefold()` is the Unicode case-insensitive comparison, so `"STRASSE"` matches `"Straße"`.
+
+```python
+config = Config.load_from_dict({"ENVIRONMENT": "qa"}, validate=False)
+config.environment  # 'qa' — no choice matched, so nothing to normalize
+```
+
+A non-matching `Literal` value still raises `TypeCoercionError`: `validate=False` skips constraint validation, not type coercion.
+
+!!! warning "Declarations fail fast"
+    `case_sensitive=False` is rejected at declaration time where it cannot apply or would be ambiguous:
+
+    - on `SecretStr`, `BaseDsn` types, and `Enum` fields (their existing matching and identity semantics stay unchanged),
+    - on fields with no plain-string member to match (for example a plain `str` field without `choices`, an `int` field, or `Literal[1, 2]`),
+    - on member lists with a `casefold()` collision — `choices=["Dev", "dev"]` at `Field()` construction and `Literal["Dev", "dev"]` at class definition — because the canonical spelling would depend on declaration order.
+
+    Colliding values are redacted when the field is `sensitive=True`, so a declaration-time error never leaks a secret.
+
+!!! note "Mixed Literals keep their non-string members"
+    `Literal[1, "auto"]` matches `"AUTO"` to `"auto"` while `"1"` still matches the `int` member `1`. A `Literal[...]` and `choices` on the same field both apply: the `Literal` member is canonicalized first, then `choices` validates the result case-insensitively without replacing its declared `Literal` spelling.
+
+---
 
 ## Path Options
 

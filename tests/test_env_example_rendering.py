@@ -561,6 +561,23 @@ class TestParseableRendering:
         assert _generated_value(unrep_example, "CONTROL") == "<<set per environment>>"
         assert _generated_value(unrep_example, "CONTROL_BYTES") == "<<set per environment>>"
 
+    def test_case_insensitive_literal_default_round_trips_to_its_canonical_member(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(default="debug", case_sensitive=False)
+            mode: Literal[1, "auto"] = Field(default="AUTO", case_sensitive=False)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "LOG_LEVEL") == '"debug"'
+        assert _generated_value(example, "MODE") == "AUTO"
+        _write_generated_env_file(tmp_path, example)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        defaults = Config.load_from_dict({})
+        assert loaded.log_level == defaults.log_level == "DEBUG"
+        assert loaded.mode == defaults.mode == "auto"
+
     def test_json_list_default_rendered_as_json(self) -> None:
         class Config(DotEnvConfig):
             roles: Json[list[str]] = Field(default=["admin", "user"])

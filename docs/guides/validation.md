@@ -298,6 +298,25 @@ class Config(DotEnvConfig):
 
     On `SecretStr` fields, `choices` compares the secret's plaintext, so plain-string choices work; the allowed choices are listed in the error while the attempted value stays masked.
 
+### Case-Insensitive Choices
+
+`Field(case_sensitive=False)` matches a plain-string input against `choices` (and `Literal[...]` members) with `str.casefold()` and returns the declared spelling. It is rejected on `SecretStr`, DSN, and `Enum` fields, and on fields with no plain-string member to match.
+
+```python
+class Config(DotEnvConfig):
+    log_level: str = Field(
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        case_sensitive=False,
+    )
+
+
+config = Config.load_from_dict({"LOG_LEVEL": "warning"})
+config.log_level  # 'WARNING' — normalized to the declared choice
+```
+
+The normalization happens before validation, so `load_from_dict(..., validate=False)` returns the same canonical value for a matching input; an input that matches no choice is left as written, and `validate=True` still raises `ConstraintViolationError` (with the usual sensitive masking). A member list whose entries collide under `str.casefold()` (such as `choices=["Dev", "dev"]`) is rejected at declaration time, because the canonical spelling would be ambiguous. See [Case-Insensitive Matching](fields.md#case-insensitive-matching) for the full declaration rules.
+
 ---
 
 ## Custom Validators

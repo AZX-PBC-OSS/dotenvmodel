@@ -303,6 +303,31 @@ class TestMixedWrappedChoices:
         assert config.plan == "gold"
 
 
+class TestCaseInsensitiveSensitiveChoices:
+    """Case-insensitive canonicalization keeps a sensitive field masked."""
+
+    def test_matching_input_normalizes_to_the_declared_choice(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(choices=["Alpha", "Beta"], case_sensitive=False, sensitive=True)
+
+        config = Config.load_from_dict({"TOKEN": "alpha"})
+
+        assert config.token == "Alpha"
+        assert type(config.token) is str
+
+    def test_non_matching_input_stays_masked_in_the_error(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(choices=["Alpha", "Beta"], case_sensitive=False, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": "hunter2-top-secret"})
+
+        err = exc_info.value
+        assert "hunter2-top-secret" not in str(err)
+        assert "Alpha" not in str(err)
+        assert err.constraint == "choices=['<secret>', '<secret>']"
+
+
 class TestSensitiveChoicesDescribeRedaction:
     """Sensitive choices stay redacted across describe, dotenv, and constraint examples."""
 

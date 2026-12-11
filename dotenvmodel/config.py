@@ -25,6 +25,7 @@ from typing import Any, ClassVar, Literal, Self, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._overrides import (
     _RecordedOverrides,
@@ -2065,6 +2066,24 @@ class DotEnvConfig(metaclass=ConfigMeta):
             ConstraintViolationError: If a built-in constraint or a hook fails.
             TypeCoercionError: If a hook returns ``None`` for a non-optional field.
         """
+        # Case-insensitive choices: rewrite a value that matches a declared
+        # choice only by casefolding, before validation, so `validate=False`
+        # and `validate=True` return the same spelling. A non-match is left
+        # untouched (validate=True rejects it, validate=False keeps the
+        # caller's text). A declared Literal member is skipped: choices
+        # validation still casefold-compares it, but re-spelling it to a
+        # choices spelling could return a value outside the field's type.
+        if (
+            not field_info.case_sensitive
+            and isinstance(value, str)
+            and field_info.choices is not None
+            and not matches_declared_member(field_type, value)
+        ):
+            canonical_choice = canonical_spelling(plain_str_members(field_info.choices), value)
+            if canonical_choice is not None:
+                value = canonical_choice
+
+        # Validate the value (whether from default, coerced, or overridden)
         if validate:
             # One declared-type decision shared by both constraint paths below,
             # so an unwrapped collection default or before-hook result cannot

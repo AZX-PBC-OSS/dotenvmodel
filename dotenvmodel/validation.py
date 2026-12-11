@@ -9,6 +9,7 @@ from uuid import UUID
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import BoundValue, FieldInfo, _format_bound
@@ -424,16 +425,28 @@ def _validate_choices(
 
     Comparison unwraps secrets on both sides: a ``SecretStr`` never compares
     equal to a plain string, so the value and each choice are reduced to
-    their plaintext before comparing. The error reports ``report_value`` (the
-    original value by default), whose ``repr`` masks any secret, and redacts
-    declared choices via ``_redact_choice_value`` so ``sensitive=True``
-    choices, DSN passwords, and sensitive collections never leak through
-    ``constraint`` or ``error_msg``.
+    their plaintext before comparing. With ``case_sensitive=False``, string
+    values and exact plain-``str`` choices also compare through ``str.casefold()``.
+    Loading normally canonicalizes first; this comparison also lets an exact
+    Literal member satisfy differently cased choices without being re-spelled
+    outside its declared type. The error reports ``report_value`` (the original
+    value by default), whose ``repr`` masks any secret, and redacts declared
+    choices via ``_redact_choice_value`` so ``sensitive=True`` choices, DSN
+    passwords, and sensitive collections never leak through ``constraint`` or
+    ``error_msg``.
     """
     reported = value if report_value is None else report_value
     choices = field_info.choices
-    if choices is not None and not any(
-        _matches_choice(_unwrap_secret(value), _unwrap_secret(choice)) for choice in choices
+    if (
+        choices is not None
+        and not any(
+            _matches_choice(_unwrap_secret(value), _unwrap_secret(choice)) for choice in choices
+        )
+        and not (
+            not field_info.case_sensitive
+            and isinstance(value, str)
+            and canonical_spelling(plain_str_members(choices), value) is not None
+        )
     ):
         redacted_choices = [
             _redact_choice_value(

@@ -69,6 +69,30 @@ class TestStringEdgeCases:
         assert Config.load_from_dict({"NAME": "   "}).name == "   "
 
 
+class TestCaseInsensitiveStringEdgeCases:
+    """Unicode casefolding for `Field(case_sensitive=False)`."""
+
+    def test_sharp_s_matches_its_casefolded_spelling(self) -> None:
+        """``.lower()`` cannot match ``ß`` to ``ss``; ``str.casefold()`` can."""
+
+        class Config(DotEnvConfig):
+            name: str = Field(choices=["Straße"], case_sensitive=False)
+
+        assert Config.load_from_dict({"NAME": "STRASSE"}).name == "Straße"
+
+    def test_turkish_dotted_capital_i_matches_its_casefolded_spelling(self) -> None:
+        class Config(DotEnvConfig):
+            name: str = Field(choices=["İstanbul"], case_sensitive=False)
+
+        assert Config.load_from_dict({"NAME": "i\u0307stanbul"}).name == "İstanbul"
+
+    def test_non_ascii_canonical_spelling_is_preserved(self) -> None:
+        class Config(DotEnvConfig):
+            name: str = Field(choices=["Grüße"], case_sensitive=False)
+
+        assert Config.load_from_dict({"NAME": "GRÜSSE"}).name == "Grüße"
+
+
 class TestBooleanEdgeCases:
     """Test boolean coercion edge cases."""
 

@@ -11,6 +11,7 @@ import types
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from typing import (
     Annotated,
     Any,
@@ -25,6 +26,7 @@ from typing import (
     get_type_hints,
 )
 
+from dotenvmodel._casefold import casefold_collision, plain_str_members
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
 from dotenvmodel.coercion import _is_unusable_json, is_non_finite_capable_type
 from dotenvmodel.exceptions import TypeAliasResolutionError
@@ -35,11 +37,16 @@ from dotenvmodel.fields import (
     _bound_family,
     _format_bound,
     _hook_bind,
+    _render_colliding_member,
     _RequiredSentinel,
     _ValidatorHook,
     _ValidatorSpec,
 )
-from dotenvmodel.types import _NOT_JSON, _json_inner_type
+from dotenvmodel.types import (
+    _NOT_JSON,
+    _json_inner_type,
+    contains_sensitive_type,
+)
 
 # A pydantic validator decorator left in a class namespace is a silently inert
 # hook: DotEnvConfig only honours its own field pipeline. A pydantic decorator
@@ -356,6 +363,108 @@ def _reject_mismatched_bound_families(
             f"{rendered_type} cannot carry {family} bounds (which require "
             f"{_BOUND_FAMILY_FIELD_TYPES[family]} fields)"
         )
+
+
+def _is_enum_field(field_type: Any) -> bool:
+    """True when the alias-resolved annotation is an ``Enum`` (or ``Optional`` of one).
+
+    Enum members keep their identity and existing value/name matching, so a
+    case-insensitive declaration cannot apply to the field itself. A
+    ``Literal[...]`` that happens to contain an ``Enum`` member is not an Enum
+    field: its plain-string members remain casefoldable alongside it.
+    """
+    unwrapped = unwrap_optional(field_type)
+    return inspect.isclass(unwrapped) and issubclass(unwrapped, Enum)
+
+
+def _casefoldable_members(field_type: Any, field_info: FieldInfo) -> tuple[str, ...]:
+    """The declared spellings a case-insensitive match can select for a field.
+
+    A plain ``str`` field takes its spellings from ``choices``; a
+    ``Literal[...]`` field from its plain-string members (including mixed forms
+    such as ``Literal[1, "auto"]``). Every other annotation has nothing a
+    casefolded match could return a canonical spelling for. The annotation is
+    alias-resolved by the caller; ``Optional[...]`` is unwrapped here.
+    """
+    unwrapped = unwrap_optional(field_type)
+    if get_origin(unwrapped) is Literal:
+        return plain_str_members(get_args(unwrapped))
+    if unwrapped is str and field_info.choices is not None:
+        return plain_str_members(field_info.choices)
+    return ()
+
+
+def _reject_unsupported_case_insensitive_fields(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``case_sensitive=False`` cannot apply to a field.
+
+    Case-insensitive matching normalizes a plain-string input to one declared
+    spelling, so the flag is only meaningful for a plain ``str`` field with
+    ``choices`` or a ``Literal[...]`` carrying at least one plain-string
+    member. Declaring it on a sensitive type (``SecretStr``, a DSN, a
+    collection holding either), on an ``Enum``, or on a field with no
+    plain-string member to match would silently never apply, so the
+    declaration fails at class definition instead. Runs after forward
+    references resolve and PEP 695 aliases are expanded, so the annotation
+    checked is the live type ``load()`` uses; inherited fields were already
+    checked against the annotation they were declared with.
+
+    ``choices`` collisions are rejected at ``Field()`` construction, where no
+    annotation is available; ``Literal[...]`` collisions need the resolved
+    annotation, so they are rejected here. Sensitive member values are
+    redacted before they can reach the error text.
+
+    Raises:
+        TypeError: If ``case_sensitive=False`` is declared where a
+            case-insensitive match cannot apply.
+        ValueError: If two plain-string ``Literal`` members collide under
+            ``str.casefold()``.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or field_info.case_sensitive:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        if contains_sensitive_type(resolved_type):
+            raise TypeError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
+                f"{rendered_type} is sensitive and always matches exactly; "
+                "case-insensitive matching applies to plain str choices and Literal "
+                "string members"
+            )
+        if _is_enum_field(resolved_type):
+            raise TypeError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
+                f"{rendered_type} is an Enum; Enum members keep their existing "
+                "value/name matching and identity"
+            )
+        members = _casefoldable_members(resolved_type, field_info)
+        if not members:
+            raise TypeError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
+                f"{rendered_type} has nothing to match case-insensitively; declare a "
+                "plain str field with plain-string choices or a Literal with "
+                "plain-string members"
+            )
+        colliding_members = casefold_collision(members)
+        if colliding_members is not None:
+            first, second = (
+                _render_colliding_member(member, sensitive=field_info.sensitive)
+                for member in colliding_members
+            )
+            raise ValueError(
+                f"{class_name}.{field_name} declares case_sensitive=False, but its "
+                f"Literal members {first!r} and {second!r} have the same casefolded "
+                "spelling"
+            )
 
 
 def _reject_finite_on_unsupported_types(
@@ -990,5 +1099,6 @@ class ConfigMeta(type):
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         _reject_mismatched_bound_families(name, fields, own_fields)
         _reject_finite_on_unsupported_types(name, fields, own_fields)
+        _reject_unsupported_case_insensitive_fields(name, fields, own_fields)
 
         return cls

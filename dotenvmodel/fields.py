@@ -14,7 +14,9 @@ from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 from uuid import UUID
 
-from dotenvmodel.types import BaseDsn, SecretStr, _format_timedelta_iso8601
+from dotenvmodel._casefold import casefold_collision, plain_str_members
+from dotenvmodel._redaction import redact_url_password
+from dotenvmodel.types import BaseDsn, SecretStr, _format_timedelta_iso8601, _redact_choice_value
 
 # Type variable for generic field types
 T = TypeVar("T")
@@ -156,6 +158,19 @@ def normalize_aliases(alias: str | Sequence[str] | None) -> tuple[str, ...]:
             raise ValueError(f"alias names must be unique, got duplicate: {name!r}")
         seen.add(name)
     return names
+
+
+def _render_colliding_member(member: str, *, sensitive: bool) -> str:
+    """Render one member of a casefold-collision error without leaking a secret.
+
+    ``sensitive=True`` masks the member outright. Otherwise the canonical URL
+    redactor still runs on the plain string: ``Field()`` runs before any field
+    annotation is known, so a credential-bearing choice on a DSN-typed field
+    must not surface its password here before the class definition can reject
+    the type. The redactor returns credential-free text unchanged.
+    """
+    redacted = _redact_choice_value(member, sensitive=sensitive)
+    return redact_url_password(redacted) if isinstance(redacted, str) else repr(redacted)
 
 
 def _validator_name(fn: Callable[..., Any]) -> str:
@@ -559,6 +574,10 @@ class FieldInfo:
         ends_with: Required string suffix
         strip: Strip mode for raw string and date values (bool, char-set str, or re.Pattern)
         choices: List of allowed values
+        case_sensitive: Whether plain-string matching (``Literal[...]`` members
+            and ``choices`` entries) is case-sensitive (default True). When
+            False, inputs match via ``str.casefold()`` and normalize to the
+            canonical declared spelling
         validator: Custom validation/transformation hook
         before_validators: `field_validator(mode="before")` hooks attached to
             this field (wired by the metaclass, not settable via `Field()`)
@@ -608,6 +627,7 @@ class FieldInfo:
     ends_with: str | None
     strip: bool | str | re.Pattern[str] | None
     choices: list[Any] | None
+    case_sensitive: bool
     validator: Callable[[Any, ValidatorContext], Any] | None
     before_validators: list[_ValidatorHook]
     after_validators: list[_ValidatorHook]
@@ -649,6 +669,8 @@ class FieldInfo:
         strip: bool | str | re.Pattern[str] | None = None,
         # General validation
         choices: list[Any] | None = None,
+        # Case-insensitive plain-string member matching
+        case_sensitive: bool = True,
         # Custom validation
         validator: Callable[[Any, ValidatorContext], Any] | None = None,
         # Collection validation
@@ -790,6 +812,27 @@ class FieldInfo:
         if not isinstance(sensitive, bool):
             raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
 
+        if not isinstance(case_sensitive, bool):
+            raise TypeError(f"case_sensitive must be bool, got {type(case_sensitive).__name__}")
+
+        # A case-insensitive match normalizes a matching input to one declared
+        # spelling, so two plain-str choices indistinguishable under casefold
+        # would make that canonical spelling depend on declaration order.
+        # Reject the declaration here, redacting the colliding entries so a
+        # sensitive field can never leak a secret through a construction error.
+        if not case_sensitive and choices is not None:
+            colliding_choices = casefold_collision(plain_str_members(choices))
+            if colliding_choices is not None:
+                first, second = (
+                    _render_colliding_member(choice, sensitive=sensitive)
+                    for choice in colliding_choices
+                )
+                raise ValueError(
+                    "case_sensitive=False requires choices to be unique under "
+                    f"str.casefold(); {first!r} and {second!r} have the same "
+                    "casefolded spelling"
+                )
+
         # Validate user metadata. A shallow snapshot isolates the stored mapping
         # from later mutation of the caller's dict, and the read-only proxy makes
         # the exposed value immutable without copying it on every access.
@@ -864,6 +907,7 @@ class FieldInfo:
 
         # General constraints
         self.choices = choices
+        self.case_sensitive = case_sensitive
 
         # Custom validation hook
         self.validator = validator
@@ -1027,6 +1071,7 @@ class FieldInfo:
             and self.ends_with == other.ends_with
             and self.strip == other.strip
             and self.choices == other.choices
+            and self.case_sensitive == other.case_sensitive
             and self.validator == other.validator
             and self.before_validators == other.before_validators
             and self.after_validators == other.after_validators
@@ -1111,6 +1156,8 @@ class FieldInfo:
                 if self.sensitive and self.choices
                 else f"choices={self.choices!r}"
             )
+        if not self.case_sensitive:
+            parts.append("case_sensitive=False")
         if self.validator is not None:
             parts.append(f"validator={_validator_name(self.validator)}")
         if self.min_items is not None:
@@ -1151,6 +1198,7 @@ def Field(
     ends_with: str | None = None,
     strip: bool | str | re.Pattern[str] | None = None,
     choices: list[Any] | None = None,
+    case_sensitive: bool = True,
     validator: Callable[[Any, ValidatorContext], Any] | None = None,
     min_items: int | None = None,
     max_items: int | None = None,
@@ -1253,6 +1301,21 @@ def Field(
             Example: `strip=True` or `strip=",'\""`
         choices: List of allowed values. The env var value must be in this list
             (after type coercion). Example: `choices=["dev", "test", "prod"]`
+        case_sensitive: Whether plain-string matching is case-sensitive.
+            Default True: a `Literal[...]` member or `choices` entry must be
+            spelled exactly. `False` matches plain-string inputs via
+            `str.casefold()` and normalizes them to the canonical declared
+            spelling, so `LOG_LEVEL=debug` loads as `"DEBUG"` for
+            `Literal["DEBUG", "INFO"]`. It requires a plain `str` (or
+            `str | None`) field carrying `choices` with at least one
+            plain-string entry, or a `Literal[...]` with at least one
+            plain-string member (mixed forms such as `Literal[1, "auto"]`
+            are supported). `SecretStr`/DSN types, `Enum` fields, fields with
+            nothing casefoldable to match, and member lists with a casefold
+            collision (`choices=["Dev", "dev"]`, `Literal["Dev", "dev"]`)
+            are rejected at declaration time, since the canonical spelling
+            would be ambiguous or the flag inert. Example:
+            `case_sensitive=False, choices=["DEBUG", "INFO"]`
         validator: Custom hook called with the coerced, built-in-constraint-validated
             value and a `ValidatorContext`; its return value becomes the final field
             value (built-in constraints are NOT re-run on a transformed value).
@@ -1317,8 +1380,9 @@ def Field(
             value families, or mixed naive and timezone-aware datetime
             bounds), if `min_length > max_length`, if `uuid_version`
             is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
-            or repeated name, if `finite=False` is combined with any bound, or
-            if `strip` is an empty string
+            or repeated name, if `finite=False` is combined with any bound,
+            if `case_sensitive=False` names `choices` entries that collide
+            under `str.casefold()`, or if `strip` is an empty string
         TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
             Decimal, timedelta, datetime, or date (bool is rejected), if
             `starts_with`/`ends_with` are not str,
@@ -1326,7 +1390,8 @@ def Field(
             a bytes pattern is also rejected), if `alias` is not a str, an
             ordered sequence of str, or None (bytes, bytearray, and sets are
             rejected), if `url_unquote` / `interpolate` / `finite`
-            are neither a bool nor None, if `sensitive` is not a bool, or if
+            are neither a bool nor None, if `case_sensitive` or `sensitive` is
+            not a bool, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
@@ -1367,6 +1432,11 @@ def Field(
 
             # Choice validation
             env: str = Field(default="dev", choices=["dev", "test", "prod"])
+
+            # Case-insensitive matching, normalized to the declared spelling
+            log_level: str = Field(
+                default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False
+            )
 
             # SecretStr with length constraint
             api_key: SecretStr = Field(min_length=32)
@@ -1409,6 +1479,7 @@ def Field(
         ends_with=ends_with,
         strip=strip,
         choices=choices,
+        case_sensitive=case_sensitive,
         validator=validator,
         min_items=min_items,
         max_items=max_items,

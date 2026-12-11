@@ -17,6 +17,8 @@ from dotenvmodel import (
     TypeCoercionError,
 )
 
+type LogLevelSetting = Literal["DEBUG", "INFO"]
+
 
 class TestBasicTypes:
     """Test basic type coercion."""
@@ -378,6 +380,98 @@ class TestFieldAlias:
         # Should use DATABASE_URL, not DB_URL
         config = Config.load_from_dict({"DATABASE_URL": "postgresql://localhost/db"})
         assert config.db_url == "postgresql://localhost/db"
+
+
+class TestCaseInsensitiveChoices:
+    """`Field(case_sensitive=False)` normalizes matching inputs to the declared spelling."""
+
+    def test_choices_load_the_declared_spelling(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(
+                default="INFO", choices=["DEBUG", "INFO", "WARNING"], case_sensitive=False
+            )
+
+        assert Config.load_from_dict({"LOG_LEVEL": "debug"}).log_level == "DEBUG"
+
+    def test_literal_loads_the_declared_spelling(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(default="INFO", case_sensitive=False)
+
+        assert Config.load_from_dict({"LOG_LEVEL": "debug"}).log_level == "DEBUG"
+        assert Config.load_from_dict({"LOG_LEVEL": "debug"}, validate=False).log_level == "DEBUG"
+
+    def test_pep695_literal_alias_loads_the_declared_spelling(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: LogLevelSetting = Field(case_sensitive=False)
+
+        assert Config.load_from_dict({"LOG_LEVEL": "debug"}).log_level == "DEBUG"
+
+    def test_validate_false_returns_the_same_canonical_value(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False)
+
+        validated = Config.load_from_dict({"LOG_LEVEL": "debug"})
+        unvalidated = Config.load_from_dict({"LOG_LEVEL": "debug"}, validate=False)
+
+        assert validated.log_level == unvalidated.log_level == "DEBUG"
+
+    def test_non_matching_input_is_rejected_only_when_validated(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False)
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"LOG_LEVEL": "trace"})
+
+        # Loading still normalizes nothing it cannot match; it never invents a choice.
+        assert Config.load_from_dict({"LOG_LEVEL": "trace"}, validate=False).log_level == "trace"
+
+    def test_non_matching_literal_still_fails_coercion_without_validation(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(case_sensitive=False)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"LOG_LEVEL": "trace"}, validate=False)
+
+    def test_a_default_is_normalized_like_an_external_value(self) -> None:
+        class Config(DotEnvConfig):
+            log_level: str = Field(default="info", choices=["INFO"], case_sensitive=False)
+
+        assert Config.load_from_dict({}).log_level == "INFO"
+
+    def test_literal_canonicalization_runs_before_choices(self) -> None:
+        """A Literal and matching choices both accept the casefolded input."""
+
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG", "INFO"] = Field(
+                default="INFO", choices=["DEBUG", "INFO"], case_sensitive=False
+            )
+
+        assert Config.load_from_dict({"LOG_LEVEL": "debug"}).log_level == "DEBUG"
+
+    def test_choices_validate_without_respelling_a_canonical_literal_member(self) -> None:
+        """Choices match case-insensitively while the Literal spelling wins.
+
+        Re-spelling the value to the choices spelling would return a value
+        outside the field's declared ``Literal`` type.
+        """
+
+        class Config(DotEnvConfig):
+            log_level: Literal["DEBUG"] = Field(choices=["debug"], case_sensitive=False)
+
+        validated = Config.load_from_dict({"LOG_LEVEL": "debug"})
+        unvalidated = Config.load_from_dict({"LOG_LEVEL": "debug"}, validate=False)
+
+        assert validated.log_level == unvalidated.log_level == "DEBUG"
+
+    def test_load_from_the_process_environment_normalizes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            log_level: Literal["WARNING"] = Field(case_sensitive=False)
+
+        monkeypatch.setenv("LOG_LEVEL", "warning")
+
+        assert Config.load(read_dotfiles=False).log_level == "WARNING"
 
 
 class TestConfigMethods:

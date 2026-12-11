@@ -10,12 +10,14 @@ from typing import Any, Literal
 
 import pytest
 
-from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, Json
+from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, HttpUrl, Json, SecretStr
 from dotenvmodel.fields import FieldInfo
 
 type ReleaseDate = date
 type RatioSetting = float
 type PortSetting = int
+type LevelSetting = Literal["Dev", "dev"]
+type EnvNameSetting = str
 
 
 def _config_class(field_type: Any, field_info: FieldInfo) -> type[DotEnvConfig]:
@@ -556,6 +558,179 @@ class TestFiniteDeclarationValidation:
 
             class Config(DotEnvConfig):
                 ratio: "int" = Field(finite=True)
+
+
+class TestCaseSensitiveDeclaration:
+    """`Field(case_sensitive=...)` is validated at declaration time."""
+
+    @pytest.mark.parametrize("case_sensitive", [1, 0, "false", None], ids=repr)
+    def test_non_bool_case_sensitive_is_rejected(self, case_sensitive: Any) -> None:
+        with pytest.raises(TypeError, match="case_sensitive must be bool"):
+            Field(case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+
+    def test_choices_that_collide_under_casefold_are_rejected(self) -> None:
+        """Two choices casefolding to one spelling make the canonical value ambiguous."""
+        with pytest.raises(ValueError, match="same casefolded spelling") as exc_info:
+            Field(choices=["Dev", "dev"], case_sensitive=False)
+
+        assert "'Dev'" in str(exc_info.value)
+        assert "'dev'" in str(exc_info.value)
+
+    def test_unicode_casefold_collision_is_rejected(self) -> None:
+        """Collision detection uses ``str.casefold()``, not a simple lowercase."""
+        with pytest.raises(ValueError, match="same casefolded spelling"):
+            Field(choices=["Straße", "STRASSE"], case_sensitive=False)
+
+    def test_colliding_sensitive_choices_are_redacted(self) -> None:
+        """A declaration-time collision error never leaks sensitive choices."""
+        with pytest.raises(ValueError) as exc_info:
+            Field(
+                choices=["Alpha-token", "alpha-token"],
+                case_sensitive=False,
+                sensitive=True,
+            )
+
+        assert "Alpha-token" not in str(exc_info.value)
+        assert "alpha-token" not in str(exc_info.value)
+        assert "<secret>" in str(exc_info.value)
+
+    def test_colliding_choices_redact_url_credentials(self) -> None:
+        """No annotation exists yet, so a DSN password is redacted defensively."""
+        with pytest.raises(ValueError) as exc_info:
+            Field(
+                choices=[
+                    "https://user:pw-secret@api.example.com",
+                    "HTTPS://USER:PW-SECRET@API.EXAMPLE.COM",
+                ],
+                case_sensitive=False,
+            )
+
+        message = str(exc_info.value)
+        assert "pw-secret" not in message.lower()
+        assert "https://user:***@api.example.com" in message
+
+    def test_distinct_casefolded_choices_are_accepted(self) -> None:
+        field_info = Field(choices=["dev", "test"], case_sensitive=False)
+
+        assert field_info.case_sensitive is False
+        assert field_info.choices == ["dev", "test"]
+
+    @pytest.mark.parametrize(
+        ("field_type", "build_field"),
+        [
+            pytest.param(SecretStr, lambda: Field(case_sensitive=False), id="secretstr"),
+            pytest.param(
+                SecretStr | None, lambda: Field(case_sensitive=False), id="optional-secretstr"
+            ),
+            pytest.param(HttpUrl, lambda: Field(case_sensitive=False), id="dsn"),
+            pytest.param(HttpUrl | None, lambda: Field(case_sensitive=False), id="optional-dsn"),
+            pytest.param(
+                Literal[1, 2], lambda: Field(case_sensitive=False), id="non-string-literal"
+            ),
+            pytest.param(
+                str,
+                lambda: Field(case_sensitive=False),
+                id="str-without-choices",
+            ),
+            pytest.param(
+                int,
+                lambda: Field(choices=["1", "2"], case_sensitive=False),
+                id="non-string-field-with-string-choices",
+            ),
+        ],
+    )
+    def test_annotations_with_nothing_to_match_are_rejected(
+        self, field_type: Any, build_field: Callable[[], FieldInfo]
+    ) -> None:
+        with pytest.raises(TypeError, match="case_sensitive=False"):
+            _config_class(field_type, build_field())
+
+    @pytest.mark.parametrize("optional", [False, True], ids=["enum", "optional-enum"])
+    def test_enum_field_is_rejected(self, optional: bool) -> None:
+        class Mode(Enum):
+            DEV = "dev"
+
+        field_type = Mode | None if optional else Mode
+        with pytest.raises(TypeError, match="is an Enum"):
+            _config_class(field_type, Field(case_sensitive=False))
+
+    def test_literal_members_that_collide_under_casefold_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="same casefolded spelling") as exc_info:
+            _config_class(Literal["Dev", "dev"], Field(case_sensitive=False))
+
+        assert "Config.value" in str(exc_info.value)
+
+    def test_colliding_sensitive_literal_members_are_redacted(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            _config_class(
+                Literal["Alpha-token", "alpha-token"],
+                Field(case_sensitive=False, sensitive=True),
+            )
+
+        message = str(exc_info.value)
+        assert "Alpha-token" not in message
+        assert "alpha-token" not in message
+        assert "<secret>" in message
+
+    def test_colliding_literal_members_redact_url_credentials(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            _config_class(
+                Literal[
+                    "https://user:pw-secret@api.example.com",
+                    "HTTPS://USER:PW-SECRET@API.EXAMPLE.COM",
+                ],
+                Field(case_sensitive=False),
+            )
+
+        message = str(exc_info.value)
+        assert "pw-secret" not in message.lower()
+        assert "https://user:***@api.example.com" in message
+
+    def test_pep695_alias_literal_collision_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="same casefolded spelling"):
+            _config_class(LevelSetting, Field(case_sensitive=False))
+
+    @pytest.mark.parametrize(
+        ("field_type", "build_field"),
+        [
+            pytest.param(
+                str,
+                lambda: Field(choices=["a", "b"], case_sensitive=False),
+                id="str-with-choices",
+            ),
+            pytest.param(
+                str | None,
+                lambda: Field(choices=["A", "B"], case_sensitive=False),
+                id="optional-str-with-choices",
+            ),
+            pytest.param(
+                EnvNameSetting,
+                lambda: Field(choices=["A", "B"], case_sensitive=False),
+                id="pep695-alias-of-str-with-choices",
+            ),
+            pytest.param(
+                Literal["DEBUG", "INFO"],
+                lambda: Field(case_sensitive=False),
+                id="string-literal",
+            ),
+            pytest.param(
+                Literal[1, "auto"],
+                lambda: Field(case_sensitive=False),
+                id="mixed-literal",
+            ),
+            pytest.param(
+                Literal["DEBUG"] | None,
+                lambda: Field(case_sensitive=False),
+                id="optional-literal",
+            ),
+        ],
+    )
+    def test_annotations_with_casefoldable_members_are_accepted(
+        self, field_type: Any, build_field: Callable[[], FieldInfo]
+    ) -> None:
+        config_cls = _config_class(field_type, build_field())
+
+        assert config_cls.get_fields()["value"][1].case_sensitive is False
 
 
 class TestFinitenessPolicyEnforcement:
