@@ -108,6 +108,14 @@ class DotenvLayer:
 
         Reading a layer never mutates the process environment. The one
         write path is the explicit `export_to_environ()` call.
+
+        A `DotenvLayer` captures the already-merged, already-interpolated
+        snapshot produced by the reader — it does not store the
+        `read_environ` or `load_local` knobs used to build it. Consumers such
+        as `DotEnvConfig.load_field()` and `load_field_with_source()` use a
+        supplied layer verbatim: later lookup knobs do not re-read the
+        cascade, drop `.local` keys already merged into it, or rewrite/undo
+        interpolation already applied to `values`.
     """
 
     values: dict[str, str]
@@ -276,6 +284,23 @@ def _validate_dotenv_layer(dotenv_layer: object) -> None:
     if dotenv_layer is not None and not isinstance(dotenv_layer, DotenvLayer):
         raise TypeError(
             f"dotenv_layer must be a DotenvLayer or None, got {type(dotenv_layer).__name__}"
+        )
+
+
+def _validate_dotenv_layer_conflict(
+    read_dotfiles: bool | None, dotenv_layer: DotenvLayer | None
+) -> None:
+    """Reject an explicit ``read_dotfiles=False`` paired with a *dotenv_layer*.
+
+    Shared by `DotEnvConfig._load_field()` and `find_unknown_env_vars()`:
+    explicit ``False`` contradicts a supplied layer because nothing would be
+    read from it, whereas a recorded or ambient ``False`` yields to the
+    supplied layer.
+    """
+    if read_dotfiles is False and dotenv_layer is not None:
+        raise ValueError(
+            "read_dotfiles=False contradicts dotenv_layer: nothing would be read from "
+            "the layer. Omit one of them."
         )
 
 
@@ -1068,12 +1093,18 @@ def read_env_files(
             direct callers; per-field opt-outs read `raw_values` instead
             (see `resolve_env_value`)
         params: A resolved `LoadParams` record — typically
-            `config.loaded_with()` — supplying `env`, `env_dir`,
-            `load_local`, `read_environ`, and `read_dotfiles` for every
-            keyword left as `None`. `LoadParams.override` is not consulted:
-            precedence between the process environment and this layer is
-            applied by the consumer, not by the reader. *params* is
-            re-validated rather than trusted: `env` goes through
+            `config.loaded_with()` or
+            `resolve_load_params(env_selector_var=Config.env_selector_var)` —
+            supplying `env`, `env_dir`, `load_local`, `read_environ`, and
+            `read_dotfiles` for every keyword left as `None`. When assembling
+            a snapshot for `DotEnvConfig.load_field()` or
+            `load_field_with_source()`, pass the same `params` here and to the
+            lookup so the layer's merged `.local` files and interpolation base
+            match the lookup knobs (later lookup knobs never rewrite or undo
+            interpolation on an already-read `DotenvLayer`). `LoadParams.override`
+            is not consulted: precedence between the process environment and
+            this layer is applied by the consumer, not by the reader. *params*
+            is re-validated rather than trusted: `env` goes through
             `resolve_env_name()` and `env_dir` through `resolve_env_dir()`
 
     Returns:

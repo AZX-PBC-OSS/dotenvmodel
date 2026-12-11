@@ -29,24 +29,33 @@ policies, coercion, constraints, and validators as `load()`, without resolving
 any other field, running `extra_policy`, or running `post_load()`. The path is
 checked against the schema before any dotfile is read.
 
-`load_field()` also accepts `params=` (a resolved `LoadParams` record such as
-`config.loaded_with()`) and `dotenv_layer=` (an already-read `DotenvLayer` from
-`read_env_files(params=params)`), so several single-field lookups can reuse one
-resolved snapshot and one cascade read. An explicit keyword still wins over the
-record, a supplied layer wins over a recorded or ambient `read_dotfiles=False`,
-and `params=config.loaded_with()` never replays the overrides a load adopted.
+`load_field()` also accepts `params=` (a resolved `LoadParams` record — either
+`config.loaded_with()` or `resolve_load_params(..., env_selector_var=Config.env_selector_var)`)
+and `dotenv_layer=` (the `DotenvLayer` produced by passing that same `params`
+into `read_env_files(params=params)`), so several single-field lookups can reuse
+one resolved snapshot and one cascade read. A supplied layer is consumed
+verbatim: later lookup knobs (`read_environ`, `load_local`, etc.) never re-read
+the cascade or rewrite/undo interpolation on an already-read `DotenvLayer`. An
+explicit keyword still wins over the record, a supplied layer wins over a
+recorded or ambient `read_dotfiles=False`, and `params=config.loaded_with()`
+never replays the overrides a load adopted.
 
 `load_field_with_source()` takes the same keyword arguments and returns
 `(value, source)`, where `source` is the [`FieldSource`][dotenvmodel.config.FieldSource]
 that supplied the value: `"environ"`, `"dotenv"`, or `"default"` — matching
-what `load()` records in `field_sources` for that leaf. Both methods accept
-`require_explicit=True` to raise `MissingFieldError` rather than return a value
-whose source would be `"default"`; the check runs before `default_factory`, a
+what `load()` records in `field_sources` for an active leaf without overrides.
+Both methods accept `require_explicit=True` to guarantee the returned value does
+not come from the field's own default, raising `MissingFieldError` whenever
+`source` would be `"default"`; the check runs before `default_factory`, a
 `${VAR}` default template, or default validation, and stays active with
 `validate=False`. A blank `""` that is itself the configured value for an
 `Optional[T]`, `str`, collection, or declared blank `Literal`/`Enum` member
-still counts as explicit, so the rule succeeds exactly when a full `load()`
-would count the field in `fields_set`. Path errors raised by
-`load_field_with_source()` name that method.
+still counts as explicit. For an active leaf without overrides this matches
+`load()`'s `fields_set`, with two deliberate exceptions: single-field lookup is
+leaf-only and skips optional-section activation (so a leaf inside an inactive or
+required optional section can pass even when `load()` leaves the section `None`
+or raises `MissingFieldError`), and `params=config.loaded_with()` never replays
+recorded `load(overrides=...)` entries that `fields_set` counts on the loaded
+instance. Path errors raised by `load_field_with_source()` name that method.
 
 ::: dotenvmodel.config

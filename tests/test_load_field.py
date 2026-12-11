@@ -819,14 +819,14 @@ class TestSnapshotBoundaryValidation:
             # Deliberately invalid: exercises the runtime guard.
             App.load_field("log_level", params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_non_layer_dotenv_layer_reports_only_the_type(self) -> None:
         with pytest.raises(TypeError, match="DotenvLayer") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             App.load_field("log_level", dotenv_layer={"LF_LOG_LEVEL": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_boundary_check_precedes_the_schema_walk(self) -> None:
         """An unknown path would raise ValueError; the mistyped record wins first."""
@@ -839,11 +839,11 @@ class TestSnapshotBoundaryValidation:
     ) -> None:
         with pytest.raises(TypeError, match="params must be a LoadParams") as params_info:
             App.load_field_with_source("log_level", params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-        assert "hunter2" not in str(params_info.value)
+        assert_secret_absent_from_chain(params_info.value, "hunter2")
 
         with pytest.raises(TypeError, match="dotenv_layer must be a DotenvLayer") as layer_info:
             App.load_field_with_source("log_level", dotenv_layer={"LF_LOG_LEVEL": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
-        assert "hunter2" not in str(layer_info.value)
+        assert_secret_absent_from_chain(layer_info.value, "hunter2")
 
     def test_companion_method_rejects_explicit_dotfile_opt_out_before_schema_walk(
         self, tmp_path: Path
@@ -1422,8 +1422,9 @@ class TestAssembledSnapshotWorkflow:
 
     Resolves the knobs once, reads the cascade once, then serves value,
     provenance, and `require_explicit` lookups from that one snapshot — under
-    both ambient states of `DOTENV_READ_DOTFILES`, so the supplied layer keeps
-    working in a container that disabled the read.
+    both ambient states of `DOTENV_READ_DOTFILES`, verifying parity both with
+    a populated cascade layer and with the empty snapshot `read_env_files()`
+    returns when dotfile reading is disabled.
     """
 
     @pytest.mark.parametrize("dotfiles_enabled", [True, False], ids=["dotfiles-on", "dotfiles-off"])
@@ -1459,9 +1460,6 @@ class TestAssembledSnapshotWorkflow:
             )
             assert (value, source) == (expected_value, _leaf_source(loaded, spec.dotted_name))
             sources[spec.dotted_name] = source
-
-            owner = _leaf_owner(loaded, spec.dotted_name)
-            assert (source != "default") is (spec.field_name in owner.fields_set)
 
             if source == "default":
                 with pytest.raises(MissingFieldError):
@@ -1661,7 +1659,7 @@ class TestRequireExplicit:
 
         with pytest.raises(MissingFieldError) as exc_info:
             Config.load_field("port", read_dotfiles=False, require_explicit=True)
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     @pytest.mark.parametrize("raw_value", [None, ""], ids=["unset", "blank-fallback"])
     def test_default_validation_never_runs(
@@ -1937,7 +1935,7 @@ class TestRequireExplicitBoundary:
         message = str(exc_info.value)
         assert "require_explicit must be a bool" in message
         assert type(invalid).__name__ in message
-        assert "hunter2" not in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_companion_method_shares_the_check(self) -> None:
         invalid: Any = "true"

@@ -31,6 +31,7 @@ from dotenvmodel.loading import (
     resolve_env_value_by_names,
     resolve_load_params,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestEnvironIsolationFixture:
@@ -208,28 +209,28 @@ class TestSharedBoundaryValidation:
             # Deliberately invalid: exercises the runtime guard.
             resolve_env_value("VALUE", params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_resolve_env_value_rejects_a_non_layer(self) -> None:
         with pytest.raises(TypeError, match="dotenv_layer must be a DotenvLayer") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             resolve_env_value("VALUE", dotenv_layer={"VALUE": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_resolve_env_value_by_names_rejects_a_non_load_params_record(self) -> None:
         with pytest.raises(TypeError, match="params must be a LoadParams") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             resolve_env_value_by_names(["VALUE"], params={"env": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_resolve_env_value_by_names_rejects_a_non_layer(self) -> None:
         with pytest.raises(TypeError, match="dotenv_layer must be a DotenvLayer") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             resolve_env_value_by_names(["VALUE"], dotenv_layer={"VALUE": "hunter2"})  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_env_var_names_validation_keeps_its_precedence(self) -> None:
         """A bad name list reports itself, not a mistyped record passed alongside it."""

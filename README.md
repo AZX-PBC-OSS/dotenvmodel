@@ -796,7 +796,7 @@ port = AppConfig.load_field("port")
 
 A nested leaf uses its exact dotted path, such as `"db.port"` when the schema declares a `db` section with a `port` field.
 
-`load_field_with_source()` is the same lookup returning `(value, source)`, where `source` is `"environ"`, `"dotenv"`, or `"default"` — matching the provenance `load()` records for that leaf. Both methods accept `require_explicit=True` to raise `MissingFieldError` instead of returning a value that would fall back to the field's own default, and both accept `params=` / `dotenv_layer=` to reuse one resolved snapshot across many lookups:
+`load_field_with_source()` is the same lookup returning `(value, source)`, where `source` is `"environ"`, `"dotenv"`, or `"default"` — matching `load()`'s `field_sources` for an active leaf without overrides. Both methods accept `require_explicit=True` to guarantee the value did not come from the field's own default (raising `MissingFieldError` otherwise; leaf-only optional sections skip section activation, and `params=config.loaded_with()` does not replay `load(overrides=...)`), and both accept `params=` / `dotenv_layer=` to reuse one resolved snapshot across many lookups:
 
 ```python
 port, source = AppConfig.load_field_with_source("port")

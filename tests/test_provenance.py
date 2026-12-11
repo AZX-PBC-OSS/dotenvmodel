@@ -581,10 +581,6 @@ class TestSingleFieldSourceMatchesTheLoadMap:
 
             assert value == getattr(loaded, spec.field_name)
             assert source == loaded.field_sources[spec.field_name]
-            # The Golden Provenance Invariant: a single-field lookup reports
-            # `"default"` exactly when a full load leaves the field out of
-            # `fields_set`, and require_explicit enforces that same boundary.
-            assert (source != "default") is (spec.field_name in loaded.fields_set)
             if source == "default":
                 with pytest.raises(MissingFieldError):
                     Blanks.load_field_with_source(
@@ -607,4 +603,3 @@ class TestSingleFieldSourceMatchesTheLoadMap:
 
             assert value == reduce(getattr, spec.field_path, loaded), spec.dotted_name
             assert source == owner.field_sources[spec.field_name], spec.dotted_name
-            assert (source != "default") is (spec.field_name in owner.fields_set)

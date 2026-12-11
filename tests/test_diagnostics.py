@@ -35,6 +35,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.exceptions import UnknownFieldError
 from dotenvmodel.loading import DotenvLayer
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class _DatabaseSection(DotEnvConfig):
@@ -474,15 +475,22 @@ class TestInputValidation:
     that read dotfiles first would raise ``FileNotFoundError`` instead.
     """
 
-    @pytest.mark.parametrize("value", [1, 0, "true", None], ids=["int", "zero", "string", "none"])
+    @pytest.mark.parametrize(
+        "value",
+        [1, 0, "true", None, {"SECRET": "hunter2"}],
+        ids=["int", "zero", "string", "none", "dict"],
+    )
     def test_include_suggestions_must_be_a_bool(self, value: object, tmp_path: Path) -> None:
-        with pytest.raises(TypeError, match="include_suggestions"):
+        with pytest.raises(TypeError, match="include_suggestions must be a bool") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             find_unknown_env_vars(
                 [_AppConfig],
                 env_dir=tmp_path / "missing",
                 include_suggestions=value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
+
+        assert type(value).__name__ in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     @pytest.mark.parametrize("name", ["extra_ignored_vars", "extra_ignored_prefixes"])
     @pytest.mark.parametrize(
@@ -500,9 +508,19 @@ class TestInputValidation:
             _scan_with_ignore_argument(name, 5, tmp_path)
 
     @pytest.mark.parametrize("name", ["extra_ignored_vars", "extra_ignored_prefixes"])
-    def test_non_string_ignore_entry_is_rejected(self, name: str, tmp_path: Path) -> None:
-        with pytest.raises(TypeError, match=f"{name} entries must be str"):
-            _scan_with_ignore_argument(name, ["APP_X", 5], tmp_path)
+    @pytest.mark.parametrize(
+        "bad_entry",
+        [5, {"SECRET": "hunter2"}],
+        ids=["int", "dict"],
+    )
+    def test_non_string_ignore_entry_is_rejected(
+        self, name: str, bad_entry: object, tmp_path: Path
+    ) -> None:
+        with pytest.raises(TypeError, match=f"{name} entries must be str") as exc_info:
+            _scan_with_ignore_argument(name, ["APP_X", bad_entry], tmp_path)
+
+        assert type(bad_entry).__name__ in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     @pytest.mark.parametrize("name", ["extra_ignored_vars", "extra_ignored_prefixes"])
     @pytest.mark.parametrize("entry", ["", "   "], ids=["empty", "whitespace"])
@@ -519,7 +537,7 @@ class TestInputValidation:
                 environ=["hunter2"],  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     @pytest.mark.parametrize("key", [b"APP_PORT", 1], ids=["bytes", "int"])
     def test_non_string_environ_key_is_rejected(self, key: object, tmp_path: Path) -> None:
@@ -542,7 +560,7 @@ class TestInputValidation:
                 dotenv_layer={"APP_SECRET": "hunter2"},  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
 
-        assert "hunter2" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
     def test_read_dotfiles_false_with_a_layer_is_rejected(self, tmp_path: Path) -> None:
         layer = DotenvLayer(values={"APP_PROT": "1"}, base_dir=tmp_path, files=())

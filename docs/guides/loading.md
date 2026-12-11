@@ -610,12 +610,14 @@ The argument is a **Python field path**, never an environment variable name: a t
 
 Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments when the enclosing section is active, before any `post_load()` hook rewrites it.
 
-`params=` and `dotenv_layer=` let several lookups share one resolved snapshot. `params` accepts a `LoadParams` record — typically `resolve_load_params()` or `config.loaded_with()` — and supplies every knob left unset; `dotenv_layer` accepts a `DotenvLayer` from `read_env_files(params=params)` and is used verbatim, so the cascade is read once and later calls neither probe the filesystem nor re-interpolate its values. An explicit keyword still wins over the record, which wins over the ambient `ENV` / `DOTENV_*` tier. A supplied layer wins over a recorded or ambient `read_dotfiles=False`, because the snapshot is already in hand; an explicit `read_dotfiles=False` together with a layer raises `ValueError`, because nothing would be read from it. `params=config.loaded_with()` carries the load settings only — it never replays the overrides a `load(overrides=...)` adopted.
+`params=` and `dotenv_layer=` let several lookups share one resolved snapshot. Assemble the pair from one resolved `LoadParams` record — either `config.loaded_with()` or `resolve_load_params(..., env_selector_var=AppConfig.env_selector_var)` — and pass that same `params` into `read_env_files(params=params)`. Passing `env_selector_var=AppConfig.env_selector_var` when `env` is omitted keeps class-scoped selectors aligned with `load()`. `params` supplies every knob left unset, and `dotenv_layer` is consumed verbatim so the cascade is read once and later calls neither probe the filesystem nor re-interpolate its values. Because a `DotenvLayer` holds the already-merged, already-interpolated snapshot rather than the knobs used to read it, later explicit lookup knobs (such as `read_environ=False` or `load_local=False`) affect only per-field process-environment lookup and string-default interpolation — they do not re-read the cascade, drop `.local` keys already merged into the layer, or rewrite/undo `${VAR}` interpolation already applied when the layer was read. An explicit keyword still wins over the record, which wins over the ambient `ENV` / `DOTENV_*` tier. A supplied layer wins over a recorded or ambient `read_dotfiles=False`, because the snapshot is already in hand; an explicit `read_dotfiles=False` together with a layer raises `ValueError`, because nothing would be read from it. `params=config.loaded_with()` carries the load settings only — it never replays the overrides a `load(overrides=...)` adopted.
 
 ```python
 from dotenvmodel import read_env_files, resolve_load_params
 
-params = resolve_load_params(env="prod")
+# Pair one resolved record (including the class's env_selector_var when `env` is omitted)
+# with the layer read from that same record.
+params = resolve_load_params(env="prod", env_selector_var=AppConfig.env_selector_var)
 layer = read_env_files(params=params)  # one cascade read
 
 log_level = AppConfig.load_field("log_level", params=params, dotenv_layer=layer)
@@ -633,7 +635,7 @@ Only that field is touched. Nothing else is resolved or validated, so:
 
 ### Single-Field Provenance and Explicit Values
 
-`load_field_with_source()` is the same lookup, returning the resolved value together with the [`FieldSource`](../api-reference/config.md) that supplied it. A single-field lookup reports `"environ"` for the process environment, `"dotenv"` for the dotfile cascade, and `"default"` when the field's own default was used — the same source `load()` records in `field_sources` for that leaf:
+`load_field_with_source()` is the same lookup, returning the resolved value together with the [`FieldSource`](../api-reference/config.md) that supplied it. A single-field lookup reports `"environ"` for the process environment, `"dotenv"` for the dotfile cascade, and `"default"` when the field's own default was used — matching what `load()` records in `field_sources` for an active leaf without overrides:
 
 ```python
 level, source = AppConfig.load_field_with_source("log_level")
@@ -641,7 +643,7 @@ if source == "default":
     print("APP_LOG_LEVEL was not configured; using", level)
 ```
 
-Both methods accept `require_explicit=True`, which turns that provenance into an enforcement rule: instead of returning a `"default"` value, the lookup raises `MissingFieldError`. The check runs before `default_factory`, a `${VAR}` default template, and default validation, so an unconfigured secret-backed field fails without being resolved at all. Any value from an external source still passes, including a blank `""` that is itself the configured value for an `Optional[T]` field (`None`), a `str`, a collection, or a declared blank `Literal`/`Enum` member; a blank that would fall back for a non-`Optional` field raises instead. The rule stays active with `validate=False`:
+Both methods accept `require_explicit=True`, which turns that provenance into an enforcement rule: it guarantees the returned value came from an external source (`"environ"` or `"dotenv"`) rather than the field's own default, raising `MissingFieldError` otherwise. The check runs before `default_factory`, a `${VAR}` default template, and default validation, so an unconfigured secret-backed field fails without being resolved at all. Any value from an external source still passes, including a blank `""` that is itself the configured value for an `Optional[T]` field (`None`), a `str`, a collection, or a declared blank `Literal`/`Enum` member; a blank that would fall back for a non-`Optional` field raises instead. The rule stays active with `validate=False`:
 
 ```python
 # Succeeds only when APP_DB_PORT came from the environment or a .env file.
@@ -649,7 +651,12 @@ port, source = AppConfig.load_field_with_source("db.port", require_explicit=True
 assert source in {"environ", "dotenv"}
 ```
 
-A blank value is "explicit" exactly when a full `load()` would count the field in [`fields_set`](../api-reference/config.md), so the two entry points never disagree about what was configured. A mistyped `require_explicit` — anything that is not a `bool` — raises a `TypeError` naming only the argument's type, before the schema walk or any I/O, like the boundary checks on `params` and `dotenv_layer`.
+For an active leaf without overrides, `require_explicit=True` matches [`fields_set`](../api-reference/config.md) on a full `load()`. Two deliberate exceptions apply by design:
+
+- **Leaf-only optional sections:** single-field lookups never evaluate optional-section activation (`Optional[NestedConfig]`), so a leaf inside an inactive or required optional section can succeed with external provenance (for example, `""` on a `str` leaf, which never activates a section) even when a full `load()` leaves that section `None` or raises `MissingFieldError` for it.
+- **Non-replayed overrides:** recorded `load(overrides=...)` entries count in the loaded instance's `fields_set`, whereas `params=config.loaded_with()` carries load settings only and never replays overrides, so an override-only field still raises `MissingFieldError` under `require_explicit=True`.
+
+A mistyped `require_explicit` — anything that is not a `bool` — raises a `TypeError` naming only the argument's type, before the schema walk or any I/O, like the boundary checks on `params` and `dotenv_layer`.
 
 ## Checking for Unknown Variables Before Load
 
