@@ -6,7 +6,7 @@ same nested section reused by two roots (``[ApiConfig, WorkerConfig]`` both
 nesting a shared section), two services that both declare ``DATABASE_URL``, or
 two fields of one flattened config whose alias and field name collide. Writing
 every occurrence into the template would produce a file whose duplicate keys
-depend on parse order, warn when read back, and re-run a shared
+depend on parse order, warn when read back, and re-run a declaration's
 ``default_factory`` once per occurrence.
 
 This module owns that normalization. Declarations are grouped by their exact,
@@ -18,13 +18,23 @@ carries the ownership and fallback-coupling notes a reader needs.
 
 from __future__ import annotations
 
+import collections.abc
 import re
+import types
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 
 from dotenvmodel._schema import FieldSpec
-from dotenvmodel._typing import is_optional_type, unwrap_optional
+from dotenvmodel._typing import (
+    _is_runtime_json,
+    is_optional_type,
+    resolve_type_aliases,
+    unwrap_optional,
+    unwrap_type_alias,
+)
+from dotenvmodel.coercion import _is_empty_tuple_annotation
 from dotenvmodel.describe.formatters import (
     FieldDescription,
     _describe_class_leaves,
@@ -33,6 +43,7 @@ from dotenvmodel.describe.formatters import (
     _format_constraint_entries,
 )
 from dotenvmodel.describe.renderers import render_dotenv
+from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.validation import _matches_choice, _unwrap_secret
 
 if TYPE_CHECKING:
@@ -41,6 +52,98 @@ if TYPE_CHECKING:
 # The field-level dimensions two declarations must agree on before they can
 # share one `.env.example` entry. The order is the order they are reported in.
 _CONFLICT_DIMENSIONS = ("type", "default", "constraints", "separator", "fallback_aliases")
+
+# Sentinel tags distinguishing canonicalized structural forms in `_canonical_type`.
+_UNION_TAG = object()
+_LITERAL_TAG = object()
+_EMPTY_TUPLE_TAG = object()
+_JSON_TAG = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _UnorderedMembers:
+    """Order-insensitive comparison for union members carrying unhashable metadata."""
+
+    members: tuple[object, ...]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _UnorderedMembers):
+            return NotImplemented
+        return all(member in other.members for member in self.members) and all(
+            member in self.members for member in other.members
+        )
+
+
+def _canonical_type(field_type: object, *, expand_aliases: bool = True) -> object:
+    """Return a structural canonical key for *field_type*.
+
+    Normalises equivalent annotation spellings (``typing.List[T]`` and
+    ``list[T]``, ``typing.Dict[K, V]`` and ``dict[K, V]``,
+    ``typing.Tuple[...]`` and ``tuple[...]``, ``typing.Set[T]`` and
+    ``set[T]``, ``typing.FrozenSet[T]`` and ``frozenset[T]``,
+    ``typing.Union[A, B]`` and ``A | B``, ``Json[T]`` subclasses) while
+    preserving genuine semantic distinctions (``Literal[1]`` vs
+    ``Literal[True]``, ``tuple[()]`` vs bare ``tuple``, ``SecretStr`` vs
+    ``str``, ``PostgresDsn`` vs ``RedisDsn``, ``Enum`` subclasses, and
+    ``Annotated`` metadata). Never compares formatted display strings.
+    """
+    node = resolve_type_aliases(field_type) if expand_aliases else field_type
+
+    if _is_runtime_json(node):
+        raw_inner = getattr(node, "__inner_type__", None)
+        if raw_inner is None:
+            return (_JSON_TAG, type(None))
+        unwrapped_inner = unwrap_type_alias(raw_inner)
+        try:
+            resolved_inner = resolve_type_aliases(unwrapped_inner)
+        except TypeAliasResolutionError as exc:
+            if not exc.is_cycle:
+                raise
+            return (_JSON_TAG, raw_inner)
+        return (_JSON_TAG, _canonical_type(resolved_inner, expand_aliases=False))
+
+    origin = get_origin(node)
+    if origin is None:
+        return node
+
+    if _is_empty_tuple_annotation(node):
+        return _EMPTY_TUPLE_TAG
+
+    args = get_args(node)
+    if not args:
+        return origin
+
+    if origin is types.UnionType or origin is Union:
+        members = tuple(_canonical_type(arg, expand_aliases=False) for arg in args)
+        try:
+            return (_UNION_TAG, frozenset(members))
+        except TypeError:
+            return (_UNION_TAG, _UnorderedMembers(members))
+
+    if origin is Literal:
+        return (_LITERAL_TAG, frozenset((type(value), value) for value in args))
+
+    if origin is Annotated:
+        return (
+            Annotated,
+            _canonical_type(args[0], expand_aliases=False),
+            tuple((type(meta), meta) for meta in args[1:]),
+        )
+
+    if origin is collections.abc.Callable:
+        params, return_type = args
+        canonical_params = (
+            tuple(_canonical_type(param, expand_aliases=False) for param in params)
+            if isinstance(params, list)
+            else _canonical_type(params, expand_aliases=False)
+        )
+        return (
+            collections.abc.Callable,
+            canonical_params,
+            _canonical_type(return_type, expand_aliases=False),
+        )
+
+    return (origin, tuple(_canonical_type(arg, expand_aliases=False) for arg in args))
 
 
 @dataclass(slots=True)
@@ -274,11 +377,11 @@ def _reject_incompatible(
     oracle for values that must never be compared.
     """
     baseline = group[0][1]
-    baseline_type = unwrap_optional(baseline.spec.field_type)
+    baseline_type = _canonical_type(unwrap_optional(baseline.spec.field_type))
     baseline_constraints = _constraint_signature(baseline.spec)
     differences: set[str] = set()
     for _, leaf in group[1:]:
-        if baseline_type != unwrap_optional(leaf.spec.field_type):
+        if baseline_type != _canonical_type(unwrap_optional(leaf.spec.field_type)):
             differences.add("type")
         if baseline.spec.field_info.separator != leaf.spec.field_info.separator:
             differences.add("separator")
@@ -307,18 +410,26 @@ def _reject_incompatible(
     # when separate nested section classes declare it. Two roots can also reach
     # one shared section with different policies, so that shape needs each
     # root and dotted field too. Cross-root declarations from distinct section
-    # classes are already unambiguous by class name.
+    # classes are already unambiguous by class name. Deduplicate by declaration
+    # identity (never by rendered string) so distinct classes that share a
+    # `(module, qualname)` are never collapsed to a single member.
     classes = {leaf.spec.section_cls for _, leaf in group}
     roots = {block.config_cls for block, _ in group}
     if len(roots) == 1 or len(classes) == 1:
-        members = [f"{labels[block.config_cls]}.{leaf.spec.dotted_name}" for block, leaf in group]
+        member_map: dict[object, str] = {
+            (block.config_cls, leaf.spec.dotted_name): (
+                f"{labels[block.config_cls]}.{leaf.spec.dotted_name}"
+            )
+            for block, leaf in group
+        }
     else:
-        members = [labels[leaf.spec.section_cls] for _, leaf in group]
+        member_map = {leaf.spec.section_cls: labels[leaf.spec.section_cls] for _, leaf in group}
+    members = list(member_map.values())
     dimensions = [dimension for dimension in _CONFLICT_DIMENSIONS if dimension in differences]
 
     raise ValueError(
         f"generate_env_example() cannot reconcile {env_var}: "
-        f"{_join_names(list(dict.fromkeys(members)))} differ in {', '.join(dimensions)}"
+        f"{_join_names(members)} differ in {', '.join(dimensions)}"
     )
 
 
@@ -395,20 +506,22 @@ def _ownership_note(
     that made the entry required is marked as such, because that is why the
     retained entry has no commented default.
     """
-    others: list[str] = []
+    other_classes: dict[type[Any], bool] = {}
     for block, leaf in group[1:]:
         if block is first_block:
             if leaf.spec.section_cls is first.spec.section_cls:
                 continue
-            label = labels[leaf.spec.section_cls]
+            owner_cls = leaf.spec.section_cls
         else:
-            label = labels[block.config_cls]
-        if not first.spec.required and leaf.spec.required:
-            label = f"{label} (required)"
-        if label not in others:
-            others.append(label)
-    if not others:
+            owner_cls = block.config_cls
+        promoted = not first.spec.required and leaf.spec.required
+        other_classes[owner_cls] = other_classes.get(owner_cls, False) or promoted
+    if not other_classes:
         return None
+    others = [
+        f"{labels[owner_cls]} (required)" if promoted else labels[owner_cls]
+        for owner_cls, promoted in other_classes.items()
+    ]
     return f"Also used by: {', '.join(others)}"
 
 
@@ -439,14 +552,26 @@ def _annotate_fallback_aliases(
 def _class_labels(classes: Iterable[type[Any]]) -> dict[type[Any], str]:
     """Map each declaring class to the name a note or error uses for it.
 
-    ``__qualname__`` disambiguates two distinct classes that share a
-    ``__name__``; it is used for all of them only in that case, so the common
-    output keeps the plain class name.
+    Plain ``__name__`` is kept whenever it is unique across the rendered
+    classes. Distinct classes that collide on ``__name__`` escalate to
+    ``__qualname__``, and classes whose ``__qualname__`` still collides (such
+    as module-level classes with the same name in different modules) qualify
+    with ``__module__``.
     """
     distinct = list(dict.fromkeys(classes))
-    names = [cls.__name__ for cls in distinct]
-    ambiguous = len(set(names)) != len(distinct)
-    return {cls: (cls.__qualname__ if ambiguous else cls.__name__) for cls in distinct}
+    name_counts = Counter(cls.__name__ for cls in distinct)
+    qualname_counts = Counter(cls.__qualname__ for cls in distinct)
+    result: dict[type[Any], str] = {}
+    for cls in distinct:
+        if name_counts[cls.__name__] == 1:
+            result[cls] = cls.__name__
+        elif qualname_counts[cls.__qualname__] == 1:
+            result[cls] = cls.__qualname__
+        else:
+            result[cls] = (
+                f"{cls.__module__}.{cls.__qualname__}" if cls.__module__ else cls.__qualname__
+            )
+    return result
 
 
 def _join_names(names: Sequence[str]) -> str:

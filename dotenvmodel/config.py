@@ -4541,8 +4541,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # Embed in a larger docs page without competing with its `##` headings
             AppConfig.describe(output_format="markdown", heading_level=3)
 
-            # Generate .env.example
-            AppConfig.describe(output_format="dotenv", output=".env.example")
+            # Lossless dotenv view (documents every declaration without deduplicating;
+            # use AppConfig.generate_env_example(output=".env.example") for templates)
+            AppConfig.describe(output_format="dotenv")
 
             # Use Unix line endings regardless of platform
             AppConfig.describe(output_format="markdown", line_ending="\\n")

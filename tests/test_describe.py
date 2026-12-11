@@ -1092,7 +1092,7 @@ class TestExampleColumn:
 
     @pytest.mark.parametrize(
         ("output_format", "empty_cell"),
-        [("markdown", '`""`'), ("html", "<span class='example'>\"\"</span>")],
+        [("markdown", '`""`'), ("html", "<span class='example'>&quot;&quot;</span>")],
     )
     def test_empty_example_is_visible_in_markdown_and_html(
         self, output_format: Literal["markdown", "html"], empty_cell: str
@@ -1521,7 +1521,7 @@ class TestRenderFunctions:
         assert f"<h2>AppConfig (prefix: <code>{parsed_code_text}</code>)</h2>" in html
 
     def test_render_html_escapes_class_name_and_prefix_in_title_and_heading(self) -> None:
-        """Test class_name and prefix cannot inject raw HTML into <title> or <h1>."""
+        """Test class_name and prefix escape &, <, >, ", and ' in <title> and <h1>."""
         field = FieldDescription(
             env_var="APP_PORT",
             field_name="port",
@@ -1531,15 +1531,38 @@ class TestRenderFunctions:
             description="Server port",
             constraints="-",
         )
-        output = render_html("Beta<a>&", "APP_&<b>", [field], "\n")
+        output = render_html("Beta<a>&\"'", "APP_&<b>\"'", [field], "\n")
 
-        assert "<title>Beta&lt;a&gt;&amp; Configuration</title>" in output
+        assert "<title>Beta&lt;a&gt;&amp;&quot;&#x27; Configuration</title>" in output
         assert (
-            "<h1>Beta&lt;a&gt;&amp; "
-            "<span class='subtitle'>(prefix: <code>APP_&amp;&lt;b&gt;</code>)</span></h1>" in output
+            "<h1>Beta&lt;a&gt;&amp;&quot;&#x27; "
+            "<span class='subtitle'>(prefix: <code>APP_&amp;&lt;b&gt;&quot;&#x27;</code>)</span></h1>"
+            in output
         )
         assert "Beta<a>&" not in output
         assert "APP_&<b>" not in output
+
+    def test_describe_html_escapes_markup_and_quote_specials_in_fields(self) -> None:
+        """Test HTML output escapes &, <, >, ", and ' across descriptions, defaults, and examples."""
+
+        class Config(DotEnvConfig):
+            level: str = Field(
+                default='a < b & "c"',
+                description="Maximum level; debug < info & 'warning' > \"trace\"",
+                example="<b>'quoted'</b> & \"more\"",
+            )
+
+        output = Config.describe(output_format="html", line_ending="\n")
+
+        assert "<title>Config Configuration</title>" in output
+        assert (
+            "Maximum level; debug &lt; info &amp; &#x27;warning&#x27; &gt; &quot;trace&quot;"
+            in output
+        )
+        assert "&quot;a &lt; b &amp; &quot;c&quot;&quot;" in output
+        assert "&lt;b&gt;&#x27;quoted&#x27;&lt;/b&gt; &amp; &quot;more&quot;" in output
+        assert "debug < info" not in output
+        assert "<b>'quoted'</b>" not in output
 
 
 class TestTableTruncation:

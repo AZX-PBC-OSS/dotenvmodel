@@ -1,12 +1,15 @@
 """Shared pytest fixtures, configuration, and assertions for dotenvmodel tests."""
 
 import os
+import re
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig
 from dotenvmodel.caching import _CACHED_ATTR
+from dotenvmodel.loading import read_env_files
 
 # Environment variables that steer load() behavior (explicit argument >
 # env var > default). Scrubbed at setup so an ambient value in the
@@ -201,3 +204,40 @@ def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None
             pending.append(current.__cause__)
         if current.__context__ is not None:
             pending.append(current.__context__)
+
+
+# A generated value line, e.g. ``# TTL=PT30M``. Matches nothing else the dotenv
+# renderer emits: description, ``# Type:``, and ``# Example:`` lines carry no
+# uppercase environment variable directly followed by ``=``.
+_GENERATED_VALUE_LINE = re.compile(r"^# (?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
+
+
+def generated_value(example: str, env_var: str) -> str:
+    """Return the value the single generated line for *env_var* carries."""
+    values = [
+        match["value"]
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None and match["key"] == env_var
+    ]
+    assert len(values) == 1, f"expected one value line for {env_var} in:\n{example}"
+    return values[0]
+
+
+def write_generated_env_file(
+    tmp_path: Path, example: str, *, skip_values: frozenset[str] = frozenset()
+) -> dict[str, str]:
+    """Uncomment the generated value lines into a real `.env` and return its raw values.
+
+    Reading the file back confirms the raw text supplied the value, not the
+    field's own default of the same value. A value in *skip_values* stays
+    commented: placeholder lines like the secret sentinel must not be
+    uncommented into a loadable value.
+    """
+    lines = [
+        f"{match['key']}={match['value']}"
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None and match["value"] not in skip_values
+    ]
+    assert lines, f"no value lines in:\n{example}"
+    (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values

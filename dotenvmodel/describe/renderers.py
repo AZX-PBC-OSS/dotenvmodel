@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from collections.abc import Mapping, Sequence
@@ -474,11 +475,6 @@ def _append_dotenv_field_lines(
     lines.append("")
 
 
-def _escape_html(text: str) -> str:
-    """Escape HTML special characters."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 def render_html(
     class_name: str,
     prefix: str,
@@ -489,7 +485,7 @@ def render_html(
     show_example = _shows_example_column(fields)
     lines: list[str] = []
 
-    html_class_name = _escape_html(class_name)
+    html_class_name = html.escape(class_name)
     lines.append("<!DOCTYPE html>")
     lines.append("<html>")
     lines.append("<head>")
@@ -522,7 +518,7 @@ def render_html(
 
     title = html_class_name
     if prefix:
-        title += f" <span class='subtitle'>(prefix: <code>{_escape_html(prefix)}</code>)</span>"
+        title += f" <span class='subtitle'>(prefix: <code>{html.escape(prefix)}</code>)</span>"
     lines.append(f"<h1>{title}</h1>")
 
     if not fields:
@@ -541,11 +537,11 @@ def render_html(
         lines.append("  <tbody>")
 
         for field in fields:
-            env_var = _escape_html(field.env_var)
-            type_name = _escape_html(field.type_name)
-            default = _escape_html(field.default)
-            description = _escape_html(field.description)
-            constraints = _escape_html(field.constraints)
+            env_var = html.escape(field.env_var)
+            type_name = html.escape(field.type_name)
+            default = html.escape(field.default)
+            description = html.escape(field.description)
+            constraints = html.escape(field.constraints)
 
             required_class = "required-yes" if field.required else "required-no"
             required_text = "Yes" if field.required else "No"
@@ -562,7 +558,7 @@ def render_html(
             lines.append(f"      <td>{description}</td>")
             lines.append(f"      <td><span class='constraints'>{constraints}</span></td>")
             if show_example:
-                example = _escape_html(_display_example(field.example))
+                example = html.escape(_display_example(field.example))
                 lines.append(f"      <td><span class='example'>{example}</span></td>")
             lines.append("    </tr>")
 

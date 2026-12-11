@@ -164,7 +164,9 @@ def describe_single(
     Example:
         ```python
         AppConfig.describe(output_format="markdown", output="docs/config.md")
-        AppConfig.describe(output_format="dotenv", output=".env.example")
+        # Lossless dotenv view (documents every declaration without deduplicating);
+        # use AppConfig.generate_env_example(output=".env.example") to generate a template.
+        AppConfig.describe(output_format="dotenv")
         ```
     """
     _validate_layout(output_format, heading_level, group_by_section)

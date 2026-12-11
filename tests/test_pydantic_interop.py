@@ -1551,19 +1551,6 @@ class TestAssembledApplicationJourney:
         assert json_dump["app"]["database"]["url"] == DEPLOYED_DSN
         assert json_dump["worker"]["worker_id"] == "worker-08"
 
-    def test_html_reference_escapes_markup_specials(self) -> None:
-        html_doc = AppConfig.describe(
-            output_format="html", line_ending="\n", include_validators=False
-        )
-
-        # Titles and prose carrying markup specials are escaped for safe
-        # embedding; nothing renders as live markup.
-        assert "<title>AppConfig Configuration</title>" in html_doc
-        assert "debug &lt; info &lt; warning" in html_doc
-        assert "spans &amp; traces" in html_doc
-        assert "debug < info" not in html_doc
-        assert "spans & traces" not in html_doc
-
 
 # Runs in a fresh interpreter with pydantic blocked on sys.meta_path: it must
 # import and operate the full delivered surface -- the package root, its

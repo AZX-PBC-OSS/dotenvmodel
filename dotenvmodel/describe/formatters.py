@@ -1288,7 +1288,7 @@ def _format_leaf_default(
     dotenv: bool,
     factory_cache: collections.abc.MutableMapping[tuple[type, str], object],
 ) -> str:
-    """Render one leaf's default, invoking a shared ``default_factory`` at most once.
+    """Render one leaf's default, invoking a declaration's ``default_factory`` at most once.
 
     *field_info* may carry a reconciled sensitivity override; *spec* keeps the
     declaration identity the cache is keyed by. Two config roots that nest the

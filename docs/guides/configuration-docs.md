@@ -323,8 +323,11 @@ AppConfig.describe(output_format="html", output="docs/config.html")
 # Save as JSON
 AppConfig.describe(output_format="json", output="config-schema.json")
 
-# Save .env.example
-AppConfig.describe(output_format="dotenv", output=".env.example")
+# Generate a reconciled .env.example template (recommended)
+AppConfig.generate_env_example(output=".env.example")
+
+# Lossless per-declaration dotenv output (does not deduplicate shared keys)
+AppConfig.describe(output_format="dotenv", output="docs/config.env")
 ```
 
 ## Line Endings
@@ -500,7 +503,7 @@ Each class keeps its own `# Configuration for ...` header and prefix scope. An e
 
 ### Shared Variables Across Configurations
 
-An application often declares the same primary environment variable in more than one place: two roots that nest the same section, two services that both declare `DATABASE_URL`, or two fields of one flattened config whose names collide. `generate_env_example()` writes each primary env var exactly once, at its first occurrence, so copying the template to `.env` produces no duplicate keys, and a shared `default_factory` runs once instead of once per occurrence.
+An application often declares the same primary environment variable in more than one place: two roots that nest the same section, two services that both declare `DATABASE_URL`, or two fields of one flattened config whose names collide. `generate_env_example()` writes each primary env var exactly once, at its first occurrence, so copying the template to `.env` produces no duplicate keys, and a `default_factory` reached through the same declaration runs once instead of once per occurrence.
 
 Compatible declarations merge into one entry:
 
