@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import dotenvmodel
+import dotenvmodel.testing
 from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig, Field
 from dotenvmodel.loading import resolve_load_params
 from dotenvmodel.testing import DOTENV_KNOB_VARS as TESTING_DOTENV_KNOB_VARS
@@ -80,6 +81,17 @@ class _PathLikeOnly:
 
     def __repr__(self) -> str:
         return f"_PathLikeOnly({self._path!r})"
+
+
+class TestModuleExports:
+    """``dotenvmodel.testing`` declares its public names explicitly."""
+
+    def test_declares_and_resolves_its_public_surface(self) -> None:
+        exported = dotenvmodel.testing.__all__
+
+        assert exported == ["DOTENV_KNOB_VARS", "isolated_env"]
+        for name in exported:
+            assert hasattr(dotenvmodel.testing, name)
 
 
 class TestDotenvKnobVars:

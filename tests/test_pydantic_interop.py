@@ -1199,6 +1199,24 @@ class TestLoadedInstanceRequirement:
             assert repr(error_input) == "<redacted config instance>"
             assert not hasattr(error_input, "raw")
 
+    def test_loaded_instance_is_accepted_across_config_union_branches(self) -> None:
+        class Primary(DotEnvConfig):
+            name: str = Field(default="primary")
+
+        class Secondary(DotEnvConfig):
+            port: int = Field(default=1)
+
+        class Model(BaseModel):
+            cfg: Primary | Secondary
+
+        loaded = Secondary.load_from_dict({"PORT": "9000"})
+
+        model = Model.model_validate({"cfg": loaded})
+
+        assert isinstance(model.cfg, Secondary)
+        assert model.cfg is loaded
+        assert model.cfg.port == 9000
+
     def test_host_hide_input_in_errors_covers_mixed_union_branches(self) -> None:
         class Config(DotEnvConfig):
             api_key: str = Field(default="")

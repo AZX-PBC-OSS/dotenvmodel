@@ -29,6 +29,11 @@ from dotenvmodel._schema import iter_section_classes
 from dotenvmodel.caching import begin_isolation, end_isolation
 from dotenvmodel.config import DotEnvConfig
 
+# Declaring the re-export here is what makes it public: without __all__, a
+# strict external type checker reports DOTENV_KNOB_VARS as a private import
+# of dotenvmodel._constants.
+__all__ = ["DOTENV_KNOB_VARS", "isolated_env"]
+
 
 @contextmanager
 def isolated_env(
