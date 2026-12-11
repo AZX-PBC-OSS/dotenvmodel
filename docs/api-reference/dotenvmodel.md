@@ -21,6 +21,7 @@ The package exports the following public API:
 - [`resolve_load_params`][dotenvmodel.loading.resolve_load_params]: Resolve every load knob through the argument > environment variable > default tiers
 - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Apply the process-env / dotfile / default precedence rule to one variable without loading a config (reading either interpolated or raw dotfile values)
 - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata, as returned by `DotEnvConfig.get_fields()`
+- [`FieldSpec`][dotenvmodel._schema.FieldSpec]: One env-var-bearing leaf of a configuration schema, as yielded by `DotEnvConfig.iter_fields()`
 - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's env var name, honouring its alias and prefix
 - [`read_env_files`][dotenvmodel.loading.read_env_files]: Read the merged `.env` cascade without touching `os.environ`, optionally reusing a load's `LoadParams` and skipping dotfiles entirely
 - [`read_env_file`][dotenvmodel.loading.read_env_file]: Read one explicit `.env` file hermetically — no sibling cascade, no `DOTENV_*` knobs, and no process-environment values by default

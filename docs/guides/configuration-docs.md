@@ -146,6 +146,35 @@ Pass `recursive=False` to `describe()` or `generate_env_example()` for the shall
 
 `Optional[NestedConfig]` / `NestedConfig | None` is a Union, not a nested section at runtime, so it renders as a single scalar row and does not expand into its fields.
 
+## Inspecting the Schema Programmatically
+
+`describe()` renders documentation; three classmethods expose the same schema as data for tooling. They read the metaclass-assembled field registry, so they agree with what `load()` reads.
+
+```python
+class OIDCSettings(DotEnvConfig):
+    env_prefix = "APP_OIDC_"
+    issuer: str = Field(default="")
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    debug: bool = Field(default=False)
+    oidc: OIDCSettings = Field(default_factory=OIDCSettings)
+
+
+for spec in AppConfig.iter_fields():
+    print(spec.dotted_name, spec.env_var, spec.required, spec.sensitive)
+# debug APP_DEBUG False False
+# oidc.issuer APP_OIDC_ISSUER False False
+
+AppConfig.env_var_names()  # frozenset({'APP_DEBUG', 'APP_OIDC_ISSUER'})
+AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_OIDC_'})
+```
+
+Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_var`, `field_path`, `field_type`, `field_info`, `section_cls`, and `strip_strings`, plus the derived `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
+
+Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` therefore stays one-to-one with `iter_fields()` and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
+
 ## Truncating Values
 
 Long values, descriptions, and constraints are truncated in the `table` and `markdown` formats by default; `json`, `dotenv`, and `html` render them in full. The `truncate` keyword overrides this per call:

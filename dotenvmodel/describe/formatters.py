@@ -1128,28 +1128,25 @@ def describe_class(
     prefix = getattr(config_cls, "env_prefix", "")
     fields: list[FieldDescription] = []
 
-    for leaf in leaf_fields(config_cls, recursive=recursive):
-        # Resolve the tri-state options against the owning section's
+    for leaf in leaf_fields(config_cls, recursive=recursive, include_nested_sections=True):
+        # The walk resolves the tri-state options against the owning section's
         # policies — the ones the loader resolves for the same class — so
         # defaults and constraints reflect the effective values even for
         # nested config sections.
-        resolved_info = leaf.field_info.with_class_defaults(
-            url_unquote=leaf.policies.url_unquote_secrets,
-            interpolate=leaf.policies.interpolate_values,
-        )
+        field_info = leaf.field_info
         default_str = format_default(
-            resolved_info,
+            field_info,
             leaf.field_type,
             truncate=effective_truncate,
             dotenv=dotenv,
         )
         constraints_str = format_constraints(
-            resolved_info,
+            field_info,
             truncate=effective_truncate,
             field_type=leaf.field_type,
-            class_strip_strings=leaf.policies.strip_strings,
+            class_strip_strings=leaf.strip_strings,
         )
-        description = leaf.field_info.description or "-"
+        description = field_info.description or "-"
 
         if effective_truncate and len(description) > TRUNCATE_THRESHOLD_LONG:
             description = description[: TRUNCATE_THRESHOLD_LONG - 3] + "..."
@@ -1157,13 +1154,13 @@ def describe_class(
         fields.append(
             FieldDescription(
                 env_var=leaf.env_var,
-                field_name=leaf.field_name,
+                field_name=leaf.dotted_name,
                 type_name=format_type_name(leaf.field_type),
-                required=leaf.field_info.required,
+                required=field_info.required,
                 default=default_str,
                 description=description,
                 constraints=constraints_str,
-                separator=leaf.field_info.separator,
+                separator=field_info.separator,
             )
         )
 

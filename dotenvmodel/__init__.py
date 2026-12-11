@@ -48,6 +48,8 @@ Public API:
       precedence rule to one variable without loading a config (interpolated
       or raw dotfile view)
     - `FieldInfo`: Field metadata, as returned by `DotEnvConfig.get_fields()`
+    - `FieldSpec`: One env-var-bearing leaf of a configuration schema, as
+      yielded by `DotEnvConfig.iter_fields()`
     - `get_env_var_name`: Compute a field's env var name, honouring its alias
       and prefix
     - `read_env_files`: Read the merged .env cascade without touching the
@@ -74,6 +76,7 @@ __license__ = "MIT"
 __url__ = "https://github.com/AZX-PBC-OSS/dotenvmodel"
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._schema import FieldSpec
 from dotenvmodel.config import DotEnvConfig
 from dotenvmodel.describe import describe_configs, generate_env_example
 from dotenvmodel.exceptions import (
@@ -115,6 +118,7 @@ __all__ = [
     "DotenvLayer",
     "Field",
     "FieldInfo",
+    "FieldSpec",
     "HttpUrl",
     "Json",
     "LoadParams",

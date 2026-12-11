@@ -1,8 +1,18 @@
-"""Tests for field options propagating into collection elements."""
+"""Tests for field options and the values they propagate into."""
 
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 
-from dotenvmodel import DotEnvConfig, Field
+import pytest
+
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    ValidatorContext,
+    field_validator,
+)
+from dotenvmodel.fields import FieldInfo
 from dotenvmodel.types import SecretStr
 
 
@@ -155,3 +165,113 @@ class TestMultipleValidationErrorsSecretMasking:
             assert "short" not in msg
             assert "also-short" not in msg
             assert "**********" in msg
+
+
+class TestFieldMetadata:
+    """User metadata is a validated, read-only snapshot that never renders."""
+
+    def test_absent_metadata_is_an_empty_read_only_mapping(self) -> None:
+        field = Field()
+
+        assert field.metadata == {}
+        assert isinstance(field.metadata, MappingProxyType)
+        with pytest.raises(TypeError):
+            field.metadata["owner"] = "platform"  # type: ignore[index]
+
+    def test_metadata_is_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            Field(None, {"owner": "platform"})  # type: ignore[call-arg]  # ty: ignore[too-many-positional-arguments]
+        with pytest.raises(TypeError):
+            FieldInfo(None, {"owner": "platform"})  # type: ignore[call-arg]  # ty: ignore[too-many-positional-arguments]
+
+    def test_non_dict_mapping_is_accepted_by_both_field_constructors(self) -> None:
+        for constructor in (Field, FieldInfo):
+            field = constructor(metadata=MappingProxyType({"owner": "platform"}))
+
+            assert field.metadata == {"owner": "platform"}
+            assert isinstance(field.metadata, MappingProxyType)
+
+    def test_metadata_is_isolated_from_later_caller_mutation(self) -> None:
+        source: dict[str, Any] = {"owner": "platform"}
+        field = Field(metadata=source)
+
+        source["owner"] = "changed"
+        source["team"] = "core"
+
+        assert field.metadata == {"owner": "platform"}
+        with pytest.raises(TypeError):
+            field.metadata["owner"] = "changed"
+
+    @pytest.mark.parametrize(
+        "value",
+        [[("owner", "platform")], "owner=platform", 3, {("owner", "platform")}],
+        ids=["list", "str", "int", "set"],
+    )
+    def test_non_mapping_metadata_is_rejected(self, value: Any) -> None:
+        with pytest.raises(TypeError, match="metadata must be a Mapping or None"):
+            Field(metadata=value)
+
+    def test_non_str_metadata_keys_are_rejected(self) -> None:
+        metadata: Any = {1: "platform"}
+
+        with pytest.raises(TypeError, match="metadata keys must be str, got int"):
+            Field(metadata=metadata)
+
+    def test_metadata_survives_inheritance_and_validator_wiring(self) -> None:
+        class Base(DotEnvConfig):
+            token: str = Field(default="x", metadata={"owner": "platform"})
+
+        class Child(Base):
+            @field_validator("token")
+            def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+        assert Child.get_fields()["token"][1].metadata == {"owner": "platform"}
+        assert Child.get_fields()["token"][1].metadata == Base.get_fields()["token"][1].metadata
+
+    def test_metadata_survives_class_default_resolution(self) -> None:
+        class Config(DotEnvConfig):
+            url_unquote_secrets = False
+            token: SecretStr = Field(metadata={"owner": "security"})
+
+        inherited = Config.get_fields()["token"][1]
+        resolved = inherited.with_class_defaults(url_unquote=True, interpolate=True)
+
+        assert resolved.url_unquote is True
+        assert resolved.metadata == {"owner": "security"}
+
+    def test_redeclaring_a_field_replaces_rather_than_merges_metadata(self) -> None:
+        class Base(DotEnvConfig):
+            value: str = Field(default="x", metadata={"owner": "platform", "tier": "one"})
+
+        class Redeclared(Base):
+            value: str = Field(default="y")
+
+        class Overridden(Base):
+            value: str = Field(default="y", metadata={"tier": "two"})
+
+        assert Redeclared.get_fields()["value"][1].metadata == {}
+        assert Overridden.get_fields()["value"][1].metadata == {"tier": "two"}
+        assert Base.get_fields()["value"][1].metadata == {"owner": "platform", "tier": "one"}
+
+    def test_metadata_is_absent_from_field_info_repr(self) -> None:
+        field = Field(default="hunter2", sensitive=True, metadata={"owner": "platform-team"})
+
+        rendered = repr(field)
+
+        assert "platform-team" not in rendered
+        assert "metadata" not in rendered
+        assert "default=<secret>" in rendered
+
+    def test_metadata_is_absent_from_generated_documentation(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000, metadata={"owner": "platform-team"})
+
+        rendered = [
+            Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        ]
+        rendered.append(Config.generate_env_example())
+
+        assert all("platform-team" not in document for document in rendered)

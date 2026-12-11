@@ -1,11 +1,13 @@
-"""Configuration tree schema walking shared by describe and extra_policy.
+"""Configuration tree schema walking shared by describe, introspection, and extra_policy.
 
-Both `describe()` and `extra_policy` need to flatten a `DotEnvConfig` tree
-into the leaf fields `load()` actually reads. A nested `DotEnvConfig` field
-is not an environment variable itself — its own fields are — so this module
-owns the single recursive tree walk, the single nested-section predicate
-(`is_nested_config_type`), and the single resolution of the class-level
-processing policies a section's fields are loaded with (`SectionPolicies`).
+`describe()`, the public `DotEnvConfig.iter_fields()` / `env_var_names()` /
+`env_prefixes()` introspection methods, and `extra_policy` all need to flatten
+a `DotEnvConfig` tree into the leaf fields `load()` actually reads. A nested
+`DotEnvConfig` field is not an environment variable itself — its own fields are —
+so this module owns the single recursive tree walk, the single nested-section
+predicate (`is_nested_config_type`), and the single resolution of the
+class-level processing policies a section's fields are loaded with
+(`SectionPolicies`).
 
 The walk mirrors runtime loading: a nested section resolves through its own
 `env_prefix` (never a composed parent prefix), each field's type aliases are
@@ -17,7 +19,7 @@ type is always a live runtime object, exactly as `load()` treats it.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +28,7 @@ from typing_extensions import TypeIs
 from dotenvmodel._typing import resolve_type_aliases
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import get_env_var_name
+from dotenvmodel.types import contains_sensitive_type
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -107,28 +110,82 @@ def resolve_section_policies(
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class LeafField:
+@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
+class FieldSpec:
     """One env-var-bearing field, flattened out of a configuration schema.
 
+    Instances are yielded by `DotEnvConfig.iter_fields()` and describe the
+    exact leaves `load()` reads: a nested `DotEnvConfig` field is not itself
+    an environment variable, so its own leaves appear instead.
+
     Attributes:
-        field_name: Dotted path from the described class to the leaf
-            (e.g. `"nested.port"`).
+        env_var: The env var name, computed with the owning class's own
+            `env_prefix` (an alias is absolute and never prefixed).
+        field_path: Python attribute names from the described class down to
+            the leaf field, outermost first.
         field_type: The field's declared type annotation, with type aliases
             expanded so it can be inspected directly.
-        field_info: The field's metadata.
-        env_var: The env var name, computed with the owning class's own
-            `env_prefix`.
-        policies: The policies in force for the owning section, needed to
-            render the field's effective strip, URL-unquoting, and
-            interpolation modes.
+        field_info: The field's metadata, with `url_unquote` and
+            `interpolate` already resolved against the owning section's
+            policies.
+        section_cls: The class that declares the field — the root class for a
+            top-level leaf, or the nested section that owns it.
+        strip_strings: The effective `strip_strings` policy of the owning
+            section.
     """
 
-    field_name: str
+    env_var: str
+    field_path: tuple[str, ...]
     field_type: Any
     field_info: FieldInfo
-    env_var: str
-    policies: SectionPolicies
+    section_cls: type[DotEnvConfig]
+    strip_strings: bool
+
+    @property
+    def field_name(self) -> str:
+        """The leaf's Python attribute name, without its enclosing path."""
+        return self.field_path[-1]
+
+    @property
+    def dotted_name(self) -> str:
+        """The leaf's dotted Python path from the described class."""
+        return ".".join(self.field_path)
+
+    @property
+    def required(self) -> bool:
+        """Whether the field has neither a default nor a default factory."""
+        return self.field_info.required
+
+    @property
+    def has_default(self) -> bool:
+        """Whether the field supplies a default or a default factory."""
+        return self.field_info.has_default
+
+    @property
+    def sensitive(self) -> bool:
+        """Whether the field is masked on display and error surfaces.
+
+        True when the field is declared `sensitive=True` or its type holds a
+        `SecretStr`/DSN value at any nesting depth.
+        """
+        return self.field_info.sensitive or contains_sensitive_type(self.field_type)
+
+    @property
+    def metadata(self) -> Mapping[str, Any]:
+        """The field's read-only user metadata, exactly as declared."""
+        return self.field_info.metadata
+
+    def __repr__(self) -> str:
+        # Deliberately omits field_info, metadata, defaults, and field_type so
+        # a literal default on a SecretStr/DSN field, sensitive Literal members,
+        # or caller-supplied metadata can never leak through repr(spec).
+        return (
+            f"FieldSpec(field_path={self.field_path!r}, "
+            f"env_var={self.env_var!r}, "
+            f"section_cls={self.section_cls.__name__}, "
+            f"required={self.required!r}, "
+            f"sensitive={self.sensitive!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -200,7 +257,7 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         unprefixed_field_names=unprefixed_field_names,
     ):
         names.add(leaf.env_var)
-        dict_field_names.add(leaf.field_name.rsplit(".", 1)[-1])
+        dict_field_names.add(leaf.field_name)
 
     return ConfigEnvSchema(
         env_names=frozenset(names),
@@ -215,12 +272,15 @@ def leaf_fields(
     config_cls: type[DotEnvConfig],
     *,
     recursive: bool = True,
-) -> Iterator[LeafField]:
+    include_nested_sections: bool = True,
+) -> Iterator[FieldSpec]:
     """Yield the leaf fields of *config_cls* in declaration order.
 
     With *recursive* false, a nested config field is yielded as one opaque
-    leaf — the shallow, pre-recursion describe behaviour. With *recursive*
-    true, nested sections are descended into and only their leaves are
+    leaf when *include_nested_sections* is true — the shallow, pre-recursion
+    describe behaviour — and skipped when false, so schema introspection never
+    reports a section class as if it were an env var. With *recursive* true,
+    nested sections are always descended into and only their leaves are
     yielded; the nested field itself is not a row.
 
     Nested classes are detected by the same shared predicate runtime loading
@@ -236,7 +296,13 @@ def leaf_fields(
             alias that cannot be expanded (the same failure coercion reports
             for that field at load time).
     """
-    yield from _walk(config_cls, path=(), ancestors=(config_cls,), recursive=recursive)
+    yield from _walk(
+        config_cls,
+        path=(),
+        ancestors=(config_cls,),
+        recursive=recursive,
+        include_nested_sections=include_nested_sections,
+    )
 
 
 def is_nested_config_type(field_type: object) -> TypeIs[type[DotEnvConfig]]:
@@ -260,11 +326,12 @@ def _walk(
     path: tuple[str, ...],
     ancestors: tuple[type[DotEnvConfig], ...],
     recursive: bool,
+    include_nested_sections: bool = False,
     prefixes: set[str] | None = None,
     ignored_vars: set[str] | None = None,
     unprefixed_field_names: set[str] | None = None,
     parent_policies: SectionPolicies | None = None,
-) -> Iterator[LeafField]:
+) -> Iterator[FieldSpec]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
     # source `_load_fields` reads — so describe output never emits rows that
@@ -277,7 +344,8 @@ def _walk(
     policies = resolve_section_policies(config_cls, parent_policies)
     for field_name, (field_type, field_info) in config_cls._fields.items():
         resolved_type = resolve_type_aliases(field_type)
-        if recursive and is_nested_config_type(resolved_type):
+        nested_section = is_nested_config_type(resolved_type)
+        if nested_section and recursive:
             if resolved_type in ancestors:
                 chain = " -> ".join(cls.__name__ for cls in (*ancestors, resolved_type))
                 raise ValueError(
@@ -289,21 +357,28 @@ def _walk(
                 path=(*path, field_name),
                 ancestors=(*ancestors, resolved_type),
                 recursive=recursive,
+                include_nested_sections=include_nested_sections,
                 prefixes=prefixes,
                 ignored_vars=ignored_vars,
                 unprefixed_field_names=unprefixed_field_names,
                 parent_policies=policies,
             )
             continue
+        if nested_section and not include_nested_sections:
+            continue
         dotted_name = ".".join((*path, field_name))
         # Matches `get_env_var_name`'s truthiness: a falsy alias (including
         # `alias=""`) leaves the field unprefixed.
         if unprefixed_field_names is not None and not prefix and not field_info.alias:
             unprefixed_field_names.add(dotted_name)
-        yield LeafField(
-            field_name=dotted_name,
-            field_type=resolved_type,
-            field_info=field_info,
+        yield FieldSpec(
             env_var=get_env_var_name(field_name, field_info.alias, prefix),
-            policies=policies,
+            field_path=(*path, field_name),
+            field_type=resolved_type,
+            field_info=field_info.with_class_defaults(
+                url_unquote=policies.url_unquote_secrets,
+                interpolate=policies.interpolate_values,
+            ),
+            section_cls=config_cls,
+            strip_strings=policies.strip_strings,
         )

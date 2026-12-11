@@ -4,10 +4,11 @@ import copy
 import inspect
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 from uuid import UUID
 
@@ -409,6 +410,9 @@ class FieldInfo:
         default_factory: Callable that returns a default value (for mutable defaults)
         alias: Alternative environment variable name (overrides prefix)
         description: Human-readable description for documentation
+        metadata: Read-only, user-defined mapping (for example ownership or
+            classification tags). Never rendered by `describe()`,
+            `generate_env_example()`, or any `repr()`
         ge: Greater-than-or-equal constraint (>=)
         le: Less-than-or-equal constraint (<=)
         gt: Greater-than constraint (>)
@@ -449,6 +453,7 @@ class FieldInfo:
     default_factory: Callable[[], Any] | None
     alias: str | None
     description: str | None
+    metadata: Mapping[str, Any]
     ge: int | float | Decimal | None
     le: int | float | Decimal | None
     gt: int | float | Decimal | None
@@ -484,6 +489,8 @@ class FieldInfo:
         default_factory: Callable[[], Any] | None = None,
         alias: str | None = None,
         description: str | None = None,
+        # User-defined metadata
+        metadata: Mapping[str, Any] | None = None,
         # Numeric validation
         ge: int | float | Decimal | None = None,
         le: int | float | Decimal | None = None,
@@ -597,6 +604,19 @@ class FieldInfo:
         if not isinstance(sensitive, bool):
             raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
 
+        # Validate user metadata. A shallow snapshot isolates the stored mapping
+        # from later mutation of the caller's dict, and the read-only proxy makes
+        # the exposed value immutable without copying it on every access.
+        if metadata is None:
+            normalized_metadata: Mapping[str, Any] = MappingProxyType({})
+        elif not isinstance(metadata, Mapping):
+            raise TypeError(f"metadata must be a Mapping or None, got {type(metadata).__name__}")
+        else:
+            for key in metadata:
+                if not isinstance(key, str):
+                    raise TypeError(f"metadata keys must be str, got {type(key).__name__}")
+            normalized_metadata = MappingProxyType(dict(metadata))
+
         # Validate contradictory constraints
         if ge is not None and le is not None and ge > le:
             raise ValueError(f"ge ({ge}) cannot be greater than le ({le})")
@@ -615,6 +635,7 @@ class FieldInfo:
         self.default_factory = default_factory
         self.alias = alias
         self.description = description
+        self.metadata = normalized_metadata
 
         # Numeric constraints
         self.ge = ge
@@ -822,6 +843,7 @@ def Field(
     default_factory: Callable[[], Any] | None = None,
     alias: str | None = None,
     description: str | None = None,
+    metadata: Mapping[str, Any] | None = None,
     ge: int | float | Decimal | None = None,
     le: int | float | Decimal | None = None,
     gt: int | float | Decimal | None = None,
@@ -878,6 +900,14 @@ def Field(
             Example: `alias="DATABASE_URL"` reads from `DATABASE_URL` regardless of prefix.
         description: Human-readable description shown in `describe()` output and
             `generate_env_example()` files. Useful for team documentation.
+        metadata: Read-only, user-defined mapping attached to the field, for
+            example ownership or classification tags, discoverable through
+            `FieldInfo.metadata` and `FieldSpec.metadata`. Keys must be
+            `str`; the mapping is snapshotted into an immutable
+            `MappingProxyType`, so later mutation of the caller's dict does
+            not change it, and redeclaring the field replaces it. It is never
+            rendered by `describe()`, `generate_env_example()`, or any
+            `repr()`. Example: `metadata={"owner": "platform"}`
         ge: Greater than or equal to (>=). For int, float, and Decimal fields.
             Example: `ge=1` ensures value >= 1
         le: Less than or equal to (<=). For int, float, and Decimal fields.
@@ -969,7 +999,8 @@ def Field(
             int, float, or Decimal, if `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
             a bytes pattern is also rejected), if `url_unquote` / `interpolate`
-            are neither a bool nor None, or if `sensitive` is not a bool
+            are neither a bool nor None, if `sensitive` is not a bool, or if
+            `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
         ```python
@@ -1033,6 +1064,7 @@ def Field(
         default_factory=default_factory,
         alias=alias,
         description=description,
+        metadata=metadata,
         ge=ge,
         le=le,
         gt=gt,

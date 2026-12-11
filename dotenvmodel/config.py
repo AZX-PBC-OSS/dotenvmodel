@@ -6,7 +6,7 @@ import logging
 import os
 import sys
 from collections import ChainMap
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import MemberDescriptorType
@@ -17,9 +17,11 @@ from typing_extensions import TypeForm
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._schema import (
     ConfigEnvSchema,
+    FieldSpec,
     SectionPolicies,
     env_schema,
     is_nested_config_type,
+    leaf_fields,
     resolve_section_policies,
 )
 from dotenvmodel._typing import (
@@ -2454,6 +2456,108 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata class.
         """
         return cls._fields.copy()
+
+    @classmethod
+    def iter_fields(cls, *, recursive: bool = True) -> Iterator[FieldSpec]:
+        """Iterate the env-var-bearing leaves of this configuration schema.
+
+        Each `FieldSpec` describes one leaf field `load()` would read: its env
+        var name (including the owning section's `env_prefix` or an absolute
+        `alias`), its dotted Python path, its declared type, its `FieldInfo`,
+        and its owning section. The root class's `env_selector_var` is not a
+        field and is never yielded.
+
+        Args:
+            recursive: Whether to descend into nested `DotEnvConfig` sections
+                (default `True`). With `False`, nested fields are omitted
+                entirely — unlike `describe(recursive=False)`, no opaque
+                section row is fabricated, because a section class is not an
+                environment variable `load()` ever reads.
+
+        Yields:
+            One `FieldSpec` per leaf, in declaration order.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            for spec in AppConfig.iter_fields():
+                print(spec.env_var, spec.dotted_name, spec.required)
+            ```
+        """
+        return leaf_fields(cls, recursive=recursive, include_nested_sections=False)
+
+    @classmethod
+    def env_var_names(cls, *, recursive: bool = True) -> frozenset[str]:
+        """Return every environment variable name this schema's leaves read.
+
+        One-to-one with `iter_fields()`, so a nested section's leaves
+        contribute their own prefixed names and an absolute `alias` appears
+        unprefixed. The root class's `env_selector_var` is excluded: it
+        selects an environment and is not a value field.
+
+        Args:
+            recursive: Whether to include leaves of nested `DotEnvConfig`
+                sections (default `True`). With `False`, nested sections are
+                omitted, so no phantom section variable appears.
+
+        Returns:
+            The distinct env var names, as a frozenset.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            AppConfig.env_var_names()  # frozenset({'APP_PORT', 'APP_DEBUG'})
+            ```
+        """
+        return frozenset(spec.env_var for spec in cls.iter_fields(recursive=recursive))
+
+    @classmethod
+    def env_prefixes(cls, *, recursive: bool = True) -> frozenset[str]:
+        """Return the non-empty `env_prefix` values declared in this schema.
+
+        With *recursive* true, every visited section contributes its own
+        declared prefix, including a fieldless nested section — its prefix is
+        still part of the tree's scope. The empty default prefix is never
+        included, and this class's `env_selector_var` is not a prefix.
+
+        Args:
+            recursive: Whether to include prefixes declared by nested
+                `DotEnvConfig` sections (default `True`). With `False`, only
+                this class's own `env_prefix` is reported.
+
+        Returns:
+            The distinct non-empty prefixes, as a frozenset.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        Example:
+            ```python
+            class Section(DotEnvConfig):
+                env_prefix = "APP_SECTION_"
+
+
+            class AppConfig(DotEnvConfig):
+                env_prefix = "APP_"
+                section: Section = Field(default_factory=Section)
+
+
+            AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_SECTION_'})
+            ```
+        """
+        if not recursive:
+            return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
+        return frozenset(env_schema(cls).prefixes)
 
     @classmethod
     def describe(

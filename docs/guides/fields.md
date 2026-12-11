@@ -33,6 +33,7 @@ class Config(DotEnvConfig):
 | `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
 | `alias` | `str \| None` | Alternative environment variable name. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
+| `metadata` | `Mapping[str, Any] \| None` | Read-only, user-defined tags (for example ownership or classification). Keys must be `str`. Never rendered in `describe()`, `.env.example`, or any `repr()`. |
 | `ge` | `int \| float \| Decimal \| None` | Greater-than-or-equal (`>=`) constraint. |
 | `le` | `int \| float \| Decimal \| None` | Less-than-or-equal (`<=`) constraint. |
 | `gt` | `int \| float \| Decimal \| None` | Greater-than (`>`) constraint. |
@@ -236,6 +237,32 @@ See the [Configuration Documentation guide](configuration-docs.md) for examples 
 
 ---
 
+## Field Metadata
+
+`metadata` attaches arbitrary, read-only tags to a field for programmatic consumers
+— ownership, classification, or the team that rotates a credential. It has no
+effect on loading or validation, and it is deliberately absent from every rendered
+surface (`describe()`, `.env.example`, `repr(FieldInfo)`, and `repr(FieldSpec)`), so
+metadata never leaks into generated docs or logs.
+
+```python
+class Config(DotEnvConfig):
+    database_password: SecretStr = Field(metadata={"owner": "platform", "classification": "secret"})
+
+
+field_type, field_info = Config.get_fields()["database_password"]
+field_info.metadata["owner"]  # "platform"
+```
+
+Keys must be `str` (a non-`str` key raises `TypeError`, as does a value that is not a
+`Mapping`). The mapping is snapshotted into an immutable `MappingProxyType` when the
+field is declared, so mutating the dict you passed later cannot change the field.
+Metadata follows normal field inheritance: an inherited field keeps it, while
+redeclaring the field with a fresh `Field(...)` replaces it (it is not merged with
+the base declaration).
+
+---
+
 ## String Stripping
 
 The `strip` parameter cleans raw string values **before** coercion and validation. It applies to string-like fields: `str`, `SecretStr`, their `Optional` forms, `str` subclasses (`HttpUrl`, `PostgresDsn`, `RedisDsn`), and `Literal["a", "b"]` fields whose every member is `str`.
@@ -378,4 +405,4 @@ If a real field's annotation refers to a `TYPE_CHECKING`-only or undefined name,
 - [Supported Types](types.md) — all types you can use with `Field()`
 - [Validation](validation.md) — detailed constraint reference
 - [Environment Prefixes](prefixes.md) — how `env_prefix` interacts with `alias`
-- [Fields API](../api-reference/fields.md) — auto-generated API reference
+- [Fields API](../api-reference/fields.md) — auto-generated API reference, including [`FieldSpec`][dotenvmodel._schema.FieldSpec]
