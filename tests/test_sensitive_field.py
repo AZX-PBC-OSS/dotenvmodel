@@ -256,6 +256,22 @@ class TestSensitiveCoercionErrors:
         assert secret not in caplog.text
         assert "**********" in caplog.text
 
+    def test_sensitive_literal_values_never_render_in_coercion_errors(self) -> None:
+        """A rejected Literal value stays out of the exception's rendered type."""
+
+        class Config(DotEnvConfig):
+            token: Literal["hunter2"] = Field(sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"TOKEN": "wrong-value"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert "wrong-value" not in str(err)
+        assert "hunter2" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
 
 class TestSensitiveDsnCarveOut:
     """DSN types keep their own redaction on runtime and error surfaces.

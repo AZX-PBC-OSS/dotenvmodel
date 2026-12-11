@@ -2746,6 +2746,40 @@ class TestEnumSensitiveMemberValues:
             assert "plain-fallback-secret" not in text, surface
             assert "wrapped-secret" not in text, surface
 
+    def test_literal_secret_enum_does_not_expose_plain_member_values(self) -> None:
+        """A Literal of a secret-bearing enum keeps its plain member secret."""
+        from enum import Enum
+        from typing import Annotated, Literal
+
+        class Credential(Enum):
+            PRIMARY = SecretStr("wrapped-secret")
+            FALLBACK = "plain-fallback-secret"
+
+        class Config(DotEnvConfig):
+            credential: Annotated[Literal[Credential.FALLBACK] | None, "metadata"] = Field(
+                default=Credential.FALLBACK, choices=[Credential.FALLBACK]
+            )
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["plain-fallback-secret"]
+        assert next(Config.iter_fields()).sensitive is True
+        _, field_info = Config.get_fields()["credential"]
+        field_type = Annotated[Literal[Credential.FALLBACK] | None, "metadata"]
+        documents = {
+            f"describe {output_format}": Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents.update(
+            {
+                "env example": Config.generate_env_example(),
+                "constraint examples": repr(generate_constraint_examples(field_type, field_info)),
+            }
+        )
+
+        for surface, text in documents.items():
+            assert "plain-fallback-secret" not in text, surface
+            assert "wrapped-secret" not in text, surface
+
     def test_format_default_enum_sensitive_member_shapes(self) -> None:
         """format_default renders <secret> / quoted-redacted for sensitive members."""
         from enum import Enum

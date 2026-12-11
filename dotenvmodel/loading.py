@@ -266,7 +266,7 @@ def resolve_env_name(env: str | None, *, env_selector_var: str | None = None) ->
 
     if not env or not all(c.isalnum() or c in ("-", "_") for c in env):
         raise ValueError(
-            f"Invalid environment name: {env!r}. "
+            "Invalid environment name. "
             "Environment names must only contain alphanumeric characters, hyphens, and underscores."
         )
     return env
@@ -334,8 +334,8 @@ def resolve_bool(value: bool | None, env_var: str, default: bool) -> bool:
         case-insensitively against `true/1/yes/on` and `false/0/no/off`.
         A whitespace-only value is treated as unset (returning `default`
         silently — the same policy `DOTENV_DIR` applies to an empty value);
-        anything else logs a warning naming the variable and value, then
-        falls back to `default`.
+        anything else logs a warning naming the variable but never its value,
+        then falls back to `default`.
     """
     if value is not None:
         return value
@@ -350,7 +350,7 @@ def resolve_bool(value: bool | None, env_var: str, default: bool) -> bool:
     if lowered in _FALSY:
         return False
     logger.warning(
-        f"Invalid boolean value {raw!r} for {env_var}; expected one of "
+        f"Invalid boolean value for {env_var}; expected one of "
         f"true/1/yes/on or false/0/no/off (case-insensitive). Using default {default!r}."
     )
     return default

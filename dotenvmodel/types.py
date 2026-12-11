@@ -1169,7 +1169,7 @@ def _contains_sensitive_resolved(node: Any) -> bool:
         return False
     if get_origin(node) is Literal:
         return any(
-            isinstance(arg, Enum) and isinstance(arg.value, (SecretStr, BaseDsn))
+            isinstance(arg, Enum) and _contains_sensitive_resolved(type(arg))
             for arg in get_args(node)
         )
     return any(_contains_sensitive_resolved(arg) for arg in get_args(node))

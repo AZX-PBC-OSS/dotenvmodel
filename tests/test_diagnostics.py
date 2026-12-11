@@ -795,6 +795,33 @@ class TestValuesFreeReporting:
         assert _names(reports) == ["APP_FILE_SECRET", "APP_SECRET_LEFTOVER"]
         assert "hunter2" not in caplog.text
 
+    def test_invalid_boolean_knob_value_never_reaches_logs(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setenv("DOTENV_OVERRIDE", "hunter2!")
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            reports = find_unknown_env_vars([_AppConfig], read_dotfiles=False)
+
+        assert reports == []
+        assert "DOTENV_OVERRIDE" in caplog.text
+        assert "hunter2!" not in caplog.text
+
+    def test_invalid_selector_value_never_reaches_the_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class EnvSelected(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            port: int = Field(default=8000)
+
+        monkeypatch.setenv("APP_ENVIRONMENT", "hunter2!")
+
+        with pytest.raises(ValueError, match="Invalid environment name") as exc_info:
+            find_unknown_env_vars([EnvSelected], read_dotfiles=False)
+
+        assert "hunter2!" not in str(exc_info.value)
+
 
 class TestParityWithExtraPolicy:
     """The scan and a strict ``extra_policy`` load classify keys identically."""

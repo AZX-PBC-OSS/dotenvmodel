@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 from uuid import UUID
 
 from dotenv import dotenv_values
@@ -383,8 +383,7 @@ def generate_constraint_examples(
         # The same masking contract format_constraints applies: an explicit
         # sensitive flag hides every choice, and a secret-bearing enum hides
         # its plain string members too.
-        enum_type = _extract_enum_from_type(field_type)
-        mask_plain_values = enum_type is not None and contains_sensitive_type(enum_type)
+        mask_plain_values = _mask_plain_enum_values(field_type)
         valid.extend(
             _format_choice_value(
                 c,
@@ -430,7 +429,7 @@ def format_constraints(
     constraints: list[str] = []
 
     enum_type = _extract_enum_from_type(field_type) if field_type is not None else None
-    mask_plain_values = enum_type is not None and contains_sensitive_type(enum_type)
+    mask_plain_values = field_type is not None and _mask_plain_enum_values(field_type)
     if enum_type is not None:
         values = [
             _format_enum_member_value(
@@ -552,6 +551,25 @@ def _is_type_in_union(field_type: TypeForm[Any] | types.UnionType, target: type)
     return any(isinstance(m, type) and issubclass(m, target) for m in _union_members(field_type))
 
 
+def _mask_plain_enum_values(field_type: TypeForm[Any]) -> bool:
+    """Whether plain strings of a secret-bearing enum annotation need masking."""
+    field_type = resolve_type_aliases(field_type)
+    if inspect.isclass(field_type) and issubclass(field_type, Enum):
+        return contains_sensitive_type(field_type)
+
+    origin = get_origin(field_type)
+    args = get_args(field_type)
+    if origin is Annotated:
+        return _mask_plain_enum_values(args[0])
+    if origin is Literal:
+        return any(isinstance(value, Enum) for value in args) and contains_sensitive_type(
+            field_type
+        )
+    if origin is types.UnionType or origin is Union:
+        return any(_mask_plain_enum_values(member) for member in args)
+    return False
+
+
 def _url_unquote_applies_to(field_type: TypeForm[Any] | types.UnionType | None) -> bool:
     """Whether coercion applies ``url_unquote`` to this type or its elements."""
     if field_type is None:
@@ -607,13 +625,23 @@ def _format_choice_value(
 ) -> str:
     """Render a ``choices`` entry for display or examples, masking sensitive values.
 
-    Unwraps ``Enum`` members, masks ``SecretStr`` instances, redacts ``BaseDsn``
-    instances, and redacts plain-string choices when ``field_type`` includes a
-    ``BaseDsn`` member so credentials embedded in choice URLs never leak.
+    Unwraps ``Enum`` members, masks ``SecretStr`` instances and sensitive
+    collection values, redacts ``BaseDsn`` instances, and redacts plain-string
+    choices when ``field_type`` includes a ``BaseDsn`` member so credentials
+    embedded in choice URLs never leak.
     """
     if mask:
         return "<secret>"
     value = choice.value if isinstance(choice, Enum) else choice
+    if (
+        isinstance(value, (list, tuple, set, frozenset, collections.abc.Mapping))
+        and field_type is not None
+        and any(contains_sensitive_type(member) for member in _union_members(field_type))
+    ):
+        # Element annotations do not make an already-plain runtime value safe
+        # to stringify: the collection can contain the exact plaintext that
+        # iter_sensitive_values() extracts. Mask the whole choice instead.
+        return "<secret>"
     if mask_plain_strings and isinstance(value, str) and not isinstance(value, BaseDsn):
         return "<secret>"
     if (

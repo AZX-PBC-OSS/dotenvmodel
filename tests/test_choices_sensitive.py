@@ -383,3 +383,31 @@ class TestSensitiveChoicesDescribeRedaction:
             "plain-fallback-secret" not in item and "wrapped-secret" not in item
             for item in [*examples["valid"], *examples["invalid"]]
         )
+
+    def test_sensitive_collection_choices_never_render_nested_plaintext(self) -> None:
+        """Choices on secret-bearing collections mask their nested string values."""
+
+        class Config(DotEnvConfig):
+            tokens: list[SecretStr] = Field(default=["hunter2"], choices=[["hunter2"]])
+            credentials: dict[str, SecretStr] = Field(
+                default={"key": "hunter2"}, choices=[{"key": "hunter2"}]
+            )
+
+        config = Config.load_from_dict({})
+        assert list(config.iter_sensitive_values()) == ["hunter2"]
+        documents = {
+            f"describe {output_format}": Config.describe(output_format=output_format)
+            for output_format in ("table", "markdown", "json", "html", "dotenv")
+        }
+        documents["env example"] = Config.generate_env_example()
+        for field_name, field_type in (
+            ("tokens", list[SecretStr]),
+            ("credentials", dict[str, SecretStr]),
+        ):
+            field_info = Config.get_fields()[field_name][1]
+            documents[f"{field_name} constraint examples"] = repr(
+                generate_constraint_examples(field_type, field_info)
+            )
+
+        for surface, text in documents.items():
+            assert "hunter2" not in text, surface
