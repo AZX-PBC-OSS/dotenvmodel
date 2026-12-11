@@ -171,9 +171,9 @@ AppConfig.env_var_names()  # frozenset({'APP_DEBUG', 'APP_OIDC_ISSUER'})
 AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_OIDC_'})
 ```
 
-Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_var`, `field_path`, `field_type`, `field_info`, `section_cls`, and `strip_strings`, plus the derived `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
+Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_vars`, `field_path`, `field_type`, `field_info`, `section_cls`, and `strip_strings`, plus the derived `env_var` (the primary name), `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
 
-Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` therefore stays one-to-one with `iter_fields()` and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
+Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` is the union of every spec's `env_vars` — including every fallback alias — and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
 
 ## Extracting Secret Values for Log Scrubbing
 

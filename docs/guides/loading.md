@@ -22,6 +22,8 @@ The `.env` cascade is merged once per load (later, more specific files win withi
 
 Precedence is **presence-based**: if a key is present in the winning layer — even with an empty value (`KEY=`) — it masks the losing layer rather than falling through to it. For non-`Optional` scalar fields (such as `int`, `bool`, or `UUID`), that empty winning value then falls back to the field default, or raises `MissingFieldError` if the field is required (see [Empty vs missing values](validation.md)).
 
+A field can declare several aliases — `Field(alias=["NEW_API_KEY", "OLD_API_KEY"])` — to rename an environment variable without downtime (see [Fallback aliases](fields.md#fallback-aliases)). Layer priority is settled before alias priority: every alias is tried in the higher-priority layer, in declaration order, before the lower layer is consulted. A committed `.env` value for the fallback alias therefore never outranks a primary alias set in the process environment, and `override=True` flips that for alias lookups exactly as it does for every other key. Presence still stops the search, so an explicit `""` for an earlier alias or in a higher layer masks the aliases and layers after it.
+
 !!! info "`load()` never mutates `os.environ`"
 
     Loading is a pure read: dotfile values resolve inside the config instance only and are never injected into the process environment. If another part of your process needs the values in `os.environ` (a library that reads the environment directly, for example), inject them yourself with the reader's explicit opt-in export:
@@ -819,7 +821,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 ## See Also
 
-- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
+- [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`, `get_env_var_names()`
 - [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
 - [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton

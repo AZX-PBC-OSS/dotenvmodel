@@ -31,7 +31,7 @@ class Config(DotEnvConfig):
 |-----------|------|-------------|
 | `default` | `Any` | Default value if the env var is not set. Use `...` (ellipsis) or omit for required fields. |
 | `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
-| `alias` | `str \| None` | Alternative environment variable name. Overrides `env_prefix`. |
+| `alias` | `str \| Sequence[str] \| None` | Alternative environment variable name, or an ordered list of fallback names. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
 | `metadata` | `Mapping[str, Any] \| None` | Read-only, user-defined tags (for example ownership or classification). Keys must be `str`. Never rendered in `describe()`, `.env.example`, or any `repr()`. |
 | `ge` | `int \| float \| Decimal \| None` | Greater-than-or-equal (`>=`) constraint. |
@@ -208,6 +208,22 @@ class Config(DotEnvConfig):
 
 !!! note "Aliases override prefixes"
     When you set an `alias`, the `env_prefix` on the class is **not** applied to that field. See the [Environment Prefixes guide](prefixes.md) for full details on prefix and alias interaction.
+
+### Fallback aliases
+
+Pass an ordered sequence to read a renamed variable without downtime: the field resolves the first name that is present, in declaration order, and falls back to the next one when it is unset.
+
+```python
+class Config(DotEnvConfig):
+    # Reads NEW_API_KEY first, then OLD_API_KEY.
+    api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+```
+
+Lookup is source-layer first, then alias order. Under the default `override=False`, the process environment wins across *every* alias before the `.env` layer is consulted, so a committed `.env` value for `OLD_API_KEY` never silently overrides a production `NEW_API_KEY`. With `override=True`, the `.env` layer wins across every alias instead. Within one layer, an explicit empty value (`NEW_API_KEY=`) counts as present and stops the search, just like any other present key.
+
+Errors and `ValidatorContext.env_var_name` name the alias that actually supplied the value. A `MissingFieldError` reports the primary (first) name and lists the fallback aliases in its hint. `describe()` and generated `.env.example` files keep the primary name in the `env_var` column and document the fallbacks in the constraints comment. Use [`get_env_var_names()`][dotenvmodel.loading.get_env_var_names] to compute the full ordered list.
+
+An alias list must be an ordered `Sequence[str]` — a list or tuple. Empty sequences, `bytes`/`bytearray`, unordered sets, blank or non-`str` entries, and duplicate names are rejected at `Field()` construction.
 
 ---
 

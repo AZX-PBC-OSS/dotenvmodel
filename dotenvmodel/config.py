@@ -7,7 +7,7 @@ import logging
 import os
 import sys
 from collections import ChainMap
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -88,7 +88,7 @@ from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
     _resolve_env_value_with_source,
-    get_env_var_name,
+    get_field_env_var_names,
     interpolate_value,
     read_env_files,
     resolve_load_params,
@@ -572,23 +572,23 @@ def _layer_for(params: LoadParams) -> DotenvLayer:
 
 
 def _resolve_environ_input(
-    env_var_name: str,
+    env_var_names: Sequence[str],
     field_info: FieldInfo,
     *,
     dotenv_layer: DotenvLayer | None,
     override: bool,
     read_environ: bool,
-) -> tuple[str | None, FieldSource]:
-    """Resolve one variable from the environment layers, with its provenance.
+) -> tuple[str, str | None, FieldSource]:
+    """Resolve one field's aliases from the environment layers, with provenance.
 
-    Shared by ``_load_fields()`` and ``load_field()`` so both take the raw
-    value and the layer that supplied it from the same call: the single
+    Shared by ``_load_fields()`` and ``load_field()`` so both take the matched
+    alias, raw value, and winning layer from the same call: the single
     precedence engine, reading the dotfile view *field_info* selects, and the
     one mapping from "unset in every layer" to the `"default"` source that
     ``_process_field()`` then acts on.
 
     Args:
-        env_var_name: The variable to look up.
+        env_var_names: The field's env var names in priority order.
         field_info: The field's metadata, with the section's ``interpolate``
             policy already resolved into it.
         dotenv_layer: The merged dotfile layer for this load, or None when no
@@ -597,11 +597,12 @@ def _resolve_environ_input(
         read_environ: Whether the process environment is a value source.
 
     Returns:
-        The raw value (``None`` when no layer carries the variable) and the
-        `FieldSource` to record for it.
+        The matched env var name (or primary name when unset), the raw value
+        (``None`` when no layer carries any alias), and the `FieldSource` to
+        record for it.
     """
     resolved = _resolve_env_value_with_source(
-        env_var_name,
+        env_var_names,
         dotenv_layer=dotenv_layer,
         override=override,
         read_environ=read_environ,
@@ -609,7 +610,7 @@ def _resolve_environ_input(
     )
     # An unset variable resolves from the field default, which is what
     # `_process_field` records either way.
-    return resolved.raw_value, resolved.source or "default"
+    return resolved.env_var_name, resolved.raw_value, resolved.source or "default"
 
 
 def _leaf_spec(cls: "type[DotEnvConfig]", field_name: str) -> FieldSpec:
@@ -1395,7 +1396,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `url_unquote` / `interpolate` values already resolved into it
                 by `_load_fields` or `load_field()`'s schema walk
             raw_value: Raw string value from environment (or None)
-            env_var_name: Environment variable name for error messages
+            env_var_name: Environment variable name that supplied the value (or
+                primary alias when overridden or missing), used for coercion,
+                constraint, and validator errors
             raw_source: The layer `raw_value` came from. Every default path
                 records `"default"` instead, so pass the layer the value would
                 otherwise have come from (`"default"` when there is none).
@@ -1526,6 +1529,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
             return _ProcessedField(nested, None)
 
+        # Missing-field errors always direct the caller to the primary name,
+        # even when a present-but-empty fallback supplied the winning value.
+        primary_env_var_name = field_info.aliases[0] if field_info.aliases else env_var_name
+
         # The unresolved ${VAR} template, when the value came from an
         # interpolated string default. Errors report it in place of the
         # resolution, which can carry secret material out of the dotfile
@@ -1541,7 +1548,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 raise MissingFieldError(
                     field_name=field_name,
                     field_type=field_type,
-                    env_var_name=env_var_name,
+                    env_var_name=primary_env_var_name,
+                    fallback_env_var_names=field_info.fallback_aliases,
                 )
             source = "default"
             value, template = _resolve_default_value(
@@ -1629,7 +1637,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 raise MissingFieldError(
                     field_name=field_name,
                     field_type=field_type,
-                    env_var_name=env_var_name,
+                    env_var_name=primary_env_var_name,
+                    fallback_env_var_names=field_info.fallback_aliases,
                 )
 
             # An empty external value that coerces to None is "unset" for a
@@ -2008,7 +2017,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
             )
-            env_var_name = get_env_var_name(field_name, resolved_info.alias, prefix)
+            env_var_names = get_field_env_var_names(field_name, resolved_info, prefix)
 
             try:
                 if overrides is not None and field_name in overrides:
@@ -2017,7 +2026,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                         field_type,
                         resolved_info,
                         overrides[field_name],
-                        env_var_name,
+                        env_var_names[0],
                         env_source=env_source,
                         validate=validate,
                         dotenv_layer=dotenv_layer,
@@ -2030,13 +2039,23 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 else:
                     raw_source: FieldSource
                     if env_source is not None:
-                        raw_value = env_source.get(env_var_name)
-                        if raw_value is None:
-                            raw_value = env_source.get(field_name)
+                        # A dict load accepts every alias in declaration order, then
+                        # the Python field name as a documented fallback. That last
+                        # fallback is not an env var, so errors keep the primary name.
+                        matched_name = next(
+                            (name for name in env_var_names if name in env_source), None
+                        )
+                        env_var_name = env_var_names[0] if matched_name is None else matched_name
+                        if matched_name is not None:
+                            raw_value = env_source[matched_name]
+                        elif field_name in env_source:
+                            raw_value = env_source[field_name]
+                        else:
+                            raw_value = None
                         raw_source = "dict" if raw_value is not None else "default"
                     else:
-                        raw_value, raw_source = _resolve_environ_input(
-                            env_var_name,
+                        env_var_name, raw_value, raw_source = _resolve_environ_input(
+                            env_var_names,
                             resolved_info,
                             dotenv_layer=dotenv_layer,
                             override=override,
@@ -2833,7 +2852,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
             )
-            env_var_name = get_env_var_name(key, resolved_info.alias, cls.env_prefix)
+            env_var_name = get_field_env_var_names(key, resolved_info, cls.env_prefix)[0]
             # dotenv_layer=None and override=False: this copy reads no files, so
             # a blank-string fallback resolves its default against the source
             # load's environ policy alone, never an unrelated cascade.
@@ -2934,14 +2953,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Args:
             data: Dictionary mapping environment variable names (or field names) to
-                string values. Keys can be either the env var name (e.g., "DATABASE_URL")
-                or the field name (e.g., "database_url") — env var names take precedence.
-                For a config with nested sections, key nested overrides by their emitted
-                leaf env var names (e.g., "APP_OIDC_PORT"); dotted identities such as
-                "oidc.port" (as published in describe() output) and a nested section's
-                own env var (e.g., "APP_OIDC" as emitted by recursive=False describe
-                output) are not accepted keys and are silently ignored. A bare field
-                name ("port") resolves independently in the parent and every nested
+                string values. Keys can be either an env var name (e.g., "DATABASE_URL",
+                including any declared fallback alias) or the field name (e.g.,
+                "database_url") — a field's declared aliases are consulted in
+                declaration order before its field name. For a config with nested
+                sections, key nested overrides by their emitted leaf env var names
+                (e.g., "APP_OIDC_PORT"); dotted identities such as "oidc.port" (as
+                published in describe() output) and a nested section's own env var
+                (e.g., "APP_OIDC" as emitted by recursive=False describe output) are
+                not accepted keys and are silently ignored. A bare field name
+                ("port") resolves independently in the parent and every nested
                 section, so it can set the same field name in more than one section
             validate: Whether to perform validation (default True). Set to False
                 to skip validation for performance or testing edge cases
@@ -3134,8 +3155,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
         )
         dotenv_layer = _layer_for(params)
-        raw_value, raw_source = _resolve_environ_input(
-            spec.env_var,
+        env_var_name, raw_value, raw_source = _resolve_environ_input(
+            spec.env_vars,
             spec.field_info,
             dotenv_layer=dotenv_layer,
             override=params.override,
@@ -3153,7 +3174,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 spec.field_type,
                 spec.field_info,
                 raw_value,
-                spec.env_var,
+                env_var_name,
                 raw_source=raw_source,
                 validate=validate,
                 dotenv_layer=dotenv_layer,
@@ -3655,11 +3676,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     def iter_fields(cls, *, recursive: bool = True) -> Iterator[FieldSpec]:
         """Iterate the env-var-bearing leaves of this configuration schema.
 
-        Each `FieldSpec` describes one leaf field `load()` would read: its env
-        var name (including the owning section's `env_prefix` or an absolute
-        `alias`), its dotted Python path, its declared type, its `FieldInfo`,
-        and its owning section. The root class's `env_selector_var` is not a
-        field and is never yielded.
+        Each `FieldSpec` describes one leaf field `load()` would read: every env
+        var name it resolves (the owning section's `env_prefix` plus the field
+        name, or its absolute aliases in priority order), its dotted Python
+        path, its declared type, its `FieldInfo`, and its owning section. The
+        root class's `env_selector_var` is not a field and is never yielded.
 
         Args:
             recursive: Whether to descend into nested `DotEnvConfig` sections
@@ -3688,10 +3709,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     def env_var_names(cls, *, recursive: bool = True) -> frozenset[str]:
         """Return every environment variable name this schema's leaves read.
 
-        One-to-one with `iter_fields()`, so a nested section's leaves
-        contribute their own prefixed names and an absolute `alias` appears
-        unprefixed. The root class's `env_selector_var` is excluded: it
-        selects an environment and is not a value field.
+        Names come from `iter_fields()`: a nested section's leaves contribute
+        their own prefixed names and an absolute `alias` appears unprefixed. A
+        field declaring several aliases contributes every one of them. The
+        root class's `env_selector_var` is excluded: it selects an
+        environment and is not a value field.
 
         Args:
             recursive: Whether to include leaves of nested `DotEnvConfig`
@@ -3711,7 +3733,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             AppConfig.env_var_names()  # frozenset({'APP_PORT', 'APP_DEBUG'})
             ```
         """
-        return frozenset(spec.env_var for spec in cls.iter_fields(recursive=recursive))
+        return frozenset(
+            name for spec in cls.iter_fields(recursive=recursive) for name in spec.env_vars
+        )
 
     @classmethod
     def env_prefixes(cls, *, recursive: bool = True) -> frozenset[str]:

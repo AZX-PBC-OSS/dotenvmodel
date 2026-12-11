@@ -1275,6 +1275,13 @@ config = DatabaseConfig.load_from_dict(
       api_key: str = Field()  # Reads APP_API_KEY (with prefix)
   ```
 
+  Pass an ordered list to rename a variable without downtime: the first
+  present alias wins, and layer priority is settled before alias order.
+
+  ```python
+  api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+  ```
+
 - **No Prefix by Default**: If `env_prefix` is not set, no prefix is applied
 
   ```python

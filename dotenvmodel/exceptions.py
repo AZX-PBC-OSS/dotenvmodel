@@ -1,5 +1,6 @@
 """Exception types for dotenvmodel."""
 
+from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from typing_extensions import TypeForm
@@ -160,7 +161,8 @@ class MissingFieldError(ValidationError):
 
     Attributes:
         field_name: Name of the missing field
-        env_var_name: The environment variable name that should be set
+        env_var_name: The primary environment variable name that should be set
+        fallback_env_var_names: Any fallback aliases, in priority order
         field_type: The expected type (or None)
 
     Example:
@@ -181,8 +183,11 @@ class MissingFieldError(ValidationError):
         field_name: str,
         field_type: TypeForm[Any] | None = None,
         env_var_name: str | None = None,
+        *,
+        fallback_env_var_names: Sequence[str] = (),
     ) -> None:
         env_name = env_var_name or field_name.upper()
+        self.fallback_env_var_names = tuple(fallback_env_var_names)
         super().__init__(
             field_name=field_name,
             value=None,
@@ -198,7 +203,14 @@ class MissingFieldError(ValidationError):
         if self.field_type:
             type_name = getattr(self.field_type, "__name__", str(self.field_type))
             msg += f"Field type: {type_name}\n"
-        msg += f"Hint: Set {self.env_var_name} in your environment or .env file"
+        if self.fallback_env_var_names:
+            fallbacks = ", ".join(self.fallback_env_var_names)
+            msg += (
+                f"Hint: Set {self.env_var_name} (or a fallback alias: {fallbacks}) "
+                "in your environment or .env file"
+            )
+        else:
+            msg += f"Hint: Set {self.env_var_name} in your environment or .env file"
         return msg
 
 

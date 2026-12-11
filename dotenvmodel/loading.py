@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import stat
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -14,6 +14,7 @@ from typing import Literal
 from dotenv import dotenv_values
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel.fields import FieldInfo, normalize_aliases
 
 # Module-level logger
 logger = logging.getLogger(LOGGER_NAME)
@@ -436,21 +437,25 @@ def resolve_load_params(
 
 @dataclass(frozen=True, slots=True)
 class _ResolvedEnvValue:
-    """One process-env / dotfile lookup, with the layer that produced it.
+    """One process-env / dotfile lookup, with the matched alias and winning layer.
 
-    ``source`` names the winning layer — ``"environ"`` for the process
-    environment, ``"dotenv"`` for the merged dotfile layer — and is `None`
-    exactly when neither layer carries the variable (so `raw_value` is `None`
-    too). Field provenance records this name, which is why the resolver
-    reports it rather than flattening every win to a bare string.
+    ``env_var_name`` is the alias that supplied ``raw_value`` (or the primary
+    name when no layer carries any of the aliases, so missing-field errors
+    still report the primary name). ``source`` names the winning layer —
+    ``"environ"`` for the process environment, ``"dotenv"`` for the merged
+    dotfile layer — and is `None` exactly when neither layer carries any alias
+    (so `raw_value` is `None` too). Field provenance records this name, which
+    is why the resolver reports it rather than flattening every win to a bare
+    string.
     """
 
+    env_var_name: str
     raw_value: str | None
     source: Literal["environ", "dotenv"] | None
 
 
 def _resolve_env_value_with_source(
-    env_var_name: str,
+    env_var_names: Sequence[str],
     *,
     dotenv_layer: DotenvLayer | None = None,
     params: LoadParams | None = None,
@@ -459,13 +464,23 @@ def _resolve_env_value_with_source(
     environ: Mapping[str, str] | None = None,
     interpolate: bool = True,
 ) -> _ResolvedEnvValue:
-    """Resolve one variable and report which layer won.
+    """Resolve a field's env-var aliases and report both matched name and winning layer.
 
-    The single implementation of the precedence rule documented on
-    `resolve_env_value`, which wraps this function for callers that need only
-    the value. Field loading uses the source to record provenance, so the two
-    surfaces can never drift apart.
+    The single implementation of the source-layer-first, alias-order-second
+    precedence rule shared by `resolve_env_value`, `resolve_env_value_by_names`,
+    field loading, and `load_field()`. Returning both the matched alias and the
+    winning layer guarantees provenance, diagnostics, and public helpers can
+    never drift apart.
     """
+    if isinstance(env_var_names, str) or not isinstance(env_var_names, Sequence):
+        raise TypeError(
+            "env_var_names must be a sequence of environment-variable names, "
+            f"got {type(env_var_names).__name__}"
+        )
+    names = tuple(env_var_names)
+    if not names:
+        raise ValueError("env_var_names must contain at least one environment-variable name")
+
     effective_override = (
         override if override is not None else (params.override if params is not None else False)
     )
@@ -475,39 +490,99 @@ def _resolve_env_value_with_source(
         else (params.read_environ if params is not None else True)
     )
 
-    environ_value = None
-    if effective_read_environ:
-        environ_value = (os.environ if environ is None else environ).get(env_var_name)
+    environ_source = (
+        (os.environ if environ is None else environ) if effective_read_environ else None
+    )
     # A reader-produced layer always carries a raw snapshot; a hand-built one
     # may omit it, in which case `values` is the best available literal view.
-    file_value = (
-        (
-            dotenv_layer.values if interpolate else dotenv_layer.raw_values or dotenv_layer.values
-        ).get(env_var_name)
+    file_source = (
+        (dotenv_layer.values if interpolate else dotenv_layer.raw_values or dotenv_layer.values)
         if dotenv_layer is not None
         else None
     )
+    # Layer order, then alias order within each layer: the whole
+    # higher-priority layer is exhausted before the lower layer is read.
+    layers: tuple[tuple[Literal["environ", "dotenv"], str, Mapping[str, str] | None], ...] = (
+        (("dotenv", "dotfile layer", file_source), ("environ", "process env", environ_source))
+        if effective_override
+        else (("environ", "process env", environ_source), ("dotenv", "dotfile layer", file_source))
+    )
 
-    if effective_override:
-        resolved = (
-            _ResolvedEnvValue(file_value, "dotenv")
-            if file_value is not None
-            else _ResolvedEnvValue(environ_value, "environ" if environ_value is not None else None)
-        )
-    else:
-        resolved = (
-            _ResolvedEnvValue(environ_value, "environ")
-            if environ_value is not None
-            else _ResolvedEnvValue(file_value, "dotenv" if file_value is not None else None)
-        )
+    for source, label, mapping in layers:
+        if mapping is None:
+            continue
+        for name in names:
+            value = mapping.get(name)
+            if value is not None:
+                # Log the source only, never the value — it may be a secret.
+                logger.debug(f"{name}: resolved from {label}")
+                return _ResolvedEnvValue(name, value, source)
 
-    # Log the source only, never the value — a raw value may be a secret.
-    if resolved.raw_value is None:
-        logger.debug(f"{env_var_name}: unset in every layer")
-    else:
-        source = "process env" if resolved.source == "environ" else "dotfile layer"
-        logger.debug(f"{env_var_name}: resolved from {source}")
-    return resolved
+    logger.debug(f"{' / '.join(names)}: unset in every layer")
+    return _ResolvedEnvValue(names[0], None, None)
+
+
+def resolve_env_value_by_names(
+    env_var_names: Sequence[str],
+    *,
+    dotenv_layer: DotenvLayer | None = None,
+    params: LoadParams | None = None,
+    override: bool | None = None,
+    read_environ: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+    interpolate: bool = True,
+) -> tuple[str, str | None]:
+    """Resolve a field's env-var aliases with source-layer-first precedence.
+
+    The multi-alias form of `resolve_env_value`: one field may declare several
+    env var names (for example during a zero-downtime rename), and the first
+    one *present* wins. Layer priority is settled before alias priority —
+    every name in the higher-priority source is tried, in declaration order,
+    before the lower-priority source is consulted at all. A committed `.env`
+    value for a fallback alias therefore never silently outranks a primary
+    alias set in the process environment (or vice versa under
+    `override=True`).
+
+    Presence, not truthiness, stops the search: an explicit `""` in a
+    higher layer or an earlier alias is a present value and suppresses the
+    layers/aliases after it, exactly as `resolve_env_value` treats one empty
+    value.
+
+    Args:
+        env_var_names: The field's env var names in priority order — the
+            aliases as declared, or the prefixed field name when unaliased.
+            Must contain at least one name.
+        dotenv_layer: The merged dotfile layer, or None for no file layer.
+        params: Resolved load parameters supplying the defaults for
+            `override` and `read_environ`.
+        override: Whether the dotfile layer beats the process environment.
+            When None, falls back to `params.override`, then `False`.
+        read_environ: Whether the process environment is consulted at all.
+            When None, falls back to `params.read_environ`, then `True`.
+        environ: Mapping to read instead of `os.environ`; ignored entirely
+            when the effective `read_environ` is false.
+        interpolate: Which dotfile view to read — the interpolated merged
+            values (default `True`) or the pre-interpolation merged text.
+
+    Returns:
+        The name that provided the winning value and that value. When no
+        layer names any of the variables, returns the first name and None,
+        so a missing-field error still reports the primary name.
+
+    Raises:
+        TypeError: If *env_var_names* is a single string or not a sequence.
+        ValueError: If *env_var_names* is empty.
+    """
+    resolved = _resolve_env_value_with_source(
+        env_var_names,
+        dotenv_layer=dotenv_layer,
+        params=params,
+        override=override,
+        read_environ=read_environ,
+        environ=environ,
+        interpolate=interpolate,
+    )
+    return resolved.env_var_name, resolved.raw_value
 
 
 def resolve_env_value(
@@ -522,11 +597,13 @@ def resolve_env_value(
 ) -> str | None:
     """Resolve one variable across the process environment and the dotfile layer.
 
-    The single precedence rule every `DotEnvConfig` field lookup uses, exposed
+    The single-precedence rule every `DotEnvConfig` field lookup uses, exposed
     for callers that need the same answer outside a load. Pure and
     side-effect-free: it reads `os.environ` (or the supplied mapping) and the
     already-merged layer, never the filesystem, and logs the winning source
-    only — never the value, which may be a secret.
+    only — never the value, which may be a secret. This is the one-name form
+    of `resolve_env_value_by_names`, which a multi-alias field uses to learn
+    which alias supplied the value.
 
     Precedence:
         - default (`override` false): process environment -> dotfile layer -> `None`
@@ -577,10 +654,12 @@ def resolve_env_value(
     See Also:
         - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Loads a
           whole config through this rule.
+        - [`resolve_env_value_by_names`][dotenvmodel.loading.resolve_env_value_by_names]:
+          The multi-alias form that also reports the matched name.
         - [`LoadParams`][dotenvmodel.loading.LoadParams]: The resolved knobs.
     """
     return _resolve_env_value_with_source(
-        env_var_name,
+        (env_var_name,),
         dotenv_layer=dotenv_layer,
         params=params,
         override=override,
@@ -1257,55 +1336,140 @@ def read_env_file(
     )
 
 
-def get_env_var(field_name: str, alias: str | None = None, prefix: str | None = None) -> str | None:
+def get_env_var(
+    field_name: str, alias: str | Sequence[str] | None = None, prefix: str | None = None
+) -> str | None:
     """Get environment variable value by field name or alias.
 
     Reads `os.environ` only — dotfile values are not consulted; use
-    `read_env_files()` for the file layer.
+    `read_env_files()` for the file layer. With several aliases, the first
+    one present in the process environment wins (declaration order).
 
     When to use:
         - Use directly if you need to check a config env var without loading the full config
 
     Args:
         field_name: Name of the field (converted to UPPER_CASE for env var lookup)
-        alias: Optional alias that overrides the field name for env var lookup.
-            When provided, `prefix` is NOT applied.
+        alias: Optional alias, or ordered aliases, that override the field name
+            for env var lookup. When provided, `prefix` is NOT applied.
         prefix: Optional class-level prefix to prepend to the env var name.
-            Not applied when `alias` is provided.
+            Not applied when an alias is provided.
 
     Returns:
         Environment variable value as string, or None if not set
 
     See Also:
-        - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Get just the name, not the value.
+        - [`get_env_var_names`][dotenvmodel.loading.get_env_var_names]: All names, in priority order.
     """
-    # Use alias if provided, otherwise convert field_name to UPPER_CASE
-    env_var_name = alias if alias else field_name.upper()
-
-    # Prepend prefix if provided (and alias is not used, since alias is absolute)
-    if prefix and not alias:
-        env_var_name = f"{prefix}{env_var_name}"
-
-    return os.getenv(env_var_name)
+    for env_var_name in get_env_var_names(field_name, alias, prefix):
+        value = os.getenv(env_var_name)
+        if value is not None:
+            return value
+    return None
 
 
-def get_env_var_name(field_name: str, alias: str | None = None, prefix: str | None = None) -> str:
-    """Get the environment variable name for a field.
+def get_env_var_names(
+    field_name: str,
+    alias: str | Sequence[str] | None = None,
+    prefix: str | None = None,
+) -> tuple[str, ...]:
+    """Get every environment variable name a field reads, in priority order.
+
+    An unaliased field resolves exactly one name: its upper-cased field name
+    with `prefix` prepended. A field with one or more aliases resolves those
+    aliases as written — absolute names, with no prefix — in declaration
+    order. `get_env_var_name()` returns the first of them.
 
     When to use:
         - For generating documentation or .env.example files
+        - For schema introspection that must recognise every name a field reads
         - For error messages that reference the env var name
+
+    Args:
+        field_name: Name of the field (converted to UPPER_CASE for env var lookup)
+        alias: Optional alias, or ordered aliases, that override the field name.
+            When provided, `prefix` is NOT applied.
+        prefix: Optional class-level prefix to prepend. Not applied when an
+            alias is provided.
+
+    Returns:
+        The environment variable names in priority order — never empty.
+
+    Raises:
+        TypeError: If `alias` is not a str, an ordered sequence of str, or None.
+        ValueError: If an alias sequence is empty, or holds a blank or repeated
+            name (see `normalize_aliases`).
+
+    Example:
+        ```python
+        get_env_var_names("database_url")
+        # ('DATABASE_URL',)
+        get_env_var_names("host", prefix="DB_")
+        # ('DB_HOST',)
+        get_env_var_names("api_key", alias=["NEW_KEY", "OLD_KEY"])
+        # ('NEW_KEY', 'OLD_KEY')
+        ```
+
+    See Also:
+        - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get the value, not just the names.
+        - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: The primary name only.
+    """
+    aliases = normalize_aliases(alias)
+    if aliases:
+        return aliases
+    env_var_name = field_name.upper()
+    if prefix:
+        env_var_name = f"{prefix}{env_var_name}"
+    return (env_var_name,)
+
+
+def get_field_env_var_names(
+    field_name: str, field_info: FieldInfo, prefix: str | None = None
+) -> tuple[str, ...]:
+    """Get every env var name a declared field reads, in priority order.
+
+    The `FieldInfo` form of `get_env_var_names()`: it takes the field's ordered
+    `aliases` snapshot as the source of truth, so the legacy scalar `alias`
+    (whose `""` spelling is preserved for backward compatibility) cannot
+    disagree with it. Prefer this over re-deriving the alias list at a call
+    site whenever a `FieldInfo` is available.
+
+    Args:
+        field_name: Name of the field (converted to UPPER_CASE when unaliased).
+        field_info: The field's declaration metadata.
+        prefix: Optional class-level prefix, ignored when the field is aliased.
+
+    Returns:
+        The environment variable names in priority order — never empty.
+
+    See Also:
+        - [`get_env_var_names`][dotenvmodel.loading.get_env_var_names]: The
+          `str`/sequence form.
+    """
+    return get_env_var_names(field_name, field_info.aliases or None, prefix)
+
+
+def get_env_var_name(
+    field_name: str, alias: str | Sequence[str] | None = None, prefix: str | None = None
+) -> str:
+    """Get the primary environment variable name for a field.
+
+    When to use:
+        - For generating documentation or .env.example files
+        - For error messages that reference the primary env var name
         - Called internally during config loading
 
     Args:
         field_name: Name of the field (converted to UPPER_CASE for env var lookup)
-        alias: Optional alias that overrides the field name. When provided,
-            `prefix` is NOT applied.
+        alias: Optional alias, or ordered aliases, that override the field name.
+            When provided, `prefix` is NOT applied. For a multi-alias field the
+            first declared alias is returned; use `get_env_var_names()` for
+            the full list.
         prefix: Optional class-level prefix to prepend. Not applied when
             `alias` is provided.
 
     Returns:
-        The environment variable name string
+        The primary environment variable name string.
 
     Example:
         ```python
@@ -1315,13 +1479,7 @@ def get_env_var_name(field_name: str, alias: str | None = None, prefix: str | No
         ```
 
     See Also:
+        - [`get_env_var_names`][dotenvmodel.loading.get_env_var_names]: Every name, in priority order.
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get the value, not just the name.
     """
-    # Use alias if provided, otherwise convert field_name to UPPER_CASE
-    env_var_name = alias if alias else field_name.upper()
-
-    # Prepend prefix if provided (and alias is not used, since alias is absolute)
-    if prefix and not alias:
-        env_var_name = f"{prefix}{env_var_name}"
-
-    return env_var_name
+    return get_env_var_names(field_name, alias, prefix)[0]

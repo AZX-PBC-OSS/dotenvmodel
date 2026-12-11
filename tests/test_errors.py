@@ -13,6 +13,7 @@ from dotenvmodel import (
     MissingFieldError,
     MultipleValidationErrors,
     Required,
+    SecretStr,
     TypeCoercionError,
     ValidationError,
 )
@@ -609,3 +610,72 @@ class TestPydanticDecoratorGuard:
         assert caught == []
         assert caplog.records == []
         assert Config.load_from_dict({"NAME": "ada"}).name == "ada"
+
+
+class TestMultiAliasErrorAttribution:
+    """Value errors name the matched alias; missing errors keep the primary."""
+
+    def test_type_coercion_error_reports_the_matched_fallback_alias(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"OLD_PORT": "not-a-number"})
+
+        assert exc_info.value.env_var_name == "OLD_PORT"
+        assert "Environment variable: OLD_PORT" in str(exc_info.value)
+
+    def test_constraint_violation_reports_the_matched_fallback_alias(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(ge=1, alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"OLD_PORT": "0"})
+
+        assert exc_info.value.env_var_name == "OLD_PORT"
+        assert "Hint: Set OLD_PORT" in str(exc_info.value)
+
+    def test_missing_field_reports_the_primary_name_and_lists_fallbacks(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY", "LEGACY_API_KEY"])
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            Config.load_from_dict({})
+
+        error = exc_info.value
+        assert error.env_var_name == "NEW_API_KEY"
+        assert error.fallback_env_var_names == ("OLD_API_KEY", "LEGACY_API_KEY")
+        assert "Environment variable name: NEW_API_KEY" in str(error)
+        assert "or a fallback alias: OLD_API_KEY, LEGACY_API_KEY" in str(error)
+
+    def test_empty_fallback_keeps_the_primary_name_on_a_missing_field_error(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            Config.load_from_dict({"OLD_PORT": ""})
+
+        error = exc_info.value
+        assert error.env_var_name == "NEW_PORT"
+        assert error.fallback_env_var_names == ("OLD_PORT",)
+
+    def test_python_field_name_fallback_keeps_the_primary_env_var_on_errors(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(alias=["NEW_PORT", "OLD_PORT"])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"port": "not-a-number"})
+
+        assert exc_info.value.env_var_name == "NEW_PORT"
+
+    def test_sensitive_field_masks_a_fallback_alias_value(self) -> None:
+        class Config(DotEnvConfig):
+            secret: SecretStr = Field(min_length=8, alias=["NEW_SECRET", "OLD_SECRET"])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"OLD_SECRET": "short"})
+
+        error = exc_info.value
+        assert error.env_var_name == "OLD_SECRET"
+        assert "short" not in str(error)
+        assert "**********" in str(error)

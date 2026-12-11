@@ -155,6 +155,17 @@ class TestSiblingRecognition:
 
         assert reports == []
 
+    def test_every_declared_fallback_alias_is_recognised(self) -> None:
+        class AliasedConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+
+        reports = find_unknown_env_vars(
+            [AliasedConfig], environ={"APP_OLD_KEY": "legacy"}, read_dotfiles=False
+        )
+
+        assert reports == []
+
     def test_nested_section_variables_are_recognised(self) -> None:
         reports = find_unknown_env_vars(
             [_AppConfig], environ={"DB_HOST": "db.internal", "DB_PORT": "5433"}, read_dotfiles=False
@@ -1139,9 +1150,11 @@ class TestAssembledMultiConfigJourney:
             "APP_TELEMETRY_OTLP_URL",
             "APP_TELEMETRY_LABELS",
         }
-        # Parity between the two schema views: one env var per leaf, and the
-        # selector is never reported as one of them.
-        assert app_env_vars == {spec.env_var for spec in _ServiceAppConfig.iter_fields()}
+        # Parity between the two schema views: every declared name is reported,
+        # and the selector is never reported as one of them.
+        assert app_env_vars == {
+            name for spec in _ServiceAppConfig.iter_fields() for name in spec.env_vars
+        }
         assert "APP_ENVIRONMENT" not in app_env_vars
         assert _ServiceWorkerConfig.env_var_names() == {"WORKER_QUEUE_URL", "WORKER_CONCURRENCY"}
 

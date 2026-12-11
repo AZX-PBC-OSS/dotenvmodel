@@ -275,3 +275,101 @@ class TestFieldMetadata:
         rendered.append(Config.generate_env_example())
 
         assert all("platform-team" not in document for document in rendered)
+
+
+class TestAliasDeclarations:
+    """`Field(alias=...)` accepts one absolute name or an ordered fallback list."""
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    def test_ordered_sequence_is_snapshotted_in_priority_order(self, constructor) -> None:
+        field = constructor(alias=["NEW_KEY", "OLD_KEY", "LEGACY_KEY"])
+
+        assert field.alias == "NEW_KEY"
+        assert field.aliases == ("NEW_KEY", "OLD_KEY", "LEGACY_KEY")
+        assert field.fallback_aliases == ("OLD_KEY", "LEGACY_KEY")
+
+    @pytest.mark.parametrize("spelling", [["A", "B"], ("A", "B")], ids=["list", "tuple"])
+    def test_list_and_tuple_spellings_are_equivalent(self, spelling) -> None:
+        field = Field(alias=spelling)
+
+        assert field.alias == "A"
+        assert field.aliases == ("A", "B")
+
+    def test_single_string_alias_has_no_fallbacks(self) -> None:
+        field = Field(alias="DATABASE_URL")
+
+        assert field.alias == "DATABASE_URL"
+        assert field.aliases == ("DATABASE_URL",)
+        assert field.fallback_aliases == ()
+
+    def test_absent_alias_has_no_aliases(self) -> None:
+        field = Field()
+
+        assert field.alias is None
+        assert field.aliases == ()
+        assert field.fallback_aliases == ()
+
+    def test_legacy_empty_alias_is_preserved_as_no_alias(self) -> None:
+        field = Field(alias="")
+
+        assert field.alias == ""
+        assert field.aliases == ()
+        assert field.fallback_aliases == ()
+
+    def test_snapshot_is_isolated_from_later_caller_mutation(self) -> None:
+        aliases = ["NEW_KEY", "OLD_KEY"]
+        field = Field(alias=aliases)
+
+        aliases.append("INJECTED_KEY")
+
+        assert field.aliases == ("NEW_KEY", "OLD_KEY")
+
+    @pytest.mark.parametrize(
+        ("alias", "error"),
+        [
+            (b"NEW_KEY", TypeError),
+            (bytearray(b"NEW_KEY"), TypeError),
+            ({"NEW_KEY", "OLD_KEY"}, TypeError),
+            (frozenset({"NEW_KEY"}), TypeError),
+            (42, TypeError),
+            (["NEW_KEY", 7], TypeError),
+            ([], ValueError),
+            ((), ValueError),
+            (["NEW_KEY", ""], ValueError),
+            (["NEW_KEY", "   "], ValueError),
+            (["NEW_KEY", "NEW_KEY"], ValueError),
+        ],
+        ids=[
+            "bytes",
+            "bytearray",
+            "set",
+            "frozenset",
+            "int",
+            "non-str-entry",
+            "empty-list",
+            "empty-tuple",
+            "blank-entry",
+            "whitespace-entry",
+            "duplicate",
+        ],
+    )
+    def test_invalid_aliases_are_rejected_at_declaration(
+        self, alias: Any, error: type[Exception]
+    ) -> None:
+        with pytest.raises(error):
+            Field(alias=alias)
+        with pytest.raises(error):
+            FieldInfo(alias=alias)
+
+    def test_repr_names_only_the_fallback_aliases(self) -> None:
+        field = Field(alias=["NEW_KEY", "OLD_KEY"])
+
+        rendered = repr(field)
+
+        assert "alias='NEW_KEY'" in rendered
+        assert "fallback_aliases=('OLD_KEY',)" in rendered
+
+    def test_equality_distinguishes_fallback_aliases(self) -> None:
+        assert Field(alias=["A", "B"]) == Field(alias=["A", "B"])
+        assert Field(alias=["A", "B"]) != Field(alias=["A"])
+        assert Field(alias=["A", "B"]) != Field(alias="A")

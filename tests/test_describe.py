@@ -205,6 +205,14 @@ class TestFormatConstraints:
         field_info = FieldInfo(default="test")
         assert format_constraints(field_info) == "-"
 
+    def test_fallback_aliases_are_listed_after_the_primary_name(self) -> None:
+        field_info = FieldInfo(alias=["NEW_KEY", "OLD_KEY", "LEGACY_KEY"])
+
+        assert format_constraints(field_info) == "fallback_aliases=OLD_KEY, LEGACY_KEY"
+
+    def test_single_alias_adds_no_fallback_constraint(self) -> None:
+        assert format_constraints(FieldInfo(alias="DATABASE_URL")) == "-"
+
     def test_gt_lt_constraints(self) -> None:
         """Test gt/lt constraint formatting."""
         field_info = FieldInfo(gt=0, lt=100)

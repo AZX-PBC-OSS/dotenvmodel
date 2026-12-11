@@ -65,8 +65,10 @@ Public API:
     - `UnknownEnvVar` / `find_unknown_env_vars`: A variable no scanned config
       class reads, and the multi-config scan that reports them with the source
       each came from and typo suggestions
-    - `get_env_var_name`: Compute a field's env var name, honouring its alias
-      and prefix
+    - `get_env_var_name`: Compute a field's primary env var name, honouring its
+      alias and prefix
+    - `get_env_var_names`: Compute every env var name a field reads, in priority
+      order — all of its aliases, or its prefixed field name
     - `read_env_files`: Read the merged .env cascade without touching the
       process environment
     - `read_env_file`: Read one explicit .env file hermetically — no sibling
@@ -110,6 +112,7 @@ from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
     get_env_var_name,
+    get_env_var_names,
     read_env_file,
     read_env_files,
     resolve_env_value,
@@ -159,6 +162,7 @@ __all__ = [
     "find_unknown_env_vars",
     "generate_env_example",
     "get_env_var_name",
+    "get_env_var_names",
     "read_env_file",
     "read_env_files",
     "resolve_env_value",

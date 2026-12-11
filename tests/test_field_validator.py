@@ -1095,6 +1095,23 @@ class TestFieldValidatorContext:
         assert after_contexts[0].field_name == "token"
         assert after_contexts[0].env_var_name == "SECRET_TOKEN"
 
+    def test_context_names_the_matched_fallback_alias(self) -> None:
+        contexts: list[ValidatorContext] = []
+
+        class Config(DotEnvConfig):
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
+
+            @field_validator("api_key")
+            def spy(self, value: str, ctx: ValidatorContext) -> str:
+                contexts.append(ctx)
+                return value
+
+        Config.load_from_dict({"OLD_API_KEY": "legacy"})
+
+        assert len(contexts) == 1
+        assert contexts[0].field_name == "api_key"
+        assert contexts[0].env_var_name == "OLD_API_KEY"
+
 
 class TestFieldValidatorWiring:
     """Metaclass attachment and class-definition-time errors."""

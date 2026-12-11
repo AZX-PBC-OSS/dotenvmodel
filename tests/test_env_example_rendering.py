@@ -1776,3 +1776,26 @@ class TestAssembledRoundTrip:
         )
         assert price_repr in output
         assert "PT1H30M" not in output
+
+
+class TestMultiAliasExampleRendering:
+    """A field's primary name is the emitted variable; fallbacks are documented."""
+
+    def test_fallback_aliases_are_named_in_the_type_comment(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(default="", alias=["NEW_API_KEY", "OLD_API_KEY", "LEGACY_API_KEY"])
+
+        lines = Config.generate_env_example().splitlines()
+
+        assert "# Type: str | Constraints: fallback_aliases=OLD_API_KEY, LEGACY_API_KEY" in lines
+        assert any(line.startswith("# NEW_API_KEY=") for line in lines)
+        assert not any(line.startswith("OLD_API_KEY=") for line in lines)
+
+    def test_single_alias_emits_no_fallback_comment(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(default="", alias="DATABASE_URL")
+
+        output = Config.generate_env_example()
+
+        assert "fallback_aliases" not in output
+        assert any(line.startswith("# DATABASE_URL=") for line in output.splitlines())

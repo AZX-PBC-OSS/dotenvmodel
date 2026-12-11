@@ -102,7 +102,20 @@ class TestFieldSpecProperties:
         (spec,) = Config.iter_fields()
 
         with pytest.raises(AttributeError):
-            spec.env_var = "OTHER"  # type: ignore[misc]  # ty: ignore[invalid-assignment]
+            spec.env_vars = ("OTHER",)  # type: ignore[misc]  # ty: ignore[invalid-assignment]
+
+    def test_primary_name_is_the_first_declared_name(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["NEW_KEY", "OLD_KEY"])
+            plain: str = Field(default="")
+
+        api_key, plain = Config.iter_fields()
+
+        assert api_key.env_vars == ("NEW_KEY", "OLD_KEY")
+        assert api_key.env_var == "NEW_KEY"
+        assert plain.env_vars == ("APP_PLAIN",)
+        assert plain.env_var == "APP_PLAIN"
 
     def test_spec_equality_is_stable_across_class_policies(self) -> None:
         class DefaultPolicy(DotEnvConfig):
@@ -281,9 +294,9 @@ class TestIterFields:
 
 
 class TestEnvVarNames:
-    """`env_var_names()` names exactly the leaves `iter_fields()` reports."""
+    """`env_var_names()` reports the names read by `iter_fields()` leaves."""
 
-    def test_names_match_iter_fields_one_to_one(self) -> None:
+    def test_names_match_primary_names_for_single_alias_leaves(self) -> None:
         assert _Outer.env_var_names() == frozenset(spec.env_var for spec in _Outer.iter_fields())
         assert _Outer.env_var_names(recursive=False) == frozenset(
             spec.env_var for spec in _Outer.iter_fields(recursive=False)
@@ -313,6 +326,14 @@ class TestEnvVarNames:
         assert loaded.name == "loaded-name"
         assert loaded.section.port == 42
         assert loaded.section.label == "loaded-label"
+
+    def test_every_fallback_alias_is_a_reported_name(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+            plain: str = Field(default="")
+
+        assert Config.env_var_names() == frozenset({"APP_NEW_KEY", "APP_OLD_KEY", "APP_PLAIN"})
 
 
 class TestEnvPrefixes:

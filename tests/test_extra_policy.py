@@ -189,6 +189,20 @@ class TestWarnPolicy:
         assert config.db_url == "postgres://db"
         assert caplog.records == []
 
+    def test_no_warning_for_a_fallback_alias(self, tmp_path: Path, caplog) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "warn"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+
+        (tmp_path / ".env").write_text("APP_OLD_KEY=legacy\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.api_key == "legacy"
+        assert caplog.records == []
+
 
 class TestForbidPolicy:
     def test_unknown_key_raises_a_values_free_error(self) -> None:
@@ -382,6 +396,19 @@ class TestCandidateScope:
         assert Config.load_from_dict({"APP_DATABASE_URL": "postgres://db"}).db_url == (
             "postgres://db"
         )
+
+    def test_every_declared_fallback_alias_is_recognized(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            api_key: str = Field(default="", alias=["APP_NEW_KEY", "APP_OLD_KEY"])
+
+        assert Config.load_from_dict({"APP_OLD_KEY": "legacy"}).api_key == "legacy"
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_OTHER_KEY": "unrecognised"})
+
+        assert exc_info.value.env_var_name == "APP_OTHER_KEY"
 
     def test_selector_variable_is_exempt(self, monkeypatch) -> None:
         class Config(DotEnvConfig):
@@ -845,6 +872,27 @@ class TestEmptyPrefixAliasedLeaves:
 
         assert config.flag == "on"
         assert config.legacy == "old"
+
+        monkeypatch.setenv("DB_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+    def test_fallback_alias_lists_scope_a_leaf_like_a_single_alias(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = ""
+            extra_policy = "forbid"
+            api_key: str = Field(default="", alias=["NEW_KEY", "OLD_KEY"])
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        monkeypatch.delenv("NEW_KEY", raising=False)
+        monkeypatch.setenv("OLD_KEY", "legacy")
+        config = Root.load(read_dotfiles=False)
+
+        assert config.api_key == "legacy"
 
         monkeypatch.setenv("DB_TYPO", "1")
         with pytest.raises(UnknownFieldError) as exc_info:

@@ -35,7 +35,7 @@ from typing_extensions import TypeIs
 from dotenvmodel._typing import resolve_type_aliases
 from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import FieldInfo
-from dotenvmodel.loading import get_env_var_name
+from dotenvmodel.loading import get_field_env_var_names
 from dotenvmodel.types import is_field_sensitive
 
 if TYPE_CHECKING:
@@ -127,8 +127,9 @@ class FieldSpec:
     an environment variable, so its own leaves appear instead.
 
     Attributes:
-        env_var: The env var name, computed with the owning class's own
-            `env_prefix` (an alias is absolute and never prefixed).
+        env_vars: Every env var name the field reads, in priority order,
+            computed with the owning class's own `env_prefix` (aliases are
+            absolute and never prefixed).
         field_path: Python attribute names from the described class down to
             the leaf field, outermost first.
         field_type: The field's declared type annotation, with type aliases
@@ -142,12 +143,17 @@ class FieldSpec:
             section.
     """
 
-    env_var: str
+    env_vars: tuple[str, ...]
     field_path: tuple[str, ...]
     field_type: Any
     field_info: FieldInfo
     section_cls: type[DotEnvConfig]
     strip_strings: bool
+
+    @property
+    def env_var(self) -> str:
+        """The primary env var name — the first alias, or the prefixed field name."""
+        return self.env_vars[0]
 
     @property
     def field_name(self) -> str:
@@ -209,10 +215,10 @@ class ConfigEnvSchema:
 
     Attributes:
         env_names: Every environment-variable name a leaf field in the tree
-            resolves, including absolute aliases, plus the root class's
+            resolves, including every absolute alias, plus the root class's
             selector variable.
         dict_field_names: Every leaf's Python field name, which
-            `load_from_dict()` accepts as a fallback to its env-var name.
+            `load_from_dict()` accepts as a fallback to its env-var names.
         prefixes: The distinct non-empty `env_prefix` values in the tree,
             sorted. Candidate keys are in scope when they start with one of
             them; an empty tuple means the tree declares no prefix anywhere,
@@ -334,7 +340,7 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         ignored_prefixes=ignored_prefixes,
         unprefixed_field_names=unprefixed_field_names,
     ):
-        names.add(leaf.env_var)
+        names.update(leaf.env_vars)
         dict_field_names.add(leaf.field_name)
 
     return ConfigEnvSchema(
@@ -565,12 +571,12 @@ def _walk(
         if nested_section and not include_nested_sections:
             continue
         dotted_name = ".".join((*path, field_name))
-        # Matches `get_env_var_name`'s truthiness: a falsy alias (including
-        # `alias=""`) leaves the field unprefixed.
-        if unprefixed_field_names is not None and not prefix and not field_info.alias:
+        # A field with no alias (including the legacy `alias=""`, which
+        # normalizes to `()`) leaves it unprefixed.
+        if unprefixed_field_names is not None and not prefix and not field_info.aliases:
             unprefixed_field_names.add(dotted_name)
         yield FieldSpec(
-            env_var=get_env_var_name(field_name, field_info.alias, prefix),
+            env_vars=get_field_env_var_names(field_name, field_info, prefix),
             field_path=(*path, field_name),
             field_type=resolved_type,
             field_info=field_info.with_class_defaults(

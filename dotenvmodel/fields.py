@@ -4,7 +4,7 @@ import copy
 import inspect
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -74,8 +74,9 @@ class ValidatorContext:
 
     Attributes:
         field_name: The Python field name (e.g. ``"api_key"``)
-        env_var_name: The resolved environment variable name, including any
-            ``env_prefix`` or ``alias`` (e.g. ``"APP_API_KEY"``)
+        env_var_name: The env var name that supplied the value, including any
+            ``env_prefix`` or the matched ``alias`` (e.g. ``"APP_API_KEY"`` or
+            the fallback alias that was present)
 
     Example:
         ```python
@@ -94,6 +95,65 @@ class ValidatorContext:
 
     field_name: str
     env_var_name: str
+
+
+def normalize_aliases(alias: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Return the ordered, immutable env-var alias tuple a declaration names.
+
+    The single validator and snapshot for `Field(alias=...)` and
+    `get_env_var_names()`: both accept the same argument and must agree on
+    what it means. A single string is one alias; an ordered sequence is an
+    ordered fallback list. The legacy empty string `alias=""` keeps its
+    meaning as "no alias" and yields an empty tuple, so an existing
+    unaliased field is unaffected.
+
+    Args:
+        alias: A single env var name, an ordered sequence of names, or None.
+
+    Returns:
+        The declared aliases in priority order, as an immutable tuple. Empty
+        when no alias was declared.
+
+    Raises:
+        TypeError: If *alias* is not a `str`, an ordered sequence of `str`,
+            or None. `bytes`/`bytearray` and unordered sets are rejected
+            explicitly, as is a non-`str` sequence entry.
+        ValueError: If a sequence is empty, an entry is blank, or a name is
+            repeated — each is a declaration mistake that would otherwise
+            make lookup order or error attribution ambiguous.
+    """
+    if alias is None:
+        return ()
+    if isinstance(alias, str):
+        # Preserve the legacy scalar spelling: "" is no alias, anything else
+        # (including whitespace) is used verbatim as an absolute name.
+        return (alias,) if alias else ()
+    if isinstance(alias, (bytes, bytearray)):
+        raise TypeError(
+            f"alias must be str, an ordered sequence of str, or None, got {type(alias).__name__}"
+        )
+    if isinstance(alias, (set, frozenset)):
+        raise TypeError(
+            "alias must be an ordered sequence of str (a list or tuple), not an "
+            f"unordered {type(alias).__name__}; declaration order is the fallback priority"
+        )
+    if not isinstance(alias, Sequence):
+        raise TypeError(
+            f"alias must be str, an ordered sequence of str, or None, got {type(alias).__name__}"
+        )
+    names = tuple(alias)
+    if not names:
+        raise ValueError("alias sequence must not be empty; omit alias or pass at least one name")
+    seen: set[str] = set()
+    for name in names:
+        if not isinstance(name, str):
+            raise TypeError(f"alias entries must be str, got {type(name).__name__}: {name!r}")
+        if not name.strip():
+            raise ValueError(f"alias entries must be non-empty strings, got {name!r}")
+        if name in seen:
+            raise ValueError(f"alias names must be unique, got duplicate: {name!r}")
+        seen.add(name)
+    return names
 
 
 def _validator_name(fn: Callable[..., Any]) -> str:
@@ -411,7 +471,11 @@ class FieldInfo:
     Attributes:
         default: Default value if env var not set (or `_MISSING` if required)
         default_factory: Callable that returns a default value (for mutable defaults)
-        alias: Alternative environment variable name (overrides prefix)
+        alias: Primary alternative environment variable name (overrides prefix),
+            or None when the field reads its prefixed field name
+        aliases: Every declared alias in priority order, as an immutable
+            tuple. Empty when no alias is declared (including the legacy
+            `alias=""`); `alias` is always `aliases[0]` when aliases exist.
         description: Human-readable description for documentation
         metadata: Read-only, user-defined mapping (for example ownership or
             classification tags). Never rendered by `describe()`,
@@ -455,6 +519,7 @@ class FieldInfo:
     default: Any
     default_factory: Callable[[], Any] | None
     alias: str | None
+    aliases: tuple[str, ...]
     description: str | None
     metadata: Mapping[str, Any]
     ge: int | float | Decimal | None
@@ -490,7 +555,7 @@ class FieldInfo:
         default: Any = _MISSING,
         *,
         default_factory: Callable[[], Any] | None = None,
-        alias: str | None = None,
+        alias: str | Sequence[str] | None = None,
         description: str | None = None,
         # User-defined metadata
         metadata: Mapping[str, Any] | None = None,
@@ -636,7 +701,12 @@ class FieldInfo:
 
         self.default = default
         self.default_factory = default_factory
-        self.alias = alias
+        # `aliases` is the ordered source of truth; `alias` keeps the legacy
+        # scalar contract, including the preserved `alias=""` spelling.
+        self.aliases = normalize_aliases(alias)
+        self.alias = (
+            alias if isinstance(alias, str) else (self.aliases[0] if self.aliases else None)
+        )
         self.description = description
         self.metadata = normalized_metadata
 
@@ -704,6 +774,11 @@ class FieldInfo:
 
         # Mark if field is required
         self.required = default is _MISSING and default_factory is None
+
+    @property
+    def fallback_aliases(self) -> tuple[str, ...]:
+        """The declared aliases after the primary one, in priority order."""
+        return self.aliases[1:]
 
     @property
     def url_unquote(self) -> bool:
@@ -786,6 +861,7 @@ class FieldInfo:
             (self.default is other.default or self.default == other.default)
             and self.default_factory == other.default_factory
             and self.alias == other.alias
+            and self.aliases == other.aliases
             and self.description == other.description
             and self.metadata == other.metadata
             and self.ge == other.ge
@@ -850,6 +926,8 @@ class FieldInfo:
             parts.append(f"default_factory={self.default_factory!r}")
         if self.alias:
             parts.append(f"alias={self.alias!r}")
+        if self.fallback_aliases:
+            parts.append(f"fallback_aliases={self.fallback_aliases!r}")
         if self.description:
             parts.append(f"description={self.description!r}")
 
@@ -904,7 +982,7 @@ def Field(
     default: Any = _MISSING,
     *,
     default_factory: Callable[[], Any] | None = None,
-    alias: str | None = None,
+    alias: str | Sequence[str] | None = None,
     description: str | None = None,
     metadata: Mapping[str, Any] | None = None,
     ge: int | float | Decimal | None = None,
@@ -958,9 +1036,19 @@ def Field(
             cost; the factory is invoked on every load and its result is handed
             out as-is, never copied — construct new values inside the factory.
             Example: `default_factory=list`
-        alias: Alternative environment variable name to read from. When set, the
-            field name is not used for env var lookup, and `env_prefix` is NOT applied.
-            Example: `alias="DATABASE_URL"` reads from `DATABASE_URL` regardless of prefix.
+        alias: Alternative environment variable name(s) to read from. A `str`
+            declares one alias; an ordered `Sequence[str]` (list or tuple)
+            declares a fallback list tried in order. When set, the field name
+            is not used for env var lookup and `env_prefix` is NOT applied.
+            Lookup prefers the higher-priority source across every alias
+            before falling back to the other source, so a committed `.env`
+            value cannot silently override a fallback alias set in the
+            process environment (or vice versa under `override=True`).
+            Rejects `bytes`/`bytearray`, unordered `set`/`frozenset`, empty
+            sequences, blank or non-`str` entries, and duplicate names.
+            Example: `alias="DATABASE_URL"` reads from `DATABASE_URL`
+            regardless of prefix; `alias=["NEW_KEY", "OLD_KEY"]` reads
+            `NEW_KEY` first and falls back to `OLD_KEY`.
         description: Human-readable description shown in `describe()` output and
             `generate_env_example()` files. Useful for team documentation.
         metadata: Read-only, user-defined mapping attached to the field, for
@@ -1057,11 +1145,14 @@ def Field(
         ValueError: If both `default` and `default_factory` are specified,
             if constraint values are invalid (e.g., `ge > le`, or a NaN
             numeric bound), if `min_length > max_length`, if `uuid_version`
-            is not 1/3/4/5, or if `strip` is an empty string
+            is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
+            or repeated name, or if `strip` is an empty string
         TypeError: If numeric constraints (`ge`, `le`, `gt`, `lt`) are not
             int, float, or Decimal, if `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
-            a bytes pattern is also rejected), if `url_unquote` / `interpolate`
+            a bytes pattern is also rejected), if `alias` is not a str, an
+            ordered sequence of str, or None (bytes, bytearray, and sets are
+            rejected), if `url_unquote` / `interpolate`
             are neither a bool nor None, if `sensitive` is not a bool, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
@@ -1082,6 +1173,9 @@ def Field(
 
             # With alias (overrides env_prefix)
             postgres_dsn: str = Field(alias="DATABASE_URL")
+
+            # With ordered fallback aliases (rename without downtime)
+            api_key: str = Field(alias=["NEW_API_KEY", "OLD_API_KEY"])
 
             # Mutable default with default_factory
             hosts: list[str] = Field(default_factory=list)

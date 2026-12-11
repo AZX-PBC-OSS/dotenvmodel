@@ -488,6 +488,11 @@ def format_constraints(
     if field_info.separator != ",":
         constraints.append(f"separator={field_info.separator!r}")
 
+    # The primary name is the `env_var` column; fallbacks are documented here
+    # so describe() and generated `.env.example` comments name every alias.
+    if field_info.fallback_aliases:
+        constraints.append(f"fallback_aliases={', '.join(field_info.fallback_aliases)}")
+
     # Effective strip mode: field-level overrides class-level inheritance.
     # strip=None inherits class_strip_strings; strip=False explicitly disables.
     effective_strip = field_info.strip if field_info.strip is not None else class_strip_strings
