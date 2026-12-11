@@ -2759,6 +2759,66 @@ class TestSharedVariableReconciliation:
         assert "first-secret" not in output
         assert "second-secret" not in output
 
+    def test_type_sensitive_choices_must_match_before_declarations_are_merged(self) -> None:
+        class First(DotEnvConfig):
+            token: SecretStr = Field(alias="SHARED_TOKEN", choices=["first-choice"])
+
+        class Second(DotEnvConfig):
+            token: SecretStr = Field(alias="SHARED_TOKEN", choices=["second-choice"])
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([First, Second])
+
+        message = str(exc_info.value)
+        assert "SHARED_TOKEN" in message
+        assert "differ in constraints" in message
+        assert "first-choice" not in message
+        assert "second-choice" not in message
+
+    def test_equivalent_secret_choice_wrappers_remain_compatible(self) -> None:
+        class Wrapped(DotEnvConfig):
+            token: SecretStr = Field(alias="SHARED_TOKEN", choices=[SecretStr("shared-choice")])
+
+        class Plain(DotEnvConfig):
+            token: SecretStr = Field(alias="SHARED_TOKEN", choices=["shared-choice"])
+
+        output = generate_env_example([Wrapped, Plain], line_ending="\n")
+
+        assert output.count("\nSHARED_TOKEN=\n") == 1
+        assert "shared-choice" not in output
+
+    def test_differing_validators_conflict_even_when_validator_names_are_hidden(self) -> None:
+        def double(value: int, ctx: object) -> int:
+            return value * 2
+
+        def triple(value: int, ctx: object) -> int:
+            return value * 3
+
+        class First(DotEnvConfig):
+            port: int = Field(alias="SHARED_PORT", default=80, validator=double)  # type: ignore[arg-type]
+
+        class Second(DotEnvConfig):
+            port: int = Field(alias="SHARED_PORT", default=80, validator=triple)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match=r"SHARED_PORT.*differ in constraints"):
+            generate_env_example([First, Second], include_validators=False)
+
+    def test_shared_required_section_mounted_under_different_names_merges(self) -> None:
+        class Telemetry(DotEnvConfig):
+            env_prefix = "TEL_"
+            endpoint: str = Field(default="http://localhost:4318")
+
+        class App(DotEnvConfig):
+            telemetry: Telemetry | None = Field(...)
+
+        class Worker(DotEnvConfig):
+            observability: Telemetry | None = Field(...)
+
+        output = generate_env_example([App, Worker], line_ending="\n")
+
+        assert output.count("# TEL_ENDPOINT=") == 1
+        assert "activates required section 'telemetry'" in output
+
     def test_type_sensitive_defaults_are_never_compared(self) -> None:
         class Primary(DotEnvConfig):
             dsn: PostgresDsn = Field(
@@ -2869,6 +2929,25 @@ class TestSharedVariableReconciliation:
         assert "Config.first" in message
         assert "Config.second" in message
         assert "type" in message
+
+    def test_an_intra_class_conflict_across_sections_names_the_dotted_fields(self) -> None:
+        class FirstSection(DotEnvConfig):
+            value: int = Field(alias="SHARED_VALUE", default=1)
+
+        class SecondSection(DotEnvConfig):
+            value: str = Field(alias="SHARED_VALUE", default="1")
+
+        class Config(DotEnvConfig):
+            first: FirstSection = Field(default_factory=FirstSection)
+            second: SecondSection = Field(default_factory=SecondSection)
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example(Config)
+
+        message = str(exc_info.value)
+        assert "Config.first.value" in message
+        assert "Config.second.value" in message
+        assert "differ in type" in message
 
     def test_classes_sharing_a_qualified_name_still_report_the_variable(self) -> None:
         def config_with(default: str) -> type[DotEnvConfig]:

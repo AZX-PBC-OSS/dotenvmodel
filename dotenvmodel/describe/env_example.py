@@ -32,6 +32,7 @@ from dotenvmodel.describe.formatters import (
     _format_constraint_entries,
 )
 from dotenvmodel.describe.renderers import render_dotenv
+from dotenvmodel.validation import _matches_choice, _unwrap_secret
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -194,7 +195,6 @@ def _reconcile(
         _reject_incompatible(
             env_var,
             group,
-            include_validators=include_validators,
             compare_defaults=comparable_defaults,
             labels=labels,
         )
@@ -251,7 +251,6 @@ def _reject_incompatible(
     env_var: str,
     group: Sequence[tuple[_EnvExampleBlock, _DescribedLeaf]],
     *,
-    include_validators: bool,
     compare_defaults: bool,
     labels: Mapping[type, str],
 ) -> None:
@@ -264,7 +263,7 @@ def _reject_incompatible(
     """
     baseline = group[0][1]
     baseline_type = unwrap_optional(baseline.spec.field_type)
-    baseline_constraints = _constraint_signature(baseline.spec, include_validators)
+    baseline_constraints = _constraint_signature(baseline.spec)
     differences: set[str] = set()
     for _, leaf in group[1:]:
         if baseline_type != unwrap_optional(leaf.spec.field_type):
@@ -273,7 +272,17 @@ def _reject_incompatible(
             differences.add("separator")
         if baseline.spec.field_info.fallback_aliases != leaf.spec.field_info.fallback_aliases:
             differences.add("fallback_aliases")
-        if baseline_constraints != _constraint_signature(leaf.spec, include_validators):
+        if (
+            baseline_constraints != _constraint_signature(leaf.spec)
+            # Validators load the value differently even when their displayed
+            # names match (or are hidden), so identity decides compatibility.
+            or baseline.spec.field_info.validator is not leaf.spec.field_info.validator
+            # Choice rendering deliberately redacts secret-typed values, so it
+            # cannot be the compatibility check for the choices themselves.
+            or not _choices_are_equivalent(
+                baseline.spec.field_info.choices, leaf.spec.field_info.choices
+            )
+        ):
             differences.add("constraints")
 
     if compare_defaults and len({leaf.description.default for _, leaf in group}) > 1:
@@ -282,11 +291,14 @@ def _reject_incompatible(
     if not differences:
         return
 
-    # A same-class conflict has nothing but the field to tell two declarations
-    # apart, and two roots can reach one shared section with different section
-    # policies, so name the root and dotted field the reader would edit.
+    # Within one root, the dotted field is the actionable declaration even
+    # when separate nested section classes declare it. Two roots can also reach
+    # one shared section with different policies, so that shape needs each
+    # root and dotted field too. Cross-root declarations from distinct section
+    # classes are already unambiguous by class name.
     classes = {leaf.spec.section_cls for _, leaf in group}
-    if len(classes) == 1:
+    roots = {block.config_cls for block, _ in group}
+    if len(roots) == 1 or len(classes) == 1:
         members = [f"{labels[block.config_cls]}.{leaf.spec.dotted_name}" for block, leaf in group]
     else:
         members = [labels[leaf.spec.section_cls] for _, leaf in group]
@@ -298,25 +310,45 @@ def _reject_incompatible(
     )
 
 
-def _constraint_signature(spec: FieldSpec, include_validators: bool) -> tuple[str, ...]:
-    """The declaration's rendered constraints, independent of its sensitivity.
+def _constraint_signature(spec: FieldSpec) -> tuple[object, ...]:
+    """The declaration's load-relevant constraints, independent of display.
 
-    The comparison runs with masking off so two declarations that differ only
-    in sensitivity still compare equal (and are tightened instead of
-    rejected), while two declarations that genuinely constrain the value
-    differently compare unequal. Nothing here reaches the output; the raised
-    error names dimensions only.
+    Masking is off so two declarations that differ only in sensitivity still
+    compare equal (and are tightened instead of rejected), while two that
+    genuinely constrain the value differently compare unequal. Display choices
+    never reach the comparison: validator names are excluded (identity is
+    compared in ``_reject_incompatible``), and required-section activation
+    compares by nesting depth only, so one section class mounted under
+    different attribute names still merges. Nothing here reaches the output;
+    the raised error names dimensions only.
     """
-    return tuple(
-        _format_constraint_entries(
+    return (
+        len(spec.required_section_activation),
+        *_format_constraint_entries(
             spec.field_info,
             False,
             spec.field_type,
             spec.strip_strings,
-            required_section_activation=spec.required_section_activation,
-            include_validators=include_validators,
+            required_section_activation=(),
+            include_validators=False,
             mask_sensitive=False,
-        )
+        ),
+    )
+
+
+def _choices_are_equivalent(first: list[Any] | None, second: list[Any] | None) -> bool:
+    """Compare ordered choices with the loader's secret-unwrapping semantics.
+
+    Redacted rendering hides genuine differences between secret choices, while
+    direct list equality would reject a plain string and a ``SecretStr`` that
+    the loader treats as the same choice. Only the comparison result is used;
+    choice values never reach conflict diagnostics.
+    """
+    if first is None or second is None:
+        return first is second
+    return len(first) == len(second) and all(
+        _matches_choice(_unwrap_secret(left), _unwrap_secret(right))
+        for left, right in zip(first, second, strict=True)
     )
 
 
