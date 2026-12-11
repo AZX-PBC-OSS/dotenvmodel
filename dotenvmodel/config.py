@@ -124,12 +124,14 @@ def _coerce_field_value(
     Coercion errors quote the offending text (``invalid literal for int()
     with base 10: 'supersecret'``), so a sensitive field replaces the reported
     value with the shared mask and the diagnostic with a generic message. The
-    masked error is raised outside the ``except`` block so the original exception is not
-    attached as ``__context__`` and no plaintext survives in the chain.
+    masked error is raised via ``_raise_without_context`` so neither the
+    original coercion exception nor an ambient caller exception is attached as
+    ``__context__`` and no plaintext survives in the chain.
 
-    DSN fields are excluded: their declared type already redacts the URL
-    password on display, and the scheme/host diagnostic is what the caller
-    needs to fix the value.
+    DSN fields are excluded: coercion already masks their reported value with
+    a redacted ``SecretStr``, keeps credential-free scheme/host diagnostics for
+    built-in DSN types, and uses a generic ``Invalid <Type> value`` diagnostic
+    for custom ``BaseDsn`` subclasses.
     """
     if not field_info.sensitive or _is_dsn_field(field_type):
         return coerce_value(field_name, value, field_type, env_var_name, field_info)
@@ -214,7 +216,7 @@ def _run_sensitive_validator(
 
     Any hook failure is masked by default: the raised error uses a generic
     ``validator=<name>`` constraint and message, reports the shared mask as
-    its ``value``, and is raised outside the ``except`` block with
+    its ``value``, and is raised via ``_raise_without_context`` with
     ``__cause__``/``__context__`` cleared (an empty chain), so nothing from
     the hook exception — message, ``constraint``, or any other text, any of
     which may embed the plaintext secret or a URL password — reaches the
@@ -254,7 +256,7 @@ def _run_sensitive_validator(
     except Exception as exc:
         # Carry nothing over from the hook exception by default — message,
         # constraint, or any other text may embed the plaintext secret. Raising
-        # the masked error outside the except keeps __context__ None.
+        # via _raise_without_context below clears __context__ (ambient included).
         curated_error_msg = _curated_sensitive_message(exc)
         failed = True
 
@@ -577,8 +579,9 @@ def _resolve_default_value(
     references resolve at load time through interpolate_value, the same entry
     point the .env file layer uses, against the fully merged dotfile layer over
     os.environ — every merged key visible to every reference, unlike the file
-    layer's progressive merged-key order (os.environ alone when no layer was
-    read, e.g. read_dotfiles=False) — independent of the override knob.
+    layer's progressive merged-key order (with an empty layer when
+    read_dotfiles=False, or os.environ alone on a dictionary load where
+    dotenv_layer is None) — independent of the override knob.
     read_environ=False excludes os.environ from this base too: the merged
     dotfile values when a layer was read, an empty mapping when none was (so
     references resolve to "" or the :- default). In every mode default_factory
@@ -649,8 +652,9 @@ def _resolve_default_value(
             # sensitive types (e.g. BaseDsn subclasses), because prior to
             # successful wrapping ``value`` is still a plain str. Carry no
             # upstream coercion text (which can quote fragments or escaped
-            # forms of the resolved secret), and raise outside the ``except``
-            # block so both ``__cause__`` and ``__context__`` stay ``None``.
+            # forms of the resolved secret), and raise via
+            # ``_raise_without_context`` below so both ``__cause__`` and
+            # ``__context__`` stay ``None`` even during caller error handling.
             coercion_failed = False
             try:
                 value = coerce_value(field_name, value, field_type, env_var_name, field_info)

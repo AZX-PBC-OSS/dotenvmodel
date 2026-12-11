@@ -242,7 +242,16 @@ class TestPostgresDsn:
             ("postgresql+a+b://localhost/db", "URL scheme must be postgresql or postgres"),
             ("postgresql+a-b://localhost/db", "URL scheme must be postgresql or postgres"),
             ("postgresql+1abc://localhost/db", "URL scheme must be postgresql or postgres"),
-            ("postgresql+a_b://localhost/db", "URL must have a scheme"),
+            (
+                "postgresql+a_b://localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a_b",
+            ),
+            (
+                "postgresql+a b://localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a b",
+            ),
             (
                 "postgresql+asyncpg:/db?host=/var/run/postgresql",
                 "URL is malformed",
@@ -255,6 +264,7 @@ class TestPostgresDsn:
             "dash-in-driver",
             "leading-digit-driver",
             "underscore-in-driver",
+            "space-in-driver",
             "missing-authority-slash",
         ],
     )
@@ -265,6 +275,61 @@ class TestPostgresDsn:
 
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("url", "expected_message"),
+        [
+            (
+                "postgresql+a_b://dbuser:s3cr3t-pw@localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a_b",
+            ),
+            (
+                "postgresql+a b://dbuser:s3cr3t-pw@localhost/db",
+                r"URL scheme must be postgresql or postgres \(or postgresql\+<driver>\), "
+                r"got: postgresql\+a b",
+            ),
+        ],
+        ids=["underscore-with-credentials", "space-with-credentials"],
+    )
+    def test_malformed_driver_scheme_with_credentials_never_leaks_password(
+        self, url: str, expected_message: str
+    ) -> None:
+        """Malformed scheme tokens report the bad scheme without leaking credentials."""
+        with pytest.raises(ValueError, match=expected_message) as exc_info:
+            PostgresDsn(url)
+
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
+
+        class Config(DotEnvConfig):
+            database_url: PostgresDsn = Field()
+
+        with pytest.raises(TypeCoercionError, match=expected_message) as coercion_exc:
+            Config.load_from_dict({"DATABASE_URL": url})
+
+        assert coercion_exc.value.__cause__ is None
+        assert coercion_exc.value.__context__ is None
+        assert_secret_absent_from_chain(coercion_exc.value, "s3cr3t-pw")
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "localhost/db",
+            "://localhost/db",
+            "db_user:s3cr3t-pw@localhost/db?next=https://example.com",
+        ],
+        ids=["host-path-only", "empty-scheme-before-delimiter", "schemeless-with-redirect"],
+    )
+    def test_schemeless_urls_report_missing_scheme_without_leaking_credentials(
+        self, url: str
+    ) -> None:
+        """Genuinely scheme-less URLs keep the missing-scheme error and never echo creds."""
+        with pytest.raises(
+            ValueError, match=r"^URL must have a scheme \(postgresql or postgres\)$"
+        ) as exc_info:
+            PostgresDsn(url)
+
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
 
     def test_postgres_dsn_no_host(self) -> None:
         """Test PostgreSQL DSN without host."""
@@ -1425,6 +1490,22 @@ class TestUnsafeUrlCharacters:
             BaseDsn("example.test/path")
 
         assert str(exc_info.value) == "URL must have a scheme"
+
+    def test_bare_base_dsn_rejects_malformed_scheme_token(self) -> None:
+        """Bare BaseDsn rejects a scheme:// token that urllib.parse could not parse."""
+        with pytest.raises(ValueError) as exc_info:
+            BaseDsn("foo_bar://user:s3cr3t-pw@example.test/path")
+
+        assert str(exc_info.value) == "Invalid URL scheme: foo_bar"
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
+
+    def test_http_url_rejects_malformed_scheme_token(self) -> None:
+        """HttpUrl reports an unparseable scheme:// token as an invalid scheme."""
+        with pytest.raises(ValueError) as exc_info:
+            HttpUrl("http_s://user:s3cr3t-pw@example.test/path")
+
+        assert str(exc_info.value) == "URL scheme must be http or https, got: http_s"
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
 
     @pytest.mark.parametrize(
         ("dsn_type", "url"),

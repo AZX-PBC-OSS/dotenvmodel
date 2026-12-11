@@ -1346,6 +1346,40 @@ class TestSecretStrExceptionChain:
         assert_secret_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
 
 
+class TestSecretChainAssertionHelper:
+    """Positive controls proving the shared chain helper traverses both links."""
+
+    def test_detects_secret_in_context_when_explicit_cause_is_clean(self) -> None:
+        outer = ValueError("clean outer error")
+        try:
+            raise ValueError(f"context leaked {SECRET}")
+        except ValueError:
+            try:
+                raise outer from ValueError("clean explicit cause")
+            except ValueError as caught:
+                err = caught
+
+        assert err.__cause__ is not None
+        assert err.__context__ is not None
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(err, SECRET)
+
+    def test_detects_secret_in_explicit_cause_when_context_is_clean(self) -> None:
+        outer = ValueError("clean outer error")
+        try:
+            raise ValueError("clean ambient context")
+        except ValueError:
+            try:
+                raise outer from ValueError(f"cause leaked {SECRET}")
+            except ValueError as caught:
+                err = caught
+
+        assert err.__cause__ is not None
+        assert err.__context__ is not None
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(err, SECRET)
+
+
 type _TokenAlias = SecretStr
 type _DsnAlias = PostgresDsn
 

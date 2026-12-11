@@ -356,24 +356,79 @@ class TestJsonErrorRedaction:
         assert_secret_absent_from_chain(sibling, "hunter2-json-secret", "private_key")
 
     @pytest.mark.parametrize(
-        ("field_type", "raw"),
+        ("field_type", "raw", "expected_field_type", "expected_locators", "expected_detail"),
         [
-            pytest.param(list[Json[dict]], '{"private_key": "hunter2-json-secret",}', id="list"),
+            pytest.param(
+                list[Json[dict]],
+                '{"ok": true}|{"private_key": "hunter2-json-secret",}',
+                list,
+                ("list element at index 1",),
+                "Invalid JSON format",
+                id="list",
+            ),
+            pytest.param(
+                tuple[Json[dict], ...],
+                '{"ok": true}|{"private_key": "hunter2-json-secret",}',
+                tuple,
+                ("tuple element at index 1",),
+                "Invalid JSON format",
+                id="tuple",
+            ),
+            pytest.param(
+                set[Json[int]],
+                '1|{"private_key": "hunter2-json-secret",}',
+                set,
+                ("set element at index 1",),
+                "Invalid JSON format",
+                id="set",
+            ),
             pytest.param(
                 dict[str, Json[dict]],
-                'entry={"private_key": "hunter2-json-secret",}',
-                id="dict",
+                'first={"ok": true}|secret_entry={"private_key": "hunter2-json-secret",}',
+                dict,
+                ("dict value at entry 1",),
+                "Invalid JSON format",
+                id="dict-value",
+            ),
+            pytest.param(
+                dict[Json[str], str],
+                '"ok"=1|{"private_key": "hunter2-json-secret",}=2',
+                dict,
+                ("dict key at entry 1",),
+                "Invalid JSON format",
+                id="dict-key",
+            ),
+            pytest.param(
+                list[list[Json[dict]]],
+                '{"ok": true}|{"private_key": "hunter2-json-secret",}',
+                list,
+                ("list element at index 1", "list element at index 0"),
+                "Invalid JSON format",
+                id="nested-list",
+            ),
+            pytest.param(
+                list[Json[dict]],
+                '{"ok": true}|["hunter2-json-secret"]',
+                list,
+                ("list element at index 1",),
+                "Expected JSON object (dict)",
+                id="list-shape-mismatch",
             ),
         ],
     )
     def test_collection_decode_failure_does_not_reattach_the_payload(
-        self, field_type: Any, raw: str
+        self,
+        field_type: Any,
+        raw: str,
+        expected_field_type: type,
+        expected_locators: tuple[str, ...],
+        expected_detail: str,
     ) -> None:
-        """A JSON element's collection wrapper must preserve its value-free failure."""
+        """Collection wrappers preserve container type and safe locators without the payload."""
         config_cls = type(
             "Config",
             (DotEnvConfig,),
-            {"__annotations__": {"data": field_type}, "data": Field()},
+            {"__annotations__": {"data": field_type}, "data": Field(separator="|")},
         )
 
         try:
@@ -384,9 +439,15 @@ class TestJsonErrorRedaction:
 
         err = exc_info.value
         assert err.value is None
+        assert err.field_type is expected_field_type
+        for locator in expected_locators:
+            assert locator in err.error_msg
+        assert expected_detail in err.error_msg
         assert err.__cause__ is None
         assert err.__context__ is None
-        assert_secret_absent_from_chain(err, "hunter2-json-secret", "private_key", '{"private_key"')
+        assert_secret_absent_from_chain(
+            err, "hunter2-json-secret", "private_key", "secret_entry", '{"private_key"'
+        )
 
     def test_default_decode_failure_drops_preexisting_exception_context(
         self, monkeypatch: pytest.MonkeyPatch

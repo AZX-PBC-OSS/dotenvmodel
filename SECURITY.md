@@ -36,7 +36,6 @@ The guarantee is per surface for DSN types. On `repr(config)` and load-time erro
 Masking is a display guarantee, not a container. The runtime value is unchanged and stays readable to your code. The following are **outside** the guarantee and are the caller's responsibility to mitigate:
 
 - **Sensitive validator `safe_message=True`.** A hook on a sensitive field can opt in to surfacing its own `error_msg` on a freshly reconstructed, value-masked error. That text is author-supplied and the library cannot inspect it: only opt in when it cannot embed the secret, a URL password, or any other sensitive material.
-
 - **`dict()`.** `DotEnvConfig.dict()` returns the live field values. A `sensitive=True` field declared as a plain type therefore appears there in cleartext; mask or omit it before serializing or logging the result.
 - **`post_load()`.** The hook receives real values and may derive, store, or interpolate them. The library does not inspect what the hook produces, including any `value` or `error_msg` you return, or exception text the hook raises.
 - **Inherited `sensitive=True` after redeclaration.** A subclass that inherits a sensitive field keeps the masking, but redeclaring that field with a fresh `Field(...)` resets `sensitive` to `False` unless you pass `sensitive=True` again. Re-declaring to change another parameter silently re-exposes the value on every display and error surface.

@@ -396,7 +396,7 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
 === "PostgresDsn"
 
-    Validates PostgreSQL connection strings. Accepts `postgresql://` and `postgres://` schemes. Default port: `5432`.
+    Validates PostgreSQL connection strings. Accepts `postgresql://`, `postgres://`, and SQLAlchemy driver-qualified `postgresql+<driver>://` schemes. Default port: `5432`.
 
     ```python
     from dotenvmodel.types import PostgresDsn

@@ -1492,6 +1492,39 @@ class TestReadEnvFilesLoadParams:
         assert layer.base_dir == tmp_path / "conf"
         assert layer.values == {"A": "x"}
 
+    def test_loaded_with_round_trips_into_read_env_files(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """read_env_files(params=cfg.loaded_with()) reproduces the config's dotfile layer."""
+        monkeypatch.setenv("AMBIENT_HOST", "from-process")
+        (tmp_path / ".env").write_text("BASE=base\nURL=https://${AMBIENT_HOST}/api\n")
+        (tmp_path / ".env.local").write_text("LOCAL=ignored\n")
+        (tmp_path / ".env.staging").write_text("STAGE=staging\n")
+
+        class Config(DotEnvConfig):
+            base: str = Field()
+            stage: str = Field()
+            url: str = Field()
+
+        cfg = Config.load(
+            env="staging",
+            env_dir=tmp_path,
+            load_local=False,
+            read_environ=False,
+        )
+
+        layer = read_env_files(params=cfg.loaded_with())
+
+        assert layer.base_dir == tmp_path
+        assert layer.files == (tmp_path / ".env", tmp_path / ".env.staging")
+        assert layer.values == {
+            "BASE": cfg.base,
+            "STAGE": cfg.stage,
+            "URL": cfg.url,
+        }
+        assert cfg.url == "https:///api"
+        assert "LOCAL" not in layer.values
+
 
 class TestDuplicateKeyWarnings:
     """A within-file duplicate key is reported once; cross-file overrides are not."""

@@ -241,7 +241,7 @@ written = layer.export_to_environ(interpolate=False)  # raw .env text
 - **`interpolate` picks the view.** `True` (the default) writes `values`; `False` writes `raw_values`, the text before `${VAR}` resolution.
 - **Nothing sensitive is reported.** The return value is the tuple of names actually written, in write order — never the values — and only those names are logged, at `DEBUG`.
 
-Argument validation finishes before the first write, so a `TypeError` for invalid `override`, `interpolate`, or `keys` leaves the target mapping untouched.
+Exported keys become process-environment variables, which subsequent `Config.load()` calls prefer over `.env` files unless `override=True` (or `read_environ=False`). Argument validation finishes before the first write, so a `TypeError` for invalid `override`, `interpolate`, or `keys` leaves the target mapping untouched.
 
 ## The `env` Parameter
 

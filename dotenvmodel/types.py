@@ -187,6 +187,23 @@ def _split_scheme_authority(value: str) -> tuple[str, str, str] | None:
     return scheme, rest, ""
 
 
+def _extract_malformed_scheme(value: str) -> str | None:
+    """Return a scheme-position token before `://` when `urlparse` left `scheme` empty.
+
+    Only returns a non-empty prefix containing no URI delimiters (`:`, `/`, `?`,
+    `#`, `@`), so a scheme-less URL whose userinfo, path, query, or fragment
+    later contains `://` (for example `db_user:secret@host/db?next=https://...`)
+    is never mistaken for a scheme or echoed in a diagnostic.
+    """
+    split = _split_scheme_authority(value)
+    if split is None:
+        return None
+    raw_scheme = split[0]
+    if not raw_scheme or any(char in ":/?#@" for char in raw_scheme):
+        return None
+    return raw_scheme.lower()
+
+
 def _has_unsafe_url_characters(value: str) -> bool:
     """True when `value` has surrounding whitespace or an ASCII control character.
 
@@ -271,6 +288,12 @@ class BaseDsn(str):
 
         # Check for scheme
         if not parsed.scheme:
+            malformed_scheme = _extract_malformed_scheme(value)
+            if malformed_scheme is not None:
+                cls._validate_scheme(malformed_scheme)
+                # Bare BaseDsn (empty allowed_schemes) or a permissive subclass
+                # cannot accept a scheme token that urllib.parse rejected.
+                raise ValueError(f"Invalid URL scheme: {malformed_scheme}")
             schemes_str = " or ".join(cls.allowed_schemes)
             expected = f" ({schemes_str})" if schemes_str else ""
             raise ValueError(f"URL must have a scheme{expected}")
