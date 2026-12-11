@@ -9,6 +9,7 @@ import stat
 from collections.abc import Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from dotenv import dotenv_values
 
@@ -23,7 +24,7 @@ _FALSY = frozenset(("false", "0", "no", "off"))
 
 @dataclass(frozen=True, kw_only=True)
 class LoadParams:
-    """Resolved load settings for one `load()` / `reload()` / `cached()` call.
+    """Resolved load settings for one `load()` / `reload()` / `cached()` / `load_field()` call.
 
     Every behavior knob follows the same three-tier model: an explicit
     (non-`None`) argument wins, then the well-known environment variable,
@@ -433,6 +434,82 @@ def resolve_load_params(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedEnvValue:
+    """One process-env / dotfile lookup, with the layer that produced it.
+
+    ``source`` names the winning layer — ``"environ"`` for the process
+    environment, ``"dotenv"`` for the merged dotfile layer — and is `None`
+    exactly when neither layer carries the variable (so `raw_value` is `None`
+    too). Field provenance records this name, which is why the resolver
+    reports it rather than flattening every win to a bare string.
+    """
+
+    raw_value: str | None
+    source: Literal["environ", "dotenv"] | None
+
+
+def _resolve_env_value_with_source(
+    env_var_name: str,
+    *,
+    dotenv_layer: DotenvLayer | None = None,
+    params: LoadParams | None = None,
+    override: bool | None = None,
+    read_environ: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+    interpolate: bool = True,
+) -> _ResolvedEnvValue:
+    """Resolve one variable and report which layer won.
+
+    The single implementation of the precedence rule documented on
+    `resolve_env_value`, which wraps this function for callers that need only
+    the value. Field loading uses the source to record provenance, so the two
+    surfaces can never drift apart.
+    """
+    effective_override = (
+        override if override is not None else (params.override if params is not None else False)
+    )
+    effective_read_environ = (
+        read_environ
+        if read_environ is not None
+        else (params.read_environ if params is not None else True)
+    )
+
+    environ_value = None
+    if effective_read_environ:
+        environ_value = (os.environ if environ is None else environ).get(env_var_name)
+    # A reader-produced layer always carries a raw snapshot; a hand-built one
+    # may omit it, in which case `values` is the best available literal view.
+    file_value = (
+        (
+            dotenv_layer.values if interpolate else dotenv_layer.raw_values or dotenv_layer.values
+        ).get(env_var_name)
+        if dotenv_layer is not None
+        else None
+    )
+
+    if effective_override:
+        resolved = (
+            _ResolvedEnvValue(file_value, "dotenv")
+            if file_value is not None
+            else _ResolvedEnvValue(environ_value, "environ" if environ_value is not None else None)
+        )
+    else:
+        resolved = (
+            _ResolvedEnvValue(environ_value, "environ")
+            if environ_value is not None
+            else _ResolvedEnvValue(file_value, "dotenv" if file_value is not None else None)
+        )
+
+    # Log the source only, never the value — a raw value may be a secret.
+    if resolved.raw_value is None:
+        logger.debug(f"{env_var_name}: unset in every layer")
+    else:
+        source = "process env" if resolved.source == "environ" else "dotfile layer"
+        logger.debug(f"{env_var_name}: resolved from {source}")
+    return resolved
+
+
 def resolve_env_value(
     env_var_name: str,
     *,
@@ -502,47 +579,15 @@ def resolve_env_value(
           whole config through this rule.
         - [`LoadParams`][dotenvmodel.loading.LoadParams]: The resolved knobs.
     """
-    effective_override = (
-        override if override is not None else (params.override if params is not None else False)
-    )
-    effective_read_environ = (
-        read_environ
-        if read_environ is not None
-        else (params.read_environ if params is not None else True)
-    )
-
-    environ_value = None
-    if effective_read_environ:
-        environ_value = (os.environ if environ is None else environ).get(env_var_name)
-    # A reader-produced layer always carries a raw snapshot; a hand-built one
-    # may omit it, in which case `values` is the best available literal view.
-    file_value = (
-        (
-            dotenv_layer.values if interpolate else dotenv_layer.raw_values or dotenv_layer.values
-        ).get(env_var_name)
-        if dotenv_layer is not None
-        else None
-    )
-
-    if effective_override:
-        value, source = (
-            (file_value, "dotfile layer")
-            if file_value is not None
-            else (environ_value, "process env")
-        )
-    else:
-        value, source = (
-            (environ_value, "process env")
-            if environ_value is not None
-            else (file_value, "dotfile layer")
-        )
-
-    # Log the source only, never the value — a raw value may be a secret.
-    if value is not None:
-        logger.debug(f"{env_var_name}: resolved from {source}")
-    else:
-        logger.debug(f"{env_var_name}: unset in every layer")
-    return value
+    return _resolve_env_value_with_source(
+        env_var_name,
+        dotenv_layer=dotenv_layer,
+        params=params,
+        override=override,
+        read_environ=read_environ,
+        environ=environ,
+        interpolate=interpolate,
+    ).raw_value
 
 
 # python-dotenv's ${VAR} resolver (dotenv.main.resolve_variables) is internal

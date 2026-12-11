@@ -7,4 +7,26 @@ its schema as data through the `iter_fields()`, `env_var_names()`, and
 `env_prefixes()` classmethods, and an instance exposes the plaintext secrets it
 holds through `iter_sensitive_values()`.
 
+Each instance also reports its load state through the read-only `is_loaded`
+boolean, its leaf-local `field_sources` mapping (each direct field's
+[`FieldSource`][dotenvmodel.config.FieldSource]), and `fields_set` — the leaf
+fields an external source supplied. The three are visible inside `post_load()`,
+are committed atomically by `reload()`, and survive pickle round trips whenever
+the instance's field values are otherwise picklable.
+
+`with_overrides()` derives an independent copy of a loaded instance with only
+the named fields changed, keeping untouched values and provenance and running
+`post_load()` on the copy.
+
+`load(overrides=...)` and `reload(overrides=...)` layer a partial programmatic
+override tree above the environment/dotfile cascade and the field defaults,
+validating its shape before any dotfile is read. The applied tree is recorded
+privately and replayed by a bare `reload()`; `reload(overrides={})` clears it.
+
+`load_field()` resolves one leaf field — a top-level name such as `"port"` or an
+exact dotted path such as `"db.port"` — through the same cascade, section
+policies, coercion, constraints, and validators as `load()`, without resolving
+any other field, running `extra_policy`, or running `post_load()`. The path is
+checked against the schema before any dotfile is read.
+
 ::: dotenvmodel.config

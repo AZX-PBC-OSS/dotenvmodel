@@ -22,6 +22,7 @@ The package exports the following public API:
 - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Apply the process-env / dotfile / default precedence rule to one variable without loading a config (reading either interpolated or raw dotfile values)
 - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata, as returned by `DotEnvConfig.get_fields()`
 - [`FieldSpec`][dotenvmodel._schema.FieldSpec]: One env-var-bearing leaf of a configuration schema, as yielded by `DotEnvConfig.iter_fields()`
+- [`FieldSource`][dotenvmodel.config.FieldSource]: The layer that supplied a field's value — `"environ"`, `"dotenv"`, `"dict"`, `"override"`, or `"default"` — as reported by `DotEnvConfig.field_sources`
 - [`UnknownEnvVar`][dotenvmodel.diagnostics.UnknownEnvVar]: One variable no scanned config class reads, as returned by `find_unknown_env_vars()`
 - [`find_unknown_env_vars`][dotenvmodel.diagnostics.find_unknown_env_vars]: Scan the process environment and `.env` cascade across several config classes and report the variables none of them reads
 - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's env var name, honouring its alias and prefix

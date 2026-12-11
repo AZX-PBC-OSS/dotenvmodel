@@ -68,6 +68,23 @@ class TestNestedConfigDefaults:
         assert config.nested.name is not None
         assert config.nested.enabled is not None
 
+    def test_loaded_nested_section_reports_its_own_load_state(self) -> None:
+        """A loaded section is its own loaded instance with leaf-local provenance."""
+        config = Outer.load_from_dict({"APP_TOP": "x", "APP_NESTED_NAME": "y"})
+
+        assert config.is_loaded is True
+        assert config.nested.is_loaded is True
+        # The section container belongs to the parent's schema, not its
+        # provenance; the section fields appear only in the section's map.
+        assert dict(config.field_sources) == {"top": "dict"}
+        assert config.fields_set == frozenset({"top"})
+        assert dict(config.nested.field_sources) == {
+            "port": "default",
+            "name": "dict",
+            "enabled": "default",
+        }
+        assert config.nested.fields_set == frozenset({"name"})
+
 
 class TestNestedConfigOverrides:
     def test_env_var_with_nested_prefix_overrides_default(self) -> None:

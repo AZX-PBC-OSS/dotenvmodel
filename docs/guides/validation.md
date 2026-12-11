@@ -7,7 +7,7 @@ Constraints are defined as parameters to `Field()`. This page covers every suppo
 For the complete API reference, see [Validation API](../api-reference/validation.md).
 
 !!! note "Empty vs missing values"
-    `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](types.md#literal-types) and [Enum Types](types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+    `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](types.md#literal-types) and [Enum Types](types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ---
 
@@ -332,7 +332,12 @@ With `LOG_LEVEL= info` the before hook uppercases to ` INFO`, the built-in strip
 A `before` hook may return a non-string: a value that is already an instance of the field's declared type (Optional-unwrapped — a `list` counts for `list[str]`, its elements pass through untouched), or a declared member of a `Literal` matched by exact type, is used as-is, skipping strip and coercion, so constraints and later hooks see it directly. A `str` return always re-enters the normal strip/coercion path. Any other non-string return (e.g. `5` for a `str` field, or `True` for `Literal[1]`) raises `TypeCoercionError` naming the returned and declared types.
 
 !!! note "Before hooks never see defaults"
-    `mode="before"` hooks run only on values sourced from the environment or a `load_from_dict()` dict. Defaults are author-controlled values that already have their final form — normalizing external input never applies to them — so they skip before hooks. After hooks, like the inline `validator=`, still run on defaults.
+    `mode="before"` hooks run only on external values sourced from the environment, a `load_from_dict()` dict, or an exact-`str` override (`with_overrides()` or `load(..., overrides=...)`). Defaults are author-controlled values that already have their final form — normalizing external input never applies to them — so they skip before hooks. After hooks, like the inline `validator=`, still run on defaults.
+
+!!! note "Overrides split on the value's runtime type"
+    `with_overrides()`, `load(overrides=...)`, and `reload(overrides=...)` route each override the same way. An **exact `str`** value is external input: it takes the full pipeline above, including `mode="before"` hooks, strip, URL unquoting, coercion, and the blank-value default fallback. Any other value is already typed, so it skips `mode="before"` hooks and strip entirely and is adopted only if it already matches the declared type (`SecretStr`/DSN values stay wrapped, a `bool` never satisfies an `int`/`float`/`Decimal` field, `None` needs an `Optional` field, and parameterized collections are checked element by element). A `str` subclass — `StrEnum`, a DSN — counts as typed, not as an exact `str`.
+
+    Both forms then run the built-in constraints (unless `validate=False`) and the inline/`after` hooks, so a `mode="before"` hook that normalizes raw text never fails on a value the caller already built.
 
 ### Supported callable forms
 
@@ -372,7 +377,7 @@ A hook returning `None` (valid only for `Optional` fields) ends the chain — la
 
 ## Cross-Field Validation with `post_load`
 
-Constraints and per-field `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly**, on every load path — `load()`, `load_from_dict()`, `reload()`, and nested config loading — and always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
+Constraints and per-field `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly** on `load()`, `load_from_dict()`, `reload()`, and nested config loading; `with_overrides()` runs it on changed nested sections and then on the root copy. It always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, ValidationError
@@ -440,6 +445,26 @@ Semantics:
 - Returned errors are the same `ValidationError` objects field validation produces, so introspection is uniform: iterating `MultipleValidationErrors.errors` yields `field_name`, `env_var_name`, `value`, and `error_msg` per error, whether the failure came from a constraint, a per-field `validator`, or `post_load`. See [Error Handling](error-handling.md).
 - The hook runs **only when every field loaded cleanly** — cross-field checks always see **coerced** values; constraint validation has also been applied unless you loaded with `validate=False` (which skips constraints but still runs the hook). A nested config's hook fires when the nested instance finishes loading, before the parent's hook; its returned errors flatten into the parent's collection. A `ValidationError` or `MultipleValidationErrors` **raised** (rather than returned) by a nested hook is treated the same way — its errors join the parent's collection like nested field failures: a single collected error is re-raised as-is (a solo raised `MultipleValidationErrors` surfaces as its bare member), several aggregate into `MultipleValidationErrors`.
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
+
+Because load state is committed before `post_load()` runs, the hook can also read `self.is_loaded`, `self.fields_set`, and `self.field_sources` to tell a value someone configured from one that fell back to its default. `field_sources` records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()`. A nested section's hook sees that section's own leaf-local map, never the parent's:
+
+```python
+import logging
+
+from dotenvmodel import DotEnvConfig, Field
+
+logger = logging.getLogger(__name__)
+
+
+class ServiceConfig(DotEnvConfig):
+    api_key: str = Field(default="development-key")
+
+    def post_load(self) -> None:
+        if "api_key" not in self.fields_set:
+            logger.warning("api_key was not configured; using the development default")
+```
+
+See [Inspecting Load State and Provenance](loading.md#inspecting-load-state-and-provenance) for the full contract.
 
 !!! warning "Keep secrets out of error messages"
     The library applies sensitive-field redaction to per-field load errors for `SecretStr`, DSN types, collection types holding either, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.

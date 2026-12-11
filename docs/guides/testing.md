@@ -72,6 +72,78 @@ another way.
     assert settings.port == 8000
     ```
 
+## Derived fixtures with `with_overrides()`
+
+`with_overrides()` returns a new loaded config with only the named fields
+changed, so a test that cares about one value does not restate the whole
+schema:
+
+```python
+def test_worker_uses_the_configured_pool_size() -> None:
+    settings = Settings.load_from_dict({"DATABASE_URL": "sqlite:///:memory:", "PORT": "9000"})
+
+    small_pool = settings.with_overrides(port=9100)
+
+    assert run_worker(small_pool).port == 9100
+    assert settings.port == 9000  # the source instance is never mutated
+```
+
+The copy is built like a load, so an override is still coerced, validated, and
+tracked in the copy's provenance (`small_pool.field_sources["port"] ==
+"override"`). Only overridden fields are processed: untouched fields keep the
+value and `field_sources` entry they already had, and their `after` hooks are
+not re-run. `post_load()` still runs — bottom-up on the sections that changed,
+then on the root — so a derived fixture carries the same cross-field
+normalisation the original load produced, and you can keep the original value
+if you need the un-normalised one.
+
+Keys are Python field names. A nested section is overridden with a nested
+mapping, and only the keys you name change:
+
+```python
+class Database(DotEnvConfig):
+    env_prefix = "APP_DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432)
+
+
+class Settings(DotEnvConfig):
+    env_prefix = "APP_"
+    retries: int = Field(default=3)
+    db: Database = Field(default_factory=Database)
+
+
+def test_retry_against_a_read_only_replica() -> None:
+    master = Settings.load_from_dict({"APP_DB_HOST": "primary"})
+
+    replica = master.with_overrides({"db": {"host": "replica"}})
+
+    assert (replica.db.host, replica.db.port) == ("replica", 5432)
+    assert (master.db.host, master.db.port) == ("primary", 5432)
+```
+
+The positional mapping is positional-only, so a field literally named
+`validate` or `overrides` can be set through it; naming the same field both
+positionally and as a keyword raises `TypeError`. `with_overrides()` reads no
+dotfiles and takes no field values from the environment, so a test cannot
+inherit an ambient value for a field it did not supply. A `${VAR}` reference
+inside a *default* uses `os.environ` for a dict-loaded source, or the source
+load's recorded `read_environ` policy; it never re-reads dotfiles. Calling it
+on a bare, unloaded instance raises `RuntimeError`.
+
+Because the result is a normal loaded instance, it composes with the scoped
+singleton override below — produce the variant with `with_overrides()` and
+install it with `cached_override()`.
+
+Declared fields and nested sections on the returned copy are independent of the
+source, including mutable field containers. Non-schema custom attributes are
+shared shallowly: unlike `reload()`'s discarded temporary staging clone, a
+derived copy returned by `with_overrides()` remains live alongside the source
+(both at the root and on any retained nested sections). Avoid attaching
+resources owned by `__del__` or `weakref.finalize` to configs you derive via
+`with_overrides()` — collecting either object can invoke the finalizer on the
+shared resource while the other is still using it.
+
 ## Scoped singleton overrides
 
 If the application calls `Settings.cached()`, a test that changes values must

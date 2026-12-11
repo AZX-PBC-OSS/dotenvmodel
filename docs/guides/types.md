@@ -163,19 +163,31 @@ Collection types are parsed from comma-separated strings by default. Use the `se
 
 === "Tuple"
 
+    Tuples support variadic (`tuple[T, ...]`), fixed-length positional (`tuple[T1, T2, ...]`), and empty (`tuple[()]`) annotations:
+
+    - **Variadic (`tuple[T, ...]`):** accepts any number of items (coerced to `T`); a blank value (`""`) becomes `()`.
+    - **Fixed-length (`tuple[T1, T2, ...]`):** enforces the exact element count and coerces each position to its declared type. A wrong item count — including a blank value `""` — raises `TypeCoercionError` rather than collapsing to `()`.
+    - **Empty (`tuple[()]`):** enforces zero elements — accepts only `""` (producing `()`) and rejects non-empty values.
+
     ```python
     class Config(DotEnvConfig):
         coordinates: tuple[str, ...] = Field()
+        endpoint: tuple[str, int] = Field()
+        empty_only: tuple[()] = Field(default=())
     ```
 
     ```bash
     # .env
     COORDINATES=x,y,z
+    ENDPOINT=localhost,5432
+    EMPTY_ONLY=
     ```
 
     ```python
     config = Config.load()
     assert config.coordinates == ("x", "y", "z")
+    assert config.endpoint == ("localhost", 5432)
+    assert config.empty_only == ()
     ```
 
 === "Dictionary"

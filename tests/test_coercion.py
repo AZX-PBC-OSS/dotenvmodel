@@ -1,5 +1,6 @@
 """Tests for type coercion logic."""
 
+import typing
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, IntFlag, StrEnum
@@ -603,16 +604,106 @@ class TestCoerceSet:
 class TestCoerceTuple:
     """Tests for _coerce_tuple function."""
 
-    def test_coerce_tuple_basic(self) -> None:
-        """Test coercing to tuple."""
-        result = _coerce_tuple("field", "a,b,c", (str,), "ENV_VAR")
+    def test_coerce_tuple_variadic_basic(self) -> None:
+        """Test coercing to a variadic tuple[str, ...]."""
+        result = _coerce_tuple("field", "a,b,c", (str, ...), "ENV_VAR")
         assert result == ("a", "b", "c")
         assert isinstance(result, tuple)
 
-    def test_coerce_tuple_empty(self) -> None:
-        """Test coercing empty string to tuple."""
-        result = _coerce_tuple("field", "", (str,), "ENV_VAR")
+    def test_coerce_tuple_variadic_empty(self) -> None:
+        """Test coercing empty string to a variadic tuple[str, ...]."""
+        result = _coerce_tuple("field", "", (str, ...), "ENV_VAR")
         assert result == ()
+
+    def test_coerce_tuple_empty_annotation(self) -> None:
+        """tuple[()] and typing.Tuple[()] accept only an empty string and reject non-empty input."""
+        for empty_tuple_type in (
+            tuple[()],
+            typing.Tuple[()],  # noqa: UP006  # tests legacy typing.Tuple[()] runtime shape
+        ):
+            assert coerce_value("field", "", empty_tuple_type, "ENV_VAR") == ()
+            with pytest.raises(TypeCoercionError, match=r"0 element.*received 1"):
+                coerce_value("field", "a", empty_tuple_type, "ENV_VAR")
+
+    def test_coerce_tuple_unparameterized_typing_tuple(self) -> None:
+        """Unparameterized typing.Tuple stays an arbitrary string tuple, distinct from tuple[()]."""
+        bare_typing_tuple = _type_form(typing.Tuple)  # noqa: UP006  # tests legacy bare typing.Tuple runtime shape
+        assert coerce_value("field", "a,b,c", bare_typing_tuple, "ENV_VAR") == ("a", "b", "c")
+        assert coerce_value("field", "", bare_typing_tuple, "ENV_VAR") == ()
+
+    def test_coerce_tuple_fixed_heterogeneous_positions(self) -> None:
+        """Fixed-length tuple[int, str] coerces each position against its declared type."""
+        assert coerce_value("pair", "5,6", tuple[int, str], "PAIR") == (5, "6")
+        assert coerce_value("pair", "5,six", tuple[int, str], "PAIR") == (5, "six")
+        assert coerce_value("pair", "5,", tuple[int, str], "PAIR") == (5, "")
+        assert _coerce_tuple("pair", "5|six", (int, str), "PAIR", separator="|") == (5, "six")
+
+    def test_coerce_tuple_fixed_single_and_optional_positions(self) -> None:
+        """Single-element and optional-element fixed tuples honour their positional types."""
+        assert coerce_value("single", "hello", tuple[str], "SINGLE") == ("hello",)
+        assert coerce_value("pair", ",six", tuple[int | None, str], "PAIR") == (None, "six")
+        with pytest.raises(TypeCoercionError, match="element at index 0"):
+            coerce_value("pair", ",six", tuple[int, str], "PAIR")
+
+    def test_coerce_tuple_fixed_length_mismatch(self) -> None:
+        """Fixed-length tuples reject wrong element counts, including empty input."""
+        for raw, expected_count in [("", 0), ("5", 1), ("5,six,extra", 3)]:
+            with pytest.raises(TypeCoercionError, match=rf"2 element.*received {expected_count}"):
+                coerce_value("pair", raw, tuple[int, str], "PAIR")
+
+    def test_coerce_tuple_fixed_element_error_and_sensitive_redaction(self) -> None:
+        """Fixed-length tuple errors mask sensitive values and detach non-sensitive swaps."""
+        # Plain fixed tuple reports the failing index and element value.
+        with pytest.raises(
+            TypeCoercionError, match="Failed to coerce tuple element at index 0 'nope'"
+        ):
+            coerce_value("pair", "nope,ok", tuple[int, str], "PAIR")
+
+        # Valid mixed sensitive fixed tuple coerces cleanly.
+        coerced = coerce_value("creds", "5,hunter2", tuple[int, SecretStr], "CREDS")
+        assert coerced[0] == 5
+        assert isinstance(coerced[1], SecretStr)
+        assert coerced[1].get_secret_value() == "hunter2"
+
+        # Length mismatch masks the full value when any element is sensitive.
+        with pytest.raises(TypeCoercionError, match=r"2 element.*received 3") as mismatch_exc:
+            coerce_value("creds", "5,hunter2,extra", tuple[int, SecretStr], "CREDS")
+        assert "hunter2" not in str(mismatch_exc.value)
+        assert mismatch_exc.value.__cause__ is None
+
+        # A secret misplaced into a non-sensitive slot never leaks via int()'s diagnostic.
+        with pytest.raises(TypeCoercionError, match="element at index 0") as swap_exc:
+            coerce_value("creds", "hunter2,5", tuple[int, SecretStr], "CREDS")
+        assert "hunter2" not in str(swap_exc.value)
+        assert swap_exc.value.__cause__ is None
+        assert swap_exc.value.__context__ is None
+
+        # Sensitive DSN element failure identifies the failing index without leaking password.
+        with pytest.raises(
+            TypeCoercionError, match="Failed to coerce tuple element at index 1"
+        ) as dsn_exc:
+            coerce_value(
+                "creds",
+                "5,mysql://user:s3cr3t@localhost/db",
+                tuple[int, PostgresDsn],
+                "CREDS",
+            )
+        assert "s3cr3t" not in str(dsn_exc.value)
+
+        # Blank non-optional element in a sensitive tuple masks the full raw string.
+        with pytest.raises(TypeCoercionError, match="element at index 0") as blank_exc:
+            coerce_value("creds", ",hunter2", tuple[int, SecretStr], "CREDS")
+        assert "hunter2" not in str(blank_exc.value)
+        assert blank_exc.value.__cause__ is None
+
+    def test_coerce_tuple_fixed_json_element_error_is_value_free(self) -> None:
+        """Invalid Json element in a fixed tuple reports only the index with detached chain."""
+        with pytest.raises(TypeCoercionError, match="element at index 1") as exc_info:
+            coerce_value("pair", "5,{not-json", tuple[int, Json[dict]], "PAIR")
+        assert "not-json" not in str(exc_info.value)
+        assert exc_info.value.value is None
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
 
 class TestCoerceDict:

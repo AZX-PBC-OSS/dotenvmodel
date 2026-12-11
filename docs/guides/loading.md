@@ -44,6 +44,79 @@ Precedence is **presence-based**: if a key is present in the winning layer — e
     load_dotenv("/app/config/.env", override=True)
     ```
 
+## Layered Overrides
+
+`load()` takes an `overrides` mapping that is layered **above** the environment cascade and the field defaults, without mutating `os.environ`:
+
+```python
+config = AppConfig.load(overrides={"debug": True, "db": {"port": 5433}})
+```
+
+Precedence becomes `overrides > process environment / .env cascade > field default`, whatever `override` and `read_environ` resolve to. Keys are **Python field names** — never environment variable names, and never dotted paths. A nested section takes a nested mapping, and only the fields it names are overridden, so its siblings keep resolving from the cascade with their own provenance:
+
+```python
+class Database(DotEnvConfig):
+    env_prefix = "APP_DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    db: Database = Field(default_factory=Database)
+
+
+config = AppConfig.load(overrides={"db": {"port": 5433}})
+assert config.db.port == 5433
+assert dict(config.db.field_sources) == {"host": "default", "port": "override"}
+```
+
+An override value is either an exact `str` — which takes the full raw-string pipeline (`mode="before"` hooks, strip, URL unquoting, coercion, the blank-value default fallback, constraints, and `mode="after"` hooks) — or an already-typed value adopted strictly: `SecretStr` and DSN values stay wrapped, `bool` never satisfies an `int` field, `None` needs an `Optional` field, and collections are copied element by element. This is the same value contract [`with_overrides()`](testing.md#derived-fixtures-with-with_overrides) documents. A blank value that falls back to a `${VAR}` string default resolves it against the same layer this load read, exactly as a load without the override would.
+
+The override tree is validated **before any dotfile is read**, so an unknown key, a dotted path such as `"db.port"`, or a non-mapping section raises `ValueError` / `TypeError` even when `env_dir` does not exist. Overrides are a property of `load()` and `reload()` only: `load_from_dict()`, `cached()`, and `LoadParams` take no `overrides` argument.
+
+## Inspecting Load State and Provenance
+
+Every instance exposes read-only load state, so callers — and `post_load()` hooks — can tell what was loaded without re-deriving precedence:
+
+- `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, a successful `reload()`, or `with_overrides()`. A loaded nested section reports its own `True`.
+- `field_sources` — a read-only `Mapping[str, FieldSource]` from each direct leaf field to the layer that supplied its value: `"environ"` (the process environment), `"dotenv"` (the merged `.env` cascade), `"dict"` (`load_from_dict()`), `"override"` (an explicit override), or `"default"` (the field's own default or `default_factory` produced the value, including a blank external value that fell back to it).
+- `fields_set` — a `frozenset` of the leaf fields an external source supplied: exactly the fields in `field_sources` whose source is not `"default"`.
+
+```python
+import os
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+
+
+config = AppConfig.load(read_dotfiles=False)  # no APP_PORT in the environment
+assert config.is_loaded is True
+assert dict(config.field_sources) == {"port": "default"}
+assert config.fields_set == frozenset()
+
+os.environ["APP_PORT"] = "9000"
+config.reload()
+assert dict(config.field_sources) == {"port": "environ"}
+assert config.fields_set == frozenset({"port"})
+```
+
+The map is **leaf-local**: only this instance's own fields appear. A nested section container field is never listed on its parent — the section is a loaded instance and publishes its own `field_sources` and `fields_set`. Both views are read-only (mutating `field_sources` raises `TypeError`), `fields_set` is derived from `field_sources` so the two cannot disagree, and `reload()` commits them atomically with the values: a failed reload leaves the previous mappings untouched. `field_sources` records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()` or later code. Plain config instances (bare or loaded, nested sections included) survive `pickle.dumps()` / `pickle.loads()` with their provenance intact.
+
+`FieldSource` is exported from `dotenvmodel` for annotating that provenance:
+
+```python
+from dotenvmodel import FieldSource
+
+
+def provenance(config: AppConfig) -> dict[str, FieldSource]:
+    return dict(config.field_sources)
+```
+
 ## .env File Cascading
 
 When you call `load()`, dotenvmodel automatically reads `.env` files in a cascading order. Later files override earlier ones, giving you layered configuration from shared base values to local overrides.
@@ -473,9 +546,9 @@ config = AppConfig.load_from_dict(data, validate=False)
 
     Dictionary keys can be either the env var name (e.g., `"DATABASE_URL"`) or the field name (e.g., `"database_url"`). Env var names take precedence.
 
-!!! warning "Nested overrides must use the emitted env var names"
+!!! warning "Nested `load_from_dict()` keys must use the emitted env var names"
 
-    For a config with nested sections, key nested overrides by their emitted leaf env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as `"oidc.port"` (as published in `describe()` output) are not accepted input keys — they are silently ignored, as is a nested section's own env var (e.g., `"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable placeholder). A bare field name (`"port"`) resolves independently in the parent and every nested section, so it can set the same field name in more than one section.
+    This section is about `load_from_dict()` keys, which may be env var names — not the [`overrides=` mapping of `load()`](#layered-overrides), which is keyed by Python field names. For a config with nested sections, key nested `load_from_dict()` values by their emitted leaf env var names (e.g., `"APP_OIDC_PORT"`). Dotted identities such as `"oidc.port"` (as published in `describe()` output) are not accepted input keys — they are silently ignored, as is a nested section's own env var (e.g., `"APP_OIDC"` as emitted by `recursive=False` describe output, a non-loadable placeholder). A bare field name (`"port"`) resolves independently in the parent and every nested section, so it can set the same field name in more than one section.
 
 !!! note "No hermetic-template mode here"
 
@@ -484,6 +557,41 @@ config = AppConfig.load_from_dict(data, validate=False)
 !!! warning "Use `load()` in production"
 
     `load_from_dict()` is designed for testing. In production, always use `load()` to read from environment variables and `.env` files.
+
+## Loading a Single Field
+
+`load_field()` resolves one leaf field through the same cascade and field pipeline `load()` uses, without loading the rest of the config tree. Use it for a bootstrap script, a CLI subcommand, a health check, or a pre-startup hook that needs a single typed, validated value before the rest of the configuration can load:
+
+```python
+class Database(DotEnvConfig):
+    env_prefix = "APP_DB_"
+    host: str = Field(default="localhost")
+    port: int = Field(default=5432, ge=1, le=65535)
+
+
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    database_url: str = Field()  # required: load() needs it, load_field() does not
+    log_level: str = Field(default="INFO")
+    db: Database = Field(default_factory=Database)
+
+
+# Works even though APP_DATABASE_URL is unset:
+log_level = AppConfig.load_field("log_level")
+db_port = AppConfig.load_field("db.port")
+```
+
+The argument is a **Python field path**, never an environment variable name: a top-level leaf is its own name (`"log_level"`), and a nested leaf is its exact dotted path from the class (`"db.port"`, `"cluster.primary.host"`). Only leaves resolve — a nested section container (`"db"`) is not a value, so ask for one of its fields. The path is checked against the schema before any dotfile is read, so a typo raises `ValueError` even when `env_dir` does not exist; its message names the offending path and, where it can, the mistake (a section container, or an environment variable name) plus the leaf paths that are available. `iter_fields()` enumerates them.
+
+Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments, before any `post_load()` hook rewrites it.
+
+Only that field is touched. Nothing else is resolved or validated, so:
+
+- A missing unrelated required field does not matter.
+- `extra_policy` (`"warn"` or `"forbid"`) never runs: it governs a whole load's namespace.
+- No `post_load()` hook runs, on the root class or on a nested section — cross-field invariants are outside what a single field can prove.
+
+`validate=False` skips the built-in constraints (`ge`/`le`, `choices`, `min_length`, …) exactly as it does in `load()`, while coercion and the custom hooks still run — they may transform the value, and transformation is part of loading. A hook declared on a nested section binds to an instance of that section class, not to the root class. That instance is bare, because no sibling field was loaded, so its sibling attributes are `None`: a hook must judge the value it is handed rather than other fields.
 
 ## Checking for Unknown Variables Before Load
 
@@ -546,9 +654,34 @@ config.reload(override=False)
 config.reload(read_dotfiles=False)
 ```
 
+### Overrides Across Reloads
+
+Layered overrides are recorded on the instance they were applied to, so a bare `reload()` replays them the same way it replays the six load parameters — a hot-reloaded config keeps its programmatic layer instead of silently dropping back to the environment cascade:
+
+```python
+config = AppConfig.load(overrides={"db": {"port": 5433}})
+
+# ... APP_DB_HOST changes in the environment ...
+config.reload()
+assert config.db.port == 5433  # the override is still applied
+assert config.db.host != "localhost"  # its siblings are refreshed
+```
+
+A `reload()` that passes `overrides` replaces the whole tree once it succeeds; `reload(overrides={})` clears it explicitly and reloads from the cascade and defaults alone.
+
+```python
+# Replace the recorded overrides
+config.reload(overrides={"debug": True})
+
+# Drop them and go back to the cascade
+config.reload(overrides={})
+```
+
+Override values are held privately and render as field paths only (`_RecordedOverrides(db.port)`), never as values. Because the snapshot retains caller-supplied values in their original Python form, including plain strings for sensitive fields, a config that has recorded overrides refuses to be pickled: `pickle.dumps(config)` raises `TypeError` until `reload(overrides={})` clears them. Without recorded overrides, this guard does not apply; existing type-specific restrictions such as `SecretStr`'s pickle guard are unchanged. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
+
 !!! info "A failed reload is atomic for instance state"
 
-    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, and recorded load parameters are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
+    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, recorded load parameters, recorded overrides, and provenance (`is_loaded`, `field_sources`, `fields_set`) are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
 
     Both instance-bound `@field_validator` methods and `post_load()` execute against that temporary staging clone during `reload()`, not your live instance, and the clone's attributes are cleared once `reload()` completes. Hooks must not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks — register the instance after `load()` or `reload()` returns instead.
 
@@ -688,7 +821,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 
 - [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`
 - [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
-- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `reload()`, `load_from_dict()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`
 - [Validation](validation.md) — Constraint validation

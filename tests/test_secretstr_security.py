@@ -6,6 +6,7 @@ import pytest
 
 from dotenvmodel import DotEnvConfig, Field
 from dotenvmodel.types import SecretStr
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestSecretStrSecurity:
@@ -58,6 +59,19 @@ class TestSecretStrSecurity:
 
         assert "cannot be pickled" in str(exc_info.value)
         assert "security" in str(exc_info.value).lower()
+
+    def test_pickle_guard_detaches_an_ambient_exception(self) -> None:
+        secret = SecretStr("super-secret")
+
+        try:
+            raise ValueError("ambient failure containing super-secret")
+        except ValueError:
+            with pytest.raises(TypeError, match="cannot be pickled") as exc_info:
+                pickle.dumps(secret)
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "super-secret")
 
     def test_prevent_modification(self) -> None:
         """Test that SecretStr is immutable."""

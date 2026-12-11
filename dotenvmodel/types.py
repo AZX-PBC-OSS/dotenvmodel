@@ -125,9 +125,11 @@ class SecretStr:
 
     def __reduce__(self) -> tuple:
         """Prevent pickling by raising an error."""
-        raise TypeError(
-            "SecretStr cannot be pickled for security reasons. "
-            "Extract the secret value with get_secret_value() before pickling if needed."
+        _raise_without_context(
+            TypeError(
+                "SecretStr cannot be pickled for security reasons. "
+                "Extract the secret value with get_secret_value() before pickling if needed."
+            )
         )
 
     def __deepcopy__(self, memo: dict[int, object]) -> Self:

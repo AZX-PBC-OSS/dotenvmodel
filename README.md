@@ -476,7 +476,7 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ## Validation
 
-> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]` — become their empty collection. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
+> **Note — empty vs missing:** `Optional[T]` fields map missing **and** empty values to `None` and skip constraints, while plain `str` preserves empty strings as real values. For every other non-`Optional` field an empty value counts as unset at field resolution time: a required scalar (including `bool`) raises `MissingFieldError`, a defaulted scalar resolves its default (which is then validated), and collections — including `Json[list]`/`Json[dict]`, variadic `tuple[T, ...]`, and `tuple[()]` — become their empty collection, except fixed-length tuples (`tuple[T1, T2, ...]`), which enforce their exact element count and raise `TypeCoercionError` on `""`. A **whitespace-only** value (`"   "`, `"\t\n"`) takes the same unset path for non-`Optional` non-string scalars (`bool`, `int`, `float`, `Decimal`, `UUID`, `datetime`, `timedelta`, `Path`, bare `Json`, and scalar `Json[T]`) and resolves an `Optional` one to `None`, independently of `strip_strings`; string-like fields (`str`, `SecretStr`, DSNs) retain their configured stripping, collections retain their item/pair parsing, and `Json[list]`/`Json[dict]` retain their existing coercion without this whitespace-only unset normalization. (`Literal` and `Enum`/`IntEnum` fields follow the member-matching rules from [Literal Types](docs/guides/types.md#literal-types) and [Enum Types](docs/guides/types.md#enum-types): a defaulted, non-`Optional` one treats a blank value as unset and resolves its default — which is then validated — a required one raises `TypeCoercionError`, an `Optional` one keeps the `Optional` blank contract, and a declared blank or whitespace-only member still matches first — an exact member is taken verbatim, so `strip`/`strip_strings` never rewrites it.) Across configuration layers, precedence is still presence-based: an empty or whitespace-only value in the winning layer suppresses lower layers rather than falling through to them. So "validate only if present" is spelled `str | None = Field(default=None, min_length=...)`.
 
 ### Numeric Validation
 
@@ -571,7 +571,7 @@ Longer logic, several hooks per field, or normalization of the raw string before
 
 ### Cross-Field Validation with `post_load`
 
-Per-field constraints and `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly**, on every load path — `load()`, `load_from_dict()`, `reload()`, and nested config loading — and always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
+Per-field constraints and `validator` hooks see one value at a time. For invariants that span several fields (`lock_lease >= 4 * heartbeat_interval`) or derived values built from multiple inputs (a replica DSN falling back to the primary), override the model-level `post_load()` hook. It runs **once after all fields load cleanly** on `load()`, `load_from_dict()`, `reload()`, and nested config loading; `with_overrides()` runs it on changed nested sections and then on the root copy. It always runs, even with `validate=False` (transformation is part of loading, same as the per-field `validator` hook). The default implementation is a no-op.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, ValidationError
@@ -642,13 +642,14 @@ The pattern follows pydantic's `model_validator(mode="after")` (run after all fi
 
 ### Load Behavior Knobs
 
-Five behaviors worth knowing before your first `load()`:
+Six behaviors worth knowing before your first `load()`:
 
 - **Real environment variables win over `.env` files by default.** Restore the file-first order with `override=True` or `DOTENV_OVERRIDE=true`.
 - **`load()` never mutates `os.environ`.** If another part of your process needs the values in `os.environ`, the [loading guide](docs/guides/loading.md#exporting-to-the-process-environment) shows the opt-in `DotenvLayer.export_to_environ()` (existing keys win unless `override=True`) and python-dotenv's `load_dotenv()` — note `read_env_files()` has no class context, so it does not consult `env_selector_var`. For exactly one named file with none of the `.env` cascade or `DOTENV_*` knobs, use [`read_env_file(path)`](docs/guides/loading.md#reading-a-single-env-file).
 - **`.local` files (`.env.local`, `.env.test.local`) are skipped when the resolved environment is `test`** — a gitignored local file must not decide test outcomes. Opt back in with `load_local=True` or `DOTENV_LOAD_LOCAL=true`.
 - **A class can name its own environment selector.** `env_selector_var = "APP_ENV"` makes `load()` read `APP_ENV` ahead of `ENV`, so each prefixed config class can pick its cascade environment independently (see [The `env_selector_var` Class Setting](docs/guides/loading.md#the-env_selector_var-class-setting)).
 - **String defaults interpolate `${VAR}` references at load time** (an unset reference resolves to `""`); see [Variable Interpolation](docs/guides/loading.md#variable-interpolation).
+- **Programmatic overrides layer above everything.** `load(overrides={"db": {"port": 5433}})` beats the environment cascade and the defaults without mutating `os.environ`; keys are Python field names, a nested section takes a nested mapping, and the tree is validated before any dotfile is read. A bare `reload()` replays the recorded overrides, and `reload(overrides={})` clears them; see [Layered Overrides](docs/guides/loading.md#layered-overrides).
 
 Every load behavior knob resolves through argument > environment variable > default:
 
@@ -742,6 +743,19 @@ config = AppConfig.load_from_dict(
 # Skip validation if needed
 config = AppConfig.load_from_dict(data, validate=False)
 ```
+
+### Single Field
+
+`load_field()` resolves one leaf field through the same cascade, section policies, coercion, constraints, and validators as `load()`, without loading anything else — useful for a bootstrap script, CLI subcommand, health check, or pre-startup hook that needs one value before the rest of the configuration can load:
+
+```python
+# A Python field path: the quick-start schema's top-level "port" field
+port = AppConfig.load_field("port")
+```
+
+A nested leaf uses its exact dotted path, such as `"db.port"` when the schema declares a `db` section with a `port` field.
+
+The field path is checked against the schema before any dotfile is read, so an unknown path, an environment variable name, or a nested section container (`"db"`) raises `ValueError` with the leaf paths that are available. Unrelated required fields are never resolved, `extra_policy` never runs, and `post_load()` hooks never run; see [Loading a Single Field](docs/guides/loading.md#loading-a-single-field).
 
 ## Logging
 
@@ -904,7 +918,7 @@ config.reload(env="prod")  # Switch to production environment
 The `reload()` method:
 
 - Reloads all fields from environment variables and .env files
-- By default, reuses the same six recorded parameters (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) from the original `load()` call
+- By default, reuses the same six recorded parameters (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) from the original `load()` call and replays any overrides it recorded; `reload(overrides={...})` replaces them and `reload(overrides={})` clears them
 - Allows overriding any parameter by passing new values
 - Validates all fields and raises errors if validation fails
 - Fails atomically: a reload that raises leaves every field binding, custom-attribute binding, `__slots__` binding, and recorded parameter unchanged — the reload is staged on a clone and committed only after `post_load()` succeeds (see [Reloading Configuration](docs/guides/loading.md#reloading-configuration) for the shared-object boundary)
