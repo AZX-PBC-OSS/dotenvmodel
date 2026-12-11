@@ -1180,6 +1180,50 @@ class TestCustomDsnSubclass:
 class TestUrlDsnProperties:
     """Test URL/DSN property access."""
 
+    @pytest.mark.parametrize(
+        ("dsn_type", "url", "expected"),
+        [
+            pytest.param(
+                PostgresDsn, "postgresql://user@localhost:5432/db", None, id="postgres-absent"
+            ),
+            pytest.param(
+                PostgresDsn, "postgresql://user:@localhost:5432/db", "", id="postgres-empty"
+            ),
+            pytest.param(
+                PostgresDsn,
+                "postgresql://:@localhost:5432/db",
+                "",
+                id="postgres-empty-user-and-password",
+            ),
+            pytest.param(
+                PostgresDsn,
+                "postgresql://user:p%40ss@localhost:5432/db",
+                "p@ss",
+                id="postgres-percent-encoded",
+            ),
+            pytest.param(
+                PostgresDsn,
+                "postgresql://user:@h1:5432,h2:5433/db",
+                "",
+                id="postgres-multi-host-empty",
+            ),
+            pytest.param(RedisDsn, "redis://cache:6379/0", None, id="redis-absent"),
+            pytest.param(RedisDsn, "redis://:@cache:6379/0", "", id="redis-empty"),
+            pytest.param(HttpUrl, "https://user@api.example.com/v1", None, id="http-absent"),
+            pytest.param(HttpUrl, "https://user:@api.example.com/v1", "", id="http-empty"),
+            pytest.param(CustomDsn, "custom://user@host/path", None, id="base-subclass-absent"),
+            pytest.param(CustomDsn, "custom://user:@host/path", "", id="base-subclass-empty"),
+        ],
+    )
+    def test_password_distinguishes_absent_from_explicitly_empty(
+        self, dsn_type: type[BaseDsn], url: str, expected: str | None
+    ) -> None:
+        """An explicit ``user:@host`` password is ``""``, not a missing one."""
+
+        dsn = dsn_type(url)
+
+        assert dsn.password == expected
+
     def test_explicit_zero_port_is_preserved(self) -> None:
         """An explicit :0 is a real port, not a missing one."""
 

@@ -3539,7 +3539,7 @@ class TestDescribeInheritedStrip:
         """strip_strings=True with field strip=None shows 'strip' in describe."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             name: str = Field(default="hello")
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3549,7 +3549,7 @@ class TestDescribeInheritedStrip:
         """Field(strip=False) with strip_strings=True does NOT show strip."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             name: str = Field(default="hello", strip=False)
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3568,7 +3568,7 @@ class TestDescribeInheritedStrip:
         """Field(strip=',') with strip_strings=True shows the field-level mode."""
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             tag: str = Field(default="hello", strip=",")
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3583,7 +3583,7 @@ class TestDescribeInheritedStrip:
         from datetime import date
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             released: date = Field()
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3595,7 +3595,7 @@ class TestDescribeInheritedStrip:
         from datetime import datetime
 
         class Config(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             created: datetime = Field()
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3610,7 +3610,7 @@ class TestDescribeValueFidelityOptions:
         """interpolate_values=False with field interpolate=None shows interpolate=False."""
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             signing_key: str = Field(default="${BASE}/x")
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3620,7 +3620,7 @@ class TestDescribeValueFidelityOptions:
         """Field(interpolate=True) with interpolate_values=False renders nothing."""
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             signing_key: str = Field(default="${BASE}/x", interpolate=True)
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3648,7 +3648,7 @@ class TestDescribeValueFidelityOptions:
         """url_unquote_secrets=False shows url_unquote=False on a SecretStr field."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             api_key: SecretStr = Field()
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3667,7 +3667,7 @@ class TestDescribeValueFidelityOptions:
         """Secret collection elements use the same effective URL-unquote setting."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             api_keys: list[SecretStr] = Field()
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3686,7 +3686,7 @@ class TestDescribeValueFidelityOptions:
         """Field(url_unquote=True) overrides the class opt-out in rendered metadata."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             api_key: SecretStr = Field(url_unquote=True)
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3696,7 +3696,7 @@ class TestDescribeValueFidelityOptions:
         """A SecretStr-only coercion option is not advertised on a plain string."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             endpoint: str = Field()
 
         _, _, fields = describe_class(Config, truncate=False)
@@ -3706,19 +3706,19 @@ class TestDescribeValueFidelityOptions:
         """Recursive describe reflects inherited fidelity opt-outs, shallow rows stay opaque."""
 
         class Inner(DotEnvConfig):
-            env_prefix: str = "INNER_"
+            env_prefix = "INNER_"
             secret: SecretStr = Field()
             token: str = Field(default="${BASE}/x")
 
         class Overriding(DotEnvConfig):
-            env_prefix: str = "OVERRIDING_"
-            interpolate_values: bool = True
-            url_unquote_secrets: bool = True
+            env_prefix = "OVERRIDING_"
+            interpolate_values = True
+            url_unquote_secrets = True
             secret: SecretStr = Field()
 
         class Outer(DotEnvConfig):
-            interpolate_values: bool = False
-            url_unquote_secrets: bool = False
+            interpolate_values = False
+            url_unquote_secrets = False
             inner: Inner = Field(default_factory=Inner)
             overriding: Overriding = Field(default_factory=Overriding)
 
@@ -3741,9 +3741,9 @@ class TestDescribeValueFidelityOptions:
         """Recursive describe surfaces a nested section's own fidelity opt-outs."""
 
         class Inner(DotEnvConfig):
-            env_prefix: str = "INNER_"
-            interpolate_values: bool = False
-            url_unquote_secrets: bool = False
+            env_prefix = "INNER_"
+            interpolate_values = False
+            url_unquote_secrets = False
             secret: SecretStr = Field()
 
         class Outer(DotEnvConfig):

@@ -151,7 +151,7 @@ class TestUrlUnquoteClassLevelDefault:
         """url_unquote_secrets=False stops decoding for fields that do not opt in."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             api_key: SecretStr = Field()
 
@@ -163,7 +163,7 @@ class TestUrlUnquoteClassLevelDefault:
         """A required SecretStr field with no Field() arguments inherits the setting."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             api_key: SecretStr = Required
 
@@ -175,7 +175,7 @@ class TestUrlUnquoteClassLevelDefault:
         """url_unquote_secrets=True is the documented default behaviour."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = True
+            url_unquote_secrets = True
 
             api_key: SecretStr = Field()
 
@@ -191,7 +191,7 @@ class TestUrlUnquoteClassLevelDefault:
         """Field(url_unquote=True) decodes even when the class opted out."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             pinned: SecretStr = Field(url_unquote=True)
             inherited: SecretStr = Field()
@@ -205,7 +205,7 @@ class TestUrlUnquoteClassLevelDefault:
         """Field(url_unquote=False) preserves encoding despite a class-level True."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = True
+            url_unquote_secrets = True
 
             opaque: SecretStr = Field(url_unquote=False)
             inherited: SecretStr = Field()
@@ -219,7 +219,7 @@ class TestUrlUnquoteClassLevelDefault:
         """A subclass keeps its parent's setting without restating it."""
 
         class Base(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
         class Child(Base):
             api_key: SecretStr = Field()
@@ -232,12 +232,12 @@ class TestUrlUnquoteClassLevelDefault:
         """An inherited field resolves against the subclass, not its defining class."""
 
         class Base(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             api_key: SecretStr = Field()
 
         class Child(Base):
-            url_unquote_secrets: bool = True
+            url_unquote_secrets = True
 
         # Load Base before Child so resolving Base's False default against the
         # shared FieldInfo would corrupt Child if with_class_defaults() mutated in place.
@@ -256,11 +256,11 @@ class TestUrlUnquoteClassLevelDefault:
 
         class Overriding(DotEnvConfig):
             env_prefix = "OVERRIDING_"
-            url_unquote_secrets: bool = True
+            url_unquote_secrets = True
             api_key: SecretStr = Field()
 
         class Outer(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             own: SecretStr = Field()
             inheriting: Inheriting = Field()
@@ -283,11 +283,11 @@ class TestUrlUnquoteClassLevelDefault:
 
         class Inner(DotEnvConfig):
             env_prefix = "INNER_"
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             api_key: SecretStr = Field()
 
         class Outer(DotEnvConfig):
-            url_unquote_secrets: bool = True
+            url_unquote_secrets = True
             inner: Inner = Field()
 
         config = Outer.load_from_dict({"INNER_API_KEY": "a%2Fb"})
@@ -306,7 +306,7 @@ class TestUrlUnquoteClassLevelDefault:
             leaf: Leaf = Field()
 
         class Root(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             middle: Middle = Field()
 
         config = Root.load_from_dict({"LEAF_API_KEY": "a%2Fb"})
@@ -322,7 +322,7 @@ class TestUrlUnquoteClassLevelDefault:
             pinned: SecretStr = Field(url_unquote=True)
 
         class Outer(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             inner: Inner = Field()
 
         config = Outer.load_from_dict({"INNER_INHERITED": "a%2Fb", "INNER_PINNED": "a%2Fb"})
@@ -336,7 +336,7 @@ class TestUrlUnquoteClassLevelDefault:
         """The setting reaches a real `load()`, not just `load_from_dict()`."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             api_key: SecretStr = Field()
 
@@ -349,7 +349,7 @@ class TestUrlUnquoteClassLevelDefault:
         """The metaclass must not turn the class setting into an env-var field."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             api_key: SecretStr = Field()
 
@@ -363,7 +363,7 @@ def test_url_unquote_secrets_rejects_non_bool_at_class_definition(bad_value: obj
     with pytest.raises(TypeError) as exc_info:
 
         class Config(DotEnvConfig):
-            url_unquote_secrets = bad_value  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+            url_unquote_secrets = bad_value  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     assert "url_unquote_secrets" in str(exc_info.value)
     assert "bool" in str(exc_info.value).lower()
@@ -400,7 +400,7 @@ class TestUrlUnquoteFieldOption:
         """Runtime assignment via get_fields() rejects every non-bool without mutating state."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             api_key: SecretStr = Field()
 

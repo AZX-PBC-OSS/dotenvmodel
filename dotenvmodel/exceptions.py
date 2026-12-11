@@ -370,10 +370,13 @@ class ConstraintViolationError(ValidationError):
 class UnknownFieldError(ValidationError):
     """Raised when `extra_policy="forbid"` finds an unrecognised env var.
 
-    The load inspects the variables in its prefix scope and reports every one
-    that no field in the config tree reads and no `extra_ignored_vars` entry or
-    `extra_ignored_prefixes` prefix exempts — typically a typo (`APP_PROT`
-    instead of `APP_PORT`) or a leftover from a removed field.
+    The load inspects the variables in the sources its `extra_policy_scope`
+    selects — the process environment and the dotfiles by default, the dotfiles
+    only under `"dotenv"`, plus the caller's keys for `load_from_dict()` under
+    either scope — and reports every one that no field in the config tree reads
+    and no `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix exempts
+    — typically a typo (`APP_PROT` instead of `APP_PORT`) or a leftover from a
+    removed field.
 
     The error is **values-free**: `value` is always `None`, and the message
     carries only the variable name, so a secret that happens to sit in an

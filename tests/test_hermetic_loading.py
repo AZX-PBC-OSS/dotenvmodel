@@ -376,7 +376,7 @@ class TestPrecedence:
         strip_default = strip_strings
 
         class Config(DotEnvConfig):
-            strip_strings: bool = strip_default
+            strip_strings = strip_default
 
             port: int | None = Field(default=8000)
 

@@ -839,6 +839,16 @@ class TestSensitiveValues:
             == []
         )
 
+    def test_dsn_with_explicit_empty_password_yields_nothing(self) -> None:
+        # An explicitly empty password (``user:@host``) is not a secret: it must
+        # not enter the sensitive-value chain as "" either.
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field()
+
+        config = Config.load_from_dict({"DSN": "postgresql://user:@localhost:5432/app"})
+
+        assert list(config.iter_sensitive_values()) == []
+
     def test_sqlalchemy_postgres_dsn_yields_raw_and_decoded_password(self) -> None:
         class Config(DotEnvConfig):
             single: PostgresDsn = Field()

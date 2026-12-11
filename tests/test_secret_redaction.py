@@ -742,6 +742,18 @@ class TestRedactionHelper:
     def test_userinfo_password_masked(self) -> None:
         assert redact_url_password(DSN) == "postgresql://dbuser:***@db.example.com:5432/appdb"
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "postgresql://user:@db.example.com:5432/appdb",
+            "postgresql://:@db.example.com:5432/appdb",
+        ],
+    )
+    def test_explicit_empty_userinfo_password_not_masked(self, url: str) -> None:
+        # ``user:@host`` / ``:@host`` carry no secret to mask; no ``***`` is
+        # fabricated for the empty password component.
+        assert redact_url_password(url) == url
+
     def test_query_string_password_masked(self) -> None:
         out = redact_url_password("redis://localhost:6379/0?password=s3cr3t&db=0")
         assert "s3cr3t" not in out

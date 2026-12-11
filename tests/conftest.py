@@ -49,6 +49,7 @@ _AMBIENT_FIELD_ENV_VARS = (
 _AMBIENT_SCANNED_PREFIXES = (
     "APP_",
     "CACHE_",
+    "CLOUD_",
     "DB_",
     "EMPTY_",
     "WORKER_",

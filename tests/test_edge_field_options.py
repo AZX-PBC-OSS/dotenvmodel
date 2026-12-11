@@ -45,7 +45,7 @@ class TestSecretStrInCollections:
         """The class setting reaches element coercion, not just the field wrapper."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             keys: list[SecretStr] = Field(default_factory=list)
 
@@ -56,7 +56,7 @@ class TestSecretStrInCollections:
         """Dict value coercion resolves the same effective setting."""
 
         class Config(DotEnvConfig):
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
 
             secrets: dict[str, SecretStr] = Field(default_factory=dict)
 

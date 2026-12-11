@@ -5,9 +5,10 @@
 warning per load, and ``"forbid"`` raises an ``UnknownFieldError`` per unknown
 key. The policy of the class a caller loads governs its whole nested tree.
 
-A strict policy needs a prefix scope whenever the load reads the process
-environment: either a non-empty root ``env_prefix``, or — for an empty-prefix
-root container — nested sections whose ``env_prefix`` values cover every leaf.
+A strict policy needs a prefix scope whenever its scan includes the process
+environment (the default ``extra_policy_scope="all"``): either a non-empty root
+``env_prefix``, or — for an empty-prefix root container — nested sections whose
+``env_prefix`` values cover every leaf.
 A leaf may also scope itself with an explicit alias, so aliased leaves are
 fine on an empty-prefix root. A leaf with neither a prefix nor an alias is
 rejected before any dotfile I/O, naming the exact field.
@@ -16,6 +17,13 @@ Known non-field variables are exempted from the scan by exact name
 (``extra_ignored_vars``) or by literal, case-sensitive name prefix
 (``extra_ignored_prefixes``). Both accumulate across the nested tree, and
 neither supplies the prefix scope a strict policy requires.
+
+``extra_policy_scope`` decides which sources that scan checks: the default
+``"all"`` checks the process environment (when the load reads it) and the
+``.env`` values, while ``"dotenv"`` checks only the ``.env`` values — and a
+``load_from_dict()`` dict's own keys. It never changes which sources supply
+field values, so an unprefixed config can keep ``read_environ=True`` while
+enforcing a strict policy on its own dotfiles.
 """
 
 from pathlib import Path
@@ -51,6 +59,26 @@ class _CyclicSection(DotEnvConfig):
 
     env_prefix = "DB_"
     parent: _CyclicParent = Field(default=None)
+
+
+type _ScopedCyclicChild = _ScopedCyclicSection | None
+type _ScopedCyclicParent = _DotenvScopedCyclicRoot | None
+
+
+class _DotenvScopedCyclicRoot(DotEnvConfig):
+    """Root of a cyclic schema that checks only its own dotfiles."""
+
+    env_prefix = ""
+    extra_policy = "forbid"
+    extra_policy_scope = "dotenv"
+    child: _ScopedCyclicChild = Field(default=None)
+
+
+class _ScopedCyclicSection(DotEnvConfig):
+    """Section closing the dotenv-scoped cycle by pointing back at the root."""
+
+    env_prefix = "DB_"
+    parent: _ScopedCyclicParent = Field(default=None)
 
 
 def _simple_config(
@@ -90,6 +118,23 @@ def _prefix_exempt_config(policy: Literal["ignore", "warn", "forbid"]) -> type[A
         port: int = Field(default=1)
 
     return Config
+
+
+def _cloud_tree(policy: Literal["warn", "forbid"], ignored_prefixes: frozenset[str]) -> type[Any]:
+    """A `CLOUD_` root holding a more-specific `CLOUD_AI_` child section."""
+
+    class CloudAi(DotEnvConfig):
+        env_prefix = "CLOUD_AI_"
+        endpoint: str = Field(default="")
+
+    class Cloud(DotEnvConfig):
+        env_prefix = "CLOUD_"
+        extra_policy = policy
+        extra_ignored_prefixes = ignored_prefixes
+        region: str = Field(default="eu")
+        ai: CloudAi = Field(default_factory=CloudAi)
+
+    return Cloud
 
 
 def _nested_configs(
@@ -148,6 +193,18 @@ def _unprefixed_leaf_root(policy: Literal["warn", "forbid"] = "forbid") -> type[
         db: _DatabaseSection = Field(default_factory=_DatabaseSection)
 
     return Root
+
+
+def _dotenv_scoped_config(policy: Literal["warn", "forbid"] = "forbid") -> type[Any]:
+    """An unprefixed root whose strict policy checks only its own dotfiles."""
+
+    class Config(DotEnvConfig):
+        extra_policy = policy
+        extra_policy_scope = "dotenv"
+        port: int = Field(default=8000)
+        url: str = Field(default="${BASE}/api")
+
+    return Config
 
 
 class TestIgnorePolicy:
@@ -424,6 +481,37 @@ class TestNestedTree:
 
 
 class TestCandidateScope:
+    def test_mixed_empty_prefix_root_brings_bare_leaves_into_scope(self) -> None:
+        """A bare leaf on an empty-prefix root has no boundary, so typos are seen."""
+        config_cls = _unprefixed_leaf_root("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"DEBG": "1"})
+
+        assert exc_info.value.env_var_name == "DEBG"
+
+    def test_mixed_empty_prefix_root_keeps_prefixed_children_in_scope(self) -> None:
+        config_cls = _unprefixed_leaf_root("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"DB_TYPO": "1"})
+
+        assert exc_info.value.env_var_name == "DB_TYPO"
+
+    def test_mixed_empty_prefix_root_still_reports_declared_child_prefixes(self) -> None:
+        """An unscoped mixed root still exposes its children's prefixes via env_prefixes()."""
+        config_cls = _unprefixed_leaf_root("forbid")
+
+        assert config_cls.env_prefixes() == frozenset({"DB_"})
+
+    def test_prefixed_container_leaves_unprefixed_keys_out_of_scope(self) -> None:
+        """Only the mixed root is unscoped; a pure container still has a boundary."""
+        config_cls = _empty_prefix_container("forbid")
+
+        config = config_cls.load_from_dict({"DB_PORT": "6543", "DEBG": "1"})
+
+        assert config.db.port == 6543
+
     def test_dict_field_name_in_prefix_scope_is_recognized(self) -> None:
         """A dict key consumed through the field-name fallback is not an extra key."""
 
@@ -608,8 +696,10 @@ class TestPrefixRequirement:
 
         config = Strict.load_from_dict({}, validate=False)
 
-        with pytest.raises(ValueError, match="env_prefix"):
+        with pytest.raises(ValueError, match="env_prefix") as exc_info:
             config.reload(read_dotfiles=False, read_environ=True)
+
+        assert "extra_policy_scope='dotenv'" in str(exc_info.value)
 
     def test_dotfile_only_load_needs_no_prefix(self, tmp_path: Path) -> None:
         class Strict(DotEnvConfig):
@@ -631,6 +721,24 @@ class TestPrefixRequirement:
             Strict.load(env_dir=tmp_path, read_environ=False)
 
         assert exc_info.value.env_var_name == "BOGUS"
+
+    def test_strict_policy_without_prefix_suggests_the_dotenv_scope(self) -> None:
+        class Strict(DotEnvConfig):
+            extra_policy = "forbid"
+            port: int = Field(default=1)
+
+        with pytest.raises(ValueError, match="no env_prefix") as exc_info:
+            Strict.load(read_dotfiles=False)
+
+        assert "extra_policy_scope='dotenv'" in str(exc_info.value)
+
+    def test_unprefixed_leaf_rejection_suggests_the_dotenv_scope(self) -> None:
+        config_cls = _unprefixed_leaf_root("warn")
+
+        with pytest.raises(ValueError, match="prefix scope") as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        assert "extra_policy_scope='dotenv'" in str(exc_info.value)
 
     def test_strict_mixin_base_may_omit_the_prefix(self) -> None:
         class StrictBase(DotEnvConfig):
@@ -984,6 +1092,30 @@ class TestEmptyPrefixCyclicConfig:
         ):
             _UnprefixedCyclicRoot.load(env_dir=tmp_path / "missing")
 
+    def test_cycle_raises_before_dotfile_io_under_a_dotenv_scope(self, tmp_path: Path) -> None:
+        # The dotenv scope still walks the tree for the unknown-key scan, so a
+        # cyclic schema fails fast before any dotfile I/O.
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_DotenvScopedCyclicRoot -> _ScopedCyclicSection -> "
+                r"_DotenvScopedCyclicRoot"
+            ),
+        ):
+            _DotenvScopedCyclicRoot.load(env_dir=tmp_path / "missing")
+
+    @pytest.mark.parametrize(
+        "config_cls",
+        [_UnprefixedCyclicRoot, _DotenvScopedCyclicRoot],
+        ids=["all", "dotenv"],
+    )
+    def test_cycle_raises_before_dotfile_io_without_reading_environ(
+        self, config_cls: type[DotEnvConfig], tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValueError, match="cyclic nested configuration"):
+            config_cls.load(env_dir=tmp_path / "missing", read_environ=False)
+
 
 class TestEmptyPrefixSelector:
     def test_selector_variable_matching_a_child_prefix_is_recognized(
@@ -1119,6 +1251,203 @@ class TestEmptyPrefixEntryPoints:
         assert config.db.host == "db.internal"
 
 
+class TestExtraPolicyScope:
+    """`extra_policy_scope="dotenv"` checks dotfiles and leaves values intact."""
+
+    def test_ambient_keys_are_not_scanned_while_dotfile_typos_are(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_cls = _dotenv_scoped_config("forbid")
+        monkeypatch.setenv("PORT_TYPO", "1")
+        monkeypatch.setenv("AMBIENT_ONLY", "1")
+        (tmp_path / ".env").write_text("PORT=9000\nURL_TYPO=1\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(env_dir=tmp_path)
+
+        # Only the dotfile key is reported: the ambient typos are out of scope.
+        assert exc_info.value.env_var_name == "URL_TYPO"
+
+    def test_warn_reports_a_dotfile_typo_by_name_only(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _dotenv_scoped_config("warn")
+        monkeypatch.setenv("AMBIENT_ONLY", "ambient-secret")
+        (tmp_path / ".env").write_text("PORT=9000\nPORT_TYPO=dotfile-secret\n")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load(env_dir=tmp_path)
+
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert "PORT_TYPO" in message
+        assert "dotfile-secret" not in message
+        assert "AMBIENT_ONLY" not in message
+        assert config.port == 9000
+
+    def test_process_environment_still_supplies_values_and_interpolation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_cls = _dotenv_scoped_config("forbid")
+        monkeypatch.setenv("AMBIENT_ONLY", "1")
+        monkeypatch.setenv("PORT", "9100")
+        monkeypatch.setenv("BASE", "https://example.com")
+
+        config = config_cls.load(env_dir=tmp_path)
+
+        assert config.port == 9100
+        assert config.url == "https://example.com/api"
+        assert config.field_sources["port"] == "environ"
+
+    @pytest.mark.parametrize(
+        ("override", "expected_port", "expected_source"),
+        [(False, 9100, "environ"), (True, 9000, "dotenv")],
+        ids=["process-env-wins", "dotfiles-win"],
+    )
+    def test_override_keeps_its_precedence(
+        self,
+        override: bool,
+        expected_port: int,
+        expected_source: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config_cls = _dotenv_scoped_config("forbid")
+        monkeypatch.setenv("PORT", "9100")
+        (tmp_path / ".env").write_text("PORT=9000\n")
+
+        config = config_cls.load(env_dir=tmp_path, override=override)
+
+        assert config.port == expected_port
+        assert config.field_sources["port"] == expected_source
+
+    def test_read_dotfiles_false_is_a_clean_no_op(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _dotenv_scoped_config("forbid")
+        monkeypatch.setenv("PORT_TYPO", "1")
+
+        # A missing base directory proves the load never probes the disk.
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config = config_cls.load(env_dir=tmp_path / "missing", read_dotfiles=False)
+
+        assert config.port == 8000
+        assert caplog.records == []
+
+    @pytest.mark.parametrize("scope", ["all", "dotenv"], ids=["all", "dotenv"])
+    def test_dict_load_checks_the_callers_keys_under_either_scope(
+        self, scope: Literal["all", "dotenv"]
+    ) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = scope
+            port: int = Field(default=1)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"PORT": "2", "TYPO": "1"})
+
+        assert exc_info.value.env_var_name == "TYPO"
+        assert Config.load_from_dict({"PORT": "2", "TYPO": "1"}, validate=False).port == 2
+
+    @pytest.mark.parametrize("typo", ["DEBG", "DB_TYPO"], ids=["bare", "prefixed-child"])
+    def test_mixed_root_reports_bare_and_child_dotfile_typos(
+        self, typo: str, tmp_path: Path
+    ) -> None:
+        class Root(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        (tmp_path / ".env").write_text(f"{typo}=1\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == typo
+
+    def test_mixed_root_reports_bare_and_child_dict_typos(self) -> None:
+        class Root(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            Root.load_from_dict({"DEBG": "1", "DB_TYPO": "1"})
+
+        assert [error.env_var_name for error in exc_info.value.errors] == ["DB_TYPO", "DEBG"]
+
+    def test_mixed_root_reports_an_unrelated_dotfile_key(self, tmp_path: Path) -> None:
+        """An unscoped mixed root reports even a name no declared prefix owns."""
+
+        class Root(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            debug: bool = Field(default=False)
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        (tmp_path / ".env").write_text("DB_HOST=db.internal\nUNRELATED=1\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "UNRELATED"
+
+    def test_prefixed_root_stays_scoped(self, tmp_path: Path) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        (tmp_path / ".env").write_text("APP_PORT=2\nUNRELATED=1\n")
+
+        assert Root.load(env_dir=tmp_path).port == 2
+
+    def test_all_prefixed_container_stays_scoped(self, tmp_path: Path) -> None:
+        class Root(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            db: _DatabaseSection = Field(default_factory=_DatabaseSection)
+
+        (tmp_path / ".env").write_text("DB_HOST=db.internal\nUNRELATED=1\n")
+
+        assert Root.load(env_dir=tmp_path).db.host == "db.internal"
+
+    def test_nested_section_scope_is_inert_until_loaded_directly(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Child(DotEnvConfig):
+            env_prefix = "APP_CHILD_"
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            child: Child = Field(default_factory=Child)
+
+        monkeypatch.setenv("APP_CHILD_TYPO", "1")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Root.load(read_dotfiles=False)
+
+        # The root's default "all" scope governs the whole tree, so the
+        # nested class's setting did not narrow this load.
+        assert exc_info.value.env_var_name == "APP_CHILD_TYPO"
+
+        # Loaded directly, the child's own dotenv-only scope governs it.
+        assert Child.load(read_dotfiles=False).port == 1
+
+
 class TestPrefixedRootRegression:
     def test_prefixed_root_with_an_unprefixed_nested_child_is_unchanged(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1153,8 +1482,38 @@ class TestPolicyClassSetting:
         with pytest.raises(TypeError, match="extra_policy"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_policy: str = "forbide"  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                extra_policy: str = "forbide"  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 port: int = Field(default=1)
+
+    @pytest.mark.parametrize("declared", [[], {}], ids=["list", "dict"])
+    def test_unhashable_value_rejected_at_class_definition(self, declared: object) -> None:
+        """An unhashable value fails cleanly instead of at some later comparison."""
+        with pytest.raises(TypeError, match="extra_policy must be"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_policy = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
+
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused policy mixin must not bypass the declaration check."""
+
+        class InvalidPolicy:
+            extra_policy = "forbide"
+
+        with pytest.raises(TypeError, match="extra_policy must be"):
+
+            class Config(InvalidPolicy, DotEnvConfig):
+                port: int = Field(default=1)
+
+    def test_invalid_value_from_a_mixin_is_rejected_under_the_ignore_policy(self) -> None:
+        """Validation is policy-independent: an ignored scan still rejects typos."""
+
+        class InvalidPolicy:
+            extra_policy = []  # noqa: RUF012  # Deliberately unhashable value: exercises the class-definition guard.
+
+        with pytest.raises(TypeError, match="extra_policy must be"):
+
+            class Config(InvalidPolicy, DotEnvConfig):
+                pass
 
     def test_inherited_by_subclass(self) -> None:
         class Base(DotEnvConfig):
@@ -1166,6 +1525,51 @@ class TestPolicyClassSetting:
 
         with pytest.raises(UnknownFieldError):
             Child.load_from_dict({"APP_TYPO": "1"})
+
+
+class TestExtraPolicyScopeDeclaration:
+    """The ``extra_policy_scope`` declaration is validated at class definition."""
+
+    @pytest.mark.parametrize(
+        "declared",
+        ["ambient", "ALL", "", [], {}],
+        ids=["unknown", "wrong-case", "empty", "list", "dict"],
+    )
+    def test_invalid_value_rejected_at_class_definition(self, declared: object) -> None:
+        """Only ``"all"`` and ``"dotenv"`` are accepted, under any policy."""
+        with pytest.raises(TypeError, match="extra_policy_scope must be"):
+            # Deliberately invalid values: exercise the class-definition guard.
+            class Config(DotEnvConfig):
+                extra_policy_scope = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
+
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the declaration check."""
+
+        class InvalidScope:
+            extra_policy_scope = "ambient"
+
+        with pytest.raises(TypeError, match="extra_policy_scope must be"):
+
+            class Config(InvalidScope, DotEnvConfig):
+                pass
+
+    def test_invalid_value_is_rejected_under_the_ignore_policy(self) -> None:
+        with pytest.raises(TypeError, match="extra_policy_scope must be"):
+            # Deliberately invalid value under a policy that never scans.
+            class Config(DotEnvConfig):
+                extra_policy = "ignore"
+                extra_policy_scope = "ambient"  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
+
+    def test_valid_value_is_not_discovered_as_a_field(self) -> None:
+        class Config(DotEnvConfig):
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        assert Config.extra_policy_scope == "dotenv"
+        assert "extra_policy_scope" not in Config.get_fields()
+
+    def test_base_default_is_all(self) -> None:
+        assert DotEnvConfig.extra_policy_scope == "all"
 
 
 class TestIgnoredVarsAllowlist:
@@ -1286,11 +1690,11 @@ class TestIgnoredVarsAllowlist:
 
         assert exc_info.value.env_var_name == "APP_LEGACY_FLAG"
 
-    def test_annotated_declaration_is_not_discovered_as_a_field(self) -> None:
+    def test_declaration_is_not_discovered_as_a_field(self) -> None:
         class Config(DotEnvConfig):
             env_prefix = "APP_"
             extra_policy = "forbid"
-            extra_ignored_vars: frozenset[str] = frozenset({"APP_LEGACY_FLAG"})
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
             port: int = Field(default=1)
 
         assert Config.load_from_dict({"APP_LEGACY_FLAG": "on"}).port == 1
@@ -1465,19 +1869,19 @@ class TestIgnoredVarsDeclaration:
         with pytest.raises(TypeError, match="extra_ignored_vars"):
             # Deliberately invalid values: exercise the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_vars = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_vars = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_generator_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="extra_ignored_vars"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_vars = (name for name in ["APP_LEGACY_FLAG"])  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_vars = (name for name in ["APP_LEGACY_FLAG"])  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_non_str_entry_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="entries must be str"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_vars = frozenset({1})  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_vars = frozenset({1})  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     @pytest.mark.parametrize(
         "entry",
@@ -1489,6 +1893,17 @@ class TestIgnoredVarsDeclaration:
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
                 extra_ignored_vars = frozenset({entry})
+
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the allowlist's declaration guard."""
+
+        class InvalidIgnoredVars:
+            extra_ignored_vars = ("APP_LEGACY_FLAG",)
+
+        with pytest.raises(TypeError, match="extra_ignored_vars"):
+
+            class Config(InvalidIgnoredVars, DotEnvConfig):
+                pass
 
     def test_base_default_is_empty(self) -> None:
         assert DotEnvConfig.extra_ignored_vars == frozenset()
@@ -1731,6 +2146,140 @@ class TestIgnoredPrefixesAllowlist:
         assert "hunter2" not in message
 
 
+class TestIgnoredPrefixSpecificity:
+    """Longest-Prefix-Wins precedence between an exemption and a declared section.
+
+    An ignored prefix only exempts a candidate when it is at least as specific
+    as the longest declared ``env_prefix`` that candidate matches. Ties exempt,
+    longer entries exempt, and a shorter stem never hides a typo inside a
+    more-specific declared section.
+    """
+
+    def test_broad_entry_does_not_shadow_a_more_specific_section(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"CLOUD_AI_ENDPOIT": "hunter2"})
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+        assert exc_info.value.value is None
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_broad_stem_without_the_separator_does_not_shadow_a_root_prefix(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"APP"})
+            port: int = Field(default=1)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_TYPO": "1"})
+
+        assert exc_info.value.env_var_name == "APP_TYPO"
+
+    def test_entry_matching_the_root_prefix_still_exempts_its_own_namespace(self) -> None:
+        """A tie exempts, so the ignored section's unrelated keys stay quiet."""
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        config = config_cls.load_from_dict({"CLOUD_LEGACY_FLAG": "on", "CLOUD_REGION": "us"})
+
+        assert config.region == "us"
+
+    def test_entry_matching_the_child_prefix_exempts_only_the_child(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_AI_"}))
+
+        config = config_cls.load_from_dict({"CLOUD_AI_LEGACY_ENDPOINT": "grpc://ai"})
+
+        assert config.ai.endpoint == ""
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"CLOUD_RUNTIME_FLAG": "on"})
+
+        assert exc_info.value.env_var_name == "CLOUD_RUNTIME_FLAG"
+
+    def test_three_level_tree_protects_the_deepest_section(self) -> None:
+        class CloudAiLlm(DotEnvConfig):
+            env_prefix = "CLOUD_AI_LLM_"
+            model: str = Field(default="")
+
+        class CloudAi(DotEnvConfig):
+            env_prefix = "CLOUD_AI_"
+            endpoint: str = Field(default="")
+            llm: CloudAiLlm = Field(default_factory=CloudAiLlm)
+
+        class Cloud(DotEnvConfig):
+            env_prefix = "CLOUD_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"CLOUD_"})
+            ai: CloudAi = Field(default_factory=CloudAi)
+
+        config = Cloud.load_from_dict({"CLOUD_OWNER": "platform"})
+
+        assert config.ai.llm.model == ""
+        for candidate in ("CLOUD_AI_ENDPOIT", "CLOUD_AI_LLM_MDOEL"):
+            with pytest.raises(UnknownFieldError) as exc_info:
+                Cloud.load_from_dict({candidate: "1"})
+
+            assert exc_info.value.env_var_name == candidate
+
+    def test_exact_ignored_var_stays_unconditional_inside_a_specific_section(self) -> None:
+        """Name exemptions do not compare lengths; a broad prefix never narrows them."""
+
+        class CloudAi(DotEnvConfig):
+            env_prefix = "CLOUD_AI_"
+            endpoint: str = Field(default="")
+
+        class Cloud(DotEnvConfig):
+            env_prefix = "CLOUD_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"CLOUD_"})
+            extra_ignored_vars = frozenset({"CLOUD_AI_LEGACY_ENDPOINT"})
+            ai: CloudAi = Field(default_factory=CloudAi)
+
+        config = Cloud.load_from_dict({"CLOUD_AI_LEGACY_ENDPOINT": "grpc://ai"})
+
+        assert config.ai.endpoint == ""
+
+    def test_warn_policy_applies_the_same_specificity(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _cloud_tree("warn", frozenset({"CLOUD_"}))
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load_from_dict({"CLOUD_AI_ENDPOIT": "hunter2", "CLOUD_OTHER": "on"})
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert "CLOUD_AI_ENDPOIT" in message
+        assert "CLOUD_OTHER" not in message
+        assert "hunter2" not in message
+
+    def test_environment_load_reports_a_more_specific_typo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        monkeypatch.setenv("CLOUD_AI_ENDPOIT", "1")
+        monkeypatch.setenv("CLOUD_OTHER", "2")
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+
+    def test_dotfile_load_reports_a_more_specific_typo(self, tmp_path: Path) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+        (tmp_path / ".env").write_text("CLOUD_AI_ENDPOIT=1\nCLOUD_OTHER=2\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(env_dir=tmp_path, read_environ=False)
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+
+    def test_introspection_still_lists_every_declared_section(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        assert config_cls.env_prefixes() == frozenset({"CLOUD_", "CLOUD_AI_"})
+
+
 class TestIgnoredPrefixesInheritance:
     def test_inherited_when_omitted(self) -> None:
         class Base(DotEnvConfig):
@@ -1795,19 +2344,19 @@ class TestIgnoredPrefixesDeclaration:
         with pytest.raises(TypeError, match="extra_ignored_prefixes"):
             # Deliberately invalid values: exercise the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_prefixes = declared  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_prefixes = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_generator_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="extra_ignored_prefixes"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_prefixes = (name for name in ["APP_OTEL_"])  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_prefixes = (name for name in ["APP_OTEL_"])  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     def test_non_str_entry_is_rejected_at_class_definition(self) -> None:
         with pytest.raises(TypeError, match="entries must be str"):
             # Deliberately invalid value: exercises the class-definition guard.
             class Config(DotEnvConfig):
-                extra_ignored_prefixes = frozenset({1})  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+                extra_ignored_prefixes = frozenset({1})  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]
 
     @pytest.mark.parametrize(
         "entry",
@@ -1820,15 +2369,133 @@ class TestIgnoredPrefixesDeclaration:
             class Config(DotEnvConfig):
                 extra_ignored_prefixes = frozenset({entry})
 
-    def test_annotated_declaration_is_not_discovered_as_a_field(self) -> None:
+    def test_declaration_is_not_discovered_as_a_field(self) -> None:
         class Config(DotEnvConfig):
             env_prefix = "APP_"
             extra_policy = "forbid"
-            extra_ignored_prefixes: frozenset[str] = frozenset({"APP_OTEL_"})
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
             port: int = Field(default=1)
 
         assert Config.load_from_dict({"APP_OTEL_TRACE": "on"}).port == 1
         assert "extra_ignored_prefixes" not in Config.get_fields()
 
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the prefix allowlist's declaration guard."""
+
+        class InvalidIgnoredPrefixes:
+            extra_ignored_prefixes = ("APP_OTEL_",)
+
+        with pytest.raises(TypeError, match="extra_ignored_prefixes"):
+
+            class Config(InvalidIgnoredPrefixes, DotEnvConfig):
+                pass
+
     def test_base_default_is_empty(self) -> None:
         assert DotEnvConfig.extra_ignored_prefixes == frozenset()
+
+
+class _AssembledAiSection(DotEnvConfig):
+    """The most specific declared section in the assembled tree."""
+
+    env_prefix = "CLOUD_AI_"
+    endpoint: str = Field(default="")
+
+
+class _AssembledCloudSection(DotEnvConfig):
+    """A broad `CLOUD_` section with its own literal prefix exemption."""
+
+    env_prefix = "CLOUD_"
+    extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset({"CLOUD_"})
+    region: str = Field(default="eu")
+    ai: _AssembledAiSection = Field(default_factory=_AssembledAiSection)
+
+
+class _AssembledConfig(DotEnvConfig):
+    """A mixed empty-prefix root exercising every setting together."""
+
+    env_prefix: ClassVar[str] = ""
+    strip_strings: ClassVar[bool] = True
+    extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "forbid"
+    extra_policy_scope: ClassVar[Literal["all", "dotenv"]] = "dotenv"
+    extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset({"CLOUD_AI_OTEL_"})
+
+    debug: bool = Field(default=False)
+    cloud: _AssembledCloudSection = Field(default_factory=_AssembledCloudSection)
+
+
+class TestAssembledScopePolicyAndPrefixes:
+    """Every setting works together through the real entry points."""
+
+    def test_load_reads_every_section_with_ambient_keys_out_of_scope(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AMBIENT_ONLY", "1")
+        # An ambient key inside the tree's prefixes is outside a dotenv-only scan.
+        monkeypatch.setenv("CLOUD_AI_TYPO", "1")
+        (tmp_path / ".env").write_text(
+            "DEBUG=true\n"
+            "CLOUD_REGION=  eu-west  \n"
+            "CLOUD_AI_ENDPOINT=https://ai.internal\n"
+            "CLOUD_OTHER=shared\n"
+            "CLOUD_AI_OTEL_TRACE=1\n"
+        )
+
+        config = _AssembledConfig.load(env_dir=tmp_path)
+
+        assert config.debug is True
+        assert config.cloud.region == "eu-west"
+        assert config.cloud.ai.endpoint == "https://ai.internal"
+        assert config.field_sources["debug"] == "dotenv"
+        assert config.cloud.field_sources["region"] == "dotenv"
+
+    def test_broad_ignore_does_not_hide_a_more_specific_section(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("CLOUD_OTHER=shared\nCLOUD_AI_ENDPOIT=typo\n")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            _AssembledConfig.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+
+    def test_reload_rereads_the_dotfiles_without_scanning_ambient_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text("CLOUD_REGION=eu\n")
+        config = _AssembledConfig.load(env_dir=tmp_path)
+
+        monkeypatch.setenv("AMBIENT_ONLY", "1")
+        dotenv_path.write_text("CLOUD_REGION=us\nCLOUD_OTHER=shared\n")
+        config.reload()
+
+        assert config.cloud.region == "us"
+
+    def test_cached_reuses_a_dotenv_scoped_load(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AMBIENT_ONLY", "1")
+        (tmp_path / ".env").write_text("DEBUG=true\n")
+        _AssembledConfig.reset_cached()
+
+        try:
+            config = _AssembledConfig.cached(env_dir=tmp_path)
+
+            assert config.debug is True
+            assert _AssembledConfig.cached() is config
+        finally:
+            _AssembledConfig.reset_cached()
+
+    def test_dict_load_checks_the_callers_keys_with_the_same_prefix_rule(self) -> None:
+        with pytest.raises(UnknownFieldError) as exc_info:
+            _AssembledConfig.load_from_dict({"CLOUD_AI_ENDPOIT": "typo"})
+
+        assert exc_info.value.env_var_name == "CLOUD_AI_ENDPOIT"
+
+        loaded = _AssembledConfig.load_from_dict(
+            {
+                "DEBUG": "true",
+                "CLOUD_AI_ENDPOINT": "https://ai.internal",
+                "CLOUD_OTHER": "shared",
+            }
+        )
+        assert loaded.debug is True
+        assert loaded.cloud.ai.endpoint == "https://ai.internal"

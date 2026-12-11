@@ -15,6 +15,7 @@ from dotenvmodel import (
     Field,
     MissingFieldError,
     TypeCoercionError,
+    UnknownFieldError,
     ValidationError,
     ValidatorContext,
     field_validator,
@@ -412,7 +413,7 @@ class TestReload:
             name: str = Field()
 
         class Outer(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             inner: Inner = Field()
 
         monkeypatch.setenv("INNER_NAME", "  first  ")
@@ -436,9 +437,9 @@ class TestReload:
 
         class Root(DotEnvConfig):
             env_prefix = "NEST_"
-            strip_strings: bool = True
-            url_unquote_secrets: bool = False
-            interpolate_values: bool = False
+            strip_strings = True
+            url_unquote_secrets = False
+            interpolate_values = False
             section: Section = Field(default_factory=Section)
 
         monkeypatch.setenv("NEST_BASE", "resolved")
@@ -476,12 +477,12 @@ class TestReload:
 
         class Middle(DotEnvConfig):
             env_prefix = "MID_"
-            url_unquote_secrets: bool = False
+            url_unquote_secrets = False
             leaf: Leaf = Field(default_factory=Leaf)
 
         class Root(DotEnvConfig):
             env_prefix = "ROOT_"
-            strip_strings: bool = True
+            strip_strings = True
             middle: Middle = Field(default_factory=Middle)
 
         monkeypatch.setenv("LEAF_NAME", "  one  ")
@@ -515,7 +516,7 @@ class TestReload:
             port: int = Field()
 
         class Root(DotEnvConfig):
-            strip_strings: bool = True
+            strip_strings = True
             section: Section = Field(default_factory=Section)
 
         monkeypatch.setenv("FAIL_SEC_NAME", "  initial  ")
@@ -553,7 +554,7 @@ class TestReload:
 
         class Root(DotEnvConfig):
             env_prefix = "LIVE_ROOT_"
-            strip_strings: bool = True
+            strip_strings = True
             middle: Middle = Field(default_factory=Middle)
 
         monkeypatch.setenv("LIVE_LEAF_NAME", "  padded  ")
@@ -1698,3 +1699,41 @@ class TestReloadOptionalSectionOverrides:
         assert activated.cache.host == "from-with-overrides"
         assert activated.cache.field_sources["host"] == "override"
         assert inactive.cache is None
+
+
+class TestReloadExtraPolicyScope:
+    """A dotenv-only unknown-key scan is replayed and rolled back by reload()."""
+
+    def test_reload_does_not_scan_new_ambient_keys(self, tmp_path: Path, monkeypatch) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text("PORT=8000\n")
+        config = Config.load(env_dir=tmp_path)
+
+        monkeypatch.setenv("PORT_TYPO", "1")
+        dotenv_path.write_text("PORT=9000\n")
+        config.reload()
+
+        assert config.port == 9000
+
+    def test_reload_rolls_back_when_a_dotfile_typo_appears(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        dotenv_path = tmp_path / ".env"
+        dotenv_path.write_text("PORT=8000\n")
+        config = Config.load(env_dir=tmp_path)
+        before = dict(vars(config))
+
+        dotenv_path.write_text("PORT=9000\nPORT_TYPO=1\n")
+        with pytest.raises(UnknownFieldError):
+            config.reload()
+
+        assert vars(config) == before
+        assert config.port == 8000

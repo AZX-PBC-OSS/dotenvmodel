@@ -221,7 +221,7 @@ class TestSelectorClassSetting:
 
             class Config(DotEnvConfig):
                 # Deliberately invalid value: exercises the class-definition guard.
-                env_selector_var: int = 123  # type: ignore[assignment]  # ty: ignore[incompatible-attribute-override]
+                env_selector_var: int = 123  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]
                 value: str = Field(default="x")
 
     def test_empty_string_setting_rejected_at_class_definition(self) -> None:
@@ -229,4 +229,15 @@ class TestSelectorClassSetting:
 
             class Config(DotEnvConfig):
                 env_selector_var = ""
+                value: str = Field(default="x")
+
+    def test_invalid_setting_from_a_plain_mixin_is_rejected(self) -> None:
+        """A reused mixin must not bypass the selector's declaration guard."""
+
+        class InvalidSelector:
+            env_selector_var = ""
+
+        with pytest.raises(TypeError, match="env_selector_var"):
+
+            class Config(InvalidSelector, DotEnvConfig):
                 value: str = Field(default="x")

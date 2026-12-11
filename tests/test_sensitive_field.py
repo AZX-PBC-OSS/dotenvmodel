@@ -365,7 +365,7 @@ class TestSensitiveDsnCarveOut:
         """`FieldInfo.with_class_defaults()` preserves `sensitive=True` on copied fields."""
 
         class Config(DotEnvConfig):
-            interpolate_values: bool = False
+            interpolate_values = False
             token: str = Field(min_length=20, sensitive=True)
 
         with pytest.raises(ConstraintViolationError) as exc_info:

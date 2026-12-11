@@ -17,7 +17,7 @@
 - **File Export**: Save documentation directly to files for integration with build tools and wikis
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
-- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables in the config's prefix scope, with `extra_ignored_vars` exempting known non-field names and `extra_ignored_prefixes` exempting whole shared namespaces
+- **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables selected for the load's unknown-key scan, with `extra_ignored_vars` exempting known non-field names, `extra_ignored_prefixes` exempting whole shared namespaces, and `extra_policy_scope` limiting the check to the `.env` files while the process environment still supplies values
 - **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions
 - **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
@@ -463,7 +463,7 @@ Set `strip_strings = True` on the class to strip every string-like field by defa
 
 ```python
 class Config(DotEnvConfig):
-    strip_strings: bool = True
+    strip_strings = True
 
     name: str = Field()  # stripped (inherits class setting)
     literal: str = Field(strip=False)  # per-field override wins
@@ -481,8 +481,8 @@ Two tri-state options disable dotenvmodel's secret-altering transformations, eac
 
 ```python
 class Config(DotEnvConfig):
-    url_unquote_secrets: bool = False  # keep SecretStr values percent-encoded
-    interpolate_values: bool = True  # default: resolve ${VAR} references
+    url_unquote_secrets = False  # keep SecretStr values percent-encoded
+    interpolate_values = True  # default: resolve ${VAR} references
 
     api_key: SecretStr = Field()  # "p%40ss" stays encoded
     encoded_key: SecretStr = Field(url_unquote=True)  # this one is URL-encoded
@@ -1332,6 +1332,8 @@ config = DatabaseConfig.load_from_dict(
 )
 ```
 
+`DotEnvConfig`'s class-level settings — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, and `extra_ignored_prefixes` — are declared as `ClassVar[...]`. Override one with an unannotated assignment (as above) or a matching `ClassVar[...]` annotation. The instance-attribute spelling (`env_prefix: str = "DB_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. See [Overriding the Built-in Class-Level Knobs](docs/guides/fields.md#overriding-the-built-in-class-level-knobs).
+
 ### Prefix Behavior
 
 - **Automatic Uppercasing**: Field names are automatically uppercased and prefixed
@@ -1364,7 +1366,7 @@ config = DatabaseConfig.load_from_dict(
 
 ### Strict Unknown-Key Handling
 
-Set `extra_policy` to have the load check every variable in the class's prefix scope against the declared field inputs:
+Set `extra_policy` to have the load check its selected candidate keys against the declared field inputs:
 
 ```python
 class AppConfig(DotEnvConfig):
@@ -1385,7 +1387,19 @@ except UnknownFieldError as e:
 - `"warn"` logs one sorted, values-free warning per load naming every unknown variable.
 - `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`.
 
-The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy needs prefix scope when the load reads the process environment: either a non-empty root `env_prefix`, or an empty-prefix root container with at least one prefixed child section, where every leaf sits under a prefixed child section or declares a non-empty alias — so unrelated ambient variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
+The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy needs prefix scope when the scan includes the process environment (the default `extra_policy_scope = "all"`): either a non-empty root `env_prefix`, or an empty-prefix root container with at least one prefixed child section, where every leaf sits under a prefixed child section or declares a non-empty alias — so unrelated ambient variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
+
+`extra_policy_scope` decides which sources the scan checks. The default `"all"` checks the process environment (when read) and the `.env` files. Set it to `"dotenv"` to check only the `.env` files and the keys of a `load_from_dict()` dict, which lets an unprefixed config keep `read_environ=True` and enforce a strict policy on its own dotfiles:
+
+```python
+class AppConfig(DotEnvConfig):
+    extra_policy = "forbid"
+    extra_policy_scope = "dotenv"  # check .env* only; still read os.environ values
+
+    port: int = Field(default=8000)
+```
+
+Process environment values, `override`, `${VAR}` interpolation, and `field_sources` provenance are unaffected — only the checked candidate set narrows. The root class's setting governs its load, a nested section's own value is inert until that section is loaded directly, and `find_unknown_env_vars()` uses its own `read_environ` / `read_dotfiles` arguments instead. An invalid value fails at class-definition time.
 
 When the prefix is shared with variables the model does not own — an orchestration flag, a runtime toggle, a `${VAR}` interpolation helper — exempt their exact names instead of disabling the policy (matching is exact and case-sensitive, so genuine typos still raise):
 
@@ -1412,7 +1426,7 @@ class AppConfig(DotEnvConfig):
     port: int = Field(default=8000)
 ```
 
-`extra_ignored_prefixes` follows the same inheritance, nesting, validation, and display rules as `extra_ignored_vars`, and matching is a literal, case-sensitive prefix test. It only narrows the scan: it never supplies the prefix scope a strict policy requires.
+`extra_ignored_prefixes` follows the same inheritance, nesting, validation, and display rules as `extra_ignored_vars`, and matching is a literal, case-sensitive prefix test. An entry only exempts a variable when it is at least as long as the most specific `env_prefix` that variable also matches, so a broad `"APP_"` never hides a typo inside a more-specific `APP_DB_` section while `"APP_OTEL_"` still covers its own namespace. It only narrows the scan: it never supplies the prefix scope a strict policy requires.
 
 ### Multiple Config Classes with Different Prefixes
 
@@ -1563,7 +1577,7 @@ except ConstraintViolationError as e:
 
 ### Unknown Environment Variable
 
-Raised by `extra_policy = "forbid"` when a variable in the config's prefix scope matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
+Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
 
 ```python
 try:
@@ -1786,9 +1800,9 @@ class LegacyNestedSection(DotEnvConfig):
     env_prefix = "LEGACY_"
 
     # Restore standalone defaults for the whole nested section:
-    strip_strings: bool = False
-    url_unquote_secrets: bool = True
-    interpolate_values: bool = True
+    strip_strings = False
+    url_unquote_secrets = True
+    interpolate_values = True
 
     token: SecretStr = Field()
     raw_value: str = Field()

@@ -260,10 +260,19 @@ class ConfigEnvSchema:
             selector variable.
         dict_field_names: Every leaf's Python field name, which
             `load_from_dict()` accepts as a fallback to its env-var names.
-        prefixes: The distinct non-empty `env_prefix` values in the tree,
-            sorted. Candidate keys are in scope when they start with one of
-            them; an empty tuple means the tree declares no prefix anywhere,
-            so every key of a config-owned source is in scope.
+        owned_prefixes: Every non-empty `env_prefix` declared anywhere in the
+            tree(s), sorted, independent of `unscoped`. Both candidate scoping
+            (when `unscoped` is false) and exemption specificity compare
+            against these, so a broad `extra_ignored_prefixes` entry cannot
+            shadow a more-specific declared section, and merging never erases
+            them.
+        unscoped: Whether the tree has no usable candidate boundary of its own,
+            so every candidate is in scope. True when the tree declares no
+            prefix at all, or when the root has an empty `env_prefix` and also
+            keeps at least one leaf that reads an unprefixed variable — a
+            mixed root whose bare leaves and prefixed children both need
+            scanning. A purely prefixed container of prefixed child sections
+            stays scoped.
         ignored_vars: The exact, full environment-variable names every
             visited config class in the tree allowlists through
             `extra_ignored_vars`. They are recognised inputs even though no
@@ -271,8 +280,10 @@ class ConfigEnvSchema:
         ignored_prefixes: The distinct `extra_ignored_prefixes` values every
             visited config class in the tree allowlists, sorted. A candidate
             starting with one of them is a recognised input even though no
-            field reads it; matching is literal and case-sensitive. These are
-            exemptions only — they never join `prefixes`, so they cannot
+            field reads it; matching is literal and case-sensitive, and the
+            longest match against `owned_prefixes` decides, so a broad entry
+            never shadows a more-specific declared section. These are
+            exemptions only — they never join `owned_prefixes`, so they cannot
             supply the prefix scope a strict `extra_policy` requires.
         unprefixed_field_names: The dotted Python paths of every leaf that
             resolves an unprefixed environment variable — its owning class
@@ -286,7 +297,8 @@ class ConfigEnvSchema:
 
     env_names: frozenset[str]
     dict_field_names: frozenset[str]
-    prefixes: tuple[str, ...]
+    owned_prefixes: tuple[str, ...]
+    unscoped: bool
     ignored_vars: frozenset[str]
     ignored_prefixes: tuple[str, ...]
     unprefixed_field_names: tuple[str, ...]
@@ -300,24 +312,28 @@ def merge_env_schemas(schemas: Sequence[ConfigEnvSchema]) -> ConfigEnvSchema:
     a variable read by any sibling is known, so only a key no sibling reads is
     unknown.
 
-    Scope is merged conservatively. If **any** input tree declares no
-    `env_prefix` anywhere, the merged schema has no scope either (`prefixes` is
-    empty), which puts every candidate in scope: a prefixed sibling must never
-    narrow the scan and hide the unprefixed sibling's unknown keys. Only when
-    every input tree brings a prefix does the merged scope become the sorted
-    union of them.
+    Scope is merged conservatively. If **any** input tree is unscoped — it
+    declares no `env_prefix` anywhere, or mixes a bare leaf with prefixed
+    children — the merged schema is unscoped too (`unscoped` is `True`), which
+    puts every candidate in scope: a prefixed sibling must never narrow the
+    scan and hide the unscoped sibling's unknown keys. Only when every input
+    tree brings a scope does candidate filtering restrict candidates to
+    `owned_prefixes`. `owned_prefixes` is always the sorted union of every
+    input's declared prefixes, so exemptions still compare against the most
+    specific section any sibling declares.
 
     Args:
         schemas: The trees' schemas, in any order. An empty sequence merges to
-            an empty schema rather than raising.
+            an empty, unscoped schema rather than raising.
 
     Returns:
         One `ConfigEnvSchema` holding the union of every name, distinction, and
-        exemption. `prefixes` is `()` when any input is unscoped.
+        exemption. `unscoped` is `True` when any input is unscoped or no prefix
+        is declared; `owned_prefixes` always keeps every declared prefix.
     """
     env_names: set[str] = set()
     dict_field_names: set[str] = set()
-    prefixes: set[str] = set()
+    owned_prefixes: set[str] = set()
     ignored_vars: set[str] = set()
     ignored_prefixes: set[str] = set()
     unprefixed_field_names: set[str] = set()
@@ -326,19 +342,21 @@ def merge_env_schemas(schemas: Sequence[ConfigEnvSchema]) -> ConfigEnvSchema:
     for schema in schemas:
         env_names.update(schema.env_names)
         dict_field_names.update(schema.dict_field_names)
+        owned_prefixes.update(schema.owned_prefixes)
         ignored_vars.update(schema.ignored_vars)
         ignored_prefixes.update(schema.ignored_prefixes)
         unprefixed_field_names.update(schema.unprefixed_field_names)
-        prefixes.update(schema.prefixes)
-        # A tree with no prefix anywhere has no boundary of its own, so a
-        # merged scan cannot use its siblings' prefixes to hide its keys.
-        if not schema.prefixes:
+        # A tree with no boundary of its own cannot borrow its siblings'
+        # prefixes to hide its keys, so the merged scan is unscoped too.
+        if schema.unscoped or not schema.owned_prefixes:
             unscoped = True
 
+    owned = tuple(sorted(owned_prefixes))
     return ConfigEnvSchema(
         env_names=frozenset(env_names),
         dict_field_names=frozenset(dict_field_names),
-        prefixes=() if unscoped else tuple(sorted(prefixes)),
+        owned_prefixes=owned,
+        unscoped=unscoped or not owned,
         ignored_vars=frozenset(ignored_vars),
         ignored_prefixes=tuple(sorted(ignored_prefixes)),
         unprefixed_field_names=tuple(sorted(unprefixed_field_names)),
@@ -356,11 +374,13 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
     of every leaf that would read an unprefixed variable, so a strict
     `extra_policy` on an empty-prefix root can reject exactly those leaves
     from the same pass. Each class's `extra_ignored_prefixes` joins the tree's
-    exemptions alongside its `extra_ignored_vars` names.
+    exemptions alongside its `extra_ignored_vars` names. One pass therefore
+    yields both the tree's candidate scope and every prefix it declares, so
+    exemption specificity never needs a second walk.
     """
     names: set[str] = set()
     dict_field_names: set[str] = set()
-    prefixes: set[str] = set()
+    declared_prefixes: set[str] = set()
     ignored_vars: set[str] = set()
     ignored_prefixes: set[str] = set()
     unprefixed_field_names: set[str] = set()
@@ -376,7 +396,7 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         path=(),
         ancestors=(config_cls,),
         recursive=True,
-        prefixes=prefixes,
+        declared_prefixes=declared_prefixes,
         ignored_vars=ignored_vars,
         ignored_prefixes=ignored_prefixes,
         unprefixed_field_names=unprefixed_field_names,
@@ -384,10 +404,15 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
         names.update(leaf.env_vars)
         dict_field_names.add(leaf.field_name)
 
+    owned = tuple(sorted(declared_prefixes))
     return ConfigEnvSchema(
         env_names=frozenset(names),
         dict_field_names=frozenset(dict_field_names),
-        prefixes=tuple(sorted(prefixes)),
+        owned_prefixes=owned,
+        # A tree has no boundary of its own when it declares no prefix
+        # anywhere, or when an empty-prefix root keeps bare leaves next to its
+        # prefixed children, so those bare names are in scope too.
+        unscoped=not owned or (not config_cls.env_prefix and bool(unprefixed_field_names)),
         ignored_vars=frozenset(ignored_vars),
         ignored_prefixes=tuple(sorted(ignored_prefixes)),
         unprefixed_field_names=tuple(sorted(unprefixed_field_names)),
@@ -404,18 +429,30 @@ def filter_unknown_env_vars(
     """Return the candidate keys no field in *schema*'s tree recognises, sorted.
 
     The single unknown-key filter. A candidate survives when it is inside the
-    tree's prefix scope and is neither a variable some leaf reads nor a name or
-    prefix the tree exempts. Scope is the union of the tree's non-empty
-    `env_prefix` values; a tree with none has no scope to filter by, so every
-    candidate is in scope (callers operating on the shared, unbounded process
-    environment gate that case with `validate_strict_policy_scope()`).
+    tree's candidate scope and is neither a variable some leaf reads nor a name
+    or prefix the tree exempts. Scope is the union of the tree's non-empty
+    `env_prefix` values, or an `unscoped` tree; a tree with none has no scope to
+    filter by, so every candidate is in scope (callers operating on the shared,
+    unbounded process environment gate that case with
+    `validate_strict_policy_scope()`).
 
     Exemptions match literally and case-sensitively: a name is recognised by
     exact equality, a prefix by `str.startswith`, with no case folding,
-    stripping, or globbing. The *extra* arguments add exemptions from the
-    caller on top of the tree's own declarations — they never widen the scope
-    prefixes, so they cannot make a strict `extra_policy` look scoped, and
-    they cannot exempt a key from being read by the field that owns it.
+    stripping, or globbing. A name exemption is unconditional. A prefix
+    exemption is not: it follows Longest-Prefix-Wins specificity, so a broad
+    entry cannot shadow a more-specific section the tree declares. A candidate
+    is exempt when the longest `extra_ignored_prefixes` entry it starts with
+    (from the class or the caller) is at least as long as the longest declared
+    `env_prefix` it starts with. A tie exempts, so an entry equal to the
+    matching section's prefix still covers that section's own variables (an SDK
+    namespace under `APP_OTEL_` wins over `APP_`, while `APP_` does not win over
+    `APP_DB_`). An entry shorter than the section it sits under exempts
+    nothing, which is what stops `CLOUD_` from hiding typos under a declared
+    `CLOUD_AI_` section. The *extra* arguments add exemptions from the caller
+    on top of the tree's own declarations and follow the same rule — they never
+    widen the scope prefixes, so they cannot make a strict `extra_policy` look
+    scoped, and they cannot exempt a key from being read by the field that owns
+    it.
 
     Keys only: no value is ever read, so a secret sitting in an unknown
     variable cannot reach a log line or an exception.
@@ -432,16 +469,36 @@ def filter_unknown_env_vars(
     Returns:
         The unknown keys, sorted for a deterministic report.
     """
-    scope = schema.prefixes
+    scope = () if schema.unscoped else schema.owned_prefixes
     recognized = schema.env_names | schema.ignored_vars | frozenset(extra_ignored_vars)
-    exempt_prefixes = tuple(sorted({*schema.ignored_prefixes, *extra_ignored_prefixes}))
-    return sorted(
-        name
-        for name in set(candidates)
-        if (not scope or name.startswith(scope))
-        and name not in recognized
-        and not name.startswith(exempt_prefixes)
-    )
+    # Longest first, so the first match is the most specific declaration. Both
+    # sides are ordered once for the whole call rather than per candidate.
+    owned_desc = _longest_first(schema.owned_prefixes)
+    exempt_desc = _longest_first((*schema.ignored_prefixes, *extra_ignored_prefixes))
+
+    unknown: set[str] = set()
+    for name in set(candidates) - recognized:
+        if scope and not name.startswith(scope):
+            continue
+        exempt_length = _longest_match(name, exempt_desc)
+        if exempt_length and exempt_length >= _longest_match(name, owned_desc):
+            continue
+        unknown.add(name)
+    return sorted(unknown)
+
+
+def _longest_first(prefixes: Iterable[str]) -> tuple[str, ...]:
+    """Order *prefixes* longest-first so the first match is the most specific."""
+    return tuple(sorted(set(prefixes), key=lambda prefix: (-len(prefix), prefix)))
+
+
+def _longest_match(name: str, prefixes: tuple[str, ...]) -> int:
+    """Return the length of the longest prefix in *prefixes* that *name* starts with.
+
+    Zero when none matches, which reads as "no declaration at this length" so
+    callers can compare lengths directly.
+    """
+    return next((len(prefix) for prefix in prefixes if name.startswith(prefix)), 0)
 
 
 def validate_strict_policy_scope(
@@ -449,6 +506,7 @@ def validate_strict_policy_scope(
     schema: ConfigEnvSchema,
     *,
     subject: str,
+    suggest_dotenv_scope: bool = False,
 ) -> None:
     """Reject a tree whose namespace check has no prefix scope to bound it.
 
@@ -462,10 +520,11 @@ def validate_strict_policy_scope(
     prefixed section or declares a non-empty alias).
 
     Callers decide *whether* the check applies — a dotfile-only load and a
-    dict load have caller-bounded candidates — and pass *subject* to say why
-    the scope is required in their own terms, so one predicate serves both a
-    strict `extra_policy` load and a namespace inspection without either
-    misreporting the other's reason.
+    dict load have caller-bounded candidates, and an `extra_policy_scope`
+    restricted to dotfiles excludes the unbounded ambient layer — and pass
+    *subject* to say why the scope is required in their own terms, so one
+    predicate serves both a strict `extra_policy` load and a namespace
+    inspection without either misreporting the other's reason.
 
     Args:
         cls: The root config class whose tree is being loaded or inspected.
@@ -473,6 +532,11 @@ def validate_strict_policy_scope(
         subject: The predicate clause that follows the class name, explaining
             why the tree needs scope — for example
             `"sets extra_policy='forbid'"`.
+        suggest_dotenv_scope: Whether to append a hint naming
+            `extra_policy_scope='dotenv'` as the way to keep reading the
+            process environment for values while checking only the config's
+            own dotfiles. A namespace inspection never sets it, because that
+            scan is controlled by its own arguments rather than by the class.
 
     Raises:
         ValueError: If *cls* has no `env_prefix` and the tree declares either
@@ -480,14 +544,20 @@ def validate_strict_policy_scope(
     """
     if cls.env_prefix:
         return
-    if not schema.prefixes:
+    hint = (
+        " To check only the config's own .env files while still reading the process "
+        "environment for values, set extra_policy_scope='dotenv'."
+        if suggest_dotenv_scope
+        else ""
+    )
+    if not schema.owned_prefixes:
         raise ValueError(
             f"{cls.__name__} {subject} but has no env_prefix. Unknown-key handling "
             "needs a non-empty env_prefix somewhere in the config tree whenever "
             f"read_environ=True: set it on {cls.__name__} itself (for example "
             "env_prefix='APP_') or on the nested config sections that hold its "
-            "fields; only caller-bounded candidates (a dict load, or "
-            "read_environ=False) can be checked without one."
+            "fields; caller-bounded candidates (a dict load, or "
+            f"read_environ=False) can be checked without one.{hint}"
         )
     if schema.unprefixed_field_names:
         unprefixed = ", ".join(schema.unprefixed_field_names)
@@ -496,7 +566,7 @@ def validate_strict_policy_scope(
             "but these fields would read unprefixed environment variables, so there is "
             f"no prefix scope for them: {unprefixed}. Give each one an explicit alias, "
             "move them into a nested config section with its own env_prefix, or set a "
-            "root env_prefix."
+            f"root env_prefix.{hint}"
         )
 
 
@@ -696,7 +766,7 @@ def _walk(
     ancestors: tuple[type[DotEnvConfig], ...],
     recursive: bool,
     include_nested_sections: bool = False,
-    prefixes: set[str] | None = None,
+    declared_prefixes: set[str] | None = None,
     ignored_vars: set[str] | None = None,
     ignored_prefixes: set[str] | None = None,
     unprefixed_field_names: set[str] | None = None,
@@ -708,8 +778,8 @@ def _walk(
     # source `_load_fields` reads — so describe output never emits rows that
     # runtime loading would ignore (e.g. a `get_fields()` override's extras).
     prefix = config_cls.env_prefix
-    if prefixes is not None and prefix:
-        prefixes.add(prefix)
+    if declared_prefixes is not None and prefix:
+        declared_prefixes.add(prefix)
     if ignored_vars is not None:
         ignored_vars.update(config_cls.extra_ignored_vars)
     if ignored_prefixes is not None:
@@ -737,7 +807,7 @@ def _walk(
                 ancestors=(*ancestors, section_cls),
                 recursive=recursive,
                 include_nested_sections=include_nested_sections,
-                prefixes=prefixes,
+                declared_prefixes=declared_prefixes,
                 ignored_vars=ignored_vars,
                 ignored_prefixes=ignored_prefixes,
                 unprefixed_field_names=unprefixed_field_names,

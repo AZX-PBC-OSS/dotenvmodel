@@ -211,19 +211,35 @@ _BOOL_CLASS_SETTINGS = (
     "interpolate_values",
     "allow_non_finite",
 )
+# The class-level settings declaring a closed set of strings, with the values
+# each accepts. A typo ("forbide") would otherwise fall through to an
+# unintended branch — the strictest one, for extra_policy.
+# Must match the Literal[...] declarations on DotEnvConfig.
+_STRING_CLASS_SETTINGS: Final[Mapping[str, tuple[str, ...]]] = {
+    "extra_policy": ("ignore", "warn", "forbid"),
+    "extra_policy_scope": ("all", "dotenv"),
+}
 _CLASS_SETTINGS = frozenset(
     (
         "env_prefix",
         "env_selector_var",
-        "extra_policy",
         "extra_ignored_vars",
         "extra_ignored_prefixes",
+        *_STRING_CLASS_SETTINGS,
         *_BOOL_CLASS_SETTINGS,
     )
 )
 # The class-level allowlists the unknown-key scan consults. Both are validated
 # by the same rules, so the declaration contract has one implementation.
 _EXTRA_IGNORED_SETTINGS = ("extra_ignored_vars", "extra_ignored_prefixes")
+
+
+def _render_allowed_values(allowed: tuple[str, ...]) -> str:
+    """Render a closed set of accepted settings values for an error message."""
+    quoted = [repr(value) for value in allowed]
+    if len(quoted) <= 2:
+        return " or ".join(quoted)
+    return f"{', '.join(quoted[:-1])}, or {quoted[-1]}"
 
 
 def _validate_extra_ignored_entries(setting_name: str, raw: object) -> None:
@@ -976,9 +992,12 @@ class ConfigMeta(type):
     field's resolved type cannot constrain.
     """
 
-    # Installed per-class in __new__ (namespace["_fields"]); declared here so
-    # classes using this metaclass expose it to type checkers.
+    # Declared here so classes using this metaclass expose these attributes to
+    # type checkers. _fields is installed per class in __new__; env_prefix and
+    # env_selector_var come from DotEnvConfig or an override.
     _fields: dict[str, tuple[Any, FieldInfo]]
+    env_prefix: ClassVar[str]
+    env_selector_var: ClassVar[str | None]
 
     def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
         fields: dict[str, tuple[Any, FieldInfo]] = {}
@@ -990,39 +1009,6 @@ class ConfigMeta(type):
         # A pydantic validator decorator in the class body would never run;
         # fail fast instead of silently dropping a validation hook.
         _reject_pydantic_validators(namespace)
-
-        # env_selector_var is either absent/None (no selector) or the name of
-        # a process environment variable. An empty name would read no
-        # variable at all, so it is rejected here rather than silently
-        # disabling the tier.
-        if "env_selector_var" in namespace:
-            selector = namespace["env_selector_var"]
-            if selector is not None and (not isinstance(selector, str) or not selector):
-                raise TypeError(
-                    f"env_selector_var must be None or a non-empty str, got "
-                    f"{type(selector).__name__}: {selector!r}"
-                )
-
-        # extra_policy drives whether an unknown key warns, raises, or is
-        # ignored; a typo ("forbide") would otherwise fall through to the
-        # strictest branch and reject keys the author meant to allow.
-        if "extra_policy" in namespace and namespace["extra_policy"] not in (
-            "ignore",
-            "warn",
-            "forbid",
-        ):
-            raise TypeError(
-                f"extra_policy must be 'ignore', 'warn', or 'forbid', got "
-                f"{namespace['extra_policy']!r}"
-            )
-
-        # extra_ignored_vars / extra_ignored_prefixes are the exemptions for
-        # extra_policy's scan. Validate them even under the default "ignore"
-        # policy: each declaration is a class contract, so a malformed one must
-        # never sit dormant until someone flips the policy on.
-        for setting in _EXTRA_IGNORED_SETTINGS:
-            if setting in namespace:
-                _validate_extra_ignored_entries(setting, namespace[setting])
 
         module_globals = _module_globals(namespace)
         localns = _defining_frame_locals(namespace)
@@ -1099,16 +1085,46 @@ class ConfigMeta(type):
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
-        # Validate the effective class-level boolean settings after MRO
-        # assembly. A plain policy mixin's value is inherited without passing
-        # through ConfigMeta itself, so checking only this class's namespace
-        # would let a truthy string silently bypass the declaration contract.
+        # Validate effective class-level settings after MRO assembly. A plain
+        # mixin's value is inherited without passing through ConfigMeta itself,
+        # so checking only this class's namespace would bypass every declaration
+        # contract. env_prefix may be "" (unprefixed) or any string prefix; a
+        # non-str value would either silently bind an unprefixed namespace or
+        # break downstream string composition.
+        prefix: object = cls.env_prefix
+        if not isinstance(prefix, str):
+            raise TypeError(f"env_prefix must be a str, got {type(prefix).__name__}")
+
+        # The selector is either absent/None (no selector) or the name of a
+        # process environment variable; an empty name would silently disable
+        # the tier.
+        selector = cls.env_selector_var
+        if selector is not None and (not isinstance(selector, str) or not selector):
+            raise TypeError(
+                f"env_selector_var must be None or a non-empty str, got "
+                f"{type(selector).__name__}: {selector!r}"
+            )
+
+        # Exemptions remain declaration contracts even under the default
+        # "ignore" policy: a malformed one must not sit dormant until someone
+        # enables the scan.
+        for setting in _EXTRA_IGNORED_SETTINGS:
+            _validate_extra_ignored_entries(setting, getattr(cls, setting))
+
         for setting in _BOOL_CLASS_SETTINGS:
-            if setting not in namespace and not any(hasattr(base, setting) for base in bases):
-                continue
             value = getattr(cls, setting)
             if not isinstance(value, bool):
                 raise TypeError(f"{setting} must be a bool, got {type(value).__name__}: {value!r}")
+
+        for setting, allowed in _STRING_CLASS_SETTINGS.items():
+            value = getattr(cls, setting)
+            # `isinstance` first: an unhashable or non-str value must fail with
+            # this clean TypeError rather than an incidental comparison error.
+            if not isinstance(value, str) or value not in allowed:
+                raise TypeError(
+                    f"{setting} must be {_render_allowed_values(allowed)}, got "
+                    f"{type(value).__name__}: {value!r}"
+                )
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         _reject_mismatched_bound_families(name, fields, own_fields)

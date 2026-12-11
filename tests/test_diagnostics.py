@@ -68,6 +68,22 @@ class _UnprefixedConfig(DotEnvConfig):
     name: str = Field(default="app")
 
 
+class _CloudAiConfig(DotEnvConfig):
+    """The more-specific ``CLOUD_AI_`` section of ``_CloudConfig``."""
+
+    env_prefix = "CLOUD_AI_"
+    endpoint: str = Field(default="")
+
+
+class _CloudConfig(DotEnvConfig):
+    """A ``CLOUD_`` root exempting its whole namespace, with a nested AI section."""
+
+    env_prefix = "CLOUD_"
+    extra_ignored_prefixes = frozenset({"CLOUD_"})
+    region: str = Field(default="eu")
+    ai: _CloudAiConfig = Field(default_factory=_CloudAiConfig)
+
+
 # PEP 695 aliases keep these cross-references lazy, so the cycle is declared
 # the way a user would declare it.
 type _CyclicChild = _CyclicSection | None
@@ -284,6 +300,108 @@ class TestSiblingRecognition:
         )
 
         assert duplicated == single
+
+
+class TestIgnoredPrefixSpecificity:
+    """Scans apply Longest-Prefix-Wins precedence between exemptions and sections.
+
+    A broad ``extra_ignored_prefixes`` entry from a class or from the caller
+    never hides a typo inside a more-specific declared ``env_prefix``, and
+    merging sibling trees keeps every declared prefix for that comparison even
+    when one sibling leaves the merged scan unscoped.
+    """
+
+    def test_caller_prefix_does_not_shadow_a_more_specific_section(self) -> None:
+        reports = find_unknown_env_vars(
+            [_CloudAiConfig],
+            environ={"CLOUD_AI_ENDPOIT": "1"},
+            read_dotfiles=False,
+            extra_ignored_prefixes=["CLOUD_"],
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT"]
+
+    def test_caller_prefix_still_exempts_its_own_namespace(self) -> None:
+        reports = find_unknown_env_vars(
+            [_WorkerConfig],
+            environ={"WORKER_OTHER": "1"},
+            read_dotfiles=False,
+            extra_ignored_prefixes=["WORKER_"],
+        )
+
+        assert reports == []
+
+    def test_class_prefix_and_its_child_prefix_are_compared_by_length(self) -> None:
+        reports = find_unknown_env_vars(
+            [_CloudConfig],
+            environ={"CLOUD_AI_ENDPOIT": "1", "CLOUD_OTHER": "2"},
+            read_dotfiles=False,
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT"]
+
+    def test_caller_child_prefix_overrides_a_class_root_prefix(self) -> None:
+        reports = find_unknown_env_vars(
+            [_CloudConfig],
+            environ={"CLOUD_AI_LEGACY_ENDPOINT": "1"},
+            read_dotfiles=False,
+            extra_ignored_prefixes=["CLOUD_AI_"],
+        )
+
+        assert reports == []
+
+    @pytest.mark.parametrize(
+        "configs",
+        [
+            [_UnprefixedConfig, _CloudConfig, _CloudAiConfig],
+            [_CloudAiConfig, _CloudConfig, _UnprefixedConfig],
+        ],
+        ids=["prefixed-last", "prefixed-first"],
+    )
+    def test_unscoped_merge_keeps_specificity_from_every_sibling(self, configs: list[Any]) -> None:
+        """Collapsing the merged scope must not erase the prefixes LPW compares."""
+        reports = find_unknown_env_vars(
+            configs,
+            environ={
+                "NAME": "app",
+                "CLOUD_AI_ENDPOIT": "1",
+                "CLOUD_OTHER": "2",
+                "OTHER_KEY": "x",
+            },
+            read_dotfiles=False,
+        )
+
+        assert _names(reports) == ["CLOUD_AI_ENDPOIT", "OTHER_KEY"]
+
+    def test_mixed_root_merge_preserves_bare_scope_and_declared_prefixes(self) -> None:
+        class MixedRoot(DotEnvConfig):
+            debug: bool = Field(default=False)
+            cloud: _CloudConfig = Field(default_factory=_CloudConfig)
+
+        assert MixedRoot.env_prefixes() == frozenset({"CLOUD_", "CLOUD_AI_"})
+
+        single = find_unknown_env_vars(
+            [MixedRoot],
+            environ={
+                "DEBG": "1",
+                "CLOUD_AI_ENDPOIT": "1",
+                "CLOUD_OTHER": "2",
+            },
+            read_dotfiles=False,
+        )
+        merged = find_unknown_env_vars(
+            [MixedRoot, _AppConfig],
+            environ={
+                "DEBG": "1",
+                "APP_TYPO": "1",
+                "CLOUD_AI_ENDPOIT": "1",
+                "CLOUD_OTHER": "2",
+            },
+            read_dotfiles=False,
+        )
+
+        assert _names(single) == ["CLOUD_AI_ENDPOIT", "DEBG"]
+        assert _names(merged) == ["APP_TYPO", "CLOUD_AI_ENDPOIT", "DEBG"]
 
 
 class TestSourceAttribution:
@@ -824,6 +942,40 @@ class TestScopeGuards:
             find_unknown_env_vars([_UnprefixedConfig], env_dir=tmp_path / "missing")
 
         assert "_UnprefixedConfig" in str(exc_info.value)
+
+    def test_rejection_never_suggests_the_class_level_scope_setting(self, tmp_path: Path) -> None:
+        """The scan owns its sources, so it points at them, not at a class knob."""
+        with pytest.raises(ValueError, match="has no env_prefix") as exc_info:
+            find_unknown_env_vars([_UnprefixedConfig], env_dir=tmp_path / "missing")
+
+        assert "extra_policy_scope" not in str(exc_info.value)
+
+    def test_dotenv_scoped_class_is_still_scanned_in_the_ambient_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A class's `extra_policy_scope` narrows its own load, not this scan."""
+
+        class DotenvOnly(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            extra_policy_scope = "dotenv"
+            port: int = Field(default=1)
+
+        monkeypatch.setenv("APP_PROT", "9090")
+
+        reports = find_unknown_env_vars([DotenvOnly], read_dotfiles=False)
+
+        assert [report.name for report in reports] == ["APP_PROT"]
+
+    def test_dotenv_scope_does_not_relax_the_ambient_scan_scope_guard(self) -> None:
+        class DotenvOnly(DotEnvConfig):
+            extra_policy_scope = "dotenv"
+            name: str = Field(default="app")
+
+        with pytest.raises(ValueError, match="has no env_prefix") as exc_info:
+            find_unknown_env_vars([DotenvOnly], read_dotfiles=False)
+
+        assert "extra_policy_scope" not in str(exc_info.value)
 
     def test_every_root_is_validated_independently(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
