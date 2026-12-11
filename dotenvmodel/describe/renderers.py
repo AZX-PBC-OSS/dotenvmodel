@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 from typing import Any
 
@@ -104,8 +105,35 @@ def _display_example(example: str | None) -> str:
 
 
 def _sanitize_for_table(value: str) -> str:
-    """Replace newlines/carriage returns to prevent table formatting breaks."""
-    return value.replace("\n", " ").replace("\r", "")
+    """Replace newlines/carriage returns/tabs to prevent table formatting breaks."""
+    return value.replace("\n", " ").replace("\r", "").replace("\t", " ")
+
+
+def _format_table_example(example: str | None) -> str:
+    """Format an example for an ASCII table cell, escaping pipes so columns stay aligned."""
+    return _sanitize_for_table(_display_example(example)).replace("|", r"\|")
+
+
+def _format_markdown_code_span(value: str) -> str:
+    """Format *value* as a CommonMark code span safe inside a Markdown table cell.
+
+    CommonMark does not interpret backslash escapes inside code spans, so
+    ordinary punctuation stays verbatim. Only ``|`` is escaped as ``\\|`` so
+    GFM table parsers do not split the cell, and the backtick fence is strictly
+    longer than any contiguous backtick run in the content (padded with a
+    single space on each side when required by CommonMark §6.1).
+    """
+    content = _sanitize_for_table(value).replace("|", r"\|")
+    longest_run = max((len(match.group(0)) for match in re.finditer(r"`+", content)), default=0)
+    fence = "`" * (longest_run + 1)
+    needs_padding = (
+        content.startswith("`")
+        or content.endswith("`")
+        or (content.startswith(" ") and content.endswith(" ") and bool(content.strip(" ")))
+    )
+    if needs_padding:
+        return f"{fence} {content} {fence}"
+    return f"{fence}{content}{fence}"
 
 
 def _truncate(value: str, max_width: int) -> str:
@@ -147,7 +175,7 @@ def render_table(
         widths[4] = max(widths[4], len(f.description))
         widths[5] = max(widths[5], len(f.constraints))
         if show_example:
-            widths[6] = max(widths[6], len(_display_example(f.example)))
+            widths[6] = max(widths[6], len(_format_table_example(f.example)))
 
     if truncate:
         for i, max_width in MAX_WIDTHS.items():
@@ -189,7 +217,7 @@ def render_table(
         row += f" {description:<{widths[4]}} |"
         row += f" {constraints:<{widths[5]}} |"
         if show_example:
-            example = _truncate(_sanitize_for_table(_display_example(f.example)), widths[6])
+            example = _truncate(_format_table_example(f.example), widths[6])
             row += f" {example:<{widths[6]}} |"
         lines.append(row)
 
@@ -232,10 +260,9 @@ def _markdown_table_lines(fields: list[FieldDescription]) -> list[str]:
 
         row = f"| {env_var} | {type_name} | {required_str} | {default} | {description} | {constraints} |"
         if show_example:
-            example_cell = _display_example(f.example)
             example = (
-                f"`{escape_markdown(_sanitize_for_table(example_cell))}`"
-                if example_cell != "-"
+                _format_markdown_code_span(_display_example(f.example))
+                if f.example is not None
                 else "-"
             )
             row += f" {example} |"
@@ -365,7 +392,8 @@ def _append_dotenv_field_lines(
 ) -> None:
     """Append one field's comment block and value line to *lines*."""
     if include_descriptions and field.description and field.description != "-":
-        lines.append(f"# {field.description}")
+        for desc_line in field.description.splitlines():
+            lines.append(f"# {desc_line}" if desc_line else "#")
 
     type_info = f"# Type: {field.type_name}"
     if field.constraints and field.constraints != "-":

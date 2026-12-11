@@ -888,14 +888,17 @@ Serialization depends on the mode:
 - `model_json_schema()` reports
   `{"type": "string", "format": "password", "writeOnly": true}` for
   `SecretStr` and `{"type": "string", "format": "uri"}` for DSNs. A config
-  is an object whose properties mirror its fields.
+  is an object with `additionalProperties: false` whose properties mirror its
+  fields: validation mode lists required fields and sections in `required`,
+  while serialization mode describes the dumped field types (including string
+  masks for whole-value sensitive fields) with every declared field present.
 
 A `DotEnvModelError` raised while loading the config becomes a
-`pydantic.ValidationError` whose message carries the already-redacted
-dotenvmodel diagnostic, and Pydantic's echoed `input_value` is a value-free
-placeholder rather than the mapping. An exception dotenvmodel does not
-translate — a programming error inside `post_load()`, for example — propagates
-unchanged.
+`pydantic.ValidationError` with a mapping-oriented, already-redacted
+diagnostic naming the Python field key, and Pydantic's echoed `input_value` is
+a value-free placeholder rather than the mapping. An exception dotenvmodel does
+not translate — a programming error inside `post_load()`, for example —
+propagates unchanged.
 
 Every error these hooks raise replaces the input Pydantic would echo with the
 shared mask, so a rejected `SecretStr` or DSN value never appears in

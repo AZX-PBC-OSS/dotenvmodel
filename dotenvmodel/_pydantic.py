@@ -26,16 +26,24 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from types import UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Union, cast, get_args, get_origin
 
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel._overrides import validated_overrides
+from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import resolve_nested_section
-from dotenvmodel._typing import resolve_type_aliases
+from dotenvmodel._typing import is_optional_type, resolve_type_aliases
 from dotenvmodel.coercion import _BUILTIN_DSN_TYPES
 from dotenvmodel.exceptions import (
+    ConstraintViolationError,
     DotEnvModelError,
+    MissingFieldError,
+    MultipleValidationErrors,
     TypeAliasResolutionError,
+    TypeCoercionError,
+    UnknownFieldError,
+    ValidationError,
+    _format_field_type,
     _raise_without_context,
 )
 from dotenvmodel.fields import FieldInfo
@@ -44,15 +52,18 @@ from dotenvmodel.types import BaseDsn, SecretStr, contains_sensitive_type, is_fi
 if TYPE_CHECKING:
     from pydantic import (
         GetCoreSchemaHandler,
+        GetJsonSchemaHandler,
         SerializationInfo,
         SerializerFunctionWrapHandler,
     )
+    from pydantic.json_schema import JsonSchemaValue
     from pydantic_core import CoreSchema
 
     from dotenvmodel.config import DotEnvConfig
 
 # Sentinel for a field whose attribute is absent on a bare or partial instance.
 _MISSING = object()
+_SERIALIZATION_JSON_SCHEMA_KEY: Final = "_dotenvmodel_serialization_schema"
 
 
 class _RedactedTextInput(str):
@@ -215,7 +226,7 @@ def _construct_dsn(cls: type[BaseDsn], value: object) -> BaseDsn:
         # string from either rejection type, so its diagnostic stays generic
         # and its exception chain is detached.
         message = (
-            str(exc)
+            redact_url_password(str(exc))
             if isinstance(exc, ValueError) and cls in _BUILTIN_DSN_TYPES
             else f"Invalid {cls.__name__} value"
         )
@@ -227,6 +238,50 @@ def dsn_json_schema() -> dict[str, Any]:
     return {"type": "string", "format": "uri"}
 
 
+def _is_missing_section_error(exc: MissingFieldError) -> bool:
+    """True when *exc* reports an absent required optional nested section."""
+    if exc.field_type is None:
+        return False
+    try:
+        return resolve_nested_section(exc.field_type) is not None
+    except TypeAliasResolutionError:
+        return False
+
+
+def _format_mapping_load_error(exc: DotEnvModelError) -> str:
+    """Translate a hermetic ``load(overrides=...)`` failure into a mapping diagnostic.
+
+    Pydantic mapping validation pins ``read_environ=False`` and
+    ``read_dotfiles=False``, so dotenvmodel's ordinary environment/``.env``
+    remedy hints cannot resolve the failure. This boundary translator names the
+    Python field key and keeps every existing secret redaction intact.
+    """
+    if isinstance(exc, MultipleValidationErrors):
+        details = "\n".join(
+            f"{idx}. {_format_mapping_load_error(err)}" for idx, err in enumerate(exc.errors, 1)
+        )
+        return (
+            f"Configuration mapping validation failed with {len(exc.errors)} error(s):\n{details}"
+        )
+    if isinstance(exc, MissingFieldError):
+        if _is_missing_section_error(exc):
+            return f"Missing required section '{exc.field_name}' in configuration mapping"
+        if exc.field_type is not None:
+            type_name = _format_field_type(exc.field_type)
+            return f"Missing required field '{exc.field_name}' (type {type_name}) in configuration mapping"
+        return f"Missing required field '{exc.field_name}' in configuration mapping"
+    if isinstance(exc, TypeCoercionError):
+        type_name = _format_field_type(exc.field_type) if exc.field_type is not None else "unknown"
+        return f"Invalid value for field '{exc.field_name}' (expected {type_name}): {exc.error_msg}"
+    if isinstance(exc, ConstraintViolationError):
+        return f"Field '{exc.field_name}' violates constraint ({exc.constraint}): {exc.error_msg}"
+    if isinstance(exc, UnknownFieldError):
+        return f"Unknown field '{exc.field_name}' in configuration mapping"
+    if isinstance(exc, ValidationError):
+        return f"Field '{exc.field_name}' validation failed: {exc.error_msg}"
+    return str(exc)
+
+
 def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -> CoreSchema:
     """Build the Pydantic core schema for a ``DotEnvConfig`` subclass.
 
@@ -234,12 +289,15 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
     with every load knob pinned, so ambient ``ENV``, ``DOTENV_DIR``,
     ``.env`` files, and class-level selectors cannot influence the result. A
     ``DotEnvModelError`` becomes a ``ValueError`` (and therefore a
-    ``pydantic.ValidationError``) with its already-redacted message; other
-    exceptions, including programming errors in ``post_load()``, propagate.
+    ``pydantic.ValidationError``) with a mapping-oriented, already-redacted
+    diagnostic; other exceptions, including programming errors in
+    ``post_load()``, propagate.
     """
     from pydantic_core import core_schema
 
-    input_schema, output_schema = _config_typed_dict_schemas(cls, handler, ancestors=(cls,))
+    input_schema, output_schema, ser_schema, _has_required = _config_typed_dict_schemas(
+        cls, handler, ancestors=(cls,)
+    )
 
     def redact_input(value: object) -> object:
         if isinstance(value, cls) or not isinstance(value, Mapping):
@@ -276,7 +334,7 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
                     overrides=data,
                 )
             except DotEnvModelError as exc:
-                _raise_without_context(ValueError(str(exc)))
+                _raise_without_context(ValueError(_format_mapping_load_error(exc)))
         finally:
             if isinstance(input_value, _RedactedConfigInput):
                 del input_value.raw
@@ -295,30 +353,36 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
                     when_used="unless-none",
                     info_arg=True,
                     schema=output_schema,
-                    return_schema=_serialized_typed_dict_schema(cls),
                 ),
             ),
-        ]
+        ],
+        metadata={_SERIALIZATION_JSON_SCHEMA_KEY: ser_schema},
     )
 
 
-def _serialized_typed_dict_schema(cls: type[DotEnvConfig]) -> CoreSchema:
-    """Describe the already-serialized dict a config dump produces.
+def config_json_schema(schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+    """Return the validation or serialization JSON Schema for an embedded config."""
+    if handler.mode == "serialization":
+        metadata = schema.get("metadata")
+        if isinstance(metadata, Mapping):
+            ser_schema = metadata.get(_SERIALIZATION_JSON_SCHEMA_KEY)
+            if ser_schema is not None:
+                return handler(cast("CoreSchema", ser_schema))
+    return handler(schema)
 
-    Pydantic serializes a serializer's return value against ``return_schema``,
-    so this schema must accept primitives that a declared field serializer has
-    already converted (an ``Enum`` member became its string value, a mask
-    replaced a collection). Every value is therefore unconstrained; the field
-    names keep the serialization-mode JSON schema recognizable.
-    """
-    from pydantic_core import core_schema
 
-    return core_schema.typed_dict_schema(
-        {
-            field_name: core_schema.typed_dict_field(core_schema.any_schema(), required=False)
-            for field_name in cls._fields
-        }
-    )
+def _is_nullable_leaf(field_type: Any) -> bool:
+    """True when a leaf annotation permits ``None`` (expanding aliases and ``Annotated``)."""
+    try:
+        node: Any = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    while get_origin(node) is Annotated:
+        args = get_args(node)
+        if not args:
+            return False
+        node = args[0]
+    return is_optional_type(node)
 
 
 def _config_typed_dict_schemas(
@@ -326,13 +390,18 @@ def _config_typed_dict_schemas(
     handler: GetCoreSchemaHandler,
     *,
     ancestors: tuple[type[DotEnvConfig], ...],
-) -> tuple[CoreSchema, CoreSchema]:
-    """Describe a config's fields as typed dicts for input and serialized output.
+) -> tuple[CoreSchema, CoreSchema, CoreSchema, bool]:
+    """Build input, runtime-output, and serialization-JSON typed-dict schemas.
 
-    The input schema documents what a mapping may contain. The output schema
-    additionally accepts the shared mask for every field whose JSON value is
-    replaced as a whole, so a JSON dump and a serialization-mode JSON schema
-    agree with what ``_serialize_config`` actually emits.
+    - ``input_schema`` documents what mapping validation accepts: required leaf
+      fields and sections appear in ``required``, and ``extra_behavior="forbid"``
+      publishes ``additionalProperties: false`` matching ``validated_overrides()``.
+    - ``output_schema`` drives runtime ``model_dump(mode="python"|"json")`` so
+      Python mode keeps live wrappers without serializer warnings while JSON
+      mode accepts whole-value string masks.
+    - ``ser_schema`` drives ``model_json_schema(mode="serialization")``,
+      reporting every declared field as required with its serialized JSON shape
+      (including string masks for whole-value sensitive fields).
 
     ``ancestors`` carries the classes already on the walk so a cyclically
     declared nested section (which ``load()`` rejects) cannot recurse forever
@@ -342,6 +411,8 @@ def _config_typed_dict_schemas(
 
     input_fields: dict[str, Any] = {}
     output_fields: dict[str, Any] = {}
+    ser_fields: dict[str, Any] = {}
+    any_input_required = False
     for field_name, (field_type, field_info) in cls._fields.items():
         section = resolve_nested_section(field_type)
         if section is not None:
@@ -349,28 +420,52 @@ def _config_typed_dict_schemas(
             if nested_cls in ancestors:
                 # A recursive section can never load; describe it as an opaque
                 # object rather than recursing without bound.
-                input_field = output_field = core_schema.dict_schema(
+                input_field = output_field = ser_field = core_schema.dict_schema(
                     core_schema.str_schema(), core_schema.any_schema()
                 )
+                input_required = field_info.required
             else:
-                input_field, output_field = _config_typed_dict_schemas(
-                    nested_cls, handler, ancestors=(*ancestors, nested_cls)
+                input_field, output_field, ser_field, nested_has_required = (
+                    _config_typed_dict_schemas(
+                        nested_cls, handler, ancestors=(*ancestors, nested_cls)
+                    )
                 )
+                # An optional section is required in the mapping only when
+                # explicitly marked required; a non-optional section is
+                # required whenever any of its own inputs is required.
+                input_required = field_info.required if optional else nested_has_required
             if field_info.sensitive:
                 output_field = _json_masked_field_schema(output_field)
+                ser_field = core_schema.str_schema()
             if optional:
                 input_field = core_schema.nullable_schema(input_field)
                 output_field = core_schema.nullable_schema(output_field)
+                ser_field = core_schema.nullable_schema(ser_field)
         else:
             input_field = _input_field_schema(handler, field_type, field_info)
-            output_field = (
-                _json_masked_field_schema(input_field)
-                if _masks_whole_json_value(field_type, field_info)
-                else input_field
-            )
-        input_fields[field_name] = core_schema.typed_dict_field(input_field, required=False)
+            input_required = field_info.required
+            if _masks_whole_json_value(field_type, field_info):
+                output_field = _json_masked_field_schema(input_field)
+                ser_field = (
+                    core_schema.nullable_schema(core_schema.str_schema())
+                    if _is_nullable_leaf(field_type)
+                    else core_schema.str_schema()
+                )
+            else:
+                output_field = input_field
+                ser_field = input_field
+        any_input_required = any_input_required or input_required
+        input_fields[field_name] = core_schema.typed_dict_field(
+            input_field, required=input_required
+        )
         output_fields[field_name] = core_schema.typed_dict_field(output_field, required=False)
-    return core_schema.typed_dict_schema(input_fields), core_schema.typed_dict_schema(output_fields)
+        ser_fields[field_name] = core_schema.typed_dict_field(ser_field, required=True)
+    return (
+        core_schema.typed_dict_schema(input_fields, extra_behavior="forbid"),
+        core_schema.typed_dict_schema(output_fields, extra_behavior="forbid"),
+        core_schema.typed_dict_schema(ser_fields, extra_behavior="forbid"),
+        any_input_required,
+    )
 
 
 def _json_masked_field_schema(declared_schema: CoreSchema) -> CoreSchema:

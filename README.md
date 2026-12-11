@@ -1708,7 +1708,7 @@ def reset_config_cache():
 
 See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
 
-When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins `.env.local` off, clears the config tree's caches, and restores the exact prior environment and cache state on exit, even when the test fails:
+When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins `.env.local` off by default, clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override the default pins, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
 
 ```python
 from dotenvmodel.testing import isolated_env

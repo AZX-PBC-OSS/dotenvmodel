@@ -53,18 +53,22 @@ def isolated_env(
             (see `iter_section_classes`) has its cached instance cleared. Pass
             none to scrub only the knob variables (`DOTENV_KNOB_VARS`).
         read_dotfiles: Whether `.env` files may be read inside the block
-            (default `False`). Independent of this flag, `.env.local` and
-            `.env.{env}.local` are suppressed by pinning
-            `DOTENV_LOAD_LOCAL="false"`, so a gitignored local file cannot
-            decide a test's outcome even when the dotfile cascade is on.
+            (default `False`). Independent of this flag, `DOTENV_LOAD_LOCAL`
+            is pinned to `"false"` before *env* is applied, suppressing
+            `.env.local` and `.env.{env}.local` unless *env* overrides
+            `DOTENV_LOAD_LOCAL`.
         reset_caches: Whether to clear the cached instances of every section
             class in *config_classes* (default `True`), so `cached()` inside
             the block loads afresh. With `False`, caches are left exactly as
             they are and no cache state is snapshotted.
         env: Values to install in `os.environ` inside the block, applied last
-            so they win over the scrub. Use this instead of `monkeypatch` when
-            the values must also be visible to a nested load with
-            `read_environ=True`.
+            so they win over both the scrub and the default
+            `DOTENV_LOAD_LOCAL` / `DOTENV_READ_DOTFILES` pins (for example,
+            `env={"DOTENV_LOAD_LOCAL": "true"}` re-enables local dotfiles).
+            Use this instead of `monkeypatch` when the values must also be
+            visible to a nested load with `read_environ=True`. Pass only the
+            explicit overrides the test needs: passing `os.environ` or a copy
+            of the ambient environment reinstates scrubbed variables and knobs.
 
     Raises:
         TypeError: Before any state is mutated, if *read_dotfiles* or
@@ -89,8 +93,11 @@ def isolated_env(
         Cache restoration re-installs the exact pre-entry instances and drops
         any instance populated inside the block.
 
-        Only names the config classes read are scrubbed. A `${VAR}` reference
-        inside a dotfile value or a string default still resolves against
+        Scrubbing removes the six knob variables, every declared field/alias
+        name and root `env_selector_var` of *config_classes*, and every
+        variable whose name starts with any recursive `env_prefix` of
+        *config_classes* (including variables no field declares). A `${VAR}`
+        reference to a variable outside that scrub set still resolves against
         whatever remains in `os.environ`; pass those names through *env* when
         they must be fixed too.
 

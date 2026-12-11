@@ -469,13 +469,26 @@ With `comment_required=True`, a required variable is still documented but commen
 
 ### Combining Multiple Configurations
 
-Pass a sequence of config classes to render one `.env.example` for an application with several configuration roots. Every entry is validated before any rendering or file I/O, and the blocks appear in the order given, separated by one blank line:
+Pass a sequence of independent config roots to render one `.env.example` for an application with several configuration groups. Every entry is validated before any rendering or file I/O, and the blocks appear in the order given, separated by one blank line:
 
 ```python
-from dotenvmodel import generate_env_example
+from dotenvmodel import DotEnvConfig, Field, generate_env_example
+
+
+class ApiConfig(DotEnvConfig):
+    env_prefix = "API_"
+    host: str = Field(default="0.0.0.0", description="API bind address")
+    port: int = Field(default=8000, description="API port")
+
+
+class WorkerConfig(DotEnvConfig):
+    env_prefix = "WORKER_"
+    concurrency: int = Field(default=4, description="Worker concurrency")
+    queue_url: str = Field(description="Task queue URL")
+
 
 generate_env_example(
-    [AppConfig, DatabaseConfig],
+    [ApiConfig, WorkerConfig],
     output=".env.example",
     comment_required=True,
 )

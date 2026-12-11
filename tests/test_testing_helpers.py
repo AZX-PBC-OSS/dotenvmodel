@@ -279,18 +279,40 @@ class TestIsolatedEnvScrubbing:
         assert loaded.mode == "injected"
 
     def test_live_environ_mapping_is_snapshotted_before_the_scrub(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        class LiveSettings(DotEnvConfig):
-            value: str = Field(default="", alias="ISO_LIVE_MAPPING_VALUE")
+        (tmp_path / ".env").write_text("ISO_MODE=base\n")
+        (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
+        monkeypatch.setenv("ISO_UNREAD", "ambient-unread")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "true")
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "true")
+        before = dict(os.environ)
 
-        monkeypatch.setenv("ISO_LIVE_MAPPING_VALUE", "from-live-mapping")
+        with isolated_env(Settings, env=os.environ):
+            assert os.environ["ISO_UNREAD"] == "ambient-unread"
+            assert os.environ["DOTENV_LOAD_LOCAL"] == "true"
+            assert os.environ["DOTENV_READ_DOTFILES"] == "true"
+            assert Settings.load(env="dev", env_dir=tmp_path).mode == "local-base"
+            os.environ["ISO_UNREAD"] = "mutated-inside"
 
-        with isolated_env(LiveSettings, env=os.environ):
-            assert os.environ["ISO_LIVE_MAPPING_VALUE"] == "from-live-mapping"
-            assert LiveSettings.load().value == "from-live-mapping"
+        assert dict(os.environ) == before
 
-        assert os.environ["ISO_LIVE_MAPPING_VALUE"] == "from-live-mapping"
+    def test_env_knob_override_re_enables_local_dotfiles_and_restores_on_exit(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=base\n")
+        (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
+
+        with isolated_env(
+            Settings,
+            read_dotfiles=True,
+            env={"DOTENV_LOAD_LOCAL": "true"},
+        ):
+            assert os.environ["DOTENV_LOAD_LOCAL"] == "true"
+            loaded = Settings.load(env="dev", env_dir=tmp_path)
+
+        assert loaded.mode == "local-base"
+        assert "DOTENV_LOAD_LOCAL" not in os.environ
 
     def test_dotfiles_are_suppressed_by_default(self, tmp_path: Path) -> None:
         (tmp_path / ".env").write_text("ISO_MODE=from-file\n")
@@ -300,7 +322,9 @@ class TestIsolatedEnvScrubbing:
 
         assert loaded.mode == "dev"
 
-    def test_read_dotfiles_enables_the_cascade_but_never_local_files(self, tmp_path: Path) -> None:
+    def test_read_dotfiles_enables_the_cascade_while_suppressing_local_files_by_default(
+        self, tmp_path: Path
+    ) -> None:
         (tmp_path / ".env").write_text("ISO_MODE=base\n")
         (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
         (tmp_path / ".env.dev.local").write_text("ISO_MODE=local-dev\n")

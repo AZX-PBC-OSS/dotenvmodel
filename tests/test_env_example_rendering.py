@@ -2050,6 +2050,27 @@ class TestAuthorDeclaredExampleRendering:
         assert "# Example: NOTE=a b=c # not a comment" in lines
         assert not any(line.startswith("NOTE=") for line in lines)
 
+    def test_multiline_description_prefixes_every_line_and_never_injects_assignments(self) -> None:
+        import io
+
+        from dotenv import dotenv_values
+
+        class Config(DotEnvConfig):
+            port: int = Field(
+                default=8000,
+                description="Server port\nDB_PASSWORD=from-description\r\n\r\nAPI_KEY=injected",
+            )
+
+        example = Config.generate_env_example(line_ending="\n")
+
+        non_empty_lines = [line for line in example.splitlines() if line]
+        assert all(line.startswith("#") for line in non_empty_lines)
+        assert "# Server port" in non_empty_lines
+        assert "# DB_PASSWORD=from-description" in non_empty_lines
+        assert "#" in non_empty_lines
+        assert "# API_KEY=injected" in non_empty_lines
+        assert dotenv_values(stream=io.StringIO(example)) == {}
+
     def test_include_examples_false_suppresses_the_declared_hint_line(self) -> None:
         class Config(DotEnvConfig):
             api_url: str = Field(example="https://api.example.com")

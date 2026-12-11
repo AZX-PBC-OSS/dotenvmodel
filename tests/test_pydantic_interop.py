@@ -121,7 +121,10 @@ class TestSecretStrInterop:
             "key": SENSITIVE_MASK,
             "optional_key": None,
         }
-        assert model.model_dump_json() == '{"key":"**********","optional_key":null}'
+        assert json.loads(model.model_dump_json()) == {
+            "key": SENSITIVE_MASK,
+            "optional_key": None,
+        }
 
     def test_validate_json_accepts_plain_text_and_masks_the_dump(self) -> None:
         class Model(BaseModel):
@@ -477,7 +480,7 @@ class TestDotEnvConfigInterop:
         model = Model.model_validate({"cfg": {}})
 
         assert model.model_dump(mode="json") == {"cfg": {"password": None}}
-        assert model.model_dump_json() == '{"cfg":{"password":null}}'
+        assert json.loads(model.model_dump_json()) == {"cfg": {"password": None}}
 
     def test_validate_json_builds_the_config_from_a_mapping(self) -> None:
         class Model(BaseModel):
@@ -506,39 +509,168 @@ class TestDotEnvConfigInterop:
 
         assert model.cfg.port == 8000
 
-    def test_json_schema_describes_the_config_as_an_optional_property_object(self) -> None:
+    def test_validation_json_schema_publishes_required_fields_and_forbids_extras(self) -> None:
+        class AllDefaultSection(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        class ConfigWithSections(DotEnvConfig):
+            defaulted_section: AllDefaultSection = Field()
+            optional_section: Section | None = Field(default=None)
+            required_optional_section: AllDefaultSection | None = Field(...)
+
         class Model(BaseModel):
             cfg: FlatConfig
+            sections: ConfigWithSections
 
-        schema = Model.model_json_schema()["properties"]["cfg"]
+        schema = Model.model_json_schema(mode="validation")
+        flat_schema = schema["properties"]["cfg"]
 
-        assert "required" not in schema
-        assert schema["type"] == "object"
-        assert schema["properties"]["api_key"]["format"] == "password"
-        assert schema["properties"]["endpoint"]["format"] == "uri"
-        assert schema["properties"]["section"]["type"] == "object"
+        assert flat_schema["type"] == "object"
+        assert flat_schema["additionalProperties"] is False
+        assert set(flat_schema["required"]) == {"api_key", "endpoint", "database_url", "section"}
+        assert flat_schema["properties"]["api_key"]["format"] == "password"
+        assert flat_schema["properties"]["endpoint"]["format"] == "uri"
+
+        section_schema = flat_schema["properties"]["section"]
+        assert section_schema["type"] == "object"
+        assert section_schema["additionalProperties"] is False
+        assert section_schema["required"] == ["token"]
+
+        sections_schema = schema["properties"]["sections"]
+        assert sections_schema["additionalProperties"] is False
+        # Non-optional section with all defaults can be omitted; absentable optional
+        # section can be omitted; explicitly required optional section cannot.
+        assert sections_schema["required"] == ["required_optional_section"]
 
     def test_serialization_mode_json_schema_describes_the_dumped_object(self) -> None:
-        class Model(BaseModel):
-            cfg: FlatConfig
+        class Color(Enum):
+            RED = "red"
+            BLUE = "blue"
 
-        schema = Model.model_json_schema(mode="serialization")["properties"]["cfg"]
+        class RichDumpConfig(DotEnvConfig):
+            port: int = Field(default=8000)
+            debug: bool = Field(default=False)
+            price: Decimal = Field(default=Decimal("12.50"))
+            color: Color = Field(default=Color.RED)
+            tags: list[str] = Field(default=["a"])
+            api_key: SecretStr = Field(default=SecretStr("secret"))
+            endpoint: HttpUrl = Field(default=HttpUrl("https://api.example.com"))
+            note: str = Field(default="plain", sensitive=True)
+            optional_secret: str | None = Field(default=None, sensitive=True)
+            scopes: list[SecretStr] = Field(default_factory=list)
+            section: Section = Field(default_factory=Section)
+            optional_section: Section | None = Field(default=None)
+            sensitive_section: Section | None = Field(default=None, sensitive=True)
+
+        class Model(BaseModel):
+            cfg: RichDumpConfig
+
+        full_schema = Model.model_json_schema(mode="serialization")
+        schema = full_schema["properties"]["cfg"]
+        props = schema["properties"]
 
         assert schema["type"] == "object"
-        assert {"api_key", "section"} <= set(schema["properties"])
+        assert schema["additionalProperties"] is False
+        assert set(schema["required"]) == set(RichDumpConfig._fields)
+        assert props["port"]["type"] == "integer"
+        assert props["debug"]["type"] == "boolean"
+        assert props["price"]["type"] == "string"
+        assert "$ref" in props["color"]
+        assert full_schema["$defs"]["Color"]["enum"] == ["red", "blue"]
+        assert props["tags"]["type"] == "array"
+        assert props["tags"]["items"]["type"] == "string"
+        assert props["api_key"]["type"] == "string"
+        assert props["api_key"]["format"] == "password"
+        assert props["endpoint"]["type"] == "string"
+        assert props["endpoint"]["format"] == "uri"
+        assert props["note"]["type"] == "string"
+        assert props["scopes"]["type"] == "string"
+        assert any(v.get("type") == "string" for v in props["optional_secret"]["anyOf"])
+        assert any(v.get("type") == "null" for v in props["optional_secret"]["anyOf"])
 
-    def test_missing_required_field_becomes_a_validation_error(self) -> None:
+        nested = props["section"]
+        assert nested["type"] == "object"
+        assert nested["additionalProperties"] is False
+        assert set(nested["required"]) == {"token", "host"}
+        assert nested["properties"]["token"]["type"] == "string"
+        assert nested["properties"]["host"]["type"] == "string"
+
+        opt_variants = props["optional_section"]["anyOf"]
+        assert any(v.get("type") == "null" for v in opt_variants)
+        assert any(v.get("type") == "object" for v in opt_variants)
+
+        sens_variants = props["sensitive_section"]["anyOf"]
+        assert any(v.get("type") == "null" for v in sens_variants)
+        assert any(v.get("type") == "string" for v in sens_variants)
+
+    def test_missing_required_field_becomes_a_mapping_validation_error(self) -> None:
+        class ExplicitConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            explicit: str = Field()
+
+        class Model(BaseModel):
+            cfg: ExplicitConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {}})
+
+        message = str(exc_info.value)
+        assert "explicit" in message
+        assert "configuration mapping" in message
+        assert "environment" not in message.lower()
+        assert ".env" not in message
+        assert "APP_EXPLICIT" not in message
+
+    def test_multiple_missing_fields_report_mapping_errors_without_env_hints(self) -> None:
         class Model(BaseModel):
             cfg: FlatConfig
 
-        incomplete = dict(FLAT_INPUT)
-        del incomplete["api_key"]
-
         with pytest.raises(ValidationError) as exc_info:
-            Model.model_validate({"cfg": incomplete})
+            Model.model_validate({"cfg": {"note": "top-secret-plain"}})
 
-        assert "api_key" in str(exc_info.value)
-        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-api-key")
+        message = str(exc_info.value)
+        for field_name in ("api_key", "endpoint", "database_url", "token"):
+            assert field_name in message
+        assert "environment" not in message.lower()
+        assert ".env" not in message
+        assert "API_KEY" not in message
+        assert_secret_absent_from_chain(exc_info.value, "top-secret-plain")
+
+    def test_coercion_constraint_and_post_load_errors_omit_env_hints(self) -> None:
+        from dotenvmodel.exceptions import ValidationError as DotEnvValidationError
+
+        class CheckedConfig(DotEnvConfig):
+            env_prefix = "CHK_"
+            port: int = Field(ge=1, le=65535)
+            max_port: int = Field(default=9000)
+
+            def post_load(self) -> list[DotEnvValidationError] | None:
+                if self.port > self.max_port:
+                    return [
+                        DotEnvValidationError(
+                            field_name="port",
+                            value=self.port,
+                            error_msg="port must not exceed max_port",
+                        )
+                    ]
+                return None
+
+        class Model(BaseModel):
+            cfg: CheckedConfig
+
+        for payload, expected_fragment in [
+            ({"port": "not-an-int"}, "port"),
+            ({"port": 99999}, "le=65535"),
+            ({"port": 9500, "max_port": 9000}, "port must not exceed max_port"),
+        ]:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": payload})
+
+            message = str(exc_info.value)
+            assert expected_fragment in message
+            assert "environment" not in message.lower()
+            assert ".env" not in message
+            assert "CHK_PORT" not in message
 
     def test_unknown_field_becomes_a_validation_error(self) -> None:
         class Model(BaseModel):
@@ -1275,8 +1407,14 @@ class TestOptionalSectionsAndTypeFeaturesInterop:
         class Host(BaseModel):
             cfg: App
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc_info:
             Host.model_validate({"cfg": {}})
+
+        message = str(exc_info.value)
+        assert "Missing required section 'db'" in message
+        assert "environment" not in message.lower()
+        assert ".env" not in message
+        assert "PYD_REQ_OPT_DB_HOST" not in message
 
         active = Host.model_validate({"cfg": {"db": {"host": "db.internal"}}})
         assert active.cfg.db is not None

@@ -1,6 +1,7 @@
 """Tests for describe functionality."""
 
 import json
+import re
 from collections.abc import Callable
 from decimal import Decimal
 from enum import StrEnum
@@ -991,14 +992,56 @@ class TestExampleColumn:
 
         assert "x" * (MAX_WIDTHS[6] - 3) + "..." in output
 
-    def test_markdown_adds_an_escaped_example_column(self) -> None:
+    def test_table_escapes_pipes_in_example_cells_and_keeps_column_alignment(self) -> None:
         class Config(DotEnvConfig):
-            url: str = Field(example="https://api.example.com/a_b|c")
+            pattern: str = Field(example="a|b")
+            port: int = Field(default=8000)
 
-        markdown = Config.describe(output_format="markdown")
+        output = Config.describe(output_format="table")
+        table_lines = [line for line in output.splitlines() if line.startswith(("+", "|"))]
+        assert len({len(line) for line in table_lines}) == 1
 
-        assert "| Example |" in markdown
-        assert "`https://api\\.example\\.com/a\\_b\\|c`" in markdown
+        pattern_line = next(line for line in table_lines if "PATTERN" in line)
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", pattern_line.strip("|"))]
+        assert len(cells) == 7
+        assert cells[0] == "PATTERN"
+        assert cells[-1] == r"a\|b"
+
+    def test_markdown_adds_an_escaped_example_column(self) -> None:
+        import markdown as md_lib  # type: ignore[import-untyped]
+
+        class Config(DotEnvConfig):
+            url: str = Field(example="https://api.example.com/a_b")
+            piped: str = Field(example="https://api.example.com/a_b|c")
+            backtick: str = Field(example="a`b")
+            edge_backtick: str = Field(example="`code`")
+            padded: str = Field(example=" spaced ")
+            dash: str = Field(example="-")
+
+        rendered = Config.describe(output_format="markdown")
+
+        assert "| Example |" in rendered
+        assert "`https://api.example.com/a_b`" in rendered
+        assert r"`https://api.example.com/a_b\|c`" in rendered
+        assert r"api\.example" not in rendered
+        assert r"a\_b" not in rendered
+        assert "``a`b``" in rendered
+        assert "`` `code` ``" in rendered
+        assert "`  spaced  `" in rendered
+        assert "`-`" in rendered
+
+        html = md_lib.markdown(rendered, extensions=["tables"])
+        assert "<td><code>https://api.example.com/a_b</code></td>" in html
+        assert "<td><code>a`b</code></td>" in html
+        assert "<td><code>`code`</code></td>" in html
+        assert "<td><code>-</code></td>" in html
+        assert r"api\.example" not in html
+        assert r"a\_b" not in html
+        # Every data row must have exactly 7 cells (pipes never split columns).
+        row_cell_counts = [
+            row.count("<td>") for row in re.findall(r"<tr>(.*?)</tr>", html, flags=re.DOTALL)[1:]
+        ]
+        assert row_cell_counts == [7] * 6
 
     def test_markdown_omits_the_column_when_no_field_declares_one(self) -> None:
         class Config(DotEnvConfig):

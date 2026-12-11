@@ -4160,6 +4160,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         return config_core_schema(cls, handler)
 
     @classmethod
+    def __get_pydantic_json_schema__(cls, schema: Any, handler: Any) -> Any:
+        """Describe the validation or serialization JSON Schema of this config."""
+        from dotenvmodel._pydantic import config_json_schema
+
+        return config_json_schema(schema, handler)
+
+    @classmethod
     def describe(
         cls,
         output_format: Literal["table", "markdown", "json", "html", "dotenv"] = "table",

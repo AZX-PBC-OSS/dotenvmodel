@@ -242,13 +242,17 @@ Inside the block:
 - every knob variable, the config's recursive field env vars (nested sections
   included), its root `env_selector_var`, and every variable starting with one
   of its recursive `env_prefix` values are removed;
-- `DOTENV_LOAD_LOCAL` is pinned to `"false"`, so `.env.local` cannot bleed in
-  even when `read_dotfiles=True`;
+- `DOTENV_LOAD_LOCAL` is pinned to `"false"` by default, suppressing
+  `.env.local` and `.env.{env}.local` even when `read_dotfiles=True`;
 - `DOTENV_READ_DOTFILES` follows the `read_dotfiles` argument (default
   `False`);
 - every section class in each config's tree has its `cached()` entry cleared
   (pass `reset_caches=False` to keep caches);
-- `env={...}` values are installed last, so they win over the scrub.
+- `env={...}` values are installed last, so they win over both the scrub and
+  the default `DOTENV_LOAD_LOCAL` / `DOTENV_READ_DOTFILES` pins (for example,
+  passing `env={"DOTENV_LOAD_LOCAL": "true"}` re-enables local dotfiles). Pass
+  only the explicit overrides the test requires — passing `os.environ` or a
+  copy of the ambient environment reinstates scrubbed variables and knobs.
 
 On exit — including when the block raises — `os.environ` is restored
 differentially to its exact pre-entry keys and values, and every cleared cache
@@ -259,9 +263,11 @@ Invalid arguments are rejected before anything changes: the flags must be
 `bool`, every positional argument must be a concrete `DotEnvConfig` subclass,
 and `env` must map `str` to `str`.
 
-Scrubbing covers variables the config classes read. A `${VAR}` reference inside
-a dotfile value or a string default still resolves against whatever remains in
-`os.environ`, so pass those names through `env={...}` (or pin
+Scrubbing removes the knob variables, the config classes' declared field/alias
+names and root `env_selector_var`, and every variable sharing any of their
+recursive `env_prefix` values (including variables no field reads). A `${VAR}`
+reference to a variable outside that scrub set still resolves against whatever
+remains in `os.environ`, so pass those names through `env={...}` (or pin
 `read_environ=False` / `interpolate_values=False` on the load) when the
 referenced variable must be fixed too.
 
