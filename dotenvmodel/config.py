@@ -1086,7 +1086,7 @@ def _clear_detached_section_clones(instance: "DotEnvConfig", clones: list["DotEn
 
     A clone that remains reachable from the returned object stays intact,
     including through custom attributes, slots, and built-in containers
-    (``list``/``tuple``/``set``/``frozenset`` elements, ``dict`` values). One
+    (``list``/``tuple``/``set``/``frozenset`` elements, mapping keys and values). One
     that was deleted or replaced must not later run its finalizer with custom
     attributes borrowed from the source instance.
     """
@@ -1104,8 +1104,8 @@ def _clear_detached_section_clones(instance: "DotEnvConfig", clones: list["DotEn
                     values.append(object.__getattribute__(current, name))
                 except AttributeError:
                     continue
-        elif isinstance(current, dict):
-            values = list(current.values())
+        elif isinstance(current, Mapping):
+            values = [*current.keys(), *current.values()]
         elif isinstance(current, (list, tuple, set, frozenset)):
             values = list(current)
         else:

@@ -521,6 +521,26 @@ class TestImmutability:
         assert copy.saved_sections[0].host == "localhost"
         assert config.section.port == 11
 
+    def test_successful_hook_preserves_a_section_referenced_by_a_mapping_key(self) -> None:
+        class Mutating(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_MAPPING_KEY_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if self.remove:
+                    self.section_by_identity = {self.section: "primary"}
+                    del self.section
+
+        config = Mutating.load_from_dict({"OVR_SECTION_PORT": "11"})
+
+        copy = config.with_overrides(remove=True)
+
+        retained = next(iter(copy.section_by_identity))
+        assert retained.port == 11
+        assert retained.host == "localhost"
+        assert config.section.port == 11
+
     def test_failed_override_does_not_release_resources_borrowed_from_a_section(self) -> None:
         class Resource:
             def __init__(self) -> None:
@@ -952,6 +972,41 @@ class TestTypedAdoption:
             config.with_overrides(data=[1])
         with pytest.raises(TypeCoercionError, match="Expected JSON array"):
             config.with_overrides(items={"a": 1})
+
+    def test_optional_json_with_an_unusable_payload_rejects_a_none_override(self) -> None:
+        # Static checkers reject a directly cyclic alias, so build the runtime
+        # declaration the same way the owning alias suite does.
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Json": Json,
+        }
+        exec(
+            "type OverrideJsonCycle = OverrideJsonCycle\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: Json[OverrideJsonCycle] | None = Field(default=None)\n",
+            namespace,
+        )
+        config_cls = cast(type[DotEnvConfig], namespace["Config"])
+
+        with pytest.raises(TypeCoercionError, match="Unsupported type"):
+            config_cls.load(read_dotfiles=False, overrides={"value": None})
+
+    def test_typed_override_reports_an_unresolvable_alias_as_a_coercion_error(self) -> None:
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+        }
+        exec(
+            "type OverrideBrokenAlias = UndefinedOverrideTarget\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: OverrideBrokenAlias = Field(default='fallback')\n",
+            namespace,
+        )
+        config_cls = cast(type[DotEnvConfig], namespace["Config"])
+
+        with pytest.raises(TypeCoercionError, match="OverrideBrokenAlias"):
+            config_cls.load(read_dotfiles=False, overrides={"value": 1})
 
     def test_sequence_overrides_are_copied_with_their_element_types_checked(self) -> None:
         class Sequences(DotEnvConfig):

@@ -455,7 +455,22 @@ def _adopt_override_value(
     """
     # Override adoption reads the class's declared field map directly, so expand
     # aliases here just as `_process_field()` does before inspecting the type.
-    field_type = resolve_type_aliases(field_type)
+    try:
+        field_type = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError as exc:
+        _override_type_error(field_name, value, field_type, field_info, env_var_name, str(exc))
+    declared = unwrap_optional(field_type)
+    if _is_unusable_json(declared):
+        # Match `_process_field()`: an unusable declaration fails even when the
+        # override needs no payload coercion (notably None for Optional[Json]).
+        _override_type_error(
+            field_name,
+            value,
+            declared,
+            field_info,
+            env_var_name,
+            f"Unsupported type: {declared}",
+        )
 
     if value is None:
         if is_optional_type(field_type):
@@ -470,7 +485,6 @@ def _adopt_override_value(
             "field Optional to clear it",
         )
 
-    declared = unwrap_optional(field_type)
     json_inner = _json_inner_type(declared)
     if json_inner is not _NOT_JSON:
         return _adopt_json_override(
