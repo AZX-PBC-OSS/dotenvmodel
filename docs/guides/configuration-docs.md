@@ -100,7 +100,7 @@ print(AppConfig.describe())
     }
     ```
 
-    A field entry gains an `"example"` key only when the field declares `Field(example=...)`; the eight-key shape above is otherwise unchanged.
+    A field entry gains an `"example"` key only when the field declares `Field(example=...)`; the eight-key shape above is otherwise unchanged. The key list is fixed rather than derived from an internal record, so no other key ever appears: a field's fallback env var names are documented in `constraints`, not in a separate JSON key.
 
 === "HTML"
 
@@ -146,6 +146,8 @@ class AppConfig(DotEnvConfig):
 **Table, Markdown, and HTML** add a seventh `Example` column when at least one rendered field declares an example. Fields that declare none show `-`, and an explicitly empty example renders as `""` so it stays distinguishable from no example. When no field declares one, these formats omit the column and render exactly as before.
 
 **JSON** adds an `"example"` key only on field objects that declare one, keeping the eight-key field schema untouched everywhere else.
+
+An example is never truncated alongside the other values. `truncate=True` bounds a long description, default, regex, or choices list, but the example keeps its declared length in every renderer, escaped only where that renderer's syntax requires it; only the ASCII table's fixed-width column caps what it displays (see [Truncating Values](#truncating-values)).
 
 **`.env.example`** writes the example on a comment line, so it never pre-fills a required variable's active `VAR=` line:
 
@@ -241,7 +243,7 @@ AppConfig.describe(output_format="markdown", include_validators=False)
 
 ## Inspecting the Schema Programmatically
 
-`describe()` renders documentation; three classmethods expose the same schema as data for tooling. They read the metaclass-assembled field registry, so they agree with what `load()` reads.
+`describe()` renders documentation; four classmethods expose the same schema as data for tooling. They read the metaclass-assembled field registry, so they agree with what `load()` reads.
 
 ```python
 class OIDCSettings(DotEnvConfig):
@@ -267,6 +269,32 @@ AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_OIDC_'})
 Each [`FieldSpec`][dotenvmodel._schema.FieldSpec] (importable from `dotenvmodel`) carries `env_vars`, `field_path`, `field_type`, `field_info`, `section_cls`, `strip_strings`, `optional_sections` (the names of any absentable `Nested | None` fields on the leaf's path, which keep `required` false), and `required_section_activation` (dotted paths of explicitly required optional sections on the leaf's path that have no individually required leaf and no absentable enclosing section), plus the derived `env_var` (the primary name), `field_name`, `dotted_name`, `required`, `has_default`, `sensitive`, and `metadata` properties. `repr(spec)` deliberately omits the type, defaults, and metadata, so logging a spec cannot leak a secret.
 
 Pass `recursive=False` to stop at this class's own scalar fields. Unlike `describe(recursive=False)`, a nested section is omitted entirely rather than rendered as an opaque placeholder, because a section class is not an environment variable `load()` reads. `env_var_names()` is the union of every spec's `env_vars` — including every fallback alias — and never includes `env_selector_var`; `env_prefixes()` excludes the empty prefix and includes fieldless prefixed sections. With `recursive=True`, all three raise `ValueError` for a cyclic config tree.
+
+### Rendered Rows as Data
+
+`describe_fields()` returns the rows `describe()` renders, already formatted and redacted, so a tool can build its own page instead of parsing rendered text:
+
+```python
+from dotenvmodel import FieldDescription
+
+for row in AppConfig.describe_fields():
+    print(row.env_var, row.type_name, row.required, row.env_vars)
+# APP_DEBUG bool False ('APP_DEBUG',)
+# APP_OIDC_ISSUER str False ('APP_OIDC_ISSUER',)
+```
+
+Each [`FieldDescription`][dotenvmodel.describe.formatters.FieldDescription] (importable from `dotenvmodel`) is immutable and hashable. It carries `env_var`, `field_name`, `type_name`, `required`, `default`, `description`, `constraints`, `separator`, `fallback_aliases`, `example`, and the derived `env_vars` listing every name the field reads, primary first. A sensitive field's default, choices, and type members are already masked, so a row can be logged or embedded without further redaction. `describe_fields(recursive=False)` emits one opaque row per nested section, matching `describe(recursive=False)`, and `truncate=True` bounds long descriptions, defaults, and constraints without touching `example`.
+
+Four surfaces answer four different questions, and picking the wrong one either loses data or misleads:
+
+| Question | Use |
+|---|---|
+| Which env vars would a load read, and what did the field declare? | `iter_fields()`, returning raw typed `FieldSpec` values with the full `FieldInfo` |
+| What does the documentation say for this field, formatted and redacted? | `describe_fields()`, returning `FieldDescription` rows |
+| Which aliases could this field read, per the schema? | `FieldDescription.env_vars` on a described row, or `FieldSpec.env_vars` on an introspection spec |
+| Which alias actually supplied the value this instance holds? | `config.field_env_vars` on a loaded instance |
+
+The last two are not interchangeable. `FieldDescription.env_vars` and `FieldSpec.env_vars` are class-level declarations: they name every alias in priority order and say nothing about which one ran. `config.field_env_vars` is per-instance runtime provenance: one name per loaded leaf, or `None` when no environment variable supplied it, keyed exactly like `config.field_sources`.
 
 ## Extracting Secret Values for Log Scrubbing
 
@@ -308,6 +336,8 @@ AppConfig.describe(truncate=False)  # full values in every format, including tab
 ```
 
 The same keyword is accepted by `describe_configs()`.
+
+A declared [`Field(example=...)`](#examples-and-placeholders) is not a value the `truncate` flag bounds. It keeps its declared length in `json`, `dotenv`, `html`, and `markdown` output, in `.env.example` files, and in the rows `describe_fields()` returns, escaped only where a format's own syntax requires it. The ASCII `table` format is the single exception, because a fixed-width column cannot grow to fit a long placeholder: its `Example` column is capped at 25 characters (ending in `...`) under `truncate=None` and `truncate=True`, and renders the full placeholder only under `truncate=False`. This is the same two-layer split long type names follow: the description data stays complete, and only the table renderer bounds the cell.
 
 ## File Export
 
@@ -663,7 +693,7 @@ if os.getenv("ENV") == "dev":
 
 ## See Also
 
-- [Describe API Reference](../api-reference/describe.md) — `describe_single()`, `describe_configs()`, `generate_env_example()`
-- [DotEnvConfig API Reference](../api-reference/config.md) — `describe()` and `generate_env_example()` class methods
+- [Describe API Reference](../api-reference/describe.md) — `describe_single()`, `describe_configs()`, `generate_env_example()`, and `FieldDescription`
+- [DotEnvConfig API Reference](../api-reference/config.md) — `describe()`, `describe_fields()`, and `generate_env_example()` class methods
 - [Field Definitions](fields.md) — `description` parameter for documenting fields
 - [Environment Prefixes](prefixes.md) — Prefixes are reflected in documentation output

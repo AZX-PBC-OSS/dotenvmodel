@@ -21,7 +21,7 @@ from types import (
     ModuleType,
     TracebackType,
 )
-from typing import Any, ClassVar, Literal, Self, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
@@ -110,6 +110,9 @@ from dotenvmodel.types import (
 from dotenvmodel.validation import validate_field
 
 logger = logging.getLogger(LOGGER_NAME)
+
+if TYPE_CHECKING:
+    from dotenvmodel.describe.formatters import FieldDescription
 
 # The layer that supplied a field's value. `"default"` covers every path where
 # the field's own default (or `default_factory`) produced the value, including
@@ -2551,6 +2554,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Only names are recorded, never the values, so the map is safe to log
         and survives `pickle` alongside the rest of the instance state. Empty
         on an unloaded instance.
+
+        This is runtime provenance for one loaded instance. The schema aliases
+        a field, and therefore a future load, could read live on
+        `FieldDescription.env_vars` (see `describe_fields()`).
         """
         return MappingProxyType(self._field_env_vars or {})
 
@@ -4453,6 +4460,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             for spec in AppConfig.iter_fields():
                 print(spec.env_var, spec.dotted_name, spec.required)
             ```
+
+        See Also:
+            - [`describe_fields()`][dotenvmodel.config.DotEnvConfig.describe_fields]:
+              the same leaves as formatted, redacted documentation rows rather
+              than raw declarations.
         """
         return leaf_fields(cls, recursive=recursive, include_nested_sections=False)
 
@@ -4654,6 +4666,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `markdown` and renders full values for `json`, `dotenv`, and
                 `html`; `True` forces truncation everywhere; `False` renders
                 full values everywhere, including the table's column widths.
+                A declared `Field(example=...)` is never truncated by this
+                flag: only the ASCII table caps the example column at its
+                width, and `False` removes even that cap.
             recursive: Whether to descend into nested `DotEnvConfig` fields
                 (default `True`). Nested leaves are flattened with dotted
                 `field_name` paths and each renders its own env var, computed
@@ -4723,6 +4738,75 @@ class DotEnvConfig(metaclass=ConfigMeta):
             group_by_section=group_by_section,
             include_validators=include_validators,
         )
+
+    @classmethod
+    def describe_fields(
+        cls,
+        *,
+        recursive: bool = True,
+        truncate: bool = False,
+        dotenv: bool = False,
+        include_validators: bool = True,
+    ) -> "list[FieldDescription]":
+        """Return this schema's fields as formatted, redacted documentation rows.
+
+        The data form of `describe()`: the same rows every renderer receives,
+        for tooling that builds its own document, table, or schema page instead
+        of parsing rendered text. Values are display-ready, so a sensitive
+        field's default, choices, and type members are already masked.
+
+        Args:
+            recursive: Whether to descend into nested `DotEnvConfig` fields
+                (default `True`), emitting one row per nested leaf with a
+                dotted `field_name`. With `False`, a nested section renders as
+                one opaque row whose `type_name` names the section class,
+                matching `describe(recursive=False)`. This differs from
+                `iter_fields(recursive=False)`, which omits nested sections
+                entirely because a section class is not an environment
+                variable `load()` reads.
+            truncate: Whether to cap long descriptions, defaults, and
+                constraints (default `False`, so rows are complete). Only the
+                ASCII table renders that cap as a column width; `example` is
+                never truncated.
+            dotenv: Render values in the form a `.env` file loads back rather
+                than in display form, matching `describe(output_format="dotenv")`
+                (default `False`).
+            include_validators: Whether `validator=<name>` entries appear in
+                `constraints` (default `True`). `False` keeps internal hook
+                names out of a generated document.
+
+        Returns:
+            One immutable [`FieldDescription`][dotenvmodel.describe.formatters.FieldDescription]
+            per rendered row, in declaration order.
+
+        Raises:
+            ValueError: If the config tree contains a cyclic nested section.
+            TypeAliasResolutionError: If a field annotation contains a type
+                alias that cannot be expanded.
+
+        See Also:
+            - [`iter_fields()`][dotenvmodel.config.DotEnvConfig.iter_fields]:
+              the raw typed `FieldSpec` leaves, including the declaration
+              itself, for callers that need more than rendered text.
+
+        Example:
+            ```python
+            for row in AppConfig.describe_fields():
+                print(row.env_var, row.type_name, row.required, row.env_vars)
+            ```
+        """
+        # Function-local import, as describe() and generate_env_example() do:
+        # the describe package is only needed by callers that ask for it.
+        from dotenvmodel.describe.formatters import describe_class
+
+        _, _, fields = describe_class(
+            cls,
+            truncate=truncate,
+            recursive=recursive,
+            dotenv=dotenv,
+            include_validators=include_validators,
+        )
+        return fields
 
     @classmethod
     def generate_env_example(

@@ -99,23 +99,36 @@ TYPE_PARSING_HINTS = {
 }
 
 
-@dataclass
+@dataclass(frozen=True)
 class FieldDescription:
-    """Structured representation of a field for describe output.
+    """One formatted, redacted field row for describe output.
+
+    Built by `describe_class()` and `DotEnvConfig.describe_fields()`, and
+    consumed by every renderer. Frozen so a row cannot be rewritten between
+    renderings, and hashable so callers can group or cache rows safely.
+
+    Every value is already display-ready: a sensitive field's default, choices,
+    and type members are masked. The one value kept at its declared length is
+    `example`; only the fixed-width ASCII table caps it, at render time.
 
     Attributes:
-        env_var: The environment variable name (with prefix applied)
-        field_name: The Python field name, or dotted path for a nested leaf
-        type_name: Human-readable type string (e.g., "list[str]")
-        required: Whether the field is required
-        default: Formatted default value string (e.g., "8000", "None", "-")
-        description: Field description or "-" if none
-        constraints: Formatted constraints string (e.g., "ge=1, le=65535")
-        separator: Delimiter the field uses for collection values (default ",")
+        env_var: The primary environment variable name (with prefix applied).
+        field_name: The Python field name, or dotted path for a nested leaf.
+        type_name: Human-readable type string (e.g., "list[str]").
+        required: Whether the field is required.
+        default: Formatted default value string (e.g., "8000", "None", "-").
+        description: Field description or "-" if none.
+        constraints: Formatted constraints string (e.g., "ge=1, le=65535").
+        separator: Delimiter the field uses for collection values (default ",").
         example: Author-declared public placeholder, or `None` when the field
-            declares none. Markdown, HTML, JSON, and dotenv escape the example
-            for their syntax; plain-text ASCII tables sanitize control
-            whitespace and keep text verbatim inside fixed-width columns.
+            declares none. It is never truncated here, whatever `truncate`
+            does to the other values: the ASCII table alone caps the rendered
+            column at its width, while Markdown, HTML, JSON, and dotenv keep
+            the full text, escaping only the characters their own syntax would
+            otherwise interpret.
+        fallback_aliases: The remaining env var names the field reads, in
+            declaration order after the primary `env_var`. Empty when the
+            field declares no fallback alias.
     """
 
     env_var: str
@@ -127,6 +140,19 @@ class FieldDescription:
     constraints: str
     separator: str = ","
     example: str | None = None
+    # Appended after the original fields so the example keeps its positional slot.
+    fallback_aliases: tuple[str, ...] = ()
+
+    @property
+    def env_vars(self) -> tuple[str, ...]:
+        """Every env var name this field reads, the primary name first.
+
+        These are the schema's class-level aliases, in declaration order. They
+        describe what `load()` would read for the field, not which name supplied
+        a particular loaded instance; see `DotEnvConfig.field_env_vars` for the
+        latter.
+        """
+        return (self.env_var, *self.fallback_aliases)
 
 
 def _extract_enum_from_type(field_type: TypeForm[Any]) -> type[Enum] | None:
@@ -1406,6 +1432,7 @@ def _describe_leaf(
             include_validators=include_validators,
         ),
         separator=field_info.separator,
+        fallback_aliases=spec.env_vars[1:],
         example=field_info.example,
     )
 
@@ -1459,6 +1486,10 @@ def describe_class(
 
     The public display shape of `_describe_class_leaves()`, which also keeps
     each leaf's structured declaration for `.env.example` reconciliation.
+
+    A declared ``Field(example=...)`` is never part of value truncation: it
+    stays full in this result and in every renderer, and only the ASCII table
+    caps the column it renders into.
 
     Args:
         config_cls: The class to describe.

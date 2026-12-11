@@ -6,7 +6,6 @@ import html
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from typing import Any
 
 from dotenvmodel.describe.formatters import (
@@ -18,15 +17,26 @@ from dotenvmodel.describe.formatters import (
 def build_json_data(class_name: str, prefix: str, fields: list[FieldDescription]) -> dict[str, Any]:
     """Build JSON data structure for a config class.
 
-    The ``example`` key is emitted only on fields that declare one, so a
-    schema with no declared examples keeps its historical eight-key field
-    shape byte for byte.
+    Each field is written from an explicit allowlist so the documented JSON
+    schema changes only when this function does, never because
+    `FieldDescription` gained an attribute. The ``example`` key is emitted only
+    on fields that declare one, so a schema with no declared examples keeps its
+    historical eight-key field shape byte for byte.
     """
     field_entries: list[dict[str, Any]] = []
     for field in fields:
-        entry = asdict(field)
-        if field.example is None:
-            del entry["example"]
+        entry: dict[str, Any] = {
+            "env_var": field.env_var,
+            "field_name": field.field_name,
+            "type_name": field.type_name,
+            "required": field.required,
+            "default": field.default,
+            "description": field.description,
+            "constraints": field.constraints,
+            "separator": field.separator,
+        }
+        if field.example is not None:
+            entry["example"] = field.example
         field_entries.append(entry)
 
     return {"class_name": class_name, "env_prefix": prefix, "fields": field_entries}

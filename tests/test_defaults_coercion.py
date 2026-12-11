@@ -263,9 +263,7 @@ class TestTypedPathDefaultFinalization:
         assert spec.field_info.default == Path("~/dotenvmodel-raw-declaration")
         assert not spec.field_info.default.is_absolute()
 
-    def test_schema_rendering_preserves_raw_default_without_path_io(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_schema_rendering_preserves_raw_default_without_path_io(self) -> None:
         """Documentation rendering neither finalizes nor probes a Path default."""
         resolved = str(Path("~/raw-logs").expanduser().resolve())
 
@@ -275,11 +273,14 @@ class TestTypedPathDefaultFinalization:
         def unexpected_path_io(_self: Path) -> None:
             raise AssertionError("schema rendering must not access the filesystem")
 
-        monkeypatch.setattr(Path, "resolve", unexpected_path_io)
-        monkeypatch.setattr(Path, "exists", unexpected_path_io)
+        # Rendering happens inside the patch context so a failure there cannot
+        # leak the stubbed Path into pytest's own traceback rendering.
+        with pytest.MonkeyPatch.context() as no_path_io:
+            no_path_io.setattr(Path, "resolve", unexpected_path_io)
+            no_path_io.setattr(Path, "exists", unexpected_path_io)
 
-        output = Config.describe(truncate=False)
-        example = Config.generate_env_example()
+            output = Config.describe(truncate=False)
+            example = Config.generate_env_example()
 
         assert "~/raw-logs" in output
         assert resolved not in output

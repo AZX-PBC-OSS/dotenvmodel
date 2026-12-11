@@ -276,6 +276,8 @@ An example is always documentation, never data: it is written on a comment line,
 
 An example is validated when the field is declared: it must be a `str` or `None` (a `TypeError` otherwise), the empty string is allowed, and control characters, DEL, the C1 block, and the Unicode line/paragraph separators are rejected with a `ValueError` that does not echo the rejected text. That keeps an example from splitting the generated line it is written to.
 
+Truncation never applies to an example: `describe(truncate=True)` bounds long descriptions, defaults, and constraints, while only the ASCII table's fixed-width column caps what it shows, and `truncate=False` removes even that cap.
+
 See [Configuration Documentation](configuration-docs.md#examples-and-placeholders) for how each output format renders an example.
 
 ---

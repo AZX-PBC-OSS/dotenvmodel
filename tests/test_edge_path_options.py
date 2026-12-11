@@ -282,7 +282,6 @@ class TestTypedPathDefaults:
 
     def test_sensitive_resolution_failure_masks_warning(
         self,
-        monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         secret_path = "/nonexistent/typed-default-warning"
@@ -293,10 +292,12 @@ class TestTypedPathDefaults:
         def fail_resolve(_self: Path) -> Path:
             raise OSError(f"could not resolve {secret_path}")
 
-        monkeypatch.setattr(Path, "resolve", fail_resolve)
         caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
 
-        config = Config.load_from_dict({})
+        # Keep the raising filesystem stub out of pytest's assertion reporting.
+        with pytest.MonkeyPatch.context() as path_failure:
+            path_failure.setattr(Path, "resolve", fail_resolve)
+            config = Config.load_from_dict({})
 
         assert config.log_dir == Path(secret_path)
         assert secret_path not in caplog.text

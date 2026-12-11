@@ -4,6 +4,7 @@ Public API:
     - describe_single: Generate docs for a single config class
     - describe_configs: Generate docs for multiple config classes
     - generate_env_example: Convenience wrapper for .env.example generation
+    - FieldDescription: The immutable, formatted field row every renderer receives
 """
 
 from __future__ import annotations
@@ -136,6 +137,9 @@ def describe_single(
             constraints. `None` (the default) preserves the per-format
             default (truncated for table/markdown, full for json/dotenv/html);
             `True` forces truncation; `False` renders full values everywhere.
+            A declared `Field(example=...)` is never truncated by this flag:
+            only the ASCII table caps the example column at its width, and
+            `False` removes even that cap.
         recursive: Whether to descend into nested `DotEnvConfig` fields
             (default `True`), emitting one row per nested leaf.
         heading_level: Root Markdown heading depth, 1-6 (default 2). Only
@@ -240,7 +244,9 @@ def describe_configs(
         output: Optional file path to save the output to
         line_ending: Line ending to use. If None, uses platform default
         truncate: Whether to truncate long values, descriptions, and
-            constraints (see `describe_single()`)
+            constraints (see `describe_single()`; a declared `Field(example=...)`
+            stays full in every format and the ASCII table only caps the column
+            it renders into)
         recursive: Whether to descend into nested `DotEnvConfig` fields
             (see `describe_single()`)
         heading_level: Root Markdown heading depth, 1-6 (see `describe_single()`)

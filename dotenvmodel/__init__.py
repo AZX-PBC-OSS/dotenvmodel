@@ -92,6 +92,11 @@ Public API:
       `os.environ` (or another mapping)
     - `describe_configs`: Generate docs for multiple config classes
     - `generate_env_example`: Generate .env.example files
+    - `DotEnvConfig.describe_fields`: Return the formatted, redacted
+      documentation rows `describe()` renders, as immutable `FieldDescription`
+      values
+    - `FieldDescription`: One immutable, display-ready field row, with every
+      env var name the field reads and its author-declared example
     - `configure_logging`, `disable_logging`: Logging utilities
     - `DotEnvModelError`, `ValidationError`, `MissingFieldError`,
       `TypeCoercionError`, `ConstraintViolationError`, `UnknownFieldError`,
@@ -107,7 +112,7 @@ __url__ = "https://github.com/AZX-PBC-OSS/dotenvmodel"
 from dotenvmodel._constants import DOTENV_KNOB_VARS, LOGGER_NAME
 from dotenvmodel._schema import FieldSpec
 from dotenvmodel.config import DotEnvConfig, FieldSource
-from dotenvmodel.describe import describe_configs, generate_env_example
+from dotenvmodel.describe import FieldDescription, describe_configs, generate_env_example
 from dotenvmodel.diagnostics import UnknownEnvVar, find_unknown_env_vars
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
@@ -149,6 +154,7 @@ __all__ = [
     "DotEnvModelError",
     "DotenvLayer",
     "Field",
+    "FieldDescription",
     "FieldInfo",
     "FieldSource",
     "FieldSpec",
