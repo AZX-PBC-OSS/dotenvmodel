@@ -170,35 +170,44 @@ def describe_single(
     line_ending = line_ending if line_ending is not None else os.linesep
 
     resolved_truncate = _resolve_truncate(output_format, truncate)
-    class_name, prefix, fields = describe_class(
-        config_cls,
-        truncate=resolved_truncate,
-        recursive=recursive,
-        dotenv=output_format == "dotenv",
-        include_validators=include_validators,
-    )
-
-    if output_format == "table":
-        result = render_table(class_name, prefix, fields, line_ending, truncate=resolved_truncate)
-    elif output_format == "markdown":
-        result = render_markdown(
-            class_name,
-            prefix,
-            fields,
-            line_ending,
-            heading_level=heading_level,
+    if output_format == "dotenv":
+        # Dotenv extraction differs from display extraction (wire-form
+        # defaults), so the shared block helper owns it. Extracting here too
+        # would walk the schema twice and repeat factory side effects.
+        result = _render_dotenv_block(
+            config_cls,
+            line_ending=line_ending,
+            truncate=resolved_truncate,
+            recursive=recursive,
+            include_validators=include_validators,
             group_by_section=group_by_section,
         )
-    elif output_format == "json":
-        result = render_json(class_name, prefix, fields, line_ending)
-    elif output_format == "html":
-        result = render_html(class_name, prefix, fields, line_ending)
-    elif output_format == "dotenv":
-        result = render_dotenv(
-            class_name, prefix, fields, line_ending, group_by_section=group_by_section
-        )
     else:
-        raise ValueError(f"Unknown output_format: {output_format}")
+        class_name, prefix, fields = describe_class(
+            config_cls,
+            truncate=resolved_truncate,
+            recursive=recursive,
+            include_validators=include_validators,
+        )
+        if output_format == "table":
+            result = render_table(
+                class_name, prefix, fields, line_ending, truncate=resolved_truncate
+            )
+        elif output_format == "markdown":
+            result = render_markdown(
+                class_name,
+                prefix,
+                fields,
+                line_ending,
+                heading_level=heading_level,
+                group_by_section=group_by_section,
+            )
+        elif output_format == "json":
+            result = render_json(class_name, prefix, fields, line_ending)
+        elif output_format == "html":
+            result = render_html(class_name, prefix, fields, line_ending)
+        else:
+            raise ValueError(f"Unknown output_format: {output_format}")
 
     if output:
         Path(output).write_text(result, encoding="utf-8", newline="")
@@ -308,6 +317,8 @@ def generate_env_example(
     line_ending: str | None = None,
     comment_required: bool = False,
     include_header: bool = True,
+    include_descriptions: bool = True,
+    include_examples: bool = True,
     include_validators: bool = True,
     group_by_section: bool = False,
 ) -> str:
@@ -329,6 +340,12 @@ def generate_env_example(
         comment_required: Render required fields' value lines commented out
             (`# VAR=`) instead of active (`VAR=`).
         include_header: Whether to emit the `# Configuration for ...` banner.
+        include_descriptions: Whether field description comments appear above
+            each variable. Type and constraint comments are always emitted.
+        include_examples: Whether generic and author-declared `# Example:`
+            hint lines appear. A sensitive field's masked placeholder value
+            line (e.g. `# API_KEY=your_secret_here`) is kept either way, so
+            disabling examples never reveals secret material.
         include_validators: Whether `validator=<name>` entries appear in the
             constraints comment.
         group_by_section: Emit a `# Section: <dotted>` banner before each
@@ -355,12 +372,15 @@ def generate_env_example(
     resolved_line_ending = line_ending if line_ending is not None else os.linesep
 
     sections = [
-        _render_dotenv_example(
+        _render_dotenv_block(
             cls,
-            recursive=recursive,
             line_ending=resolved_line_ending,
+            truncate=False,
+            recursive=recursive,
             comment_required=comment_required,
             include_header=include_header,
+            include_descriptions=include_descriptions,
+            include_examples=include_examples,
             include_validators=include_validators,
             group_by_section=group_by_section,
         )
@@ -376,20 +396,31 @@ def generate_env_example(
     return result
 
 
-def _render_dotenv_example(
+def _render_dotenv_block(
     config_cls: type[DotEnvConfig],
     *,
-    recursive: bool,
     line_ending: str,
-    comment_required: bool,
-    include_header: bool,
-    include_validators: bool,
-    group_by_section: bool,
+    truncate: bool,
+    recursive: bool,
+    comment_required: bool = False,
+    include_header: bool = True,
+    include_descriptions: bool = True,
+    include_examples: bool = True,
+    include_validators: bool = True,
+    group_by_section: bool = False,
 ) -> str:
-    """Render one class's .env.example block with the generate-only knobs."""
+    """Describe one class and render its `.env.example` dotenv block.
+
+    The single extraction-plus-rendering primitive behind
+    ``describe(output_format="dotenv")`` and ``generate_env_example()``, so
+    the two entry points cannot drift. ``comment_required``,
+    ``include_header``, ``include_descriptions``, and ``include_examples``
+    keep ``render_dotenv()``'s defaults for the describe path, which never
+    changes them.
+    """
     class_name, prefix, fields = describe_class(
         config_cls,
-        truncate=False,
+        truncate=truncate,
         recursive=recursive,
         dotenv=True,
         include_validators=include_validators,
@@ -399,6 +430,8 @@ def _render_dotenv_example(
         prefix,
         fields,
         line_ending,
+        include_descriptions=include_descriptions,
+        include_examples=include_examples,
         comment_required=comment_required,
         include_header=include_header,
         group_by_section=group_by_section,

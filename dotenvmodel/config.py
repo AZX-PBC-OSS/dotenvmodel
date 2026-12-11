@@ -4577,6 +4577,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         line_ending: str | None = None,
         comment_required: bool = False,
         include_header: bool = True,
+        include_descriptions: bool = True,
+        include_examples: bool = True,
         include_validators: bool = True,
         group_by_section: bool = False,
     ) -> str:
@@ -4597,6 +4599,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
             comment_required: Render required fields' value lines commented out
                 (`# VAR=`) instead of active (`VAR=`).
             include_header: Whether to emit the `# Configuration for ...` banner.
+            include_descriptions: Whether field description comments appear
+                above each variable. Type and constraint comments are always
+                emitted.
+            include_examples: Whether generic and author-declared `# Example:`
+                hint lines appear. A sensitive field's masked placeholder
+                value line (e.g. `# API_KEY=your_secret_here`) is kept either
+                way, so disabling examples never reveals secret material.
             include_validators: Whether `validator=<name>` entries appear in the
                 constraints comment.
             group_by_section: Emit a `# Section: <dotted>` banner before each
@@ -4648,6 +4657,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             line_ending=line_ending,
             comment_required=comment_required,
             include_header=include_header,
+            include_descriptions=include_descriptions,
+            include_examples=include_examples,
             include_validators=include_validators,
             group_by_section=group_by_section,
         )

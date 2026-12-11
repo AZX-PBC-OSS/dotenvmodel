@@ -1197,7 +1197,7 @@ The `.env.example` file includes:
 - **Commented defaults** - Optional fields are commented out with their default values
 - **Secret handling** - SecretStr fields are masked appropriately
 
-`generate_env_example()` also accepts `line_ending`, `comment_required` (write required value lines as `# VAR=`), `include_header` (omit the `# Configuration for ...` banner), `include_validators` (hide `validator=<name>` from the constraints comment), and `group_by_section` (emit a `# Section: <dotted>` banner before each nested section).
+`generate_env_example()` also accepts `line_ending`, `comment_required` (write required value lines as `# VAR=`), `include_header` (omit the `# Configuration for ...` banner), `include_descriptions` (omit field description comments), `include_examples` (omit `# Example:` hint lines while keeping a sensitive field's masked placeholder value line), `include_validators` (hide `validator=<name>` from the constraints comment), and `group_by_section` (emit a `# Section: <dotted>` banner before each nested section).
 
 Pass a list of config classes to render one combined `.env.example`; every entry is validated before rendering or file I/O, blocks appear in order separated by one blank line, and an empty list returns `""`:
 
@@ -1207,7 +1207,7 @@ from dotenvmodel import generate_env_example
 generate_env_example([AppConfig, DatabaseConfig], output=".env.example", comment_required=True)
 ```
 
-`AppConfig.generate_env_example()` keeps its single-class form and matches `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output.
+`AppConfig.generate_env_example()` keeps its single-class form and, with default formatting controls, matches `AppConfig.describe(output_format="dotenv")`; shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. The generate entry point additionally accepts `include_descriptions` and `include_examples`.
 
 ### Document Multiple Configurations
 

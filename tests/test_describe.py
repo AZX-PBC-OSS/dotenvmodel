@@ -2044,6 +2044,22 @@ class TestDescribeClass:
 class TestNewFormats:
     """Test new output formats (HTML, dotenv)."""
 
+    def test_dotenv_format_invokes_a_default_factory_once(self) -> None:
+        """The dotenv path extracts the schema once, so factory side effects happen once."""
+        calls = 0
+
+        def counting_factory() -> list[str]:
+            nonlocal calls
+            calls += 1
+            return ["h"]
+
+        class Config(DotEnvConfig):
+            hosts: list[str] = Field(default_factory=counting_factory)
+
+        Config.describe(output_format="dotenv")
+
+        assert calls == 1
+
     def test_html_format_basic(self) -> None:
         """Test HTML format output."""
 
@@ -3137,8 +3153,8 @@ class TestDescribeFormattingEdgeCases:
         data = json.loads(output)
         assert len(data) == 2
 
-    def test_dotenv_format_with_multiple_config_classes(self) -> None:
-        """Test dotenv format with multiple config classes."""
+    def test_dotenv_format_preserves_the_multi_config_separator(self) -> None:
+        """Dotenv blocks keep their historical two-line-ending separator."""
 
         class Config1(DotEnvConfig):
             field1: str = Field(default="value1")
@@ -3146,13 +3162,11 @@ class TestDescribeFormattingEdgeCases:
         class Config2(DotEnvConfig):
             field2: int = Field(default=100)
 
-        output = describe_configs([Config1, Config2], output_format="dotenv")
+        output = describe_configs([Config1, Config2], output_format="dotenv", line_ending="\n")
+        first = Config1.describe(output_format="dotenv", line_ending="\n")
+        second = Config2.describe(output_format="dotenv", line_ending="\n")
 
-        # Should contain both configs
-        assert "Configuration for Config1" in output
-        assert "Configuration for Config2" in output
-        assert "FIELD1=" in output
-        assert "FIELD2=" in output
+        assert output == first + "\n\n" + second
 
     def test_describe_str_type_example_in_dotenv(self) -> None:
         """Test that str type gets example in dotenv format."""

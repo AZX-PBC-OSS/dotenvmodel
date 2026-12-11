@@ -422,6 +422,8 @@ The `.env.example` file includes:
 | `line_ending` | platform default | Line ending used throughout the file. |
 | `comment_required` | `False` | Write a required field's value line as `# VAR=` instead of active `VAR=`. |
 | `include_header` | `True` | Emit the `# Configuration for ...` / prefix banner. |
+| `include_descriptions` | `True` | Emit each field's description comment above the variable. Type and constraint comments always stay. |
+| `include_examples` | `True` | Emit generic and author-declared `# Example:` hint lines. A sensitive field's masked placeholder value line (e.g. `# API_KEY=your_secret_here`) is kept either way, so disabling examples never reveals secret material. |
 | `include_validators` | `True` | Include `validator=<name>` in the constraints comment. |
 | `group_by_section` | `False` | Emit a `# Section: <dotted>` banner before each nested section. |
 
@@ -465,7 +467,7 @@ print(
 # DB_HOST=
 ```
 
-With `comment_required=True`, a required variable is still documented but commented out, leaving it unset rather than supplying an empty string. Real required values must still be provided before loading. `group_by_section=True` only changes output with `recursive=True`; with `recursive=False` a nested section is already a single opaque row, so there are no leaf sections to group.
+With `comment_required=True`, a required variable is still documented but commented out, leaving it unset rather than supplying an empty string. Real required values must still be provided before loading. `include_descriptions=False` strips the description comments for a compact template; `include_examples=False` strips the `# Example:` hint lines. `group_by_section=True` only changes output with `recursive=True`; with `recursive=False` a nested section is already a single opaque row, so there are no leaf sections to group.
 
 ### Combining Multiple Configurations
 

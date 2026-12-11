@@ -29,8 +29,7 @@ import pytest
 
 from dotenvmodel import DotEnvConfig, Field, generate_env_example
 from dotenvmodel.coercion import coerce_value
-from dotenvmodel.describe.formatters import describe_class, format_default
-from dotenvmodel.describe.renderers import render_dotenv
+from dotenvmodel.describe.formatters import format_default
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import Json, PostgresDsn, SecretStr
 
@@ -2093,8 +2092,7 @@ class TestAuthorDeclaredExampleRendering:
         class Config(DotEnvConfig):
             api_url: str = Field(example="https://api.example.com")
 
-        _, _, fields = describe_class(Config, dotenv=True)
-        rendered = render_dotenv("Config", "", fields, "\n", include_examples=False)
+        rendered = Config.generate_env_example(line_ending="\n", include_examples=False)
 
         assert "# Example: API_URL" not in rendered
         assert "\nAPI_URL=\n" in rendered
@@ -2135,7 +2133,10 @@ type _RecursiveAlias = list[_RecursiveAlias]
 
 
 class TestEnvExampleFormattingControls:
-    """comment_required, include_header, include_validators and line_ending."""
+    """The generate-only formatting controls: ``comment_required``,
+    ``include_header``, ``include_descriptions``, ``include_examples``,
+    ``include_validators``, ``group_by_section``, and ``line_ending``.
+    """
 
     def test_comment_required_only_comments_the_required_value_lines(self) -> None:
         output = _RequiredAndOptional.generate_env_example(line_ending="\n")
@@ -2184,6 +2185,60 @@ class TestEnvExampleFormattingControls:
         assert "validator=positive" in documented
         assert "validator=" not in hidden
         assert "ge=1" in hidden
+
+    def test_include_descriptions_false_omits_descriptions_but_keeps_type_and_value_lines(
+        self,
+    ) -> None:
+        documented = _RequiredAndOptional.generate_env_example(line_ending="\n")
+        bare = _RequiredAndOptional.generate_env_example(
+            line_ending="\n", include_descriptions=False
+        )
+
+        assert "# API key" in documented
+        assert "# API URL" in documented
+        assert "# API key" not in bare
+        assert "# API URL" not in bare
+        # Type/constraint comments, example hints, and value lines all stay.
+        assert "# Type: str" in bare
+        assert "# Type: int | Constraints: ge=1, le=65535" in bare
+        assert "# Example: APP_API_URL=https://api.example.com" in bare
+        assert "\nAPP_API_KEY=\n" in bare
+        assert "# APP_PORT=8000" in bare
+
+    def test_include_descriptions_false_applies_to_every_config_in_a_sequence(self) -> None:
+        output = generate_env_example(
+            [_RequiredAndOptional, _Billing], line_ending="\n", include_descriptions=False
+        )
+
+        assert "# API key" not in output
+        assert "# Billing public key" not in output
+        assert "# Configuration for _Billing" in output
+        assert "\nBILLING_PUBLIC_KEY=\n" in output
+
+    def test_include_examples_false_suppresses_hint_lines_and_keeps_masked_placeholders(
+        self,
+    ) -> None:
+        class Secrets(DotEnvConfig):
+            env_prefix = "APP_"
+            required_url: str = Field(example="https://api.example.com")
+            generic_port: int
+            generic_token: SecretStr = Field(default=SecretStr("other-real-secret"))
+            token: SecretStr = Field(default=SecretStr("real-secret"), example="sk-placeholder")
+
+        documented = Secrets.generate_env_example(line_ending="\n")
+        assert "# Example: APP_REQUIRED_URL=https://api.example.com" in documented
+        assert "# Example: APP_GENERIC_PORT=8000" in documented
+
+        bare = Secrets.generate_env_example(line_ending="\n", include_examples=False)
+        assert bare == generate_env_example(Secrets, line_ending="\n", include_examples=False)
+        assert "# Example:" not in bare
+        # The masked sensitive placeholder value line survives, and the real
+        # secret never reaches the output.
+        assert "# APP_GENERIC_TOKEN=your_secret_here" in bare
+        assert "# APP_TOKEN=sk-placeholder" in bare
+        assert "other-real-secret" not in bare
+        assert "real-secret" not in bare
+        assert "\nAPP_GENERIC_PORT=\n" in bare
 
     @pytest.mark.parametrize("line_ending", ["\n", "\r\n", "\r"])
     def test_line_ending_is_honoured_for_a_single_config(self, line_ending: str) -> None:

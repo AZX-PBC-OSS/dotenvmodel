@@ -23,7 +23,6 @@ from dotenvmodel import (
 )
 from dotenvmodel.describe import describe_single
 from dotenvmodel.describe.formatters import describe_class
-from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.fields import FieldInfo
 
 
@@ -714,12 +713,12 @@ class TestTruncate:
             )
             data_dir: Path = Field(default=long_path)
 
-        class_name, prefix, fields = describe_class(Config, dotenv=True)
+        _, _, fields = describe_class(Config, dotenv=True)
         _, _, explicit_full = describe_class(Config, truncate=False, dotenv=True)
 
         assert [f.default for f in fields] == [f.default for f in explicit_full]
 
-        dotenv_output = render_dotenv(class_name, prefix, fields, "\n")
+        dotenv_output = Config.describe(output_format="dotenv", line_ending="\n")
         uncommented = [
             line[2:]
             for line in dotenv_output.splitlines()
