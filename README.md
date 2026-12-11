@@ -1731,7 +1731,7 @@ def reset_config_cache():
 
 See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
 
-When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins `.env.local` off by default, clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override the default pins, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
+When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins the dotfile knobs per call (`read_dotfiles`, `load_local`, and `env_dir`; passing `None` for `load_local` leaves that knob absent so `load()`'s own default applies), clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override every argument pin, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
 
 ```python
 from dotenvmodel.testing import isolated_env
@@ -1740,8 +1740,8 @@ from dotenvmodel.testing import isolated_env
 def test_dotenv_cascade(tmp_path):
     (tmp_path / ".env").write_text("APP_PORT=9000\n")
 
-    with isolated_env(AppConfig, read_dotfiles=True):
-        assert AppConfig.load(env="dev", env_dir=tmp_path).port == 9000
+    with isolated_env(AppConfig, read_dotfiles=True, env_dir=tmp_path):
+        assert AppConfig.load().port == 9000
 ```
 
 See the [Testing guide](docs/guides/testing.md#isolating-the-process-environment-and-caches) for the full isolation contract.

@@ -64,6 +64,24 @@ def _enter_isolated_env(*config_classes: object, **kwargs: object) -> None:
         pass
 
 
+class _PathLikeOnly:
+    """An ``os.PathLike`` that is neither ``Path`` nor ``str``.
+
+    ``isolated_env()`` accepts only those two, so this must be rejected — and
+    its ``repr`` exposes the wrapped path so a test can prove the rejection
+    message never echoes it.
+    """
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+
+    def __fspath__(self) -> str:
+        return self._path
+
+    def __repr__(self) -> str:
+        return f"_PathLikeOnly({self._path!r})"
+
+
 class TestDotenvKnobVars:
     """``DOTENV_KNOB_VARS`` is the complete, single-source knob set."""
 
@@ -129,6 +147,11 @@ class TestIsolatedEnvValidation:
             ({"read_dotfiles": 0}, "read_dotfiles must be a bool"),
             ({"read_dotfiles": "true"}, "read_dotfiles must be a bool"),
             ({"read_dotfiles": None}, "read_dotfiles must be a bool"),
+            ({"load_local": 0}, "load_local must be a bool or None"),
+            ({"load_local": 1}, "load_local must be a bool or None"),
+            ({"load_local": "true"}, "load_local must be a bool or None"),
+            ({"env_dir": b"/tmp"}, "env_dir must be a Path, str, or None"),
+            ({"env_dir": _PathLikeOnly("/tmp")}, "env_dir must be a Path, str, or None"),
             ({"reset_caches": 1}, "reset_caches must be a bool"),
             ({"reset_caches": None}, "reset_caches must be a bool"),
             ({"env": [("ISO_MODE", "x")]}, "env must be a Mapping"),
@@ -139,6 +162,11 @@ class TestIsolatedEnvValidation:
             "read-dotfiles-int",
             "read-dotfiles-str",
             "read-dotfiles-none",
+            "load-local-int-false",
+            "load-local-int-true",
+            "load-local-str",
+            "env-dir-bytes",
+            "env-dir-path-like",
             "reset-caches-int",
             "reset-caches-none",
             "env-list",
@@ -156,11 +184,12 @@ class TestIsolatedEnvValidation:
         cached_before = Settings.load_from_dict({})
 
         with Settings.cached_override(cached_before):
+            before = dict(os.environ)
+
             with pytest.raises(TypeError, match=match):
                 _enter_isolated_env(Settings, **kwargs)
 
-            assert os.environ["ISO_MODE"] == "ambient"
-            assert "DOTENV_LOAD_LOCAL" not in os.environ
+            assert dict(os.environ) == before
             assert Settings.peek_cached() is cached_before
 
     @pytest.mark.parametrize(
@@ -198,6 +227,16 @@ class TestIsolatedEnvValidation:
         assert "ISO_TOKEN" in str(exc_info.value)
         assert secret not in str(exc_info.value)
         assert "list" in str(exc_info.value)
+
+    @pytest.mark.parametrize("parameter", ["load_local", "env_dir"])
+    def test_dotfile_knob_validation_never_echoes_a_value(self, parameter: str) -> None:
+        secret = "hunter2-do-not-echo"
+
+        with pytest.raises(TypeError) as exc_info:
+            _enter_isolated_env(Settings, **{parameter: _PathLikeOnly(secret)})
+
+        assert "_PathLikeOnly" in str(exc_info.value)
+        assert secret not in str(exc_info.value)
 
 
 class TestIsolatedEnvScrubbing:
@@ -296,22 +335,24 @@ class TestIsolatedEnvScrubbing:
 
         assert dict(os.environ) == before
 
-    def test_env_knob_override_re_enables_local_dotfiles_and_restores_on_exit(
-        self, tmp_path: Path
-    ) -> None:
+    def test_env_mapping_wins_over_the_local_and_directory_pins(self, tmp_path: Path) -> None:
         (tmp_path / ".env").write_text("ISO_MODE=base\n")
         (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
 
         with isolated_env(
             Settings,
             read_dotfiles=True,
-            env={"DOTENV_LOAD_LOCAL": "true"},
+            load_local=False,
+            env_dir=tmp_path / "missing",
+            env={"DOTENV_LOAD_LOCAL": "true", "DOTENV_DIR": str(tmp_path)},
         ):
             assert os.environ["DOTENV_LOAD_LOCAL"] == "true"
-            loaded = Settings.load(env="dev", env_dir=tmp_path)
+            assert os.environ["DOTENV_DIR"] == str(tmp_path)
+            loaded = Settings.load()
 
         assert loaded.mode == "local-base"
         assert "DOTENV_LOAD_LOCAL" not in os.environ
+        assert "DOTENV_DIR" not in os.environ
 
     def test_dotfiles_are_suppressed_by_default(self, tmp_path: Path) -> None:
         (tmp_path / ".env").write_text("ISO_MODE=from-file\n")
@@ -383,6 +424,120 @@ class TestIsolatedEnvScrubbing:
         assert loaded.mode == "from-environ"
 
 
+class TestIsolatedEnvDotfileKnobs:
+    """``read_dotfiles`` / ``load_local`` / ``env_dir`` pin exactly their own knob."""
+
+    @pytest.mark.parametrize(
+        ("read_dotfiles", "load_local", "expected"),
+        [
+            (
+                False,
+                False,
+                {"DOTENV_READ_DOTFILES": "false", "DOTENV_LOAD_LOCAL": "false"},
+            ),
+            (True, False, {"DOTENV_LOAD_LOCAL": "false"}),
+            (
+                False,
+                True,
+                {"DOTENV_READ_DOTFILES": "false", "DOTENV_LOAD_LOCAL": "true"},
+            ),
+            (False, None, {"DOTENV_READ_DOTFILES": "false"}),
+            (True, None, {}),
+        ],
+        ids=["defaults", "dotfiles-on", "local-on", "local-unset", "production-defaults"],
+    )
+    def test_pins_only_the_knobs_it_was_asked_for(
+        self, read_dotfiles: bool, load_local: bool | None, expected: dict[str, str]
+    ) -> None:
+        with isolated_env(Settings, read_dotfiles=read_dotfiles, load_local=load_local):
+            for knob in ("DOTENV_READ_DOTFILES", "DOTENV_LOAD_LOCAL", "DOTENV_DIR"):
+                assert os.environ.get(knob) == expected.get(knob)
+
+    def test_ambient_knobs_left_unset_are_scrubbed_and_restored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "true")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "true")
+        monkeypatch.setenv("DOTENV_DIR", "/ambient")
+
+        with isolated_env(Settings, read_dotfiles=True, load_local=None):
+            assert "DOTENV_READ_DOTFILES" not in os.environ
+            assert "DOTENV_LOAD_LOCAL" not in os.environ
+            assert "DOTENV_DIR" not in os.environ
+
+        assert os.environ["DOTENV_READ_DOTFILES"] == "true"
+        assert os.environ["DOTENV_LOAD_LOCAL"] == "true"
+        assert os.environ["DOTENV_DIR"] == "/ambient"
+
+    def test_env_dir_never_enables_dotfile_reading(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=from-file\n")
+
+        with isolated_env(Settings, env_dir=tmp_path):
+            assert os.environ["DOTENV_DIR"] == str(tmp_path)
+            assert os.environ["DOTENV_READ_DOTFILES"] == "false"
+            loaded = Settings.load()
+
+        assert loaded.mode == "dev"
+        assert "DOTENV_DIR" not in os.environ
+
+    @pytest.mark.parametrize("as_path", [True, False], ids=["path", "str"])
+    def test_env_dir_directs_a_real_load_to_its_dotfiles(
+        self, tmp_path: Path, as_path: bool
+    ) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=from-file\n")
+        env_dir: Path | str = tmp_path if as_path else str(tmp_path)
+
+        with isolated_env(Settings, read_dotfiles=True, env_dir=env_dir):
+            assert os.environ["DOTENV_DIR"] == str(tmp_path)
+            loaded = Settings.load()
+
+        assert loaded.mode == "from-file"
+        assert loaded.loaded_with().env_dir == tmp_path
+
+    def test_empty_env_dir_is_passed_verbatim_and_resolves_to_the_cwd(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=from-file\n")
+        monkeypatch.chdir(tmp_path)
+
+        with isolated_env(Settings, read_dotfiles=True, env_dir=""):
+            assert os.environ["DOTENV_DIR"] == ""
+            loaded = Settings.load()
+
+        assert loaded.mode == "from-file"
+        assert loaded.loaded_with().env_dir == Path.cwd()
+
+    def test_load_local_none_applies_the_load_default_for_the_selected_environment(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=base\n")
+        (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
+
+        with isolated_env(Settings, read_dotfiles=True, load_local=None, env_dir=tmp_path):
+            assert "DOTENV_LOAD_LOCAL" not in os.environ
+            dev = Settings.load(env="dev")
+            test = Settings.load(env="test")
+
+        # The `load()` default includes `.local` outside tests and skips it in them.
+        assert dev.mode == "local-base"
+        assert test.mode == "base"
+
+    def test_load_local_true_reads_the_local_dotfiles(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=base\n")
+        (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
+
+        with isolated_env(
+            Settings,
+            read_dotfiles=True,
+            load_local=True,
+            env_dir=tmp_path,
+        ):
+            assert os.environ["DOTENV_LOAD_LOCAL"] == "true"
+            loaded = Settings.load()
+
+        assert loaded.mode == "local-base"
+
+
 class TestIsolatedEnvRestoration:
     """Every exit path restores the exact pre-entry environment and caches."""
 
@@ -439,6 +594,25 @@ class TestIsolatedEnvRestoration:
             assert os.environ["ISO_MODE"] == "ambient"
             assert os.environ["ISO_TOKEN"] == "ambient-token"
             assert "DOTENV_LOAD_LOCAL" not in os.environ
+            assert Settings.peek_cached() is root_before
+            assert Database.peek_cached() is section_before
+
+    def test_restores_state_when_the_env_dir_cannot_be_installed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("DOTENV_DIR", "/ambient")
+        root_before = Settings.load_from_dict({})
+        section_before = Database.load_from_dict({})
+        before = dict(os.environ)
+
+        with Settings.cached_override(root_before), Database.cached_override(section_before):
+            with (
+                pytest.raises(ValueError, match="null byte"),
+                isolated_env(Settings, load_local=True, env_dir="/tmp/invalid\0value"),
+            ):
+                pass
+
+            assert dict(os.environ) == before
             assert Settings.peek_cached() is root_before
             assert Database.peek_cached() is section_before
 
