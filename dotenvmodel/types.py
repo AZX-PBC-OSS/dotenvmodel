@@ -304,7 +304,8 @@ class BaseDsn(str):
         query_params: Parsed query parameters as an immutable mapping of
             repeated values
         username: URL username (or None)
-        password: URL password, URL-decoded (or None)
+        password: URL password, URL-decoded (or None; an explicitly empty
+            password, e.g. ``user:@host``, is `""` rather than None)
 
     See Also:
         - [`HttpUrl`][dotenvmodel.types.HttpUrl]: For HTTP/HTTPS URLs.
@@ -507,10 +508,13 @@ class BaseDsn(str):
 
     @property
     def password(self) -> str | None:
-        """Get the URL password (decoded from percent-encoding)."""
-        if self.parsed.password:
-            return unquote(self.parsed.password)
-        return None
+        """Get the URL password (decoded from percent-encoding).
+
+        Distinguishes an absent password (``None``, e.g. ``user@host``) from an
+        explicitly empty password (``""``, e.g. ``user:@host``).
+        """
+        raw_password = self.parsed.password
+        return None if raw_password is None else unquote(raw_password)
 
 
 class HttpUrl(BaseDsn):

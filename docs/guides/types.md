@@ -560,6 +560,8 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     For `PostgresDsn` and `RedisDsn`, `port` is typed `int` — the default port fills in when the URL omits one — while `HttpUrl.port` is `int | None`.
 
+    `password` distinguishes an absent password (`None`, e.g. `postgresql://user@localhost/db`) from an explicitly empty one (`""`, e.g. `postgresql://user:@localhost/db`), mirroring `urllib.parse`. An empty password is not a secret: it never appears in `iter_sensitive_values()` and `redact_url_password()` leaves `user:@host` unmasked rather than fabricating `***`.
+
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
