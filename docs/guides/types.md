@@ -815,7 +815,7 @@ class Config(DotEnvConfig):
     db: DatabaseSection = Field(default_factory=Database)
 ```
 
-The section loads from its own `DB_` prefix, `describe()` expands it like any other nested section, and it takes part in nested policy inheritance — the section inherits the enclosing section's `strip_strings`, `url_unquote_secrets`, and `interpolate_values` unless it declares its own, as described in [String Stripping](fields.md#string-stripping).
+The section loads from its own `DB_` prefix, `describe()` expands it like any other nested section, and it takes part in nested policy inheritance — the section inherits the enclosing section's `strip_strings`, `url_unquote_secrets`, `interpolate_values`, and `allow_non_finite` unless it declares its own, as described in [String Stripping](fields.md#string-stripping) and [Numeric Finiteness](fields.md#numeric-finiteness).
 
 A self-referential alias (`type X = X`, or a cycle through several aliases) fails with a clear resolution error naming the alias chain instead of hanging or raising `RecursionError`. A generic alias used without its parameters (`BadArity` for `type Id[T] = T`) is rejected the same way.
 

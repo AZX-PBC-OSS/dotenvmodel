@@ -10,6 +10,7 @@ bare-constructs the nested class without ever calling _load_fields() on it,
 so every one of its fields stayed at that reset-to-None class attribute.
 """
 
+import math
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -514,6 +515,65 @@ class TestOptionalNestedConfigValidation:
 
         assert config.nested is not None
         assert config.nested.port == 999
+
+
+class TestNestedFinitenessPolicy:
+    """A nested section inherits `allow_non_finite` unless it declares its own."""
+
+    def test_plain_section_inherits_a_strict_parent_policy(self) -> None:
+        class RatioSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            value: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: RatioSection = Field(default_factory=RatioSection)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Root.load_from_dict({"RATIO_VALUE": "nan"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_optional_section_inherits_a_strict_parent_policy(self) -> None:
+        class RatioSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            value: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: RatioSection | None = Field(default=None)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Root.load_from_dict({"RATIO_VALUE": "inf"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_a_nested_section_can_override_the_parent_policy(self) -> None:
+        class PermissiveSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            allow_non_finite = True
+            value: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: PermissiveSection = Field(default_factory=PermissiveSection)
+
+        config = Root.load_from_dict({"RATIO_VALUE": "nan"})
+
+        assert math.isnan(config.ratio.value)
+
+    def test_a_per_field_opt_out_applies_inside_the_nested_section(self) -> None:
+        class RatioSection(DotEnvConfig):
+            env_prefix = "RATIO_"
+            value: float = Field(default=1.0, finite=False)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            ratio: RatioSection = Field(default_factory=RatioSection)
+
+        config = Root.load_from_dict({"RATIO_VALUE": "nan"})
+
+        assert math.isnan(config.ratio.value)
 
 
 class TestOptionalNestedConfigInactiveDefaults:

@@ -1370,6 +1370,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             setting, and a nested config section inherits it unless the nested
             class declares its own. Values from the process environment and
             `load_from_dict()` are never interpolated either way.
+        allow_non_finite: Whether `float` and `Decimal` fields accept `NaN`,
+            `+inf`, and `-inf` when they declare no `ge`/`le`/`gt`/`lt` bound
+            (default `True`, the 1.x behaviour). Set it to `False` to require
+            finite values across the class; per-field `Field(finite=True)`
+            opts one field in and `Field(finite=False)` opts an unbounded
+            field back out. A nested config section inherits this setting
+            unless the nested class declares its own. A bounded numeric field
+            always requires a finite value, regardless of this policy.
         env_selector_var: Absolute name of the process environment variable
             that selects the environment when `load()` gets no explicit `env`
             (default `None`). It wins over `ENV`, an empty value falls through,
@@ -1483,6 +1491,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # intermediate base/mixin.
     url_unquote_secrets: bool = True
     interpolate_values: bool = True
+    # Whether unbounded float/Decimal fields may hold NaN and signed
+    # infinities. Inherited by nested sections like the other processing
+    # policies; per-field Field(finite=...) wins.
+    allow_non_finite: bool = True
     # Absolute name of the variable that selects the environment (no prefix);
     # consulted only when load() receives no explicit env.
     env_selector_var: str | None = None
@@ -1526,8 +1538,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             field_type: Type annotation for the field; type aliases are
                 expanded before any other processing
             field_info: Field metadata, with the section's effective
-                `url_unquote` / `interpolate` values already resolved into it
-                by `_load_fields` or `load_field()`'s schema walk
+                `url_unquote` / `interpolate` / `finite` values already
+                resolved into it by `_load_fields`, `_apply_overrides`, or
+                `load_field()`'s schema walk
             raw_value: Raw string value from environment (or None)
             env_var_name: Environment variable name that supplied the value (or
                 primary alias when overridden or missing), used for coercion,
@@ -2207,13 +2220,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             )
 
         for field_name, (field_type, field_info) in cls._fields.items():
-            # Resolve the tri-state fidelity options against this section's
+            # Resolve the tri-state field options against this section's
             # policies once per field, so every nested config and every
             # subclass uses the settings in force for the section it belongs
             # to — the same resolution `_process_field` uses for strip.
             resolved_info = field_info.with_class_defaults(
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
+                allow_non_finite=policies.allow_non_finite,
             )
             env_var_names = get_field_env_var_names(field_name, resolved_info, prefix)
 
@@ -3041,6 +3055,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             resolved_info = field_info.with_class_defaults(
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
+                allow_non_finite=policies.allow_non_finite,
             )
             env_var_name = get_field_env_var_names(key, resolved_info, cls.env_prefix)[0]
             # dotenv_layer=None and override=False: this copy reads no files, so

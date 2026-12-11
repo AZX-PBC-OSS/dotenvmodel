@@ -511,6 +511,18 @@ class Config(DotEnvConfig):
     starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
 ```
 
+`float` and `Decimal` fields accept `NaN`, `+inf`, and `-inf` by default. Set `allow_non_finite = False` on the class to require finite values across a config, or override one field with the tri-state `Field(finite=...)`:
+
+```python
+class Config(DotEnvConfig):
+    allow_non_finite = False
+
+    sampling_ratio: float = Field(default=1.0)  # NaN and ±inf rejected
+    raw_metric: float = Field(default=1.0, finite=False)  # unbounded opt-out
+```
+
+A rejected value raises `ConstraintViolationError` with `Constraint: finite`; `None` on an `Optional[float]`/`Optional[Decimal]` field still passes, and a bounded numeric field always requires a finite value. See [Non-Finite Numbers](docs/guides/validation.md#non-finite-numbers).
+
 ### String Validation
 
 ```python
@@ -1423,7 +1435,7 @@ settings.oidc.issuer  # "" (nested default, not the parent's prefix)
 
 Nested `env_prefix` values are **absolute, not concatenated** with the parent's — `OIDCSettings.env_prefix` above is `WARDEN_OIDC_` in full, not appended to `Settings.env_prefix`. `.load()`, `.load_from_dict()`, and `.reload()` all resolve nested fields the same way. `describe()` and `generate_env_example()` recurse into nested sections and emit each leaf's real env var (see [Nested Configurations](#nested-configurations)).
 
-The class-level processing policies — `strip_strings`, `url_unquote_secrets`, and `interpolate_values` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) if you have nested sections under a root config that sets non-default policies.
+The class-level processing and validation policies — `strip_strings`, `url_unquote_secrets`, `interpolate_values`, and `allow_non_finite` — are inherited downwards: a nested section takes the enclosing section's value for each one unless the nested class (or a base or mixin it inherits from) declares its own, and a per-field pin still wins over both. See [Upgrading to 1.7](#upgrading-to-17) for how nested-section inheritance of the original three settings changed.
 
 #### Conditional Sections
 

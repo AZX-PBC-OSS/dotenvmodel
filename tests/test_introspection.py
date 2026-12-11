@@ -9,6 +9,7 @@ secrets those leaves hold.
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -238,6 +239,25 @@ class TestIterFields:
         assert spec.field_info.url_unquote is False
         assert spec.field_info.interpolate is False
         assert spec.section_cls is Section
+
+    def test_field_info_carries_the_owning_sections_resolved_finiteness(self) -> None:
+        class Section(DotEnvConfig):
+            ratio: float = Field(default=1.0)
+            amount: Decimal = Field(default=Decimal("1"))
+
+        class StrictRoot(DotEnvConfig):
+            allow_non_finite = False
+            section: Section = Field(default_factory=Section)
+            permissive: float = Field(default=1.0, finite=False)
+
+        specs = {spec.dotted_name: spec for spec in StrictRoot.iter_fields()}
+        standalone = {spec.dotted_name: spec for spec in Section.iter_fields()}
+
+        assert specs["section.ratio"].field_info.finite is True
+        assert specs["section.amount"].field_info.finite is True
+        assert specs["permissive"].field_info.finite is False
+        assert standalone["ratio"].field_info.finite is False
+        assert standalone["amount"].field_info.finite is False
 
     def test_shared_section_resolution_is_isolated_between_parent_policies(self) -> None:
         class Section(DotEnvConfig):

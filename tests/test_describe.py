@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, ClassVar
 
@@ -3193,3 +3194,112 @@ class TestDescribeValueFidelityOptions:
         assert len(fields) == 1
         assert "interpolate=False" in fields[0].constraints
         assert "url_unquote=False" in fields[0].constraints
+
+
+class TestDescribeFinitenessOption:
+    """The effective finiteness policy is rendered as a constraint."""
+
+    def test_strict_class_policy_shows_finite_for_float(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    def test_strict_class_policy_shows_finite_for_decimal(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            amount: Decimal = Field(default=Decimal("1"))
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    def test_strict_class_policy_shows_finite_for_optional_float(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | None = Field(default=None)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [Json[float], Json[Decimal], Json, Json[Any], Json[int], Json[str]],
+        ids=["float", "decimal", "untyped", "any", "int", "str"],
+    )
+    def test_strict_class_policy_shows_finite_for_scalar_json(
+        self, field_type: Any
+    ) -> None:
+        """Document the constraint enforced on a coerced JSON numeric value."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(default=1.0),
+                "allow_non_finite": False,
+            },
+        )
+
+        _, _, fields = describe_class(config_cls, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    @pytest.mark.parametrize(
+        ("field_type", "default"),
+        [(int, 0), (str, "x"), (Json[list[float]], [1.0])],
+        ids=["int", "str", "json-list"],
+    )
+    def test_finiteness_is_not_advertised_for_types_it_cannot_constrain(
+        self, field_type: Any, default: Any
+    ) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(default=default),
+                "allow_non_finite": False,
+            },
+        )
+
+        _, _, fields = describe_class(config_cls, truncate=False)
+
+        assert "finite" not in fields[0].constraints
+
+    def test_field_finite_true_shows_finite_under_the_default_policy(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0, finite=True)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" in fields[0].constraints
+
+    def test_field_finite_false_opt_out_under_a_strict_policy_is_not_shown(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0, finite=False)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" not in fields[0].constraints
+
+    def test_default_policy_does_not_show_finite(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert "finite" not in fields[0].constraints
+
+    def test_a_bounded_field_renders_only_its_bound_under_the_default_policy(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0, ge=0)
+
+        _, _, fields = describe_class(Config, truncate=False)
+
+        assert fields[0].constraints == "ge=0"

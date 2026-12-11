@@ -26,7 +26,7 @@ from typing import (
 )
 
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
-from dotenvmodel.coercion import _is_unusable_json
+from dotenvmodel.coercion import _is_unusable_json, is_non_finite_capable_type
 from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import (
     _MISSING,
@@ -196,7 +196,12 @@ def _restore_shadowed_annotation(
 # Annotations that configure field processing for the whole class instead of
 # defining fields. They are skipped by field discovery and keep their value as
 # ordinary class attributes, readable by `load()` and inherited by subclasses.
-_BOOL_CLASS_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
+_BOOL_CLASS_SETTINGS = (
+    "strip_strings",
+    "url_unquote_secrets",
+    "interpolate_values",
+    "allow_non_finite",
+)
 _CLASS_SETTINGS = frozenset(
     (
         "env_prefix",
@@ -350,6 +355,44 @@ def _reject_mismatched_bound_families(
             f"{class_name}.{field_name} declares {declared_bounds}, but its type "
             f"{rendered_type} cannot carry {family} bounds (which require "
             f"{_BOUND_FAMILY_FIELD_TYPES[family]} fields)"
+        )
+
+
+def _reject_finite_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when `finite` is declared on a non-`float`/`Decimal` field.
+
+    Finiteness only describes a numeric value that can be `NaN` or an
+    infinity, so an explicit `Field(finite=True/False)` on `int`, `str`, a
+    collection, a temporal scalar, or a nested section would either silently
+    never apply or reject a value its type can never hold. Runs after forward
+    references resolve, so the annotation checked is the live type `load()`
+    uses; PEP 695 aliases are expanded first. Inherited fields were already
+    checked against the annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares `finite` on a type that cannot hold a
+            non-finite value.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or field_info.finite is None:
+            continue
+        try:
+            resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if is_non_finite_capable_type(field_type):
+            continue
+        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        raise TypeError(
+            f"{class_name}.{field_name} declares finite={field_info.finite!r}, but its type "
+            f"{rendered_type} cannot hold a non-finite value; finite applies to float, "
+            "Decimal, and their Optional forms"
         )
 
 
@@ -821,20 +864,6 @@ class ConfigMeta(type):
                 base_fields = cast("dict[str, tuple[Any, FieldInfo]]", base._fields)
                 fields.update(base_fields)
 
-        # Eagerly validate the class-level boolean settings: a non-bool value
-        # is rejected at class-definition time so it can never silently
-        # produce char-set stripping (e.g. "true" -> strips t/r/u/e chars),
-        # be treated as truthy (e.g. 1), or switch a fidelity option the wrong
-        # way. Only a value present in THIS class's namespace is checked;
-        # inherited values were validated at their own definition time.
-        for setting in _BOOL_CLASS_SETTINGS:
-            if setting in namespace and not isinstance(namespace[setting], bool):
-                raise TypeError(
-                    f"{setting} must be a bool, got "
-                    f"{type(namespace[setting]).__name__}: "
-                    f"{namespace[setting]!r}"
-                )
-
         # A pydantic validator decorator in the class body would never run;
         # fail fast instead of silently dropping a validation hook.
         _reject_pydantic_validators(namespace)
@@ -947,7 +976,19 @@ class ConfigMeta(type):
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
 
+        # Validate the effective class-level boolean settings after MRO
+        # assembly. A plain policy mixin's value is inherited without passing
+        # through ConfigMeta itself, so checking only this class's namespace
+        # would let a truthy string silently bypass the declaration contract.
+        for setting in _BOOL_CLASS_SETTINGS:
+            if setting not in namespace and not any(hasattr(base, setting) for base in bases):
+                continue
+            value = getattr(cls, setting)
+            if not isinstance(value, bool):
+                raise TypeError(f"{setting} must be a bool, got {type(value).__name__}: {value!r}")
+
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         _reject_mismatched_bound_families(name, fields, own_fields)
+        _reject_finite_on_unsupported_types(name, fields, own_fields)
 
         return cls

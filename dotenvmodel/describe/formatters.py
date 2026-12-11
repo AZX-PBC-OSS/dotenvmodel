@@ -33,6 +33,7 @@ from dotenvmodel.coercion import (
     _match_enum_member,
     _match_literal_members,
     is_date_type,
+    is_non_finite_capable_type,
     is_string_like_type,
     matches_declared_member,
 )
@@ -449,6 +450,22 @@ def format_constraints(
         constraints.append(f"gt={_format_bound(field_info.gt)}")
     if field_info.lt is not None:
         constraints.append(f"lt={_format_bound(field_info.lt)}")
+
+    # Class policy also constrains a non-finite number produced by JSON
+    # coercion. Only Json[list]/Json[dict] enforce a container root; bare and
+    # other scalar Json annotations can produce a float even when their inner
+    # annotation is not numeric. Explicit Field(finite=...) remains invalid on
+    # every Json wrapper.
+    finite_capable = field_type is not None and (
+        is_non_finite_capable_type(field_type)
+        or any(
+            (json_inner := _json_inner_type(member)) is not _NOT_JSON
+            and (get_origin(json_inner) or json_inner) not in (list, dict)
+            for member in _union_members(field_type)
+        )
+    )
+    if field_info.finite and finite_capable:
+        constraints.append("finite")
 
     if field_info.min_length is not None:
         constraints.append(f"min_length={field_info.min_length}")

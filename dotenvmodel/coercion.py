@@ -169,6 +169,34 @@ def is_date_type(field_type: TypeForm[Any]) -> bool:
     return unwrap_optional(resolved) is date
 
 
+def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type can hold a non-finite numeric value.
+
+    Only ``float`` and ``Decimal`` values can be ``NaN`` or a signed infinity;
+    ``int``, ``bool``, and every non-numeric type cannot. The finiteness policy
+    therefore applies to exactly these annotations, including the ``Optional``
+    forms and unions whose every non-``None`` member is one of them. Aliases are
+    expanded first; a type whose aliases cannot be resolved is reported as not
+    finiteness-capable so class definition and describe never crash on it.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``float``/``Decimal`` field type or an optional form of one
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    origin = get_origin(resolved)
+    if origin is types.UnionType or origin is Union:
+        members = [member for member in get_args(resolved) if member is not type(None)]
+    else:
+        members = [resolved]
+    return bool(members) and all(member in (float, Decimal) for member in members)
+
+
 def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
     """Check whether a field type is a ``Literal[...]`` or an ``Enum`` subclass.
 

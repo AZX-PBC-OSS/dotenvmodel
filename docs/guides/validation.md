@@ -112,10 +112,51 @@ class Config(DotEnvConfig):
     The bound family must also match the field's resolved type. A `timedelta` bound on an `int` field or a `date` bound on a `datetime` field raises `TypeError` when the class is defined, before anything is loaded. `Optional[T]` and PEP 695 aliases are resolved first, so `timedelta | None` and an alias of `date` are checked exactly like their expanded spellings.
 
 !!! note "Bounded numeric values must be finite"
-    A numeric field carrying any of `ge`, `le`, `gt`, or `lt` must load a finite value: `nan`, `inf`, and `-inf` raise `ConstraintViolationError` with `Constraint: finite` rather than silently satisfying every bound. A numeric field with no bounds still accepts non-finite values.
+    A numeric field carrying any of `ge`, `le`, `gt`, or `lt` must load a finite value: `nan`, `inf`, and `-inf` raise `ConstraintViolationError` with `Constraint: finite` rather than silently satisfying every bound. This holds regardless of the `allow_non_finite` policy, and `Field(finite=False)` cannot be combined with a bound.
 
 !!! note "Datetime values and bounds must agree on timezone awareness"
     A naive `datetime` value cannot be ordered against a timezone-aware bound (or the reverse) — the comparison itself raises `TypeError`. dotenvmodel reports that as a `ConstraintViolationError` naming both sides instead of leaking the `TypeError`. Declare the bound with the same awareness your values load with.
+
+### Non-Finite Numbers
+
+By default an unbounded `float` or `Decimal` field accepts `NaN`, `+inf`, and `-inf` (the 1.x behaviour). To require finite numeric settings, set `allow_non_finite = False` on the config class:
+
+```python
+from decimal import Decimal
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    allow_non_finite = False
+
+    sampling_ratio: float = Field(default=1.0)  # NaN and ±inf rejected
+    budget: Decimal = Field(default=Decimal("0"))  # NaN, sNaN, and ±inf rejected
+    retries: int = Field(default=3)  # unaffected: int cannot be non-finite
+```
+
+A rejected value raises `ConstraintViolationError` with `Constraint: finite`, whether it comes from the environment, `load_from_dict()`, or a resolved default. `None` on an `Optional[float]`/`Optional[Decimal]` field still passes.
+
+`Field(finite=...)` is the per-field override and is tri-state:
+
+```python
+class Config(DotEnvConfig):
+    allow_non_finite = False
+
+    ratio: float = Field(default=1.0)  # inherits the strict class policy
+    raw_metric: float = Field(default=1.0, finite=False)  # unbounded opt-out
+    sentinel: float = Field(default=1.0, finite=True)  # works under any policy
+```
+
+A nested config section inherits the enclosing section's `allow_non_finite` unless the nested class — or a base or mixin between it and `DotEnvConfig` — declares its own, exactly like `strip_strings`, `url_unquote_secrets`, and `interpolate_values`. A per-field `finite` still wins over both.
+
+Declarations are checked when the class is defined, before anything is loaded:
+
+- `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises `ValueError`; a bounded numeric field always requires a finite value.
+- An explicit `finite=True` or `finite=False` on an annotation that is neither `float` nor `Decimal` (nor their `Optional`/union forms) raises `TypeError` — including `int`, `str`, collections, and nested sections.
+- A non-bool `allow_non_finite` or `finite` raises `TypeError`.
+
+`describe()` renders `finite` in the constraints column whenever the effective policy requires finiteness for a `float`/`Decimal` field, and `iter_fields()` exposes the effective value as `spec.field_info.finite`.
 
 ---
 

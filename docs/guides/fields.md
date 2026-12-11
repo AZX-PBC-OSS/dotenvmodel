@@ -52,6 +52,7 @@ class Config(DotEnvConfig):
 | `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
 | `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
+| `finite` | `bool \| None` | Whether this `float`/`Decimal` field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |
 | `resolve_path` | `bool` | Whether to resolve `Path` values (`expanduser` + `resolve`). Default: `True`. |
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
@@ -362,6 +363,26 @@ Both settings resolve at load time against the class actually being loaded: a su
     `list[SecretStr]`, `set[SecretStr]`, `tuple[SecretStr, ...]`, and `dict[str, SecretStr]` elements all use the effective `url_unquote` setting — field-level or class-level.
 
 ---
+
+## Numeric Finiteness
+
+`float` and `Decimal` fields accept `NaN`, `+inf`, and `-inf` by default. Set `allow_non_finite = False` on the class to reject them, or override per field with the tri-state `finite` option:
+
+```python
+from decimal import Decimal
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    allow_non_finite = False
+
+    ratio: float = Field(default=1.0)  # inherits the strict class policy
+    raw_metric: float = Field(default=1.0, finite=False)  # unbounded opt-out
+    budget: Decimal = Field(default=Decimal("0"))  # rejects NaN, sNaN, and ±inf
+```
+
+A rejected value raises `ConstraintViolationError` with `Constraint: finite`; `None` on an `Optional[float]`/`Optional[Decimal]` field still passes. A bounded numeric field always requires a finite value and rejects `finite=False` at `Field()` construction. A nested config section inherits `allow_non_finite` from its enclosing section unless it declares its own, the same rule [String Stripping](#string-stripping) and [Secret Value Fidelity](#secret-value-fidelity) follow. The full runtime and declaration rules are in the [Validation guide](validation.md#non-finite-numbers).
 
 ## Path Options
 

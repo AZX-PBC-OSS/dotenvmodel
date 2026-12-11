@@ -294,6 +294,25 @@ class TestMetaclassEdgeCases:
                 strip_strings: Any = "true"
                 name: str = Field()
 
+    def test_non_bool_allow_non_finite_rejected_at_class_definition(self) -> None:
+        """A truthy string would otherwise silently enable the policy."""
+        with pytest.raises(TypeError, match="allow_non_finite must be a bool"):
+
+            class Bad(DotEnvConfig):
+                allow_non_finite: Any = "false"
+                ratio: float = Field()
+
+    def test_non_bool_allow_non_finite_from_a_mixin_is_rejected(self) -> None:
+        """A policy mixin must not bypass the boolean declaration check."""
+
+        class InvalidPolicy:
+            allow_non_finite = "false"
+
+        with pytest.raises(TypeError, match="allow_non_finite must be a bool"):
+
+            class Bad(InvalidPolicy, DotEnvConfig):
+                ratio: float = Field()
+
 
 class TestConfigHelperMethods:
     """Test DotEnvConfig helper methods."""

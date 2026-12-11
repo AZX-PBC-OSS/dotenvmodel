@@ -282,6 +282,41 @@ class TestRecursiveDescribe:
         assert "url_unquote=False" in constraints["leaf.api_key"]
         assert "interpolate=False" in constraints["leaf.from_default"]
 
+    def test_parent_finiteness_policy_reaches_a_nested_section(self) -> None:
+        class Leaf(DotEnvConfig):
+            env_prefix = "LEAF_"
+            ratio: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            leaf: Leaf = Field(default_factory=Leaf)
+
+        _, _, fields = describe_class(Root)
+
+        assert [field.field_name for field in fields] == ["leaf.ratio"]
+        assert "finite" in fields[0].constraints
+
+    def test_nested_section_override_leaves_the_parent_finiteness_policy(self) -> None:
+        class InheritingSection(DotEnvConfig):
+            env_prefix = "LEAF_"
+            ratio: float = Field(default=1.0)
+
+        class PermissiveSection(DotEnvConfig):
+            env_prefix = "OWN_"
+            allow_non_finite = True
+            ratio: float = Field(default=1.0)
+
+        class Root(DotEnvConfig):
+            allow_non_finite = False
+            inheriting: InheritingSection = Field(default_factory=InheritingSection)
+            own: PermissiveSection = Field(default_factory=PermissiveSection)
+
+        _, _, fields = describe_class(Root)
+        constraints = {field.field_name: field.constraints for field in fields}
+
+        assert "finite" in constraints["inheriting.ratio"]
+        assert "finite" not in constraints["own.ratio"]
+
     def test_json_output_flattens_nested_fields_with_the_existing_schema(self) -> None:
         data = json.loads(Outer.describe(output_format="json"))
 

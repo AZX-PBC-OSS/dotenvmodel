@@ -575,6 +575,12 @@ class FieldInfo:
             literal string defaults; `Field(interpolate=None)` stores the
             fallback `True` and inherits the class-level `interpolate_values`
             setting at load time
+        finite: Tri-state finiteness override for `float`/`Decimal` values.
+            `True` rejects `NaN` and `+inf`/`-inf`, `False` accepts them on an
+            unbounded field, and `None` inherits the owning section's
+            `allow_non_finite` policy at
+            load/introspection time (resolved to a `bool` by
+            `with_class_defaults()`)
         sensitive: Whether the field's value is masked in errors, ``repr()``,
             ``describe()``, and generated `.env.example` output (default False)
         required: Whether the field is required (computed from default)
@@ -613,6 +619,7 @@ class FieldInfo:
     _url_unquote_inherited: bool
     _interpolate: bool
     _interpolate_inherited: bool
+    finite: bool | None
     resolve_path: bool
     require_exists: bool
     sensitive: bool
@@ -655,6 +662,8 @@ class FieldInfo:
         url_unquote: bool | None = None,
         # Value fidelity options
         interpolate: bool | None = None,
+        # Numeric finiteness override
+        finite: bool | None = None,
         # Path options
         resolve_path: bool = True,
         require_exists: bool = False,
@@ -755,17 +764,27 @@ class FieldInfo:
         if validator is not None and not callable(validator):
             raise TypeError(f"validator must be callable, got {type(validator).__name__}")
 
-        # Validate the tri-state value-fidelity options: None inherits the
+        # Validate the tri-state class-policy overrides: None inherits the
         # class-level setting, anything else must be a real bool so a
         # misspelled string such as "false" cannot silently read as truthy.
         for option_name, option_value in (
             ("url_unquote", url_unquote),
             ("interpolate", interpolate),
+            ("finite", finite),
         ):
             if option_value is not None and not isinstance(option_value, bool):
                 raise TypeError(
                     f"{option_name} must be bool or None, got {type(option_value).__name__}"
                 )
+
+        # A bounded numeric field always requires a finite value (NaN compares
+        # false against every bound), so permitting non-finite values on one
+        # would declare a constraint the loader can never honour.
+        if finite is False and bounds:
+            raise ValueError(
+                "finite=False cannot be combined with ge, le, gt, or lt bounds; "
+                "a bounded field always requires a finite value"
+            )
 
         # Validate the sensitive display flag
         if not isinstance(sensitive, bool):
@@ -874,6 +893,10 @@ class FieldInfo:
         self._interpolate = True if interpolate is None else interpolate
         self._interpolate_inherited = interpolate is None
 
+        # Numeric finiteness stays tri-state until `with_class_defaults()`
+        # resolves it against the owning section's `allow_non_finite` policy.
+        self.finite = finite
+
         # Path options
         self.resolve_path = resolve_path
         self.require_exists = require_exists
@@ -931,21 +954,25 @@ class FieldInfo:
         *,
         url_unquote: bool,
         interpolate: bool,
+        allow_non_finite: bool,
         always_copy: bool = False,
     ) -> "FieldInfo":
         """Resolve inherited field options against the section's effective settings.
 
-        `url_unquote` and `interpolate` are tri-state at the `Field()` level:
-        unset inherits the section's resolved policy, while an explicit value
-        wins. Resolving here — once per field per load, against the section
-        policies in force (which a nested section inherits from its enclosing
-        section unless overridden by the nested class or an intermediate
-        base/mixin) — hands the coercion pipeline a snapshot whose
-        `url_unquote` and `interpolate` already hold their effective values.
+        `url_unquote`, `interpolate`, and `finite` are tri-state at the
+        `Field()` level: unset inherits the section's resolved policy, while an
+        explicit value wins. Resolving here — once per field per load, against
+        the section policies in force (which a nested section inherits from its
+        enclosing section unless overridden by the nested class or an
+        intermediate base/mixin) — hands the coercion pipeline a snapshot whose
+        `url_unquote`, `interpolate`, and `finite` already hold their effective
+        values.
 
         Args:
             url_unquote: The section's effective `url_unquote_secrets` policy.
             interpolate: The section's effective `interpolate_values` policy.
+            allow_non_finite: The section's effective `allow_non_finite`
+                policy; an unset `finite` resolves to its negation.
             always_copy: When True, always return an independent shallow
                 snapshot (with copied `choices` and validator-hook lists) so
                 public introspection callers cannot mutate the class's live
@@ -953,15 +980,17 @@ class FieldInfo:
 
         Returns:
             This same object when *always_copy* is False and every option
-            already holds its effective value (the common load-path case),
-            else a copy carrying the resolved values.
+            already holds its effective value, else a copy carrying the
+            resolved values.
         """
         effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
         effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
+        effective_finite = self.finite if self.finite is not None else not allow_non_finite
         if (
             not always_copy
             and self.url_unquote == effective_url_unquote
             and self.interpolate == effective_interpolate
+            and self.finite == effective_finite
         ):
             return self
         resolved = copy.copy(self)
@@ -969,6 +998,7 @@ class FieldInfo:
         resolved._interpolate = effective_interpolate
         resolved._url_unquote_inherited = False
         resolved._interpolate_inherited = False
+        resolved.finite = effective_finite
         if always_copy:
             if resolved.choices is not None:
                 resolved.choices = list(resolved.choices)
@@ -1008,6 +1038,7 @@ class FieldInfo:
             and self._url_unquote_inherited == other._url_unquote_inherited
             and self._interpolate == other._interpolate
             and self._interpolate_inherited == other._interpolate_inherited
+            and self.finite == other.finite
             and self.resolve_path == other.resolve_path
             and self.require_exists == other.require_exists
             and self.sensitive == other.sensitive
@@ -1094,6 +1125,8 @@ class FieldInfo:
             parts.append(f"url_unquote={self.url_unquote!r}")
         if self.interpolate is not True:
             parts.append(f"interpolate={self.interpolate!r}")
+        if self.finite:
+            parts.append("finite=True")
         if self.sensitive:
             parts.append("sensitive=True")
 
@@ -1125,6 +1158,7 @@ def Field(
     separator: str = ",",
     url_unquote: bool | None = None,
     interpolate: bool | None = None,
+    finite: bool | None = None,
     resolve_path: bool = True,
     require_exists: bool = False,
     sensitive: bool = False,
@@ -1252,6 +1286,13 @@ def Field(
             is opaque — a token, password, or JSON blob containing `$` — and
             `$` text must survive byte-for-byte. Values from the process
             environment and `load_from_dict()` are never interpolated.
+        finite: Whether to reject `NaN`, `+inf`, and `-inf` on this `float` or
+            `Decimal` field (including their `Optional` forms). `None` (default)
+            inherits the class-level `allow_non_finite` policy; `True` requires
+            a finite value; `False` accepts non-finite values. Declaring
+            `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises
+            `ValueError`, and an explicit `finite` on any other field type
+            raises `TypeError` when the class is defined.
         resolve_path: Whether to resolve Path values (expanduser + resolve).
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.
@@ -1276,14 +1317,15 @@ def Field(
             value families, or mixed naive and timezone-aware datetime
             bounds), if `min_length > max_length`, if `uuid_version`
             is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
-            or repeated name, or if `strip` is an empty string
+            or repeated name, if `finite=False` is combined with any bound, or
+            if `strip` is an empty string
         TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
             Decimal, timedelta, datetime, or date (bool is rejected), if
             `starts_with`/`ends_with` are not str,
             if `strip` is not a bool, str, or re.Pattern (a re.Pattern with
             a bytes pattern is also rejected), if `alias` is not a str, an
             ordered sequence of str, or None (bytes, bytearray, and sets are
-            rejected), if `url_unquote` / `interpolate`
+            rejected), if `url_unquote` / `interpolate` / `finite`
             are neither a bool nor None, if `sensitive` is not a bool, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
@@ -1374,6 +1416,7 @@ def Field(
         separator=separator,
         url_unquote=url_unquote,
         interpolate=interpolate,
+        finite=finite,
         resolve_path=resolve_path,
         require_exists=require_exists,
         sensitive=sensitive,

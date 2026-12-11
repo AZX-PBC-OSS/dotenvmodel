@@ -6,8 +6,8 @@ a `DotEnvConfig` tree into the leaf fields `load()` actually reads. A nested
 `DotEnvConfig` field is not an environment variable itself — its own fields are —
 so this module owns the single recursive tree walk, the single nested-section
 predicate (`resolve_nested_section`), and the single resolution of the
-class-level processing policies a section's fields are loaded with
-(`SectionPolicies`).
+class-level processing and validation policies a section's fields are loaded
+with (`SectionPolicies`).
 
 A nested section may be declared plain (`nested: Section`) or optional
 (`nested: Section | None`). Both resolve through the same predicate, so the
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SectionPolicies:
-    """The class-level value-processing policies in force for one section.
+    """The class-level processing and validation policies in force for one section.
 
     Each nested `DotEnvConfig` section resolves these once, inheriting from
     its parent any setting it does not declare itself. Runtime loading and
@@ -63,16 +63,24 @@ class SectionPolicies:
         url_unquote_secrets: Whether `SecretStr` values are URL-unquoted.
         interpolate_values: Whether `${VAR}` references are resolved in
             dotfile values and literal string defaults.
+        allow_non_finite: Whether `float` and `Decimal` fields accept `NaN`
+            and signed infinities unless they opt in with `Field(finite=True)`.
     """
 
     strip_strings: bool
     url_unquote_secrets: bool
     interpolate_values: bool
+    allow_non_finite: bool
 
 
-# The class-level settings a section's fields are processed with. Adding one
-# means adding it to `SectionPolicies` and to the resolution below.
-_POLICY_SETTINGS = ("strip_strings", "url_unquote_secrets", "interpolate_values")
+# The class-level settings a section's fields are processed and validated with.
+# Adding one means adding it to `SectionPolicies` and to the resolution below.
+_POLICY_SETTINGS = (
+    "strip_strings",
+    "url_unquote_secrets",
+    "interpolate_values",
+    "allow_non_finite",
+)
 
 
 def resolve_section_policies(
@@ -99,6 +107,7 @@ def resolve_section_policies(
             strip_strings=config_cls.strip_strings,
             url_unquote_secrets=config_cls.url_unquote_secrets,
             interpolate_values=config_cls.interpolate_values,
+            allow_non_finite=config_cls.allow_non_finite,
         )
 
     # Function-local import: config.py imports this module at module scope,
@@ -121,6 +130,7 @@ def resolve_section_policies(
             "url_unquote_secrets", parent_policies.url_unquote_secrets
         ),
         interpolate_values=declared.get("interpolate_values", parent_policies.interpolate_values),
+        allow_non_finite=declared.get("allow_non_finite", parent_policies.allow_non_finite),
     )
 
 
@@ -140,9 +150,10 @@ class FieldSpec:
             the leaf field, outermost first.
         field_type: The field's declared type annotation, with type aliases
             expanded so it can be inspected directly.
-        field_info: A snapshot of the field's metadata, with `url_unquote` and
-            `interpolate` already resolved against the owning section's
-            policies. Mutating it does not affect the class's declared schema.
+        field_info: A snapshot of the field's metadata, with `url_unquote`,
+            `interpolate`, and `finite` already resolved against the owning
+            section's policies. Mutating it does not affect the class's
+            declared schema.
         section_cls: The class that declares the field — the root class for a
             top-level leaf, or the nested section that owns it.
         strip_strings: The effective `strip_strings` policy of the owning
@@ -650,6 +661,7 @@ def _walk(
             field_info=field_info.with_class_defaults(
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
+                allow_non_finite=policies.allow_non_finite,
                 always_copy=True,
             ),
             section_cls=config_cls,

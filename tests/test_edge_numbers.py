@@ -1,5 +1,7 @@
 """Edge case tests for number formats."""
 
+import math
+from collections.abc import Callable
 from decimal import Decimal
 
 import pytest
@@ -186,3 +188,36 @@ class TestDecimalEdgeCases:
 
         config = Config.load_from_dict({"D": "+3.14"})
         assert config.d == Decimal("3.14")
+
+
+class TestNonFiniteValues:
+    """Unbounded numeric fields accept non-finite values under the default policy."""
+
+    @pytest.mark.parametrize("raw", ["inf", "-inf", "Infinity", "-Infinity"])
+    def test_unbounded_float_accepts_signed_infinity(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field()
+
+        config = Config.load_from_dict({"RATIO": raw})
+
+        assert math.isinf(config.ratio)
+
+    @pytest.mark.parametrize(
+        ("raw", "check"),
+        [
+            ("NaN", Decimal.is_nan),
+            ("sNaN", Decimal.is_snan),
+            ("Infinity", Decimal.is_infinite),
+            ("-Infinity", Decimal.is_infinite),
+        ],
+        ids=["nan", "signaling-nan", "infinity", "negative-infinity"],
+    )
+    def test_unbounded_decimal_accepts_non_finite_by_default(
+        self, raw: str, check: Callable[[Decimal], bool]
+    ) -> None:
+        class Config(DotEnvConfig):
+            amount: Decimal = Field()
+
+        config = Config.load_from_dict({"AMOUNT": raw})
+
+        assert check(config.amount)

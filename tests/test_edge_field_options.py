@@ -235,7 +235,9 @@ class TestFieldMetadata:
             token: SecretStr = Field(metadata={"owner": "security"})
 
         inherited = Config.get_fields()["token"][1]
-        resolved = inherited.with_class_defaults(url_unquote=True, interpolate=True)
+        resolved = inherited.with_class_defaults(
+            url_unquote=True, interpolate=True, allow_non_finite=False
+        )
 
         assert resolved.url_unquote is True
         assert resolved.metadata == {"owner": "security"}

@@ -1,5 +1,6 @@
 """Tests for Field constraint declaration and ge/le/gt/lt enforcement."""
 
+import math
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -13,10 +14,12 @@ from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, Json
 from dotenvmodel.fields import FieldInfo
 
 type ReleaseDate = date
+type RatioSetting = float
+type PortSetting = int
 
 
 def _config_class(field_type: Any, field_info: FieldInfo) -> type[DotEnvConfig]:
-    """Build a one-field config class for the bound parametrizations."""
+    """Build a one-field config class for the constraint parametrizations."""
     namespace: dict[str, Any] = {
         "__annotations__": {"value": field_type},
         "value": field_info,
@@ -477,3 +480,222 @@ class TestTemporalBoundEnforcement:
 
         assert exc_info.value.constraint == "bounds"
         assert "A value of type int cannot be compared" in exc_info.value.error_msg
+
+
+class TestFiniteDeclarationValidation:
+    """`Field(finite=...)` is validated at declaration time."""
+
+    @pytest.mark.parametrize(
+        "build_field",
+        [
+            pytest.param(lambda: Field(finite=False, ge=0), id="ge"),
+            pytest.param(lambda: Field(finite=False, le=0), id="le"),
+            pytest.param(lambda: Field(finite=False, gt=0), id="gt"),
+            pytest.param(lambda: Field(finite=False, lt=0), id="lt"),
+        ],
+    )
+    def test_finite_false_with_a_bound_is_rejected(
+        self, build_field: Callable[[], FieldInfo]
+    ) -> None:
+        """A bounded numeric field always requires a finite value."""
+
+        with pytest.raises(ValueError, match="finite=False cannot be combined"):
+            build_field()
+
+    @pytest.mark.parametrize("finite", [1, 0, "true", Decimal("1")], ids=repr)
+    def test_non_bool_finite_is_rejected(self, finite: Any) -> None:
+        with pytest.raises(TypeError, match="finite must be bool or None"):
+            Field(finite=finite)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [int, str, bool, list[float], int | None, dict[str, float]],
+        ids=["int", "str", "bool", "list-float", "optional-int", "dict"],
+    )
+    @pytest.mark.parametrize("finite", [True, False])
+    def test_explicit_finite_on_an_incompatible_annotation_is_rejected(
+        self, field_type: Any, finite: bool
+    ) -> None:
+        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+            _config_class(field_type, Field(finite=finite))
+
+    def test_explicit_finite_on_a_nested_section_is_rejected(self) -> None:
+        class Section(DotEnvConfig):
+            pass
+
+        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+            _config_class(Section, Field(finite=True))
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [float, Decimal, float | None, Decimal | None],
+        ids=["float", "decimal", "optional-float", "optional-decimal"],
+    )
+    @pytest.mark.parametrize("finite", [True, False])
+    def test_explicit_finite_is_accepted_on_supported_annotations(
+        self, field_type: Any, finite: bool
+    ) -> None:
+        config_cls = _config_class(field_type, Field(finite=finite))
+
+        assert config_cls.get_fields()["value"][1].finite is finite
+
+    def test_finite_on_a_pep695_alias_of_float_is_accepted(self) -> None:
+        config_cls = _config_class(RatioSetting, Field(default=1.0, finite=True))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "nan"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_finite_on_a_pep695_alias_of_int_is_rejected(self) -> None:
+        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+            _config_class(PortSetting, Field(finite=True))
+
+    def test_forward_reference_annotation_is_checked_after_resolution(self) -> None:
+        with pytest.raises(TypeError, match="cannot hold a non-finite value"):
+
+            class Config(DotEnvConfig):
+                ratio: "int" = Field(finite=True)
+
+
+class TestFinitenessPolicyEnforcement:
+    """The class-level `allow_non_finite` policy and per-field `finite` override."""
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "Infinity", "-Infinity"])
+    def test_strict_class_policy_rejects_non_finite_float(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        error = exc_info.value
+        assert error.constraint == "finite"
+        assert error.env_var_name == "RATIO"
+        assert error.error_msg == "Value must be finite"
+
+    @pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "sNaN"])
+    def test_strict_class_policy_rejects_non_finite_decimal(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            amount: Decimal = Field(default=Decimal("1"))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"AMOUNT": raw})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_strict_policy_still_allows_none_on_optional_numeric_fields(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | None = Field(default=None)
+            amount: Decimal | None = Field(default=None)
+
+        missing = Config.load_from_dict({})
+        blank = Config.load_from_dict({"RATIO": "", "AMOUNT": ""})
+
+        assert missing.ratio is None
+        assert missing.amount is None
+        assert blank.ratio is None
+        assert blank.amount is None
+
+    def test_strict_policy_rejects_non_finite_on_optional_numeric_fields(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | None = Field(default=None)
+            amount: Decimal | None = Field(default=None)
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"RATIO": "nan"})
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"AMOUNT": "Infinity"})
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_field_finite_true_opts_in_under_the_default_policy(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            ratio: float = Field(default=1.0, finite=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        assert exc_info.value.constraint == "finite"
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_field_finite_false_opts_out_of_a_strict_class_policy(self, raw: str) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0, finite=False)
+
+        config = Config.load_from_dict({"RATIO": raw})
+
+        assert not math.isfinite(config.ratio)
+
+    def test_field_finite_false_opts_a_decimal_out_of_a_strict_class_policy(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            amount: Decimal = Field(default=Decimal("1"), finite=False)
+
+        config = Config.load_from_dict({"AMOUNT": "sNaN"})
+
+        assert config.amount.is_snan()
+
+    def test_strict_policy_leaves_non_numeric_fields_unaffected(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            count: int = Field(default=0)
+            label: str = Field(default="x")
+            enabled: bool = Field(default=False)
+
+        config = Config.load_from_dict({"COUNT": "3", "LABEL": "y", "ENABLED": "true"})
+
+        assert (config.count, config.label, config.enabled) == (3, "y", True)
+
+    def test_strict_policy_validates_a_resolved_non_finite_default(self) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=float("inf"))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_environment_load_enforces_the_strict_policy(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The real environment path applies the policy exactly like a dict load."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float = Field(default=1.0)
+
+        monkeypatch.setenv("RATIO", "inf")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "RATIO"
+        assert exc_info.value.constraint == "finite"
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [Json[float], Json, Json[Any], Json[int]],
+        ids=["float", "untyped", "any", "int"],
+    )
+    def test_strict_policy_rejects_a_non_finite_json_number(self, field_type: Any) -> None:
+        """The policy applies to a numeric value produced by scalar JSON coercion."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(default=1.0),
+                "allow_non_finite": False,
+            },
+        )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "NaN"})
+
+        assert exc_info.value.constraint == "finite"

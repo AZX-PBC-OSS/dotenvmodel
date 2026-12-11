@@ -68,6 +68,8 @@ def validate_field(
         - Call directly if you need to validate a value outside of config loading
 
     Validates:
+        - Finiteness: when the field's effective `finite` is true, `float` and
+          `Decimal` values must not be `NaN` or a signed infinity
         - Bound constraints: `ge`, `le`, `gt`, `lt` for int, float, Decimal,
           timedelta, datetime, and date fields; a bounded numeric value must
           also be finite
@@ -101,6 +103,11 @@ def validate_field(
         return
 
     reported = _reported_value(value, field_info, sensitive=sensitive, field_type=field_type)
+
+    # Finiteness policy (class allow_non_finite / Field(finite=...)) applies
+    # independently of any declared bound; the bound path below enforces it
+    # again for a bounded numeric field so 1.x behaviour is unchanged.
+    _validate_finite(field_name, value, field_info, env_var_name, report_value=reported)
 
     # Bound validation (ge, le, gt, lt) runs for every value: a numeric value
     # is also checked for finiteness, and a value whose type contradicts the
@@ -160,6 +167,35 @@ def _is_non_finite(value: int | float | Decimal) -> bool:
     return False
 
 
+def _validate_finite(
+    field_name: str,
+    value: Any,
+    field_info: FieldInfo,
+    env_var_name: str,
+    report_value: object | None = None,
+) -> None:
+    """Reject `NaN`/`+inf`/`-inf` when the field's effective finiteness requires it.
+
+    Applies to any `float` or `Decimal` value, whether or not the field declares
+    a bound. `int` values and every non-numeric value cannot be non-finite, so
+    they pass. An unresolved `finite` (a `FieldInfo` inspected outside a
+    section load) imposes no policy; the class-level default permits non-finite
+    values.
+
+    ``report_value`` (when given) is what appears in a raised error, so a
+    sensitive field's plaintext never enters the exception.
+    """
+    if not field_info.finite or not _is_non_finite(value):
+        return
+    raise ConstraintViolationError(
+        field_name=field_name,
+        value=value if report_value is None else report_value,
+        constraint="finite",
+        error_msg="Value must be finite",
+        env_var_name=env_var_name,
+    )
+
+
 def _validate_bounds(
     field_name: str,
     value: Any,
@@ -172,8 +208,8 @@ def _validate_bounds(
     A field carrying a bound must hold a finite value. NaN compares false
     against every bound, so without this check it silently satisfies all of
     them; infinity can satisfy ``ge``/``gt`` while being no real quantity.
-    Only numeric values can be non-finite, and unconstrained numeric fields
-    keep accepting them for 1.x compatibility.
+    Only numeric values can be non-finite. This check is independent of the
+    finiteness policy: a bounded numeric field always requires a finite value.
 
     Every declared bound shares the value's family (the metaclass refuses a
     cross-family declaration), so the comparisons are well defined. The two
