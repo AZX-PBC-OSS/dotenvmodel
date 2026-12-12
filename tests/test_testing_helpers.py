@@ -8,12 +8,13 @@ and exact restoration on every exit path.
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import dotenvmodel
 import dotenvmodel.testing
-from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig, Field
+from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig, Field, inspect_env_vars
 from dotenvmodel.loading import resolve_load_params
 from dotenvmodel.testing import DOTENV_KNOB_VARS as TESTING_DOTENV_KNOB_VARS
 from dotenvmodel.testing import isolated_env
@@ -281,29 +282,80 @@ class TestIsolatedEnvScrubbing:
         for name, value in ambient.items():
             assert os.environ[name] == value
 
-    def test_windows_environment_names_are_scrubbed_case_insensitively(
+    def test_case_variants_of_declared_prefixes_are_scrubbed(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        class WindowsSettings(DotEnvConfig):
+        class MixedCaseSettings(DotEnvConfig):
             env_prefix = "Mixed_"
             value: str = Field(default="")
-            aliased: str = Field(default="", alias="MixedAlias")
 
-        # Windows normalises os.environ keys to uppercase. Simulate that
-        # stored-key representation so the platform branch is testable here.
-        monkeypatch.setenv("MIXED_VALUE", "ambient")
-        monkeypatch.setenv("MIXED_UNREAD", "ambient")
+        ambient = {
+            "MIXED_VALUE": "ambient",  # prefix declared in mixed case
+            "mixed_unread": "ambient",  # prefix match only, other case again
+        }
+        for name, value in ambient.items():
+            monkeypatch.setenv(name, value)
+
+        with isolated_env(MixedCaseSettings):
+            for name in ambient:
+                assert name not in os.environ
+
+        for name, value in ambient.items():
+            assert os.environ[name] == value
+
+    def test_absolute_alias_scrubbing_matches_platform_case_semantics(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class AliasedSettings(DotEnvConfig):
+            env_prefix = "ISO_ALIAS_"
+            executable_path: str = Field(default="", alias="Path")
+
+        monkeypatch.setenv("PATH", "/ambient/bin")
+
+        with isolated_env(AliasedSettings):
+            # POSIX treats PATH and Path as distinct variables, and Path is an
+            # absolute alias outside the config's prefix scope. Windows uses
+            # one case-insensitive variable, so there the alias must scrub it.
+            expected = None if os.name == "nt" else "/ambient/bin"
+            assert os.environ.get("PATH") == expected
+
+        assert os.environ["PATH"] == "/ambient/bin"
+
+    def test_windows_absolute_alias_is_scrubbed_case_insensitively(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class AliasedSettings(DotEnvConfig):
+            env_prefix = "ISO_ALIAS_"
+            token: str = Field(default="", alias="MixedAlias")
+
         monkeypatch.setenv("MIXEDALIAS", "ambient")
-        monkeypatch.setattr(os, "name", "nt")
+        monkeypatch.setattr(
+            "dotenvmodel.testing.os", SimpleNamespace(name="nt", environ=os.environ)
+        )
 
-        with isolated_env(WindowsSettings):
-            assert "MIXED_VALUE" not in os.environ
-            assert "MIXED_UNREAD" not in os.environ
+        with isolated_env(AliasedSettings):
             assert "MIXEDALIAS" not in os.environ
 
-        assert os.environ["MIXED_VALUE"] == "ambient"
-        assert os.environ["MIXED_UNREAD"] == "ambient"
         assert os.environ["MIXEDALIAS"] == "ambient"
+
+    def test_strict_load_sees_no_ambient_key_differing_only_in_case(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class StrictSettings(DotEnvConfig):
+            env_prefix = "STRICT_"
+            extra_policy = "forbid"
+            port: int = Field(default=8000)
+
+        # POSIX keeps `strict_port` distinct from the declared STRICT_PORT, but
+        # the unknown-key scan folds the scope, so it still belongs to this
+        # config's namespace and must not survive into the block.
+        monkeypatch.setenv("strict_port", "9000")
+
+        with isolated_env(StrictSettings):
+            assert StrictSettings.load(read_dotfiles=False).port == 8000
+            assert inspect_env_vars([StrictSettings], read_dotfiles=False).unknown == ()
+
+        assert os.environ["strict_port"] == "9000"  # noqa: SIM112  # lowercase spelling is the variant under test
 
     def test_without_config_classes_scrubs_only_the_knobs(
         self, monkeypatch: pytest.MonkeyPatch

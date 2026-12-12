@@ -125,7 +125,11 @@ def isolated_env(
         Scrubbing removes the six knob variables, every declared field/alias
         name and every `env_selector_var` in the passed config trees, and every
         variable whose name starts with any recursive `env_prefix` of
-        *config_classes* (including variables no field declares). A `${VAR}`
+        *config_classes* (including variables no field declares). Prefixes
+        match case-insensitively, the way the unknown-key scan reads them, so
+        `app_port` is scrubbed by an `APP_` config too. Exact names match
+        case-insensitively only on Windows, where the process environment is
+        case-insensitive too. A `${VAR}`
         reference to a variable outside that scrub set still resolves against
         whatever remains in `os.environ`; pass those names through *env* when
         they must be fixed too.
@@ -234,14 +238,20 @@ def isolated_env(
 
 
 def _scrub_environ(names: set[str], prefixes: tuple[str, ...]) -> None:
-    """Remove every variable named in *names* or starting with one of *prefixes*."""
+    """Remove every variable named in *names* or starting with one of *prefixes*.
+
+    Prefix matching folds case on every platform because the unknown-key scan
+    folds candidate scope: leaving an ambient `app_port` behind an `APP_`
+    config would let a strict policy or diagnostics scan report it inside a
+    block that promises to be hermetic. Exact names follow the platform instead:
+    Windows stores environment keys in uppercase, while POSIX treats a
+    case-variant absolute alias as a distinct, potentially unrelated variable.
+    """
     if os.name == "nt":
-        # Windows stores os.environ keys in uppercase and looks them up
-        # case-insensitively; mixed-case aliases and prefixes must match that.
         names = {name.upper() for name in names}
-        prefixes = tuple(prefix.upper() for prefix in prefixes)
+    folded_prefixes = tuple(prefix.casefold() for prefix in prefixes)
     for name in list(os.environ):
-        if name in names or name.startswith(prefixes):
+        if name in names or name.casefold().startswith(folded_prefixes):
             del os.environ[name]
 
 

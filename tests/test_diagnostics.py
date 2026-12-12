@@ -954,7 +954,7 @@ class TestInputValidation:
         with pytest.raises(TypeError, match="include_suggestions must be a bool") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             find_unknown_env_vars(
-                [_AppConfig],
+                [],
                 env_dir=tmp_path / "missing",
                 include_suggestions=value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
@@ -973,7 +973,7 @@ class TestInputValidation:
         with pytest.raises(TypeError, match="include_ignored_in_suggestions must be a bool"):
             # Deliberately invalid: exercises the runtime guard.
             inspect_env_vars(
-                [_AppConfig],
+                [],
                 env_dir=tmp_path / "missing",
                 include_ignored_in_suggestions=value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )

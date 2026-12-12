@@ -59,7 +59,11 @@ By default the pool is the scanned trees' declared env-var names, including any
 root selector a class declares explicitly. Pass
 `include_ignored_in_suggestions=True` to add every exact `extra_ignored_vars`
 name declared by the scanned classes or passed to the call, whether or not it
-is currently set. Declared names still rank ahead of ignored ones on a tie.
+is currently set. Declared names still rank ahead of ignored ones that share
+their comparison key — two names whose folded suffix is the same, such as
+`APP_PORT` and `APP_Port`. Between two different keys the similarity score
+decides, and an exact score tie is ordered by `difflib`, so suggestion order
+across distinct keys is not part of the contract.
 Prefix exemptions are never suggested, because they do not name a complete
 variable. The flag only widens the suggestion pool: membership in
 `recognized`, `ignored`, and `unknown` is unchanged. It requires

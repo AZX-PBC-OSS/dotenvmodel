@@ -208,8 +208,11 @@ def inspect_env_vars(
             adds every exact `extra_ignored_vars` name declared by the scanned
             classes or passed here, whether or not it is currently set, and
             never a prefix exemption. Declared names still rank ahead of
-            ignored ones on a tie. Requires *include_suggestions*; combining it
-            with `include_suggestions=False` raises.
+            ignored ones that share their comparison key (two names whose
+            folded suffix is the same, such as `APP_PORT` and `APP_Port`);
+            between two different keys, the similarity score decides, and
+            `difflib` orders an exact score tie. Requires *include_suggestions*;
+            combining it with `include_suggestions=False` raises.
 
     Returns:
         An `EnvScanReport` whose buckets are sorted, unique, pairwise disjoint,

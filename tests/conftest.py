@@ -53,6 +53,7 @@ _AMBIENT_SCANNED_PREFIXES = (
     "CLOUD_",
     "DB_",
     "EMPTY_",
+    "STRICT_",
     "WORKER_",
 )
 _AMBIENT_SCANNED_PREFIXES_FOLDED = tuple(prefix.casefold() for prefix in _AMBIENT_SCANNED_PREFIXES)

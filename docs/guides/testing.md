@@ -241,7 +241,9 @@ Inside the block:
 
 - every knob variable, the config's recursive field env vars (nested sections
   included), every `env_selector_var` in the passed config trees, and every
-  variable starting with one of its recursive `env_prefix` values are removed;
+  variable starting with one of its recursive `env_prefix` values are removed.
+  Prefixes match case-insensitively; exact names do too on Windows, whose
+  process environment is case-insensitive;
 - `DOTENV_READ_DOTFILES` is pinned to `"false"` when `read_dotfiles` is
   `False` (the default). With `read_dotfiles=True` the variable is left
   *absent*, so `load()` applies its own default (`True`) rather than a value
@@ -280,12 +282,18 @@ received, never the value.
 
 Scrubbing removes the knob variables, the config classes' declared field/alias
 names and every `env_selector_var` in the passed config trees, and every
-variable sharing any of their recursive `env_prefix` values (including variables
-no field reads). A `${VAR}`
-reference to a variable outside that scrub set still resolves against whatever
-remains in `os.environ`, so pass those names through `env={...}` (or pin
-`read_environ=False` / `interpolate_values=False` on the load) when the
-referenced variable must be fixed too.
+variable sharing any of their recursive `env_prefix` values (including
+variables no field reads). Prefixes match case-insensitively, so the block stays
+hermetic for a variable whose case differs from the declared prefix: a strict
+`extra_policy` and the unknown-variable scan fold the namespace, which makes
+`app_port` part of an `APP_` config's namespace, so `isolated_env(AppConfig)`
+removes it. Exact names follow the platform's case semantics, so a POSIX
+`PATH` is not removed merely because an absolute alias is named `Path`. A
+`${VAR}` reference to a variable outside
+that scrub set still resolves against whatever remains in `os.environ`, so pass
+those names through `env={...}` (or pin `read_environ=False` /
+`interpolate_values=False` on the load) when the referenced variable must be
+fixed too.
 
 Pass no config classes to isolate only the knobs:
 
