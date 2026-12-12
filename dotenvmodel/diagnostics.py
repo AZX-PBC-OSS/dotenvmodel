@@ -4,9 +4,9 @@ An application that composes sibling `DotEnvConfig` classes over one set of
 `.env` files or one process environment can see sibling variables reported as
 unknown when it runs a single config's `extra_policy="forbid"` inside an
 overlapping prefix scope. `inspect_env_vars()` scans the same two sources for a
-whole set of config classes and partitions the candidates into the recognized,
-ignored, and unknown names. `find_unknown_env_vars()` is its unknown-only
-projection.
+whole set of config classes and partitions the in-scope candidates into the
+recognized, ignored, and unknown buckets. `find_unknown_env_vars()` is its
+unknown-only projection.
 
 The classification is not reimplemented here. `dotenvmodel._schema` owns the
 disposition engine and the per-root prefix-scope predicate, and
@@ -74,11 +74,15 @@ class UnknownEnvVar:
             make unrelated suffixes look alike; a variable that matches no
             declared prefix is compared by its full name and can therefore
             suggest a misspelled prefix. A prefixed variable also draws from
-            the unprefixed names (absolute aliases, bare fields, and root
-            selectors), so a name written with its prefix still finds its
-            unprefixed alias. With `include_ignored_in_suggestions=True`, the
-            pool also holds the exact-ignored names, after the declared ones.
-            Empty when suggestions were not requested.
+            unprefixed names — names that match none of the scanned trees'
+            declared `env_prefix` values (such as bare fields, root selectors,
+            and absolute aliases outside any scanned prefix). Longest-prefix
+            stripping never retries a shorter ancestor prefix and intentionally
+            trades some cross-prefix recall (for example, a key under `APP_`
+            against a field under `APP_TELEMETRY_`) for higher precision. With
+            `include_ignored_in_suggestions=True`, the pool also holds the
+            exact-ignored names, after the declared ones. Empty when
+            suggestions were not requested.
     """
 
     name: str
@@ -88,24 +92,33 @@ class UnknownEnvVar:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EnvScanReport:
-    """Names-only partition of every candidate variable a scan inspected.
+    """Value-free partition of every in-scope candidate variable a scan inspected.
 
-    Returned by `inspect_env_vars()`. Each bucket is sorted, unique, and holds
-    variable names only: the three tuples are pairwise disjoint, and a
-    variable appears in exactly one of them.
+    Returned by `inspect_env_vars()`. Out-of-scope variables (keys belonging to
+    unrelated namespaces outside the scanned trees' declared prefixes and
+    unscoped names) are omitted, so `recognized`, `ignored`, and `unknown` are
+    sorted, unique, pairwise disjoint, and partition every in-scope candidate
+    variable. `recognized` and `ignored` are tuples of variable names;
+    `unknown` is a tuple of `UnknownEnvVar` records containing names, sources,
+    and suggested names, never values.
 
     Attributes:
-        recognized: Names present in a scanned source that some scanned
-            config class reads: every leaf field's env-var name (aliases
-            included) and the root classes' `env_selector_var` names.
-        ignored: Names no field reads but an exact or prefix exemption
-            allowlists: the scanned classes' `extra_ignored_vars` /
-            `extra_ignored_prefixes` plus the caller's `extra_ignored_vars` /
-            `extra_ignored_prefixes`. Exact names appear in their literal
-            spelling; prefix exemptions keep the candidate's own name.
-        unknown: The variables none of the scanned classes reads or exempts,
-            each with the source(s) it was found in and its typo suggestions.
-            Identical to `find_unknown_env_vars()`'s result.
+        recognized: Sorted tuple of variable names present in a scanned source
+            that some scanned config class reads: every leaf field's env-var
+            name (aliases included) and the root classes' `env_selector_var`
+            names. On Windows (`os.name == "nt"`), an ambient `os.environ` key
+            is recorded under the declared spelling(s) it backs rather than its
+            OS-uppercased source spelling.
+        ignored: Sorted tuple of in-scope variable names no field reads but an
+            exact or prefix exemption allowlists: the scanned classes'
+            `extra_ignored_vars` / `extra_ignored_prefixes` plus the caller's
+            `extra_ignored_vars` / `extra_ignored_prefixes`. Exact names appear
+            in their literal spelling; prefix exemptions keep the candidate's
+            own name.
+        unknown: Sorted tuple of `UnknownEnvVar` records for the in-scope
+            variables none of the scanned classes reads or exempts, each with
+            the source(s) it was found in and its typo suggestions (never
+            values). Identical to `find_unknown_env_vars()`'s result.
 
     The report retains no source mappings, dotfile layer, load parameters,
     schemas, or config classes, so its `repr` contains no variable values.
@@ -132,7 +145,7 @@ def inspect_env_vars(
     include_suggestions: bool = True,
     include_ignored_in_suggestions: bool = False,
 ) -> EnvScanReport:
-    """Partition every candidate variable into recognized, ignored, and unknown names.
+    """Partition every in-scope candidate variable into recognized, ignored, and unknown buckets.
 
     When to use:
         - As a pre-flight check for a multi-config application whose configs
@@ -142,11 +155,14 @@ def inspect_env_vars(
         - To audit which ambient variables a deployment actually supplies and
           which ones are exempted, not only the ones nothing reads
 
-    A variable is unknown when it is inside the combined candidate scope and none
-    of the scanned trees reads it or exempts it. Recognition is exactly
-    `extra_policy`'s: every leaf field's env-var name (aliases included), the
-    root classes' `env_selector_var` names, every class's `extra_ignored_vars`
-    and `extra_ignored_prefixes`, plus the *extra* exemptions passed here. A
+    Out-of-scope variables (keys belonging to unrelated namespaces outside the
+    scanned trees' declared prefixes and unscoped names) are omitted, so the
+    report partitions every in-scope candidate variable. A variable is unknown
+    when it is inside the combined candidate scope and none of the scanned
+    trees reads it or exempts it. Recognition is exactly `extra_policy`'s:
+    every leaf field's env-var name (aliases included), the root classes'
+    `env_selector_var` names, every class's `extra_ignored_vars` and
+    `extra_ignored_prefixes`, plus the *extra* exemptions passed here. A
     prefix exemption only counts when it is at least as specific as the longest
     declared `env_prefix` the variable matches, exactly as in a single load, so
     a broad entry in one sibling cannot hide a more-specific section in
@@ -158,11 +174,13 @@ def inspect_env_vars(
     as *read_environ* and *read_dotfiles* select: a key that would be ignored
     today is still a typo worth reporting. Candidate scope compares
     case-insensitively, while exact and prefix exemptions stay literal. On
-    Windows the real process environment is matched to declared spellings the
-    way `load()` reads it; a `.env` key or an explicit *environ* mapping stays
-    case-sensitive on every platform. A class's `extra_policy_scope` narrows a
-    `load()` scan only; pass `read_environ=False` here to leave the ambient
-    environment out of this one.
+    Windows (`os.name == "nt"`), the real process environment is matched to
+    declared spellings the way `load()` reads it, so `recognized` records the
+    declared spelling backed by an ambient `os.environ` key rather than its
+    OS-uppercased source spelling; a `.env` key or an explicit *environ*
+    mapping stays case-sensitive on every platform. A class's
+    `extra_policy_scope` narrows a `load()` scan only; pass
+    `read_environ=False` here to leave the ambient environment out of this one.
 
     Args:
         configs: The config classes whose combined surface defines what is
@@ -215,8 +233,12 @@ def inspect_env_vars(
             combining it with `include_suggestions=False` raises.
 
     Returns:
-        An `EnvScanReport` whose buckets are sorted, unique, pairwise disjoint,
-        and hold names only. The report retains no source values.
+        A value-free `EnvScanReport` partitioning every in-scope candidate
+        variable (out-of-scope variables are omitted). `recognized` and
+        `ignored` are sorted, unique tuples of variable names; `unknown` is a
+        sorted, unique tuple of `UnknownEnvVar` records containing names,
+        sources, and suggested names, never values. The three buckets are
+        pairwise disjoint and retain no source values.
 
     Raises:
         TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
@@ -237,6 +259,14 @@ def inspect_env_vars(
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
         NotADirectoryError: If the resolved `.env` directory is not a directory.
+        OSError: If reading a dotfile via
+            `read_env_files(..., interpolate=False)` fails with an I/O error.
+        UnicodeDecodeError: If a dotfile is not valid UTF-8. Propagates
+            directly from `read_env_files(..., interpolate=False)`; its
+            `object` attribute holds the raw file bytes, so callers that
+            serialize exception objects for untrusted or non-UTF-8 files should
+            avoid logging `repr(exc)` or pass a pre-parsed `dotenv_layer` or
+            `read_dotfiles=False`.
 
     Example:
         ```python
@@ -455,6 +485,14 @@ def find_unknown_env_vars(
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
         NotADirectoryError: If the resolved `.env` directory is not a directory.
+        OSError: If reading a dotfile via
+            `read_env_files(..., interpolate=False)` fails with an I/O error.
+        UnicodeDecodeError: If a dotfile is not valid UTF-8. Propagates
+            directly from `read_env_files(..., interpolate=False)`; its
+            `object` attribute holds the raw file bytes, so callers that
+            serialize exception objects for untrusted or non-UTF-8 files should
+            avoid logging `repr(exc)` or pass a pre-parsed `dotenv_layer` or
+            `read_dotfiles=False`.
 
     Example:
         ```python
@@ -651,9 +689,10 @@ class _SuggestionIndex:
             casefold spelling is longer than its literal spelling (`ß` -> `ss`)
             slices correctly.
         prefix_pools: One pool per folded prefix, keyed by the suffix left
-            after that prefix. Each pool also carries the tree's unprefixed
-            names, so a variable written with its prefix can still suggest an
-            absolute alias or a root selector.
+            after that prefix. Each pool also carries the unprefixed names
+            (names matching none of the scanned trees' declared `env_prefix`
+            values), so a variable written with its prefix can still suggest an
+            unprefixed alias, bare field, or root selector.
         unscoped_pool: Whole target names, used for a variable that matches
             no declared prefix (including a misspelled prefix).
     """
@@ -673,8 +712,9 @@ def _build_suggestion_index(
     Each name is filed under the suffix left after every declared prefix it
     starts with, so a suffix typo is compared against the corresponding part
     of a declared name instead of against the shared prefix stem that used to
-    push unrelated names over the similarity cutoff. A name that matches no
-    declared prefix — an absolute alias, a bare field, or a root selector — is
+    push unrelated names over the similarity cutoff. A name that matches none
+    of the scanned trees' declared `env_prefix` values (such as a bare field,
+    a root selector, or an absolute alias outside any scanned prefix) is
     unprefixed, which keeps it eligible for prefixed variables too.
 
     Declared names are filed first, so a name that is both declared and
@@ -751,10 +791,13 @@ def _suggestions_for(name: str, index: _SuggestionIndex) -> tuple[str, ...]:
 
     The variable is compared under its single longest declared prefix: a typo
     inside a more specific nested prefix is never retried under a shorter
-    ancestor prefix, which is what keeps `APP_TELEMETRY_PORT` from suggesting
-    the unrelated `APP_PORT`. A variable that matches no declared prefix — a
-    misspelled prefix included — is compared by its full name against every
-    target name, so an unscoped typo can still find the right spelling.
+    ancestor prefix, which keeps `APP_TELEMETRY_PORT` from suggesting an
+    unrelated variable from another prefix. Longest-prefix stripping
+    intentionally trades some cross-prefix recall (for example, a key under
+    `APP_` against a field under `APP_TELEMETRY_`) for higher precision. A
+    variable that matches no declared prefix — a misspelled prefix included —
+    is compared by its full name against every target name, so an unscoped typo
+    can still find the right spelling.
     """
     folded = name.casefold()
     prefix = _owning_prefix(folded, index.prefixes)

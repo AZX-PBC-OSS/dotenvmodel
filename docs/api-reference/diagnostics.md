@@ -16,11 +16,12 @@ for unknown in report.unknown:
 ```
 
 `inspect_env_vars()` scans the process environment and the `.env` cascade once
-for a whole set of config classes and returns a names-only `EnvScanReport`, so a
-variable belonging to any sibling class is recognised instead of being reported
-by another class's `extra_policy="forbid"`. `find_unknown_env_vars()` is the
-unknown-only projection of the same scan: it takes the identical arguments and
-returns `list(report.unknown)` from one schema walk and one source read.
+for a whole set of config classes and returns a value-free `EnvScanReport`
+partitioning every in-scope candidate variable, so a variable belonging to any
+sibling class is recognised instead of being reported by another class's
+`extra_policy="forbid"`. `find_unknown_env_vars()` is the unknown-only
+projection of the same scan: it takes the identical arguments and returns
+`list(report.unknown)` from one schema walk and one source read.
 
 The classification is the same engine `extra_policy` uses — declared field
 names (aliases included), root `env_selector_var` names, and every class's
@@ -29,14 +30,19 @@ load cannot disagree.
 
 ## Report
 
-`EnvScanReport` holds three tuples. Each is sorted, unique, and names-only, and
-the three buckets are pairwise disjoint:
+`EnvScanReport` is a value-free partition of every **in-scope** candidate
+variable a scan inspected. Out-of-scope variables (keys belonging to unrelated
+namespaces outside the scanned trees' declared prefixes and unscoped names) are
+omitted, so `recognized`, `ignored`, and `unknown` are sorted, unique, and
+pairwise disjoint over every in-scope candidate: `recognized` and `ignored` are
+tuples of variable names, while `unknown` is a tuple of `UnknownEnvVar` records
+containing names, sources, and suggested names, never values.
 
 | Attribute | Description |
 |---|---|
-| `recognized` | Names present in a scanned source that some scanned class reads: every leaf field's env-var name (aliases included) and the root classes' `env_selector_var` names |
-| `ignored` | Names no field reads but an exact or prefix exemption allowlists, from the classes or the caller's `extra_ignored_vars` / `extra_ignored_prefixes` |
-| `unknown` | Names none of the scanned classes reads or exempts, identical to `find_unknown_env_vars()`'s result |
+| `recognized` | Sorted tuple of variable names present in a scanned source that some scanned class reads: every leaf field's env-var name (aliases included) and the root classes' `env_selector_var` names. On Windows (`os.name == "nt"`), an ambient `os.environ` key is recorded under the declared spelling(s) it backs rather than its OS-uppercased source spelling |
+| `ignored` | Sorted tuple of in-scope variable names no field reads but an exact or prefix exemption allowlists, from the classes or the caller's `extra_ignored_vars` / `extra_ignored_prefixes` |
+| `unknown` | Sorted tuple of `UnknownEnvVar` records for the in-scope variables none of the scanned classes reads or exempts, identical to `find_unknown_env_vars()`'s result |
 
 Each `UnknownEnvVar` in the `unknown` bucket carries:
 
@@ -51,9 +57,13 @@ Each `UnknownEnvVar` in the `unknown` bucket carries:
 Suggestions compare a variable's suffix after its own declared `env_prefix` is
 stripped, so a prefix shared by many declared names cannot inflate the match.
 A variable that matches no declared prefix — including a misspelled prefix — is
-compared by full name. A prefixed variable also draws from the unprefixed names
-(absolute aliases, bare fields, and root selectors), and a more specific nested
-prefix is never retried under a shorter ancestor prefix.
+compared by full name. A prefixed variable also draws from unprefixed names —
+names that match none of the scanned trees' declared `env_prefix` values (such
+as bare fields, root selectors, and absolute aliases outside any scanned
+prefix). A more specific nested prefix is never retried under a shorter
+ancestor prefix; longest-prefix stripping intentionally trades cross-prefix
+recall (for example, a key under `APP_` compared against a field under
+`APP_TELEMETRY_`) for higher precision.
 
 By default the pool is the scanned trees' declared env-var names, including any
 root selector a class declares explicitly. Pass
@@ -93,13 +103,21 @@ Scanned source values are never returned, logged, or retained. Classification
 and suggestion logic iterate variable names only. Dotfiles are parsed with
 interpolation off, so a `${SECRET}` reference in a scanned file is reported by
 name and is never resolved, and the report's `repr` contains no values. The
-report holds only the three tuples of names and their `UnknownEnvVar` records:
-no source mapping, `DotenvLayer`, `LoadParams`, schema, or config class is
-attached to it.
+report holds only the three buckets (`recognized` and `ignored` tuples of
+variable names and `unknown` `UnknownEnvVar` records): no source mapping,
+`DotenvLayer`, `LoadParams`, schema, or config class is attached to it.
 
-The one honest caveat: reading a dotfile still lets the underlying parser walk
-the file text, so this is a names-only API contract, not a guarantee that no
-byte of a dotfile value is ever parsed.
+Two caveats follow from reading dotfiles via
+`read_env_files(..., interpolate=False)`:
+
+- Reading a dotfile still lets the underlying parser walk the file text, so
+  this is a value-free API contract, not a guarantee that no byte of a dotfile
+  value is ever parsed.
+- `OSError` and invalid-UTF-8 `UnicodeDecodeError` propagate directly from
+  `read_env_files(..., interpolate=False)`. Because `UnicodeDecodeError.object`
+  holds the raw file bytes, callers that serialize exception objects for
+  untrusted or non-UTF-8 files should avoid logging `repr(exc)` or pass a
+  pre-parsed `dotenv_layer` / `read_dotfiles=False`.
 
 ## Fail-fast validation
 

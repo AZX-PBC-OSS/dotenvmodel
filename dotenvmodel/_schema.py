@@ -523,9 +523,6 @@ def iter_env_var_dispositions(
 def filter_unknown_env_vars(
     candidates: Iterable[str],
     schema: ConfigEnvSchema,
-    *,
-    extra_ignored_vars: Iterable[str] = (),
-    extra_ignored_prefixes: Iterable[str] = (),
 ) -> list[str]:
     """Return the candidate keys no field in *schema*'s tree recognises, sorted.
 
@@ -546,17 +543,13 @@ def filter_unknown_env_vars(
     exemption follows Longest-Prefix-Wins specificity against the case-folded
     declared prefixes, so a broad entry cannot shadow a more-specific section
     the tree declares. A key is exempt when the longest `extra_ignored_prefixes`
-    entry it starts with (from the class or the caller) is at least as long,
-    measured case-folded, as the longest declared `env_prefix` it also matches.
-    A tie exempts, so an entry equal to the matching section's prefix still
-    covers that section's own variables (an SDK namespace under `APP_OTEL_` wins
-    over `APP_`, while `APP_` does not win over `APP_DB_`). An entry shorter
-    than the section it sits under exempts nothing, which is what stops
-    `CLOUD_` from hiding typos under a declared `CLOUD_AI_` section. The *extra*
-    arguments add exemptions from the caller on top of the tree's own
-    declarations and follow the same rule — they never widen the scope prefixes,
-    so they cannot make a strict `extra_policy` look scoped, and they cannot
-    exempt a key from being read by the field that owns it.
+    entry it starts with is at least as long, measured case-folded, as the
+    longest declared `env_prefix` it also matches. A tie exempts, so an entry
+    equal to the matching section's prefix still covers that section's own
+    variables (an SDK namespace under `APP_OTEL_` wins over `APP_`, while
+    `APP_` does not win over `APP_DB_`). An entry shorter than the section it
+    sits under exempts nothing, which is what stops `CLOUD_` from hiding typos
+    under a declared `CLOUD_AI_` section.
 
     Keys only: no value is ever read, so a secret sitting in an unknown variable
     cannot reach a log line or an exception.
@@ -565,22 +558,13 @@ def filter_unknown_env_vars(
         candidates: The keys to classify, in any order and possibly with
             duplicates.
         schema: The tree's `ConfigEnvSchema`, already walked.
-        extra_ignored_vars: Additional exact names to recognise, on top of the
-            tree's `ignored_vars`.
-        extra_ignored_prefixes: Additional prefixes to recognise, on top of the
-            tree's `ignored_prefixes`.
 
     Returns:
         The unknown keys, sorted for a deterministic report.
     """
     return [
         name
-        for name, disposition in iter_env_var_dispositions(
-            candidates,
-            schema,
-            extra_ignored_vars=extra_ignored_vars,
-            extra_ignored_prefixes=extra_ignored_prefixes,
-        )
+        for name, disposition in iter_env_var_dispositions(candidates, schema)
         if disposition == "unknown"
     ]
 
@@ -596,9 +580,12 @@ def real_environ_keys(schema: ConfigEnvSchema) -> set[str]:
     Windows differs. `os.environ` is a case-insensitive view that stores the
     keys it is given in uppercase, and `load()` reads through that view, so a
     tree declaring a mixed-case `env_prefix` or alias (`App_Host`) resolves the
-    OS-uppercased key `APP_HOST`. Classifying that key by its literal spelling
-    would report the very variable the load just read, which is why this
-    function maps each ambient key back to every declared spelling it matches.
+    OS-uppercased key `APP_HOST`. Grouping must use `str.upper()` rather than
+    `str.casefold()` to stay in exact parity with CPython's Windows
+    `os.environ` key normalization (`str.upper()`). Classifying that key by its
+    literal spelling would report the very variable the load just read, which
+    is why this function maps each ambient key back to every declared spelling
+    it matches.
 
     Only the implicit process environment gets this treatment. Dotfiles,
     `load_from_dict()` mappings, and caller-supplied `environ` mappings are
