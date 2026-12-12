@@ -1,62 +1,45 @@
 """DotEnvConfig base class for configuration management."""
 
 import builtins
-import inspect
 import logging
-import os
-from collections import ChainMap
-from collections.abc import Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
-from typing_extensions import TypeForm
-
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
-from dotenvmodel._extra_policy import (
-    _check_strict_policy_scope,
-    _check_unknown_env_vars,
+from dotenvmodel._extra_policy import _check_strict_policy_scope
+from dotenvmodel._field_pipeline import (
+    _apply_overrides,
+    _load_fields,
+    _process_field,
+    _ProcessedField,
+    _resolve_environ_input,
 )
-from dotenvmodel._hooks import (
-    _raise_collected,
-    _run_field_validator,
-    _typed_before_hook_result,
-    _validate_and_apply_hooks,
-)
+from dotenvmodel._hooks import _raise_collected
 from dotenvmodel._overrides import (
     _RecordedOverrides,
     merge_override_updates,
-    merge_recorded_overrides,
     nested_section_class,
-    partition_override_mapping,
     record_overrides,
     validated_overrides,
 )
 from dotenvmodel._schema import (
-    ConfigEnvSchema,
     FieldSpec,
     SectionPolicies,
     _resolve_parent_policies,
     env_schema,
     leaf_fields,
-    resolve_nested_section,
     resolve_section_policies,
 )
 from dotenvmodel._sensitive_values import iter_secret_strings
 from dotenvmodel._staging import (
-    _bound_field_value,
     _clear_detached_section_clones,
     _clear_staging_instance,
     _clone_nested_sections,
     _clone_staging_instance,
     _commit_staged_state,
-)
-from dotenvmodel._typing import (
-    is_optional_type,
-    resolve_type_aliases,
-    unwrap_optional,
 )
 from dotenvmodel.caching import (
     acquire_cached,
@@ -66,47 +49,21 @@ from dotenvmodel.caching import (
     get_cached,
     has_cached,
 )
-from dotenvmodel.coercion import (
-    _adopt_override_value,
-    _finalize_path,
-    _is_sensitive_field,
-    _is_unusable_json,
-    _masked_report_value,
-    apply_strip,
-    coerce_value,
-    is_date_type,
-    is_literal_or_enum_type,
-    is_non_string_scalar_type,
-    is_string_like_type,
-    matches_declared_member,
-)
-from dotenvmodel.exceptions import (
-    MissingFieldError,
-    MultipleValidationErrors,
-    TypeAliasResolutionError,
-    TypeCoercionError,
-    ValidationError,
-    _raise_without_context,
-)
+from dotenvmodel.coercion import _is_sensitive_field
+from dotenvmodel.exceptions import ValidationError
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
-    _resolve_env_value_with_source,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
     _validate_load_params,
-    get_field_env_var_names,
     interpolate_value,
     read_env_files,
     resolve_load_params,
 )
 from dotenvmodel.metaclass import ConfigMeta
-from dotenvmodel.types import (
-    BaseDsn,
-    SecretStr,
-    is_sensitive_value,
-)
+from dotenvmodel.types import is_sensitive_value
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -120,235 +77,6 @@ if TYPE_CHECKING:
 FieldSource = Literal["environ", "dotenv", "dict", "override", "default"]
 
 
-@dataclass(frozen=True, slots=True)
-class _ProcessedField:
-    """One processed field value and the layer that supplied it.
-
-    ``source`` is `None` for a nested `DotEnvConfig` section: provenance is
-    leaf-local, so the enclosing instance records nothing for the section
-    container field and the section publishes its own `field_sources` and
-    `field_env_vars`.
-    """
-
-    value: Any
-    source: FieldSource | None
-
-
-def _is_dsn_field(field_type: TypeForm[Any]) -> bool:
-    """True when the declared type is a DSN (or ``Optional`` of one)."""
-    unwrapped = unwrap_optional(field_type)
-    return inspect.isclass(unwrapped) and issubclass(unwrapped, BaseDsn)
-
-
-def _coerce_field_value(
-    field_name: str,
-    value: str,
-    field_type: TypeForm[Any],
-    env_var_name: str,
-    field_info: FieldInfo,
-) -> Any:
-    """Coerce a raw value, masking any failure for a ``sensitive=True`` field.
-
-    Coercion errors quote the offending text (``invalid literal for int()
-    with base 10: 'supersecret'``), so a sensitive field replaces the reported
-    value with the shared mask and the diagnostic with a generic message. The
-    masked error is raised via ``_raise_without_context`` so neither the
-    original coercion exception nor an ambient caller exception is attached as
-    ``__context__`` and no plaintext survives in the chain.
-
-    DSN fields are excluded: coercion already masks their reported value with
-    a redacted ``SecretStr``, keeps credential-free scheme/host diagnostics for
-    built-in DSN types, and uses a generic ``Invalid <Type> value`` diagnostic
-    for custom ``BaseDsn`` subclasses.
-    """
-    if not field_info.sensitive or _is_dsn_field(field_type):
-        return coerce_value(field_name, value, field_type, env_var_name, field_info)
-
-    result: Any = None
-    failed = False
-    try:
-        result = coerce_value(field_name, value, field_type, env_var_name, field_info)
-    except TypeCoercionError:
-        failed = True
-
-    if failed:
-        _raise_without_context(
-            TypeCoercionError(
-                field_name=field_name,
-                value=SENSITIVE_MASK,
-                error_msg="value was redacted because the field is sensitive",
-                field_type=field_type,
-                env_var_name=env_var_name,
-            )
-        )
-    return result
-
-
-def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info: FieldInfo) -> bool:
-    """True when a blank external value means "unset" for this field type.
-
-    Only ``Literal`` and ``Enum`` reach this question: every other non-string
-    scalar normalizes a blank value to ``""`` before coercion, while these two
-    coerce first so a declared ``""``/whitespace member still wins. When no
-    member matched, a defaulted non-``Optional`` field resolves its default
-    exactly like the scalars; a required field has no default to resolve and an
-    ``Optional`` one keeps its own blank-value contract, so both surface the
-    coercion error.
-    """
-    if field_info.required or is_optional_type(field_type):
-        return False
-    return (
-        not raw_value.strip()
-        and is_literal_or_enum_type(field_type)
-        # A match that still failed coercion is an ambiguity, not an unset
-        # value; never hide it behind a default.
-        and not matches_declared_member(field_type, raw_value)
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _ResolvedDictValue:
-    """One dict load's per-field resolution, with the alias that matched.
-
-    ``env_var_name`` is the name diagnostics report: the matched alias, or the
-    primary name when no alias matched, so a missing-field error still names
-    the variable to set. ``matched_env_var`` is the alias that actually
-    supplied the value, and is `None` when the value came from the bare Python
-    field-name fallback or from no key at all. In both cases an environment
-    variable name never won, which is exactly what `field_env_vars` reports.
-    """
-
-    env_var_name: str
-    matched_env_var: str | None
-    raw_value: str | None
-
-
-def _dict_field_value(
-    env_source: Mapping[str, str], env_var_names: tuple[str, ...], field_name: str
-) -> _ResolvedDictValue:
-    """Resolve a dict load's value for one field: aliases first, then its field name.
-
-    The declaration order of ``env_var_names`` is the alias priority order. A
-    bare field-name fallback still yields its value (and stays in
-    `fields_set`), but it is not an environment variable, so it reports no
-    matched alias.
-
-    Shared by `_load_fields` and the optional-section activation check, so both
-    resolve a dict key identically — the activation decision and the load it
-    gates can never disagree about which key supplied a leaf.
-    """
-    for env_var_name in env_var_names:
-        if env_var_name in env_source:
-            return _ResolvedDictValue(env_var_name, env_var_name, env_source[env_var_name])
-    if field_name in env_source:
-        return _ResolvedDictValue(env_var_names[0], None, env_source[field_name])
-    return _ResolvedDictValue(env_var_names[0], None, None)
-
-
-def _optional_section_is_active(
-    section_cls: "type[DotEnvConfig]",
-    *,
-    env_source: Mapping[str, str] | None,
-    dotenv_layer: DotenvLayer | None,
-    override: bool,
-    read_environ: bool,
-    parent_policies: SectionPolicies,
-) -> bool:
-    """Whether an optional nested section has any value of its own to load.
-
-    An optional section (`Nested | None`) is present exactly when at least one
-    of its recursive leaf fields has a usable value in the load's sources;
-    otherwise every leaf would resolve a default and the section would be a
-    phantom. Each leaf's winning value is resolved through the load's own
-    resolution rule — `_dict_field_value()` for a dict source,
-    `_resolve_env_value_with_source()` for an environment load — so activation and
-    the load it gates can never disagree about which source won.
-
-    A missing value, an explicit `""`, or a whitespace-only value for a type
-    where the loader treats whitespace as unset (non-string scalars, and
-    defaulted non-`Optional` `Literal`/`Enum` leaves that match no declared
-    member) leaves the section off. That is what lets a CI/Helm template
-    emitting `OPTIONAL_FOO=""` skip validation errors, and lets
-    `os.environ["DB_HOST"]=""` suppress a `.env` value under `override=False`.
-
-    Args:
-        section_cls: The optional section's class.
-        env_source: The load's dict source, or None for an environment load.
-        dotenv_layer: The load's merged dotfile layer, if any.
-        override: Whether the dotfile layer outranks the process environment.
-        read_environ: Whether the process environment is a value source.
-        parent_policies: The enclosing section's resolved policies, inherited
-            by leaves exactly as they are during the actual nested load.
-
-    Returns:
-        True when at least one leaf has a non-inactive winning value.
-
-    Raises:
-        ValueError: If the section's tree contains a cyclic nested section.
-        TypeAliasResolutionError: If a leaf annotation contains a type alias
-            that cannot be expanded.
-    """
-    for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
-        if env_source is not None:
-            raw_value = _dict_field_value(env_source, leaf.env_vars, leaf.field_name).raw_value
-        else:
-            raw_value = _resolve_env_value_with_source(
-                leaf.env_vars,
-                dotenv_layer=dotenv_layer,
-                override=override,
-                read_environ=read_environ,
-                interpolate=leaf.field_info.interpolate,
-            ).raw_value
-        if not _leaf_value_is_unset(raw_value, leaf.field_type, leaf.field_info):
-            return True
-    return False
-
-
-def _leaf_value_is_unset(
-    raw_value: str | None, field_type: TypeForm[Any], field_info: FieldInfo
-) -> bool:
-    """Whether a leaf's winning value leaves its optional section inactive.
-
-    `None` and `""` never activate a section. A whitespace-only value leaves
-    the section inactive for non-string scalars (where the loader normalizes
-    whitespace to unset) and for `Literal`/`Enum` leaves only when the loader's
-    own `_blank_value_is_unset()` classifies it as unset — i.e., a defaulted,
-    non-`Optional` `Literal`/`Enum` that matches no declared member (so a
-    `Literal`/`Enum` author who declared that exact whitespace string as a
-    member still activates the section, and required or `Optional`
-    `Literal`/`Enum` leaves activate it so `TypeCoercionError` surfaces).
-    """
-    if raw_value is None or raw_value == "":
-        return True
-    if not isinstance(raw_value, str) or raw_value.strip():
-        return False
-    return is_non_string_scalar_type(field_type) or _blank_value_is_unset(
-        raw_value, field_type, field_info
-    )
-
-
-def _is_unloaded_section_instance(value: object, section_cls: "type[DotEnvConfig]") -> bool:
-    """Whether *value* is a section instance whose fields were never populated.
-
-    The metaclass resets every declared field attribute to ``None`` at
-    class-definition time, so a bare `Section()` reports ``None`` for all of
-    them until a load fills them in. Hydrating such an instance through the
-    normal load path keeps a `default_factory` that merely constructs the
-    class from handing callers a hollow all-``None`` section.
-
-    Bare construction leaves declared fields as class attributes, whereas
-    loading — or a factory populating the instance itself — binds their values
-    on the instance. Instance bindings, rather than whether those values are
-    all ``None``, distinguish legitimate loaded data from a hollow instance.
-    The `_loaded` flag also protects an already loaded fieldless section.
-    """
-    return (
-        isinstance(value, section_cls)
-        and not value._loaded
-        and all(field_name not in vars(value) for field_name in section_cls._fields)
-    )
-
-
 def _layer_for(params: LoadParams) -> DotenvLayer:
     """Read the merged dotfile layer for *params*.
 
@@ -359,48 +87,6 @@ def _layer_for(params: LoadParams) -> DotenvLayer:
     the filesystem.
     """
     return read_env_files(params=params)
-
-
-def _resolve_environ_input(
-    env_var_names: Sequence[str],
-    field_info: FieldInfo,
-    *,
-    dotenv_layer: DotenvLayer | None,
-    override: bool,
-    read_environ: bool,
-) -> tuple[str, str | None, FieldSource]:
-    """Resolve one field's aliases from the environment layers, with provenance.
-
-    Shared by ``_load_fields()`` and ``load_field()`` so both take the matched
-    alias, raw value, and winning layer from the same call: the single
-    precedence engine, reading the dotfile view *field_info* selects, and the
-    one mapping from "unset in every layer" to the `"default"` source that
-    ``_process_field()`` then acts on.
-
-    Args:
-        env_var_names: The field's env var names in priority order.
-        field_info: The field's metadata, with the section's ``interpolate``
-            policy already resolved into it.
-        dotenv_layer: The merged dotfile layer for this load, or None when no
-            file layer was read.
-        override: Whether the dotfile layer beats the process environment.
-        read_environ: Whether the process environment is a value source.
-
-    Returns:
-        The matched env var name (or primary name when unset), the raw value
-        (``None`` when no layer carries any alias), and the `FieldSource` to
-        record for it.
-    """
-    resolved = _resolve_env_value_with_source(
-        env_var_names,
-        dotenv_layer=dotenv_layer,
-        override=override,
-        read_environ=read_environ,
-        interpolate=field_info.interpolate,
-    )
-    # An unset variable resolves from the field default, which is what
-    # `_process_field` records either way.
-    return resolved.env_var_name, resolved.raw_value, resolved.source or "default"
 
 
 def _leaf_spec(
@@ -520,136 +206,6 @@ def _enclosing_section_chain(
             cast("type[DotEnvConfig]", nested_section_class(sections[-1]._fields[name][0]))
         )
     return tuple(sections[:-1])
-
-
-def _resolve_default_value(
-    field_name: str,
-    field_type: TypeForm[Any],
-    field_info: FieldInfo,
-    env_var_name: str,
-    *,
-    dotenv_layer: DotenvLayer | None,
-    read_environ: bool,
-) -> tuple[Any, str | None]:
-    """Resolve a defaulted field's value: default / factory, interpolation, coercion.
-
-    Shared by the missing-value path and the empty-external-value path — once
-    layer selection has picked a present empty string ``""`` (which suppresses
-    lower external layers rather than falling through), a non-Optional scalar
-    resolves its field default exactly like an absent key. The caller validates
-    the result afterwards and is responsible for rejecting required fields
-    (they have no default).
-
-    A literal str default is a template: its ${VAR} / ${VAR:-default}
-    references resolve at load time through interpolate_value, the same entry
-    point the .env file layer uses, against the fully merged dotfile layer over
-    os.environ — every merged key visible to every reference, unlike the file
-    layer's progressive merged-key order (with an empty layer when
-    read_dotfiles=False, or os.environ alone on a dictionary load where
-    dotenv_layer is None) — independent of the override knob.
-    read_environ=False excludes os.environ from this base too: the merged
-    dotfile values when a layer was read, an empty mapping when none was (so
-    references resolve to "" or the :- default). String defaults, including
-    factory results, are coerced below for non-str field types. Other
-    default_factory results stay verbatim, except a scalar ``Path`` one:
-    like a ``Path`` default value it finalizes through `_finalize_path()` so
-    the field's `resolve_path` / `require_exists` options apply on this path
-    too (unconditionally, even with ``validate=False``, matching string
-    coercion and typed override adoption). The "${" membership
-    check keeps ordinary defaults off the interpolation path entirely;
-    resolution re-runs on every load()/reload(), so a changed environment
-    re-resolves the template. When ``field_info.interpolate`` is False, literal
-    string defaults stay verbatim.
-
-    Args:
-        field_name: Name of the field
-        field_type: Type annotation for the field
-        field_info: Field metadata
-        env_var_name: Environment variable name for error messages
-        dotenv_layer: The merged dotfile layer for this load, or None
-        read_environ: Whether the process environment backs interpolation
-
-    Returns:
-        The resolved value, plus the unresolved template when the value came
-        from an interpolated string default (None otherwise) so the caller can
-        report the template in place of the resolution.
-
-    Raises:
-        TypeCoercionError: If a str default does not coerce to the field type,
-            or a typed Path default fails its existence check.
-    """
-    template: str | None = None
-    value = field_info.get_default()
-    if (
-        field_info.interpolate
-        and field_info.default_factory is None
-        and isinstance(value, str)
-        and "${" in value
-    ):
-        # ChainMap gives the layer-over-environ lookup order without copying
-        # the process environment.
-        if read_environ:
-            base: Mapping[str, str] = (
-                ChainMap(dotenv_layer.values, os.environ)
-                if dotenv_layer is not None
-                else os.environ
-            )
-        else:
-            base = dotenv_layer.values if dotenv_layer is not None else {}
-        # Keep the unresolved template for error reporting: a reference can
-        # pull secret material out of the layer or os.environ, and the resolved
-        # value would otherwise reach the error text verbatim for a plainly
-        # typed field (masking keys off the declared type, so it does not
-        # engage for int/list/etc.). The template is also the better
-        # diagnostic — it is what the caller wrote.
-        template = value
-        value = interpolate_value(value, base)
-    # Route str defaults for non-str field types through coercion. Historically
-    # the verbatim default bypassed coerce_value, so a SecretStr str-default
-    # leaked as a plaintext str (repr exposed it, the pickle guard was
-    # bypassed, get_secret_value raised), an int str-default skipped
-    # constraints, a bool str-default stayed truthy, and DSN/UUID/Path/Json/list
-    # str-defaults were type-confused. The unwrap gate (unwrapped type is
-    # exactly ``str``) keeps str defaults for str-ish fields — including
-    # Optional[str] default='' — untouched, preserving the Optional
-    # empty-string -> None semantics. Non-str defaults (int 8000,
-    # default_factory=list) are left alone. Validation runs afterwards on the
-    # typed value, so constraints fire.
-    if isinstance(value, str) and unwrap_optional(field_type) is not str:
-        if template is None or (field_info.sensitive and not _is_dsn_field(field_type)):
-            value = _coerce_field_value(field_name, value, field_type, env_var_name, field_info)
-        else:
-            # Report the template, never the resolved value — even for
-            # sensitive types (e.g. BaseDsn subclasses), because prior to
-            # successful wrapping ``value`` is still a plain str. Carry no
-            # upstream coercion text (which can quote fragments or escaped
-            # forms of the resolved secret), and raise via
-            # ``_raise_without_context`` below so both ``__cause__`` and
-            # ``__context__`` stay ``None`` even during caller error handling.
-            coercion_failed = False
-            try:
-                value = coerce_value(field_name, value, field_type, env_var_name, field_info)
-            except TypeCoercionError:
-                coercion_failed = True
-            if coercion_failed:
-                _raise_without_context(
-                    TypeCoercionError(
-                        field_name=field_name,
-                        value=template,
-                        field_type=field_type,
-                        env_var_name=env_var_name,
-                        error_msg="resolved template value was redacted because coercion failed",
-                    )
-                )
-    elif isinstance(value, Path) and unwrap_optional(field_type) is Path:
-        # A typed Path default never reaches the coercion branch above, so
-        # without this it skipped the resolve_path/require_exists options every
-        # other Path surface (string coercion, typed overrides) applies. The
-        # shared helper keeps masking and diagnostics identical; this branch
-        # only sees Path-instance defaults because a str default for a Path
-        # field was already coerced and finalized there, exactly once.
-        value = _finalize_path(field_name, value, field_type, field_info, env_var_name)
-    return value, template
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -906,743 +462,36 @@ class DotEnvConfig(metaclass=ConfigMeta):
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
         nested_overrides: Mapping[str, object] | None = None,
     ) -> _ProcessedField:
+        """Forward to the field pipeline with this module's live interpolator.
+
+        Kept on the config class as the one narrow adapter between this facade
+        and `dotenvmodel._field_pipeline`: the free pipeline takes its
+        interpolator explicitly, so reading `interpolate_value` here on every
+        call keeps `dotenvmodel.config.interpolate_value` the single patch
+        point for `${VAR}` default-template resolution while the pipeline
+        itself never imports this module at runtime. The full contract lives in
+        `_field_pipeline._process_field()`.
         """
-        Process a single field: handle missing values, coerce, and validate.
-
-        Args:
-            field_name: Name of the field
-            field_type: Type annotation for the field; type aliases are
-                expanded before any other processing
-            field_info: Field metadata, with the section's effective
-                `url_unquote` / `interpolate` / `finite` values already
-                resolved into it by `_load_fields`, `_apply_overrides`, or
-                `load_field()`'s schema walk
-            raw_value: Raw string value from environment (or None)
-            env_var_name: Environment variable name that supplied the value (or
-                primary alias when overridden or missing), used for coercion,
-                constraint, and validator errors
-            raw_source: The layer `raw_value` came from. Every default path
-                records `"default"` instead, so pass the layer the value would
-                otherwise have come from (`"default"` when there is none).
-            env_source: The source passed to the enclosing `_load_fields` call
-                (None for real env vars, or a dict for `load_from_dict`).
-                Forwarded to nested `DotEnvConfig` fields so they resolve
-                from the same source as their parent.
-            validate: Whether to perform validation (default: True)
-            require_explicit: Reject a value that would resolve from the
-                field's own default rather than an external layer. Both
-                `"default"` transition sites — an unset variable and a blank
-                value that falls back for a non-`Optional` field — raise
-                `MissingFieldError` before `default_factory`, a `${VAR}`
-                template, or default validation runs. Only
-                `load_field_with_source()` / `load_field()` set it; a
-                whole-config load keeps the default fallback.
-            dotenv_layer: The merged dotfile layer passed to the enclosing
-                `_load_fields` call. Forwarded to nested `DotEnvConfig`
-                fields so they resolve file values through the same layers
-                as their parent.
-            override: The override policy of the enclosing load, forwarded
-                to nested `DotEnvConfig` fields alongside `dotenv_layer`.
-            read_environ: Whether the process environment is consulted as a
-                value source, forwarded to nested `DotEnvConfig` fields and
-                gating the string-default interpolation base.
-            section_policies: The policies resolved for the class being
-                loaded. Supplies this field's own `strip` default — when
-                `field_info.strip` is unset — and is forwarded as the parent
-                policies of a nested `DotEnvConfig` section.
-            parent_section_chain: Enclosing section classes (outermost first)
-                above the current class, extended with `type(self)` when
-                loading a nested `DotEnvConfig` section so direct nested
-                `reload()` can re-resolve ancestor policies.
-            section_ancestors: Classes on the active nested-section path,
-                including the current class. Used to reject a cyclic section
-                declaration before recursively loading it.
-            nested_overrides: The override mapping for a nested section's own
-                fields, forwarded to its `_load_fields()` call. Ignored for a
-                leaf field, whose overrides `_load_fields()` has already
-                adopted before calling this method.
-
-        Returns:
-            The processed and validated value, plus the `FieldSource` that
-            supplied it (`None` source for a nested section container).
-
-        Raises:
-            MissingFieldError: If required field is missing
-            TypeCoercionError: If the value cannot be coerced to the field type,
-                if a custom validator returns None for a non-optional field,
-                or if the field's declared type contains an alias that cannot
-                be expanded
-            ConstraintViolationError: If the value fails a built-in constraint
-                or the custom validator hook rejects it
-            ValidationError: If validation fails (umbrella; the specific
-                subclasses above are the common cases)
-        """
-        try:
-            field_type = resolve_type_aliases(field_type)
-        except TypeAliasResolutionError as exc:
-            # A cyclic or otherwise unexpandable alias is a defect in the
-            # class declaration, reported through the same error path as any
-            # other unusable field type. An unresolvable alias is treated as
-            # sensitive, so the reported value never carries a secret.
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=_masked_report_value(raw_value, field_type)
-                if _is_sensitive_field(field_info, field_type)
-                else raw_value,
-                error_msg=str(exc),
-                field_type=field_type,
-                env_var_name=env_var_name,
-            ) from exc
-
-        unwrapped_type = unwrap_optional(field_type)
-        if _is_unusable_json(unwrapped_type):
-            # Unlike a present value, a missing external value never reaches
-            # coerce_value(). Reject the unusable declaration here as well so
-            # a default cannot make it look valid. The unknown payload fails
-            # closed as sensitive, matching coercion's error path.
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=SecretStr(SENSITIVE_MASK),
-                error_msg=f"Unsupported type: {unwrapped_type}",
-                field_type=unwrapped_type,
-                env_var_name=env_var_name,
-            )
-
-        # A nested DotEnvConfig section (e.g. `oidc: OIDCSettings`, or an
-        # optional `oidc: OIDCSettings | None`) is not a scalar to coerce — a
-        # section resolves its own fields from the same env_source using its
-        # own env_prefix, so it always goes through _load_fields() rather than
-        # producing an unloaded instance whose fields never got populated.
-        # `raw_value` (the value of an env var literally named after the field)
-        # is ignored, exactly as for a plain section: no field reads that name.
-        #
-        # A plain section always loads. An optional section loads only when at
-        # least one of its leaves has a usable value; otherwise it deactivates
-        # to its declared default, or to None. `field_info.required` is
-        # consulted only for the optional form: a plain section always resolves
-        # through the nested class's own defaults, so its "Required" is
-        # expressed on the nested class's fields instead. See
-        # TestRequiredNestedConfigField below for that pinned behavior.
-        section = resolve_nested_section(field_type)
-        if section is not None:
-            section_cls, optional = section
-            if section_cls in section_ancestors:
-                chain = " -> ".join(cls.__name__ for cls in (*section_ancestors, section_cls))
-                raise ValueError(
-                    f"cyclic nested configuration: {chain}; a DotEnvConfig class "
-                    "cannot contain itself directly or indirectly"
-                )
-
-            def _load_section(
-                *, empty: bool = False, instance: "DotEnvConfig | None" = None
-            ) -> _ProcessedField:
-                nested = section_cls() if instance is None else instance
-                # Record this section's own override subtree before _load_fields()
-                # runs, so direct nested `reload()` replays it and nested
-                # `post_load()` observes the same load state as the root.
-                nested._load_overrides = (
-                    None if empty else record_overrides(section_cls, nested_overrides)
-                )
-                nested._load_fields(
-                    {} if empty else env_source,
-                    validate=validate,
-                    dotenv_layer=None if empty else dotenv_layer,
-                    override=override,
-                    read_environ=read_environ,
-                    # The root load already applied extra_policy across the whole
-                    # tree; a nested load must not scan, warn, or raise again.
-                    is_root=False,
-                    parent_policies=section_policies,
-                    parent_section_chain=(*parent_section_chain, type(self)),
-                    section_ancestors=(*section_ancestors, type(nested)),
-                    overrides=None if empty else nested_overrides,
-                )
-                return _ProcessedField(nested, None)
-
-            if not optional:
-                return _load_section()
-            if nested_overrides is not None:
-                active = True
-            else:
-                try:
-                    active = _optional_section_is_active(
-                        section_cls,
-                        env_source=env_source,
-                        dotenv_layer=dotenv_layer,
-                        override=override,
-                        read_environ=read_environ,
-                        parent_policies=section_policies,
-                    )
-                except TypeAliasResolutionError:
-                    # The normal nested load resolves the same annotation through
-                    # `_process_field`, which owns the field-scoped coercion error
-                    # and its redaction policy. Take that path rather than leaking
-                    # the schema walker's lower-level exception.
-                    active = True
-            if active:
-                return _load_section()
-
-            if field_info.required:
-                # `Field(...)` / `Required` / `...` on an optional section
-                # means "this section must be populated": with no leaf value
-                # there is nothing to fall back to, so it fails like any other
-                # required field rather than resolving None. The section's own
-                # env var is never read, and sibling leaves are NOT fallback
-                # aliases for one another, so craft a section-specific hint
-                # distinguishing required leaves from activation leaves.
-                leaves = tuple(leaf_fields(section_cls))
-                leaf_env_vars = tuple(name for leaf in leaves for name in leaf.env_vars)
-                required_leaf_vars = tuple(leaf.env_var for leaf in leaves if leaf.required)
-                if required_leaf_vars:
-                    primary_var = required_leaf_vars[0]
-                    required_list = ", ".join(required_leaf_vars)
-                    all_list = ", ".join(leaf_env_vars)
-                    section_hint = (
-                        f"Section '{field_name}' is required: set its required variable(s) "
-                        f"({required_list}) in your environment or .env file "
-                        f"(setting any section leaf activates it: {all_list})"
-                    )
-                elif leaf_env_vars:
-                    primary_var = leaf_env_vars[0]
-                    all_list = ", ".join(leaf_env_vars)
-                    section_hint = (
-                        f"Section '{field_name}' is required: set any leaf of '{field_name}' "
-                        f"({all_list}) in your environment or .env file to activate it"
-                    )
-                else:
-                    primary_var = env_var_name
-                    section_hint = (
-                        f"Section '{field_name}' is required but declares no leaf fields "
-                        "that can activate it"
-                    )
-                raise MissingFieldError(
-                    field_name=field_name,
-                    field_type=field_type,
-                    env_var_name=primary_var,
-                    hint=section_hint,
-                )
-
-            value, _template = _resolve_default_value(
-                field_name,
-                field_type,
-                field_info,
-                env_var_name,
-                dotenv_layer=dotenv_layer,
-                read_environ=read_environ,
-            )
-            if _is_unloaded_section_instance(value, section_cls):
-                # `default_factory=Section` (or any factory that merely
-                # constructs the class) means "build the section from its own
-                # defaults". An empty in-memory load populates exactly those
-                # defaults, without letting the blank external values that kept
-                # the section inactive overwrite them.
-                return _load_section(empty=True, instance=value)
-            return _ProcessedField(value, None)
-
-        # Missing-field errors always direct the caller to the primary name,
-        # even when a present-but-empty fallback supplied the winning value.
-        primary_env_var_name = field_info.aliases[0] if field_info.aliases else env_var_name
-
-        # The unresolved ${VAR} template, when the value came from an
-        # interpolated string default. Errors report it in place of the
-        # resolution, which can carry secret material out of the dotfile
-        # layer or os.environ. Stays None on every other path.
-        template: str | None = None
-        # The layer that supplied the value: the external winner until a
-        # default path below replaces it.
-        source: FieldSource = raw_source
-
-        # Handle missing values
-        if raw_value is None:
-            # An unset field would resolve from `default`; `require_explicit`
-            # rejects that before the default is built, so a factory never runs
-            # and a `${VAR}` template never reads os.environ.
-            if field_info.required or require_explicit:
-                raise MissingFieldError(
-                    field_name=field_name,
-                    field_type=field_type,
-                    env_var_name=primary_env_var_name,
-                    fallback_env_var_names=field_info.fallback_aliases,
-                )
-            source = "default"
-            value, template = _resolve_default_value(
-                field_name,
-                field_type,
-                field_info,
-                env_var_name,
-                dotenv_layer=dotenv_layer,
-                read_environ=read_environ,
-            )
-        else:
-            # Decorator before-hooks run on the raw external value, ahead of
-            # the built-in strip and coercion. A str result feeds the normal
-            # strip/coerce path below; a non-str result is adopted directly
-            # when it already matches the field's declared type (see
-            # _typed_before_hook_result). They never see field defaults —
-            # defaults are author-controlled values, not external input
-            # needing normalization — and they run regardless of the
-            # validate flag, like strip itself. Sensitive fields mask hook
-            # failures here too: a before-hook sees the raw plaintext string.
-            for hook in field_info.before_validators:
-                raw_value = _run_field_validator(
-                    field_name,
-                    raw_value,
-                    field_type,
-                    field_info,
-                    hook.resolve(self),
-                    env_var_name,
-                    rewrap_result=False,
-                )
-
-            if isinstance(raw_value, str):
-                # Strip string-like raw values before coercion. This is value
-                # processing, not validation — it runs regardless of the
-                # validate flag, so min_length etc. see the final string. A
-                # `date` joins the string-like branch explicitly: temporal
-                # scalars are not string-like, and a calendar date string is
-                # the only temporal field whose declared stripping applies.
-                if is_string_like_type(field_type) or is_date_type(field_type):
-                    strip_mode = field_info.strip
-                    if strip_mode is None:
-                        strip_mode = section_policies.strip_strings
-                    # A value the declaration names verbatim is that member:
-                    # member matching outranks normalization, so stripping
-                    # never rewrites it.
-                    if not matches_declared_member(field_type, raw_value):
-                        raw_value = apply_strip(raw_value, strip_mode)
-
-                # A whitespace-only external value is "unset" for a
-                # non-string scalar, exactly like "". Normalizing here
-                # (independently of strip_strings) reuses the empty-value
-                # pipeline below: _coerce_bool would otherwise turn "   "
-                # into False and silently invert a True default, and every
-                # other scalar would raise instead of resolving its default.
-                # Before-hooks above already saw the raw string and may have
-                # replaced it. A date with stripping turned off keeps this
-                # unset path: whitespace alone is not a date, it is a blank.
-                if is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
-                    raw_value = ""
-
-                # An empty external value means "unset" (None) for a bool
-                # field, but _coerce_bool maps "" to False. Take the unset path
-                # here instead of changing _coerce_bool, which also serves empty
-                # items inside list[bool] and direct coerce_value() callers.
-                if raw_value == "" and unwrap_optional(field_type) is bool:
-                    value = None
-                else:
-                    try:
-                        value = _coerce_field_value(
-                            field_name, raw_value, field_type, env_var_name, field_info
-                        )
-                    except TypeCoercionError:
-                        # A blank value that matched no Literal/Enum member is
-                        # "unset" like the scalars above, so it joins the same
-                        # default-resolution block below instead of surfacing a
-                        # coercion error. An explicit "" or whitespace-only
-                        # member never reaches here: matching runs first.
-                        if not _blank_value_is_unset(raw_value, field_type, field_info):
-                            raise
-                        raw_value = ""
-                        value = None
-            else:
-                value = _typed_before_hook_result(
-                    field_name, raw_value, field_type, field_info, env_var_name
-                )
-
-            # Check if coercion resulted in None for a required field
-            if value is None and field_info.required:
-                raise MissingFieldError(
-                    field_name=field_name,
-                    field_type=field_type,
-                    env_var_name=primary_env_var_name,
-                    fallback_env_var_names=field_info.fallback_aliases,
-                )
-
-            # An empty external value that coerces to None is "unset" for a
-            # non-Optional field, so a defaulted field resolves its default
-            # rather than loading None — which would violate the declared type
-            # and silently bypass the default, factory, string-default
-            # coercion, constraints, and validators. Optional fields are
-            # excluded: their empty value means None. str, collections, and
-            # Json[list]/Json[dict] never coerce to None.
-            if (
-                value is None
-                and isinstance(raw_value, str)
-                and raw_value == ""
-                and not is_optional_type(field_type)
-            ):
-                # The blank value lost to the field default: the one other
-                # `"default"` transition `require_explicit` rejects. Raise
-                # before the default is resolved, for the same reasons as the
-                # unset path above.
-                if require_explicit:
-                    raise MissingFieldError(
-                        field_name=field_name,
-                        field_type=field_type,
-                        env_var_name=primary_env_var_name,
-                        fallback_env_var_names=field_info.fallback_aliases,
-                    )
-                logger.debug(
-                    f"{env_var_name}: empty value in winning layer, using the field default"
-                )
-                source = "default"
-                value, template = _resolve_default_value(
-                    field_name,
-                    field_type,
-                    field_info,
-                    env_var_name,
-                    dotenv_layer=dotenv_layer,
-                    read_environ=read_environ,
-                )
-
-        value = _validate_and_apply_hooks(
+        return _process_field(
             self,
             field_name,
-            value,
             field_type,
             field_info,
+            raw_value,
             env_var_name,
+            interpolate=interpolate_value,
+            raw_source=raw_source,
+            env_source=env_source,
             validate=validate,
-            template=template,
-        )
-        return _ProcessedField(value, source)
-
-    def _process_override(
-        self,
-        field_name: str,
-        field_type: type,
-        field_info: FieldInfo,
-        value: object,
-        env_var_name: str,
-        *,
-        validate: bool,
-        dotenv_layer: DotenvLayer | None,
-        override: bool,
-        read_environ: bool,
-        section_policies: SectionPolicies,
-    ) -> _ProcessedField:
-        """Adopt one caller-supplied override for a leaf field.
-
-        The single value-adoption path shared by `load(..., overrides=...)`,
-        `reload(..., overrides=...)`, and `with_overrides()`:
-
-        - an exact `str` takes the raw-string pipeline in `_process_field()`
-          (`mode="before"` hooks, strip, URL unquoting, coercion, the
-          blank-value default fallback, then constraints and `mode="after"`
-          hooks), recording `"override"` — or `"default"` when the blank value
-          fell back to the field default. A `str` subclass (``StrEnum``, a DSN)
-          is not an exact `str` and takes the typed path instead.
-        - any other value must already match the declared type and is adopted
-          strictly by `_adopt_override_value()` without unwrapping a
-          ``SecretStr``/DSN, then run through the same constraints and hooks.
-
-        Args:
-            field_name: Name of the field being overridden.
-            field_type: The field's declared type annotation.
-            field_info: Field metadata, with the section's policies resolved.
-            value: The caller's override value.
-            env_var_name: Environment variable name for error messages.
-            validate: Whether built-in constraints run. Custom hooks run either
-                way, exactly as they do for a loaded value.
-            dotenv_layer: The load's merged dotfile layer, used only to resolve
-                a `${VAR}` template when a blank `str` falls back to the field
-                default. None for `with_overrides()`, which reads no files.
-            override: The enclosing load's override policy, forwarded to
-                `_process_field()` so the call mirrors the load it belongs to.
-                A leaf value never reaches the one branch that consults it
-                (building a nested section), so it cannot change this value.
-            read_environ: Whether the process environment backs that
-                interpolation, inherited from the enclosing load.
-            section_policies: The policies resolved for the owning section.
-
-        Returns:
-            The adopted value and the provenance it records.
-
-        Raises:
-            TypeCoercionError: If a typed value does not match the declared type.
-            ConstraintViolationError: If a built-in constraint or hook fails.
-        """
-        if type(value) is str:
-            return self._process_field(
-                field_name,
-                field_type,
-                field_info,
-                value,
-                env_var_name,
-                raw_source="override",
-                validate=validate,
-                dotenv_layer=dotenv_layer,
-                override=override,
-                read_environ=read_environ,
-                section_policies=section_policies,
-                parent_section_chain=self._parent_section_chain,
-                section_ancestors=(*self._parent_section_chain, type(self)),
-            )
-        adopted = _adopt_override_value(field_name, value, field_type, field_info, env_var_name)
-        adopted = _validate_and_apply_hooks(
-            self, field_name, adopted, field_type, field_info, env_var_name, validate=validate
-        )
-        return _ProcessedField(adopted, "override")
-
-    def _process_overridden_field(
-        self,
-        field_name: str,
-        field_type: type,
-        field_info: FieldInfo,
-        override_value: object,
-        env_var_name: str,
-        *,
-        env_source: Mapping[str, str] | None,
-        validate: bool,
-        dotenv_layer: DotenvLayer | None,
-        override: bool,
-        read_environ: bool,
-        section_policies: SectionPolicies,
-        parent_section_chain: "tuple[type[DotEnvConfig], ...]",
-        section_ancestors: "tuple[type[DotEnvConfig], ...]",
-    ) -> _ProcessedField:
-        """Process one field whose value a layered load override supplies.
-
-        A nested section is not a value: its (validated) partial mapping is
-        forwarded so the section still resolves every field the override does
-        not name from this load's own cascade. Every other field hands the
-        value to `_process_override()`.
-        """
-        section = resolve_nested_section(field_type)
-        if section is not None:
-            if override_value is None:
-                # Validated ahead of I/O: None is accepted only for an optional
-                # nested section and explicitly deactivates it regardless of
-                # any environment or dotfile values.
-                return _ProcessedField(None, None)
-            # The value is a mapping: load()/reload() validate the whole tree
-            # before any dotfile is read (`validated_overrides()`), and a
-            # reload replay comes from a snapshot of that validated tree.
-            nested_overrides = cast("Mapping[str, object]", override_value)
-            return self._process_field(
-                field_name,
-                field_type,
-                field_info,
-                # A section is built field by field, so it has no raw value and
-                # no provenance of its own; both are unused by that branch.
-                None,
-                env_var_name,
-                raw_source="default",
-                env_source=env_source,
-                validate=validate,
-                dotenv_layer=dotenv_layer,
-                override=override,
-                read_environ=read_environ,
-                section_policies=section_policies,
-                parent_section_chain=parent_section_chain,
-                section_ancestors=section_ancestors,
-                nested_overrides=nested_overrides,
-            )
-        return self._process_override(
-            field_name,
-            field_type,
-            field_info,
-            override_value,
-            env_var_name,
-            validate=validate,
+            require_explicit=require_explicit,
             dotenv_layer=dotenv_layer,
             override=override,
             read_environ=read_environ,
             section_policies=section_policies,
+            parent_section_chain=parent_section_chain,
+            section_ancestors=section_ancestors,
+            nested_overrides=nested_overrides,
         )
-
-    def _load_fields(
-        self,
-        env_source: Mapping[str, str] | None,
-        *,
-        validate: bool = True,
-        dotenv_layer: DotenvLayer | None = None,
-        override: bool = False,
-        read_environ: bool,
-        is_root: bool,
-        root_schema: ConfigEnvSchema | None = None,
-        parent_policies: SectionPolicies | None = None,
-        parent_section_chain: "tuple[type[DotEnvConfig], ...]" = (),
-        section_ancestors: "tuple[type[DotEnvConfig], ...] | None" = None,
-        overrides: Mapping[str, object] | None = None,
-    ) -> None:
-        """Process all fields from the given source, setting attributes on self.
-
-        Args:
-            env_source: If None, reads from environment variables. If a
-                mapping (a dict, `MappingProxyType`, or any other `Mapping`),
-                reads from it without copying or mutating it
-                (for load_from_dict / testing).
-            validate: Whether to perform validation (default True). Also
-                gates `extra_policy` enforcement: a `validate=False` load
-                neither warns about nor rejects unknown keys.
-            dotenv_layer: The merged .env cascade for this load. A
-                `read_dotfiles=False` load passes an empty layer rather than
-                None, so a dotfile-free load takes the same resolution path
-                with nothing to fall back to. None means no layer at all —
-                only a dict load. Only consulted when env_source is None:
-                each field resolves process env first unless `override`,
-                falling back to the other layer. A field whose effective
-                `interpolate` is False reads the layer's verbatim merged text
-                instead of its interpolated values.
-            override: Whether the dotfile layer beats the process
-                environment (only meaningful alongside a dotenv_layer, with
-                env_source None).
-            read_environ: Whether the process environment is consulted as a
-                value source (per-field lookup and the string-default
-                interpolation base). `load_from_dict()` passes True — its
-                dict is the field-value source, and its template defaults
-                resolve against os.environ (documented behavior).
-            is_root: True for the load the caller asked for, False for a
-                nested config field. `extra_policy` is applied once, at the
-                root, so it covers the whole nested tree without duplicate
-                warnings or errors.
-            root_schema: The root tree's `ConfigEnvSchema`, when `load()` /
-                `reload()` already computed it for a strict policy. Reused for
-                the unknown-key scan instead of walking
-                the tree again; `None` (dict loads, ignored policy, nested
-                calls) computes it only if the policy actually scans.
-            parent_policies: The enclosing section's resolved policies, or
-                None for the root of the load. A nested section inherits each
-                setting it does not declare itself; see
-                `resolve_section_policies`.
-            parent_section_chain: Enclosing section classes (outermost first)
-                when loading a nested section, or empty for a root load.
-                Recorded on the instance so direct nested `reload()` re-folds
-                live ancestor policies.
-            section_ancestors: Classes on the active nested-section path,
-                including the current class. None initializes the path for a
-                root load; nested calls receive their parent's path.
-            overrides: Caller-supplied overrides for this section's own fields,
-                layered above the environment/dotfile cascade. Keys are Python
-                field names; a nested section's entry is a mapping forwarded to
-                that section. Already validated by `load()` / `reload()` before
-                any dotfile I/O, so an invalid tree never reaches here.
-
-        Raises:
-            ValidationError: If any field fails validation. Collects all errors
-                and raises them together.
-        """
-        cls = self.__class__
-        if section_ancestors is None:
-            section_ancestors = (cls,)
-        prefix = cls.env_prefix
-        policies = resolve_section_policies(cls, parent_policies)
-        self._parent_section_chain = parent_section_chain
-        errors: list[ValidationError] = []
-        field_sources: dict[str, FieldSource] = {}
-        field_env_vars: dict[str, str | None] = {}
-
-        if is_root and validate:
-            _check_unknown_env_vars(
-                cls,
-                schema=root_schema,
-                env_source=env_source,
-                dotenv_layer=dotenv_layer,
-                read_environ=read_environ,
-                errors=errors,
-            )
-
-        for field_name, (field_type, field_info) in cls._fields.items():
-            # Resolve the tri-state field options against this section's
-            # policies once per field, so every nested config and every
-            # subclass uses the settings in force for the section it belongs
-            # to — the same resolution `_process_field` uses for strip.
-            resolved_info = field_info.with_class_defaults(
-                url_unquote=policies.url_unquote_secrets,
-                interpolate=policies.interpolate_values,
-                allow_non_finite=policies.allow_non_finite,
-            )
-            env_var_names = get_field_env_var_names(field_name, resolved_info, prefix)
-
-            try:
-                # The env var name that supplied this field, when one did: the
-                # matched alias for an external source, None for an override.
-                # No default path keeps it, and every default path records
-                # `"default"` as the source instead.
-                matched_env_var: str | None = None
-                if overrides is not None and field_name in overrides:
-                    processed = self._process_overridden_field(
-                        field_name,
-                        field_type,
-                        resolved_info,
-                        overrides[field_name],
-                        env_var_names[0],
-                        env_source=env_source,
-                        validate=validate,
-                        dotenv_layer=dotenv_layer,
-                        override=override,
-                        read_environ=read_environ,
-                        section_policies=policies,
-                        parent_section_chain=parent_section_chain,
-                        section_ancestors=section_ancestors,
-                    )
-                else:
-                    raw_source: FieldSource
-                    if env_source is not None:
-                        # A dict load accepts every alias in declaration order, then
-                        # the Python field name as a documented fallback. Only an
-                        # alias is an env-var winner; the bare field name is not.
-                        resolved = _dict_field_value(env_source, env_var_names, field_name)
-                        env_var_name = resolved.env_var_name
-                        matched_env_var = resolved.matched_env_var
-                        raw_value = resolved.raw_value
-                        raw_source = "dict" if raw_value is not None else "default"
-                    else:
-                        env_var_name, raw_value, raw_source = _resolve_environ_input(
-                            env_var_names,
-                            resolved_info,
-                            dotenv_layer=dotenv_layer,
-                            override=override,
-                            read_environ=read_environ,
-                        )
-                        # The winning layer's matched alias (or the primary name
-                        # when unset, which the source gate below excludes).
-                        matched_env_var = env_var_name
-                    processed = self._process_field(
-                        field_name,
-                        field_type,
-                        resolved_info,
-                        raw_value,
-                        env_var_name,
-                        raw_source=raw_source,
-                        env_source=env_source,
-                        validate=validate,
-                        dotenv_layer=dotenv_layer,
-                        override=override,
-                        read_environ=read_environ,
-                        section_policies=policies,
-                        parent_section_chain=parent_section_chain,
-                        section_ancestors=section_ancestors,
-                    )
-                setattr(self, field_name, processed.value)
-            except ValidationError as e:
-                errors.append(e)
-            except MultipleValidationErrors as e:
-                # Raised when a nested DotEnvConfig field (see
-                # _process_field) has multiple invalid fields of its own —
-                # flatten into this level's collection instead of letting
-                # it escape uncaught past the aggregation loop.
-                errors.extend(e.errors)
-            else:
-                if processed.source is not None:
-                    field_sources[field_name] = processed.source
-                    field_env_vars[field_name] = (
-                        matched_env_var
-                        if processed.source in ("environ", "dotenv", "dict")
-                        else None
-                    )
-
-        _raise_collected(errors)
-        # Commit load state before post_load() runs so a hook sees the current
-        # load's provenance. Assigning freshly built dicts (never mutating one)
-        # keeps a reload staging clone's failure from touching the live
-        # instance, whose maps the shallow clone may still share.
-        self._field_sources = field_sources
-        self._field_env_vars = field_env_vars
-        self._read_environ = read_environ
-        self._loaded = True
-        _raise_collected(self.post_load())
 
     @property
     def is_loaded(self) -> bool:
@@ -1930,7 +779,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # the provenance maps and `_loaded` are committed before post_load() runs.
         instance._load_overrides = record_overrides(cls, overrides)
 
-        instance._load_fields(
+        _load_fields(
+            instance,
             None,
             dotenv_layer=dotenv_layer,
             override=params.override,
@@ -2148,7 +998,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # Commit the staged record before loading so post_load() sees the
             # same load state a successful reload will publish.
             staging._load_overrides = recorded_overrides
-            staging._load_fields(
+            _load_fields(
+                staging,
                 None,
                 dotenv_layer=dotenv_layer,
                 override=params.override,
@@ -2342,7 +1193,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         changed_sections: list[DotEnvConfig] = []
         try:
             _clone_nested_sections(clone, clones, cloned_bindings, config_base=DotEnvConfig)
-            clone._apply_overrides(
+            _apply_overrides(
+                clone,
                 merged,
                 validate=validate,
                 read_environ=self._read_environ,
@@ -2367,172 +1219,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 _raise_collected([error])
             raise
         return cast(Self, clone)
-
-    def _apply_overrides(
-        self,
-        overrides: Mapping[str, object],
-        *,
-        validate: bool,
-        read_environ: bool,
-        parent_policies: SectionPolicies | None,
-        changed_sections: list["DotEnvConfig"],
-        _path_prefix: str = "",
-    ) -> bool:
-        """Apply one section's override mapping, recursively, without committing hooks.
-
-        Leaf overrides are adopted and stored on ``self`` first, then the
-        section's own provenance maps are replaced (never mutated in place) and
-        `_loaded` is set, so every hook this method runs afterwards — including
-        a child's `post_load()` — observes the updated state. Nested sections
-        are walked after the parent's leaves, and the caller records each
-        changed child after the child's own changed descendants, so a bottom-up
-        `post_load()` order falls out of the walk. Each changed section also
-        records its own merged override subtree so direct nested `reload()`
-        replays it.
-
-        Args:
-            overrides: Field name to override value for this section.
-            validate: Whether built-in constraints run.
-            read_environ: Interpolation base policy for a blank-value default
-                fallback, inherited from the source load.
-            parent_policies: The enclosing section's resolved policies, or None.
-            changed_sections: Accumulates the sections whose `post_load()` must
-                run, deepest first. The calling section records a changed child
-                here; this method never records itself.
-            _path_prefix: Dotted field path prefix leading to this section, for
-                actionable errors when a nested section attribute is missing or
-                replaced.
-
-        Returns:
-            Whether any value in this section's subtree changed.
-
-        Raises:
-            ValueError: If a key names no field of this section, or if a
-                targeted nested section attribute was deleted, replaced with a
-                non-section object, or is unloaded.
-            TypeError: If a nested section is overridden with a non-mapping.
-            ValidationError: If an override fails coercion or validation.
-        """
-        cls = self.__class__
-        fields = cls._fields
-        leaf_keys, nested = partition_override_mapping(cls, overrides)
-
-        policies = resolve_section_policies(cls, parent_policies)
-        sources: dict[str, FieldSource] = dict(self._field_sources or {})
-        env_vars: dict[str, str | None] = dict(self._field_env_vars or {})
-        for key in leaf_keys:
-            field_type, field_info = fields[key]
-            # Resolve the tri-state fidelity options against this section's
-            # policies, exactly as _load_fields() does per field.
-            resolved_info = field_info.with_class_defaults(
-                url_unquote=policies.url_unquote_secrets,
-                interpolate=policies.interpolate_values,
-                allow_non_finite=policies.allow_non_finite,
-            )
-            env_var_name = get_field_env_var_names(key, resolved_info, cls.env_prefix)[0]
-            # dotenv_layer=None and override=False: this copy reads no files, so
-            # a blank-string fallback resolves its default against the source
-            # load's environ policy alone, never an unrelated cascade.
-            processed = self._process_override(
-                key,
-                field_type,
-                resolved_info,
-                overrides[key],
-                env_var_name,
-                validate=validate,
-                dotenv_layer=None,
-                override=False,
-                read_environ=read_environ,
-                section_policies=policies,
-            )
-            setattr(self, key, processed.value)
-            # Only a nested section container processes to a None source, and
-            # those fields are handed to the recursion below. An override value
-            # is caller-supplied, so it has no winning env-var name.
-            sources[key] = cast(FieldSource, processed.source)
-            env_vars[key] = None
-
-        # Always install fresh provenance dicts on the clone so the source and
-        # derived copy never share them, even on nested-only or no-op overrides.
-        self._field_sources = sources
-        self._field_env_vars = env_vars
-        changed = bool(leaf_keys)
-        if changed:
-            self._loaded = True
-
-        for key, child_overrides in nested.items():
-            section = resolve_nested_section(fields[key][0])
-            if section is None:  # pragma: no cover - invariant guaranteed by partitioning
-                continue
-            child_cls, optional = section
-            child = _bound_field_value(self, key)
-            section_path = f"{_path_prefix}{key}"
-            if child_overrides is None:
-                # Partitioning permits None only for an optional nested section.
-                setattr(self, key, None)
-                changed = True
-                continue
-            if optional and child is None:
-                # Activating an inactive optional section materialises a fresh
-                # loaded instance from its inherited policies, defaults, and
-                # supplied overrides — without touching the source config.
-                activated = child_cls()
-                activated._load_overrides = record_overrides(child_cls, child_overrides)
-                activated._load_fields(
-                    {},
-                    validate=validate,
-                    dotenv_layer=None,
-                    override=False,
-                    read_environ=read_environ,
-                    is_root=False,
-                    parent_policies=policies,
-                    parent_section_chain=(*self._parent_section_chain, cls),
-                    section_ancestors=(*self._parent_section_chain, cls, child_cls),
-                    overrides=child_overrides,
-                )
-                setattr(self, key, activated)
-                changed = True
-                continue
-            if not isinstance(child, child_cls):
-                raise ValueError(
-                    f"cannot apply overrides to nested section {section_path!r} on "
-                    f"{cls.__name__}: expected a loaded {child_cls.__name__} instance, "
-                    f"got {type(child).__name__}"
-                )
-            if not child._loaded:
-                raise ValueError(
-                    f"cannot apply overrides to nested section {section_path!r} on "
-                    f"{cls.__name__}: section is not loaded"
-                )
-            if child._apply_overrides(
-                child_overrides,
-                validate=validate,
-                read_environ=read_environ,
-                parent_policies=policies,
-                changed_sections=changed_sections,
-                _path_prefix=f"{section_path}.",
-            ):
-                # Recorded after the child's own descendants, which keeps the
-                # list ordered deepest-first for the caller's post_load() pass.
-                changed_sections.append(child)
-                changed = True
-
-        if changed:
-            # An applied leaf (or a section containing one) always makes
-            # `overrides` non-empty. Merge over the source's snapshot by field
-            # so a container-typed leaf replaces its recorded value while a
-            # nested section layers its own leaves.
-            recorded = self._load_overrides
-            self._load_overrides = _RecordedOverrides(
-                cls,
-                merge_recorded_overrides(
-                    cls,
-                    recorded.values() if recorded is not None else {},
-                    overrides,
-                ),
-            )
-
-        return changed
 
     @classmethod
     def load_from_dict(
@@ -2613,7 +1299,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # guard here: a dict load's unknown-key candidates are exactly
         # its own keys, never `os.environ`, so strict policies stay bounded
         # without a prefix.
-        instance._load_fields(data, validate=validate, read_environ=True, is_root=True)
+        _load_fields(instance, data, validate=validate, read_environ=True, is_root=True)
         return instance
 
     @classmethod

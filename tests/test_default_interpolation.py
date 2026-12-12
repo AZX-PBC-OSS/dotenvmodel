@@ -728,6 +728,56 @@ class TestInterpolationGuard:
         assert config.api_url == "http://api.internal/v1"
         assert seen == ["http://${HOST}/v1"]
 
+    def test_load_reload_and_single_field_read_the_live_interpolator(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("VALUE", raising=False)
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="${VALUE}")
+
+        def first(text: str, base: Mapping[str, str]) -> str:
+            return "first"
+
+        def second(text: str, base: Mapping[str, str]) -> str:
+            return "second"
+
+        def third(text: str, base: Mapping[str, str]) -> str:
+            return "third"
+
+        monkeypatch.setattr(config_module, "interpolate_value", first)
+        config = Config.load(read_dotfiles=False)
+        assert config.value == "first"
+
+        monkeypatch.setattr(config_module, "interpolate_value", second)
+        config.reload()
+        assert config.value == "second"
+
+        monkeypatch.setattr(config_module, "interpolate_value", third)
+        assert Config.load_field("value", read_dotfiles=False) == "third"
+
+    def test_blank_override_defaults_read_the_live_interpolator(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: int = Field(default="${VALUE}")
+
+        def seven(text: str, base: Mapping[str, str]) -> str:
+            return "7"
+
+        def eight(text: str, base: Mapping[str, str]) -> str:
+            return "8"
+
+        monkeypatch.setattr(config_module, "interpolate_value", seven)
+        config = Config.load(read_dotfiles=False, overrides={"value": ""})
+        assert config.value == 7
+
+        monkeypatch.setattr(config_module, "interpolate_value", eight)
+        derived = config.with_overrides(value="")
+
+        assert derived.value == 8
+        assert config.value == 7
+
     def test_file_values_resolve_through_the_same_entry_point(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

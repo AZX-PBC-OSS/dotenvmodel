@@ -399,7 +399,7 @@ def _raise_collected(errors: list[ValidationError] | None) -> None:
     """Raise collected validation errors, preserving single-error types.
 
     Shared by the field-error loop and the `post_load` hook in
-    `DotEnvConfig._load_fields`. A single error is raised unchanged so its
+    `_field_pipeline._load_fields()`. A single error is raised unchanged so its
     specific type (e.g. `MissingFieldError`, `ConstraintViolationError`)
     reaches the caller; several are aggregated into
     `MultipleValidationErrors`. `None` and an empty list both mean success.
@@ -447,7 +447,7 @@ def _validate_and_apply_hooks(
 ) -> Any:
     """Apply built-in constraints and the custom hook chain to one value.
 
-    Shared by the raw-string pipeline in `DotEnvConfig._process_field()` and
+    Shared by the raw-string pipeline in `_field_pipeline._process_field()` and
     typed override adoption, so both honour `validate`, sensitive masking, and
     the inline-then-decorator hook order identically.
 

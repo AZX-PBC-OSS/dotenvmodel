@@ -936,8 +936,13 @@ class TestFieldTypeAnnotationFidelity:
 class TestInternalModuleImports:
     @pytest.mark.parametrize(
         "module_name",
-        ["dotenvmodel._hooks", "dotenvmodel._extra_policy", "dotenvmodel._staging"],
-        ids=["hooks", "extra-policy", "staging"],
+        [
+            "dotenvmodel._hooks",
+            "dotenvmodel._extra_policy",
+            "dotenvmodel._staging",
+            "dotenvmodel._field_pipeline",
+        ],
+        ids=["hooks", "extra-policy", "staging", "field-pipeline"],
     )
     def test_import_does_not_load_config_at_runtime(self, module_name: str) -> None:
         """Each extracted module imports independently of the config facade."""
