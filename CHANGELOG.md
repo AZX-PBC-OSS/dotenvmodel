@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.8.0...v1.9.0) (2026-12-12)
+
+
+### Features
+
+* **describe:** deduplicate shared env vars, forward example/description flags, and fix Markdown/HTML escaping ([#184](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/184)) ([767ac2a](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/767ac2ac5063034c332d520a9a45fd56862a8417))
+* **diagnostics:** add prefix-stripped suggestions, case-folded prefix scope, and inspect_env_vars()/EnvScanReport ([#188](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/188)) ([6ca9624](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/6ca9624d7a890406812d15fb9385d5b820a58a3b))
+* finalize typed Path defaults, add field_env_vars provenance, and export FieldDescription/describe_fields() ([#187](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/187)) ([1c5b94d](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/1c5b94d3ad58a04a0f908789d3d50936897d1d39))
+* preserve empty DSN passwords, annotate knobs with ClassVar, enforce LPW prefix exemptions, and add extra_policy_scope ([#185](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/185)) ([80fdf43](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/80fdf434641aa370db54688a0899d53d7cd18684))
+* reject unloaded Pydantic config instances, extend isolated_env(), export testing.__all__, and widen covariant container types ([#186](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/186)) ([152b317](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/152b317df8fcd1a347de14a47d461226a567bf1a))
+* support load_field() snapshot reuse, load_field_with_source(), and require_explicit ([#182](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/182)) ([090a8fe](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/090a8fee5f43491d067621d9b5998de92c4d3111))
+
 ## [1.8.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.7.0...v1.8.0) (2026-12-11)
 
 
