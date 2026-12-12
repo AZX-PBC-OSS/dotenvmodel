@@ -15,27 +15,31 @@ and diagnostics surface running together over real files and the real
 environment, proving the surfaces agree and stay secret-safe.
 """
 
+import dataclasses
 import logging
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 import dotenvmodel.diagnostics as diagnostics_mod
 from dotenvmodel import (
     DotEnvConfig,
+    EnvScanReport,
     Field,
     FieldSpec,
     HttpUrl,
+    MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
     UnknownEnvVar,
     find_unknown_env_vars,
+    inspect_env_vars,
 )
 from dotenvmodel.exceptions import UnknownFieldError
 from dotenvmodel.loading import DotenvLayer
-from tests.conftest import assert_secret_absent_from_chain
+from tests.conftest import assert_secret_absent_from_chain, simulate_windows_environ
 
 
 class _DatabaseSection(DotEnvConfig):
@@ -62,6 +66,13 @@ class _WorkerConfig(DotEnvConfig):
     queue: str = Field(default="default")
 
 
+class _MixedCasePrefixConfig(DotEnvConfig):
+    """A tree whose declared spelling is mixed case, as Windows reads it."""
+
+    env_prefix = "App_"
+    host: str = Field(default="localhost")
+
+
 class _UnprefixedConfig(DotEnvConfig):
     """A config with no prefix at all, reading an unprefixed variable."""
 
@@ -82,6 +93,51 @@ class _CloudConfig(DotEnvConfig):
     extra_ignored_prefixes = frozenset({"CLOUD_"})
     region: str = Field(default="eu")
     ai: _CloudAiConfig = Field(default_factory=_CloudAiConfig)
+
+
+class _TaskQueueConfig(DotEnvConfig):
+    """A ``TASKQ_`` tree whose shared stem must not inflate typo similarity."""
+
+    env_prefix = "TASKQ_"
+    log_level: str = Field(default="info")
+    worker_count: int = Field(default=4)
+
+
+class _IgnoredSuggestionConfig(DotEnvConfig):
+    """A tree that exact-ignores a name no field reads."""
+
+    env_prefix = "APP_"
+    extra_ignored_vars = frozenset({"APP_PROD"})
+    port: int = Field(default=8000)
+
+
+class _OtlpSection(DotEnvConfig):
+    """The longer-prefixed ``APP_TELEMETRY_`` section of its root."""
+
+    env_prefix = "APP_TELEMETRY_"
+    otlp_url: str = Field(default="")
+
+
+class _TelemetryRootConfig(DotEnvConfig):
+    """An ``APP_`` root mixing a bare field with a longer nested prefix."""
+
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+    telemetry: _OtlpSection = Field(default_factory=_OtlpSection)
+
+
+class _NamedServiceConfig(DotEnvConfig):
+    """A ``MY_SERVICE_`` tree for an unscoped prefix-typo suggestion."""
+
+    env_prefix = "MY_SERVICE_"
+    port: int = Field(default=8000)
+
+
+class _CasefoldPrefixConfig(DotEnvConfig):
+    """A prefix whose casefold spelling is longer than its literal spelling."""
+
+    env_prefix = "STRAßE_"
+    port: int = Field(default=8000)
 
 
 # PEP 695 aliases keep these cross-references lazy, so the cycle is declared
@@ -146,6 +202,220 @@ class TestPublicSurface:
         assert report.suggestions == ()
         assert report.name == "APP_PROT"
         assert report.sources == ("dotenv",)
+
+    def test_scan_report_and_inspector_are_reexported_from_both_paths(self) -> None:
+        import dotenvmodel
+        from dotenvmodel import EnvScanReport as TopLevelReport
+        from dotenvmodel import inspect_env_vars as top_level_inspect
+        from dotenvmodel.diagnostics import EnvScanReport as ModuleReport
+        from dotenvmodel.diagnostics import inspect_env_vars as module_inspect
+
+        assert TopLevelReport is ModuleReport
+        assert top_level_inspect is module_inspect
+        assert {"EnvScanReport", "inspect_env_vars"} <= set(dotenvmodel.__all__)
+
+    def test_scan_report_is_frozen_slotted_and_keyword_only(self) -> None:
+        report = EnvScanReport(recognized=("APP_PORT",))
+
+        with pytest.raises(AttributeError):
+            setattr(report, "recognized", ())  # noqa: B010  # Runtime immutability check.
+        assert not hasattr(report, "__dict__")
+        with pytest.raises(TypeError):
+            EnvScanReport(("APP_PORT",))  # type: ignore[misc]  # ty: ignore[too-many-positional-arguments]
+
+
+class TestScanReport:
+    """``inspect_env_vars()`` reports the full names-only disposition split."""
+
+    def test_report_partitions_recognized_ignored_and_unknown_names(self) -> None:
+        class WithIgnores(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+            port: int = Field(default=8000)
+            api_base_url: str = Field(default="", alias="API_BASE_URL")
+
+        report = inspect_env_vars(
+            [WithIgnores],
+            environ={
+                "APP_ENVIRONMENT": "prod",
+                "APP_PORT": "8000",
+                "API_BASE_URL": "https://example.com",
+                "APP_LEGACY_FLAG": "1",
+                "APP_OTEL_TRACE": "1",
+                "APP_PROT": "9090",
+                "OTHER_NAMESPACE": "1",
+            },
+            read_dotfiles=False,
+        )
+
+        assert isinstance(report, EnvScanReport)
+        # The root selector, the prefixed field, and the unprefixed absolute
+        # alias are recognized; an out-of-scope key never reaches the report.
+        assert report.recognized == ("API_BASE_URL", "APP_ENVIRONMENT", "APP_PORT")
+        assert report.ignored == ("APP_LEGACY_FLAG", "APP_OTEL_TRACE")
+        assert [unknown.name for unknown in report.unknown] == ["APP_PROT"]
+        assert report.unknown[0].suggestions == ("APP_PORT",)
+
+        bucket_names = (
+            set(report.recognized),
+            set(report.ignored),
+            {unknown.name for unknown in report.unknown},
+        )
+        assert len(set().union(*bucket_names)) == sum(len(bucket) for bucket in bucket_names)
+
+    def test_find_unknown_env_vars_is_the_unknown_projection(self) -> None:
+        environ = {"APP_PORT": "8000", "APP_PROT": "9090", "WORKER_TYPO": "1"}
+
+        report = inspect_env_vars([_AppConfig, _WorkerConfig], environ=environ, read_dotfiles=False)
+        unknowns = find_unknown_env_vars(
+            [_AppConfig, _WorkerConfig], environ=environ, read_dotfiles=False
+        )
+
+        assert unknowns == list(report.unknown)
+        assert [unknown.name for unknown in unknowns] == ["APP_PROT", "WORKER_TYPO"]
+
+    def test_duplicate_candidates_across_sources_are_reported_once(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        entries = {"APP_PORT": "8000", "APP_LEGACY_FLAG": "1", "APP_TYPO": "1"}
+        report = inspect_env_vars(
+            [Config],
+            dotenv_layer=DotenvLayer(values=entries, base_dir=tmp_path, files=()),
+            environ=entries,
+        )
+
+        assert report.recognized == ("APP_PORT",)
+        assert report.ignored == ("APP_LEGACY_FLAG",)
+        assert [(u.name, u.sources) for u in report.unknown] == [
+            ("APP_TYPO", ("dotenv", "environ"))
+        ]
+
+    def test_candidate_outside_every_owned_prefix_is_omitted(self) -> None:
+        """A key in another namespace is omitted rather than classified."""
+        report = inspect_env_vars(
+            [_AppConfig],
+            environ={"UNRELATED": "1", "APP_TYPO": "1"},
+            read_dotfiles=False,
+        )
+
+        assert report.recognized == ()
+        assert report.ignored == ()
+        assert [unknown.name for unknown in report.unknown] == ["APP_TYPO"]
+
+    def test_unscoped_tree_classifies_every_candidate(self) -> None:
+        report = inspect_env_vars(
+            [_UnprefixedConfig],
+            environ={"NAME": "app", "DEBG": "1"},
+            read_dotfiles=False,
+        )
+
+        assert report.recognized == ("NAME",)
+        assert report.ignored == ()
+        assert [unknown.name for unknown in report.unknown] == ["DEBG"]
+
+    def test_exact_recognition_wins_over_class_and_caller_exemptions(self) -> None:
+        """A declared variable also allowlisted by name or prefix stays recognized."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_PORT"})
+            extra_ignored_prefixes = frozenset({"APP_"})
+            port: int = Field(default=1)
+            host: str = Field(default="localhost")
+
+        report = inspect_env_vars(
+            [Config],
+            environ={"APP_PORT": "8000", "APP_HOST": "localhost", "APP_EXTRA": "1"},
+            read_dotfiles=False,
+            extra_ignored_vars=("APP_PORT", "APP_HOST"),
+            extra_ignored_prefixes=("APP_",),
+        )
+
+        assert report.recognized == ("APP_HOST", "APP_PORT")
+        assert report.ignored == ("APP_EXTRA",)
+        assert report.unknown == ()
+
+    def test_exemptions_stay_literal_and_case_sensitive(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        report = inspect_env_vars(
+            [Config],
+            environ={"APP_LEGACY_FLAG": "1", "APP_legacy_flag": "1"},
+            read_dotfiles=False,
+        )
+
+        assert report.recognized == ()
+        assert report.ignored == ("APP_LEGACY_FLAG",)
+        assert [unknown.name for unknown in report.unknown] == ["APP_legacy_flag"]
+
+    def test_prefix_exemption_length_is_compared_case_folded(self) -> None:
+        """A literal exemption tying a case-mismatched declaration exempts the key."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "HTTP_"
+            extra_ignored_prefixes = frozenset({"http_"})
+            port: int = Field(default=1)
+
+        report = inspect_env_vars(
+            [Config],
+            environ={"http_proxy": "1", "HTTP_typo": "1"},
+            read_dotfiles=False,
+        )
+
+        assert report.recognized == ()
+        assert report.ignored == ("http_proxy",)
+        assert [unknown.name for unknown in report.unknown] == ["HTTP_typo"]
+
+    @pytest.mark.parametrize(
+        ("declared_prefix", "exemption", "candidate", "expected"),
+        [
+            ("APP_ß_", "APP_SS", "APP_SS_typo", "unknown"),
+            ("APP_SS", "APP_ß", "APP_ß_proxy", "ignored"),
+        ],
+        ids=["declared-prefix-expands", "exemption-expands"],
+    )
+    def test_unicode_casefold_expansion_determines_prefix_specificity(
+        self,
+        declared_prefix: str,
+        exemption: str,
+        candidate: str,
+        expected: Literal["ignored", "unknown"],
+    ) -> None:
+        """Specificity uses folded lengths when ``ß`` expands to ``ss`` on either side."""
+
+        class Config(DotEnvConfig):
+            env_prefix = declared_prefix
+            extra_ignored_prefixes = frozenset({exemption})
+            port: int = Field(default=1)
+
+        report = inspect_env_vars([Config], environ={candidate: "1"}, read_dotfiles=False)
+
+        assert report.recognized == ()
+        if expected == "ignored":
+            assert report.ignored == (candidate,)
+            assert report.unknown == ()
+        else:
+            assert report.ignored == ()
+            assert [unknown.name for unknown in report.unknown] == [candidate]
+
+    def test_broader_exemption_still_loses_to_a_more_specific_section(self) -> None:
+        report = inspect_env_vars(
+            [_CloudConfig],
+            environ={"CLOUD_ai_typo": "1", "CLOUD_REGION": "eu", "CLOUD_EXTRA": "1"},
+            read_dotfiles=False,
+        )
+
+        assert report.recognized == ("CLOUD_REGION",)
+        assert report.ignored == ("CLOUD_EXTRA",)
+        assert [unknown.name for unknown in report.unknown] == ["CLOUD_ai_typo"]
 
 
 class TestSiblingRecognition:
@@ -520,11 +790,148 @@ class TestSuggestions:
 
         assert reports[0].suggestions == ("APP_POOL_MIN", "APP_POOL_MAX", "APP_POOL_SIZE")
 
-    def test_suggestions_use_the_documented_similarity_cutoff(self) -> None:
-        # APP_ has 2/3 similarity to APP_PORT: accepted at 0.6, rejected at 0.7.
-        reports = find_unknown_env_vars([_AppConfig], environ={"APP_": "1"}, read_dotfiles=False)
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("APP_", ()),
+            ("app_", ()),
+            ("APP_PR", ("APP_PORT",)),
+            ("APP_P", ()),
+        ],
+        ids=["empty-prefix", "lowercase-empty-prefix", "suffix-near-miss", "suffix-too-distant"],
+    )
+    def test_suggestions_use_the_documented_similarity_cutoff(
+        self, name: str, expected: tuple[str, ...]
+    ) -> None:
+        # Only the suffix is scored: APP_PR's "pr" scores 0.667 against "port"
+        # and clears the 0.6 cutoff, while APP_P's "p" scores 0.4 and does not.
+        # An empty suffix is the prefix itself and has nothing to compare.
+        reports = find_unknown_env_vars([_AppConfig], environ={name: "1"}, read_dotfiles=False)
+
+        assert reports[0].suggestions == expected
+
+    def test_shared_prefix_stem_does_not_inflate_matches(self) -> None:
+        # Both names share the TASKQ_ stem with every declared name; comparing
+        # the suffixes keeps the unrelated one out and the real typo in.
+        reports = find_unknown_env_vars(
+            [_TaskQueueConfig],
+            environ={"TASKQ_BOGUS_VAR": "1", "TASKQ_LOG_LEVL": "debug"},
+            read_dotfiles=False,
+        )
+
+        assert {report.name: report.suggestions for report in reports} == {
+            "TASKQ_BOGUS_VAR": (),
+            "TASKQ_LOG_LEVL": ("TASKQ_LOG_LEVEL",),
+        }
+
+    def test_case_mismatched_name_suggests_the_declared_spelling(self) -> None:
+        reports = find_unknown_env_vars(
+            [_AppConfig], environ={"app_port": "1"}, read_dotfiles=False
+        )
 
         assert reports[0].suggestions == ("APP_PORT",)
+
+    def test_nested_prefix_does_not_fall_back_to_an_ancestor(self) -> None:
+        # Longest-prefix matching strips APP_TELEMETRY_, leaving "port", which
+        # does not match the section's only suffix ("otlp_url"). Retrying under
+        # ancestor APP_ would compare "telemetry_port" against
+        # "telemetry_otlp_url" and falsely suggest APP_TELEMETRY_OTLP_URL.
+        reports = find_unknown_env_vars(
+            [_TelemetryRootConfig], environ={"APP_TELEMETRY_PORT": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ()
+
+    def test_prefixed_typo_matches_a_more_specific_prefix_under_the_root(self) -> None:
+        reports = find_unknown_env_vars(
+            [_TelemetryRootConfig], environ={"APP_OTLP_URL": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("APP_TELEMETRY_OTLP_URL",)
+
+    def test_prefixed_typo_falls_back_to_an_unprefixed_alias(self) -> None:
+        reports = find_unknown_env_vars(
+            [_AppConfig], environ={"APP_API_BASE_URL": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("API_BASE_URL",)
+
+    def test_prefixed_typo_never_suggests_another_trees_prefix(self) -> None:
+        class Worker(DotEnvConfig):
+            env_prefix = "WORKER_"
+            port: int = Field(default=8000)
+
+        reports = find_unknown_env_vars(
+            [_AppConfig, Worker], environ={"APP_PROT": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("APP_PORT",)
+
+    def test_collisions_prefer_the_same_prefix_then_the_declared_name(self) -> None:
+        class Colliding(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000)
+            bare_port: int = Field(default=0, alias="PORT")
+            upper_tier: str = Field(default="", alias="APP_TIER")
+            lower_tier: str = Field(default="", alias="app_tier")
+
+        reports = find_unknown_env_vars(
+            [Colliding],
+            environ={"APP_PR": "1", "APP_TIER_TYPO": "1"},
+            read_dotfiles=False,
+        )
+
+        assert {report.name: report.suggestions for report in reports} == {
+            "APP_PR": ("APP_PORT", "PORT"),
+            "APP_TIER_TYPO": ("APP_TIER", "app_tier"),
+        }
+
+    def test_unscoped_alias_typo_suggests_the_declared_name(self) -> None:
+        reports = find_unknown_env_vars(
+            [_AppConfig, _UnprefixedConfig],
+            environ={"api_base_ur": "https://example.com"},
+            read_dotfiles=False,
+        )
+
+        assert reports[0].suggestions == ("API_BASE_URL",)
+
+    def test_unscoped_prefix_typos_suggest_the_declared_name(self) -> None:
+        # An unscoped sibling widens the scan, so a name whose own prefix is
+        # misspelled matches no declared prefix and is compared by full name.
+        app_port = find_unknown_env_vars(
+            [_AppConfig, _UnprefixedConfig], environ={"AP_PORT": "1"}, read_dotfiles=False
+        )
+        service_port = find_unknown_env_vars(
+            [_NamedServiceConfig, _UnprefixedConfig],
+            environ={"MY_SERVCE_PORT": "1"},
+            read_dotfiles=False,
+        )
+
+        assert app_port[0].name == "AP_PORT"
+        assert app_port[0].suggestions[0] == "APP_PORT"
+        assert service_port[0].name == "MY_SERVCE_PORT"
+        assert service_port[0].suggestions[0] == "MY_SERVICE_PORT"
+
+    def test_casefolded_prefix_slicing_stays_unicode_safe(self) -> None:
+        # STRAßE_ casefolds to strasse_, one character longer: the suffix is
+        # sliced from the folded name by the folded prefix length.
+        reports = find_unknown_env_vars(
+            [_CasefoldPrefixConfig], environ={"STRASSE_PROT": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("STRAßE_PORT",)
+
+    def test_colliding_names_still_respect_the_suggestion_cap(self) -> None:
+        class Colliding(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000)
+            mixed_port: int = Field(default=0, alias="App_Port")
+            bare_port: int = Field(default=0, alias="PORT")
+            lower_bare_port: int = Field(default=0, alias="port")
+
+        reports = find_unknown_env_vars([Colliding], environ={"APP_PR": "1"}, read_dotfiles=False)
+
+        assert reports[0].suggestions == ("APP_PORT", "App_Port", "PORT")
 
     def test_distant_name_gets_no_suggestion(self) -> None:
         reports = find_unknown_env_vars(
@@ -586,6 +993,94 @@ class TestSuggestions:
         assert enabled[0].suggestions != ()
 
 
+class TestIgnoredSuggestions:
+    """Exact-ignored names join the suggestion pool only when the caller opts in."""
+
+    def test_default_pool_still_excludes_exact_ignored_names(self) -> None:
+        report = inspect_env_vars(
+            [_IgnoredSuggestionConfig], environ={"APP_PROT": "1"}, read_dotfiles=False
+        )
+
+        assert report.unknown[0].suggestions == ("APP_PORT",)
+
+    def test_class_and_caller_exact_ignores_are_suggested_even_when_unset(self) -> None:
+        report = inspect_env_vars(
+            [_IgnoredSuggestionConfig],
+            environ={"APP_PROT": "1"},
+            read_dotfiles=False,
+            extra_ignored_vars=["APP_PROC"],
+            include_ignored_in_suggestions=True,
+        )
+
+        # APP_PROD and APP_PROC are declared exemptions, not present variables.
+        assert set(report.unknown[0].suggestions) == {"APP_PORT", "APP_PROD", "APP_PROC"}
+
+    def test_declared_names_outrank_ignored_names_on_a_shared_key(self) -> None:
+        class Colliding(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"App_Port"})
+            port: int = Field(default=8000)
+
+        report = inspect_env_vars(
+            [Colliding],
+            environ={"APP_PR": "1"},
+            read_dotfiles=False,
+            include_ignored_in_suggestions=True,
+        )
+
+        assert report.unknown[0].suggestions == ("APP_PORT", "App_Port")
+
+    def test_prefix_exemptions_never_become_suggestions(self) -> None:
+        class PrefixOnly(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_prefixes = frozenset({"APP_PRO_"})
+            port: int = Field(default=8000)
+
+        report = inspect_env_vars(
+            [PrefixOnly],
+            environ={"APP_POR": "1"},
+            read_dotfiles=False,
+            include_ignored_in_suggestions=True,
+        )
+
+        # APP_POR is not exempted (the exemption requires the trailing
+        # underscore), and the exemption itself names no complete variable, so
+        # only the declared field can be suggested.
+        assert report.unknown[0].suggestions == ("APP_PORT",)
+
+    def test_declared_name_that_is_also_ignored_appears_once(self) -> None:
+        class DeclaredAndIgnored(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_PORT"})
+            port: int = Field(default=8000)
+
+        report = inspect_env_vars(
+            [DeclaredAndIgnored],
+            environ={"APP_PR": "1"},
+            read_dotfiles=False,
+            include_ignored_in_suggestions=True,
+        )
+
+        assert report.unknown[0].suggestions == ("APP_PORT",)
+
+    def test_opt_in_changes_only_suggestions_not_membership(self) -> None:
+        environ = {"APP_PROT": "1", "APP_PROD": "1"}
+
+        default = find_unknown_env_vars(
+            [_IgnoredSuggestionConfig], environ=environ, read_dotfiles=False
+        )
+        opted_in = find_unknown_env_vars(
+            [_IgnoredSuggestionConfig],
+            environ=environ,
+            read_dotfiles=False,
+            include_ignored_in_suggestions=True,
+        )
+
+        assert _names(opted_in) == _names(default) == ["APP_PROT"]
+        assert "APP_PROD" not in default[0].suggestions
+        assert "APP_PROD" in opted_in[0].suggestions
+
+
 class TestInputValidation:
     """Invalid arguments fail fast with the documented type, before any I/O.
 
@@ -602,13 +1097,56 @@ class TestInputValidation:
         with pytest.raises(TypeError, match="include_suggestions must be a bool") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
             find_unknown_env_vars(
-                [_AppConfig],
+                [],
                 env_dir=tmp_path / "missing",
                 include_suggestions=value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
 
         assert type(value).__name__ in str(exc_info.value)
         assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "value",
+        [1, 0, "true", None],
+        ids=["int", "zero", "string", "none"],
+    )
+    def test_include_ignored_in_suggestions_must_be_a_bool(
+        self, value: object, tmp_path: Path
+    ) -> None:
+        with pytest.raises(TypeError, match="include_ignored_in_suggestions must be a bool"):
+            # Deliberately invalid: exercises the runtime guard.
+            inspect_env_vars(
+                [],
+                env_dir=tmp_path / "missing",
+                include_ignored_in_suggestions=value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_find_unknown_env_vars_also_rejects_a_non_bool_ignored_flag(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(TypeError, match="include_ignored_in_suggestions must be a bool"):
+            # Deliberately invalid: the delegator shares the inspector's guard.
+            find_unknown_env_vars(
+                [_AppConfig],
+                env_dir=tmp_path / "missing",
+                include_ignored_in_suggestions="true",  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    @pytest.mark.parametrize(
+        "configs",
+        [[], [_AppConfig]],
+        ids=["empty-configs", "configured"],
+    )
+    def test_ignored_suggestions_require_suggestions_before_any_io(
+        self, configs: list[type[DotEnvConfig]], tmp_path: Path
+    ) -> None:
+        with pytest.raises(ValueError, match="include_ignored_in_suggestions=True contradicts"):
+            inspect_env_vars(
+                configs,
+                env_dir=tmp_path / "missing",
+                include_suggestions=False,
+                include_ignored_in_suggestions=True,
+            )
 
     @pytest.mark.parametrize("name", ["extra_ignored_vars", "extra_ignored_prefixes"])
     @pytest.mark.parametrize(
@@ -719,6 +1257,12 @@ class TestInputValidation:
         reports = find_unknown_env_vars([], env_dir=tmp_path / "missing")
 
         assert reports == []
+
+    def test_empty_configs_returns_an_empty_report_without_reading(self, tmp_path: Path) -> None:
+        report = inspect_env_vars([], env_dir=tmp_path / "missing")
+
+        assert report == EnvScanReport()
+        assert report.recognized == report.ignored == report.unknown == ()
 
     def test_cyclic_config_is_rejected_before_io(self, tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="cyclic nested configuration"):
@@ -1139,6 +1683,31 @@ class TestValuesFreeReporting:
         assert _names(from_env) == ["APP_FROM_ENV"]
         assert calls == []
 
+    def test_scan_report_repr_and_fields_hold_no_source_values(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("SESSION_SECRET", "hunter2")
+        monkeypatch.setenv("APP_SECRET_LEFTOVER", "environment-hunter2")
+        (tmp_path / ".env").write_text("APP_TOKEN=${SESSION_SECRET}\n")
+
+        report = inspect_env_vars([_AppConfig], env_dir=tmp_path)
+
+        assert [unknown.name for unknown in report.unknown] == [
+            "APP_SECRET_LEFTOVER",
+            "APP_TOKEN",
+        ]
+        assert "hunter2" not in repr(report)
+        # The report keeps only the three name tuples: no source mapping,
+        # dotfile layer, load parameters, schema, or config class.
+        assert [field.name for field in dataclasses.fields(report)] == [
+            "recognized",
+            "ignored",
+            "unknown",
+        ]
+        assert all(
+            isinstance(getattr(report, field.name), tuple) for field in dataclasses.fields(report)
+        )
+
     def test_environment_values_never_reach_the_report(self) -> None:
         reports = find_unknown_env_vars(
             [_AppConfig], environ={"APP_SECRET_LEFTOVER": "hunter2"}, read_dotfiles=False
@@ -1213,6 +1782,135 @@ class TestParityWithExtraPolicy:
 
         assert _names(scan) == [exc_info.value.env_var_name] == ["APP_PROT"]
 
+    def test_scan_reports_case_mismatched_keys_a_strict_load_rejects(self, tmp_path: Path) -> None:
+        class StrictConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            port: int = Field(default=8000)
+            host: str = Field(default="localhost")
+
+        (tmp_path / ".env").write_text("APP_PORT=9000\napp_port=9001\nApp_Host=db.internal\n")
+
+        scan = find_unknown_env_vars([StrictConfig], env_dir=tmp_path, read_environ=False)
+        assert _names(scan) == ["App_Host", "app_port"]
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            StrictConfig.load(env_dir=tmp_path, read_environ=False)
+
+        assert [error.env_var_name for error in exc_info.value.errors] == [
+            "App_Host",
+            "app_port",
+        ]
+
+
+class TestWindowsEnvironSpellingParity:
+    """Windows uppercases real ``os.environ`` keys, so the scan reads them as ``load()`` does."""
+
+    def test_uppercased_ambient_key_is_not_reported_for_a_mixed_case_tree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars([_MixedCasePrefixConfig], read_dotfiles=False)
+
+        assert reports == []
+
+    def test_uppercased_ambient_alias_and_selector_are_recognized(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Declared-spelling parity covers absolute aliases and root selectors too."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "App_Environment"
+            extra_policy = "forbid"
+            api_key: str = Field(default="", alias="App_ServiceKey")
+
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        monkeypatch.setenv("APP_SERVICEKEY", "secret")
+
+        Config.load(read_dotfiles=False)
+        reports = find_unknown_env_vars([Config], read_dotfiles=False)
+
+        assert reports == []
+
+    def test_inspect_report_restores_declared_spellings_on_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``inspect_env_vars()`` reads the ambient environment as ``load()`` does."""
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        report = inspect_env_vars([_MixedCasePrefixConfig], read_dotfiles=False)
+
+        assert report.recognized == ("App_HOST",)
+        assert report.unknown == ()
+
+    def test_inspect_report_recognizes_every_case_variant_alias_on_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """One case-insensitive ambient key backs every alias spelling load can read."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            api_key: str = Field(default="", alias=["App_ServiceKey", "APP_SERVICEKEY"])
+
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_SERVICEKEY", "secret")
+
+        report = inspect_env_vars([Config], read_dotfiles=False)
+
+        assert report.recognized == ("APP_SERVICEKEY", "App_ServiceKey")
+        assert report.unknown == ()
+
+    def test_uppercased_dotfile_key_is_still_reported_when_the_env_holds_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The mapping applies to the real process environment only."""
+        (tmp_path / ".env").write_text("APP_HOST=from-file\n")
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars([_MixedCasePrefixConfig], env_dir=tmp_path)
+
+        assert [(report.name, report.sources) for report in reports] == [("APP_HOST", ("dotenv",))]
+
+    def test_explicit_environ_mapping_stays_case_sensitive(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A caller-supplied mapping is not the process environment."""
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars(
+            [_MixedCasePrefixConfig], environ={"APP_HOST": "x"}, read_dotfiles=False
+        )
+
+        assert [(report.name, report.sources) for report in reports] == [("APP_HOST", ("environ",))]
+
+    def test_uppercased_ambient_key_is_reported_off_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """POSIX ``os.environ`` is case-sensitive, so the spelling is a real typo."""
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars([_MixedCasePrefixConfig], read_dotfiles=False)
+
+        assert _names(reports) == ["APP_HOST"]
+
+    def test_uppercase_tree_still_reports_an_ambient_typo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tree with no mixed-case spelling has nothing to map."""
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_TYPO", "1")
+
+        reports = find_unknown_env_vars([_AppConfig], read_dotfiles=False)
+
+        assert _names(reports) == ["APP_TYPO"]
+
 
 # --- The assembled multi-config journey -------------------------------------
 #
@@ -1275,6 +1973,7 @@ class _ServiceWorkerConfig(DotEnvConfig):
     extra_ignored_vars = frozenset({"WORKER_LEGACY_FLAG"})
     queue_url: str = Field(default="redis://localhost:6379/0")
     concurrency: int = Field(default=4)
+    api_base_url: str = Field(default="", alias="API_BASE_URL")
 
 
 def _write_service_cascade(tmp_path: Path, *, extra_prod: str = "") -> None:
@@ -1288,6 +1987,7 @@ def _write_service_cascade(tmp_path: Path, *, extra_prod: str = "") -> None:
         "APP_LEGACY_TRACE=1\n"
         "WORKER_QUEUE_URL=redis://queue.internal:6379/0\n"
         "WORKER_LEGACY_FLAG=1\n"
+        "API_BASE_URL=https://api.internal\n"
     )
     (tmp_path / ".env.prod").write_text(extra_prod)
 
@@ -1321,6 +2021,7 @@ class TestAssembledMultiConfigJourney:
         assert app.telemetry.labels == {"team": "scrubber-only"}
         assert worker.queue_url == "redis://queue.internal:6379/0"
         assert worker.concurrency == 8
+        assert worker.api_base_url == "https://api.internal"
 
         app_env_vars = _ServiceAppConfig.env_var_names()
         assert app_env_vars == {
@@ -1335,7 +2036,11 @@ class TestAssembledMultiConfigJourney:
             name for spec in _ServiceAppConfig.iter_fields() for name in spec.env_vars
         }
         assert "APP_ENVIRONMENT" not in app_env_vars
-        assert _ServiceWorkerConfig.env_var_names() == {"WORKER_QUEUE_URL", "WORKER_CONCURRENCY"}
+        assert _ServiceWorkerConfig.env_var_names() == {
+            "API_BASE_URL",
+            "WORKER_QUEUE_URL",
+            "WORKER_CONCURRENCY",
+        }
 
     def test_introspection_exposes_metadata_sensitivity_and_prefixes(self) -> None:
         """Specs carry metadata and sensitivity; exemptions stay out of prefixes."""
@@ -1383,6 +2088,105 @@ class TestAssembledMultiConfigJourney:
 
         assert app_exc.value.env_var_name == "APP_PROT"
         assert worker_exc.value.env_var_name == "WORKER_QUEU"
+
+    def test_inspect_report_partitions_the_assembled_namespace(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The full report and the unknown projection agree on one real cascade."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        monkeypatch.setenv("WORKER_CONCURRENCY", "8")
+        _write_service_cascade(
+            tmp_path,
+            extra_prod=(
+                "APP_DATABASE_UR=postgres://typo\napp_api_token=case-mismatched\nWORKER_QUEU=7\n"
+            ),
+        )
+
+        report = inspect_env_vars([_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path)
+        unknowns = find_unknown_env_vars(
+            [_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path
+        )
+
+        assert set(report.recognized) == {
+            "API_BASE_URL",
+            "APP_API_TOKEN",
+            "APP_DATABASE_URL",
+            "APP_ENVIRONMENT",
+            "APP_TELEMETRY_LABELS",
+            "APP_TELEMETRY_OTLP_URL",
+            "WORKER_CONCURRENCY",
+            "WORKER_QUEUE_URL",
+        }
+        assert set(report.ignored) == {"APP_LEGACY_TRACE", "WORKER_LEGACY_FLAG"}
+        assert [(unknown.name, unknown.sources) for unknown in report.unknown] == [
+            ("APP_DATABASE_UR", ("dotenv",)),
+            ("WORKER_QUEU", ("dotenv",)),
+            ("app_api_token", ("dotenv",)),
+        ]
+        assert list(report.unknown) == unknowns
+
+        # A prefix-stripped typo and a case-mismatched spelling both find their
+        # declared name; nothing near a sibling namespace leaks in.
+        by_name = {unknown.name: unknown for unknown in report.unknown}
+        database_suggestions = by_name["APP_DATABASE_UR"].suggestions
+        assert database_suggestions[0] == "APP_DATABASE_URL"
+        assert "WORKER_QUEUE_URL" not in database_suggestions
+        assert by_name["app_api_token"].suggestions == ("APP_API_TOKEN",)
+
+        # The buckets are sorted, unique, and pairwise disjoint.
+        assert report.recognized == tuple(sorted(set(report.recognized)))
+        assert report.ignored == tuple(sorted(set(report.ignored)))
+        bucket_names = [
+            set(report.recognized),
+            set(report.ignored),
+            {unknown.name for unknown in report.unknown},
+        ]
+        assert len(set().union(*bucket_names)) == sum(len(bucket) for bucket in bucket_names)
+
+    def test_ignored_suggestions_are_opt_in_across_the_assembled_scan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An exact-ignored name is suggested only when the caller opts in."""
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        _write_service_cascade(tmp_path, extra_prod="WORKER_LEGACY_FLAQ=1\n")
+
+        default = inspect_env_vars([_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path)
+        opted_in = inspect_env_vars(
+            [_ServiceAppConfig, _ServiceWorkerConfig],
+            env_dir=tmp_path,
+            include_ignored_in_suggestions=True,
+        )
+
+        assert [unknown.name for unknown in default.unknown] == ["WORKER_LEGACY_FLAQ"]
+        assert [unknown.name for unknown in opted_in.unknown] == ["WORKER_LEGACY_FLAQ"]
+        assert default.unknown[0].suggestions == ()
+        assert opted_in.unknown[0].suggestions == ("WORKER_LEGACY_FLAG",)
+
+    def test_warn_load_and_scan_report_the_same_typo(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A warning-level strict policy and the pre-flight scan agree on the key."""
+
+        class WarnApp(_ServiceAppConfig):
+            extra_policy = "warn"
+
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        _write_service_cascade(tmp_path, extra_prod="APP_PROT=9090\nWORKER_QUEU=7\n")
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            loaded = WarnApp.load(env_dir=tmp_path)
+
+        assert loaded.database_url.parsed.password == "p%40ssw0rd"
+        assert "APP_PROT" in caplog.text
+        # The sibling's key is outside this load's APP_ scope, so only the
+        # joint scan reports it.
+        assert "WORKER_QUEU" not in caplog.text
+
+        report = inspect_env_vars([_ServiceAppConfig, _ServiceWorkerConfig], env_dir=tmp_path)
+        assert [unknown.name for unknown in report.unknown] == ["APP_PROT", "WORKER_QUEU"]
 
     def test_preflight_scan_suggests_only_declared_names_and_selectors(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

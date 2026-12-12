@@ -43,6 +43,7 @@ from dotenvmodel._schema import (
     env_schema,
     filter_unknown_env_vars,
     leaf_fields,
+    real_environ_keys,
     resolve_nested_section,
     resolve_section_policies,
     validate_strict_policy_scope,
@@ -1045,7 +1046,11 @@ def _unknown_env_var_names(
     inspects the merged dotfile values and, unless *extra_policy_scope* is
     `"dotenv"`, the process environment (only when *read_environ*) — even
     though `override` picks only one of them as the value source: a key that
-    would be ignored today is still a typo worth reporting.
+    would be ignored today is still a typo worth reporting. That process
+    environment is read through `real_environ_keys()`, so on Windows an
+    OS-uppercased key is matched to the declared spelling `load()` itself
+    resolves, while the dotfile layer and a dict load stay strictly
+    case-sensitive.
 
     The scope only narrows which sources are *checked*; it never changes which
     sources supply field values, so a `"dotenv"` load still reads the process
@@ -1064,7 +1069,7 @@ def _unknown_env_var_names(
         candidates = set(env_source) - schema.dict_field_names
     else:
         include_environ = read_environ and extra_policy_scope == "all"
-        candidates = set(os.environ) if include_environ else set()
+        candidates = real_environ_keys(schema) if include_environ else set()
         if dotenv_layer is not None:
             candidates.update(dotenv_layer.values)
     return filter_unknown_env_vars(candidates, schema)
@@ -1467,7 +1472,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
             `forbid` require either a non-empty root `env_prefix`, or an
             empty-prefix root container with at least one prefixed child
             section where every leaf sits under a prefixed section or
-            declares a non-empty `alias`.
+            declares a non-empty `alias`. Candidate scope compares
+            case-insensitively, so a key whose case differs from a declared
+            prefix (`app_port` under `APP_`) is still checked; the exact and
+            prefix exemptions below stay literal and case-sensitive. On
+            Windows the implicit process environment is matched to declared
+            spellings the way `load()` reads it; dotfiles and dictionary
+            loads stay case-sensitive on every platform.
         extra_policy_scope: Which sources the `extra_policy` scan checks
             (default `"all"`). `"all"` checks the process environment (when
             the load reads it) and the merged `.env` values; `"dotenv"`
@@ -1502,15 +1513,16 @@ class DotEnvConfig(metaclass=ConfigMeta):
             case-sensitively: no globbing, case folding, or composition with
             `env_prefix`, and a nested section's entries accumulate into the
             root scan. The most specific prefix wins: an entry exempts a
-            candidate only when it is at least as long as the longest declared
-            `env_prefix` the candidate also matches, so a broad `APP_` cannot
-            shadow a more-specific `APP_DB_` section while `APP_OTEL_` still
-            covers its own namespace. Because a prefix exemption is not a
-            namespace declaration, it never appears in `env_prefixes()`,
-            `describe()`, or `generate_env_example()`, and it never supplies
-            the prefix scope a strict `extra_policy` requires. Validation
-            matches `extra_ignored_vars`: a `frozenset` of non-empty,
-            non-whitespace strings, checked at class-definition time.
+            candidate only when it is at least as long, measured case-folded,
+            as the longest declared `env_prefix` the candidate also matches,
+            so a broad `APP_` cannot shadow a more-specific `APP_DB_` section
+            while `APP_OTEL_` still covers its own namespace. Because a prefix
+            exemption is not a namespace declaration, it never appears in
+            `env_prefixes()`, `describe()`, or `generate_env_example()`, and it
+            never supplies the prefix scope a strict `extra_policy` requires.
+            Validation matches `extra_ignored_vars`: a `frozenset` of
+            non-empty, non-whitespace strings, checked at class-definition
+            time.
 
         Every knob above is a class variable (`ClassVar[...]`), not a field
         and not an instance attribute. Override one in a subclass with an
@@ -1611,7 +1623,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # consulted only when load() receives no explicit env.
     env_selector_var: ClassVar[str | None] = None
     # Unknown-key policy for this class's load; the root class's value governs
-    # its whole nested tree.
+    # its whole nested tree. Candidate scope compares case-insensitively while
+    # the exact and prefix exemptions below stay literal.
     extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "ignore"
     # Which sources the extra_policy scan checks. "all" (the default) checks
     # the process environment and the dotfiles; "dotenv" checks only the
@@ -1625,10 +1638,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
     extra_ignored_vars: ClassVar[frozenset[str]] = frozenset()
     # Env var name prefixes exempted from the extra_policy scan. Matching is a
     # literal, case-sensitive `startswith` accumulated across the nested tree,
-    # resolved by the longest matching declared prefix: a broad entry never
-    # hides a more-specific nested section. An exemption only — it never
-    # supplies prefix scope and never advertises a namespace through
-    # env_prefixes()/describe().
+    # resolved by the longest matching declared prefix (lengths compared
+    # case-folded): a broad entry never hides a more-specific nested section.
+    # An exemption only — it never supplies prefix scope and never advertises a
+    # namespace through env_prefixes()/describe().
     extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset()
 
     def _process_field(

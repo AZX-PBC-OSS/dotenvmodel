@@ -127,6 +127,26 @@ class TestEnvironIsolationFixture:
         for var in sample_vars:
             assert os.environ[var] == "from-shell"
 
+    def test_setup_pops_case_mismatched_scanned_prefixes(self) -> None:
+        """Case-folded scans must not see ambient keys the setup meant to exclude."""
+        from tests.conftest import _AMBIENT_SCANNED_PREFIXES, _snapshot_and_restore_environ
+
+        sample_vars = [f"{prefix.lower()}ambient_sentinel" for prefix in _AMBIENT_SCANNED_PREFIXES]
+        for var in sample_vars:
+            os.environ[var] = "from-shell"
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+
+        for var in sample_vars:
+            assert var not in os.environ
+
+        with pytest.raises(StopIteration):
+            next(gen)  # teardown restores the pre-test snapshot
+
+        for var in sample_vars:
+            assert os.environ[var] == "from-shell"
+
     def test_teardown_restores_the_exact_snapshot(self) -> None:
         """Values added or removed during the test do not survive it."""
         from tests.conftest import _snapshot_and_restore_environ

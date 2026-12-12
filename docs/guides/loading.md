@@ -675,9 +675,20 @@ for unknown in find_unknown_env_vars([AppConfig, WorkerConfig], env="prod"):
 # APP_PROT ('dotenv',) ('APP_PORT',)
 ```
 
-Recognition is exactly [`extra_policy`](prefixes.md#strict-unknown-key-handling)'s: every leaf field's env-var name (aliases included), nested sections, the root classes' `env_selector_var` names, and every class's `extra_ignored_vars` / `extra_ignored_prefixes`. Reports are sorted by name and carry the source(s) each key was found in; `suggestions` are close matches among the scanned schemas' declared names. Only names are reported — scanned values are never returned or expanded.
+Recognition is exactly [`extra_policy`](prefixes.md#strict-unknown-key-handling)'s: every leaf field's env-var name (aliases included), nested sections, the root classes' `env_selector_var` names, and every class's `extra_ignored_vars` / `extra_ignored_prefixes`. Reports are sorted by name and carry the source(s) each key was found in; `suggestions` are close matches among the scanned schemas' declared names, compared with the variable's own declared `env_prefix` stripped so a shared prefix stem cannot inflate the match. Only names are reported — scanned values are never returned or expanded.
 
-The call takes the same knobs as `load()` (`env`, `env_dir`, `override`, `read_dotfiles`, `read_environ`, `load_local`), plus an explicit `environ` mapping or an already-read `dotenv_layer` to scan instead. It ignores the classes' `extra_policy_scope` — the sources it scans are exactly the ones these arguments select, so pass `read_environ=False` to leave the ambient environment out of a pre-flight check. Invalid arguments — a non-`bool` `include_suggestions`, a bare `str` ignore iterable, a cyclic config tree, conflicting `env_selector_var` settings without `env=` when the scan reads the dotfile cascade, or `read_dotfiles=False` together with `dotenv_layer` — raise before any dotfile is read. See [Diagnostics API Reference](../api-reference/diagnostics.md) for the full contract, including the prefix-scope requirement when the scan reads the unbounded process environment.
+`find_unknown_env_vars()` is the unknown-only projection of `inspect_env_vars()`, which returns the same scan as a names-only `EnvScanReport` and also lists the names the classes recognize and the names they exempt:
+
+```python
+from dotenvmodel import inspect_env_vars
+
+report = inspect_env_vars([AppConfig, WorkerConfig], env="prod")
+print(report.recognized, report.ignored)
+```
+
+Exact-ignored names are excluded from suggestions by default. Pass `include_ignored_in_suggestions=True` to either function to let a near miss suggest an `extra_ignored_vars` entry declared by the classes or the call, whether or not it is currently set. Declared names still rank ahead of ignored ones that share their comparison key — two names whose folded suffix is the same, such as `APP_PORT` and `APP_Port`; between two different keys the similarity score decides, and `difflib` orders an exact score tie. Prefix exemptions are never suggested, and combining the flag with `include_suggestions=False` raises before any dotfile is read.
+
+Both functions take the same knobs as `load()` (`env`, `env_dir`, `override`, `read_dotfiles`, `read_environ`, `load_local`), plus an explicit `environ` mapping or an already-read `dotenv_layer` to scan instead. They ignore the classes' `extra_policy_scope` — the sources they scan are exactly the ones these arguments select, so pass `read_environ=False` to leave the ambient environment out of a pre-flight check. Invalid arguments — a non-`bool` `include_suggestions` or `include_ignored_in_suggestions`, `include_ignored_in_suggestions=True` with `include_suggestions=False`, a bare `str` ignore iterable, a cyclic config tree, conflicting `env_selector_var` settings without `env=` when the scan reads the dotfile cascade, or `read_dotfiles=False` together with `dotenv_layer` — raise before any dotfile is read. See [Diagnostics API Reference](../api-reference/diagnostics.md) for the full contract, including the prefix-scope requirement when the scan reads the unbounded process environment.
 
 ## Reloading Configuration
 
@@ -890,7 +901,7 @@ This is the seam for pre-startup checks that must fail closed without triggering
 ## See Also
 
 - [Loading API Reference](../api-reference/loading.md) — `read_env_files()`, `read_env_file()`, `LoadParams`, `resolve_load_params()`, `resolve_env_value()`, `get_env_var()`, `get_env_var_name()`, `get_env_var_names()`
-- [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()` and `UnknownEnvVar` for multi-config checks
+- [Diagnostics API Reference](../api-reference/diagnostics.md) — `find_unknown_env_vars()`, `inspect_env_vars()`, and `UnknownEnvVar` for multi-config checks
 - [DotEnvConfig API Reference](../api-reference/config.md) — `load()`, `load_field()`, `load_field_with_source()`, `reload()`, `load_from_dict()`, `with_overrides()`, `cached()`, `is_cached()`, `peek_cached()`, `loaded_with()`, `reset_cached()`, `cached_override()`
 - [Testing Configuration](testing.md) — Hermetic test seams for configs and the singleton
 - [Field Definitions](fields.md) — Defining config fields with `Field()`

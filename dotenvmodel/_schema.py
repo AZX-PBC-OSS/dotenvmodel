@@ -23,20 +23,26 @@ type is always a live runtime object, exactly as `load()` treats it.
 `iter_section_classes()` walks the same tree one level up, reporting the
 classes a config contains rather than their leaves.
 
-The same walk's `ConfigEnvSchema` is what `filter_unknown_env_vars()` and
-`validate_strict_policy_scope()` classify candidate keys against. Those two are
-the single unknown-key engine and the single per-root scope predicate, so an
-`extra_policy` load and any namespace inspection apply the same rules rather
-than drifting apart. `merge_env_schemas()` unions several trees' schemas into
-the one surface a multi-config namespace scan needs.
+The same walk's `ConfigEnvSchema` is what `iter_env_var_dispositions()` and
+`validate_strict_policy_scope()` classify candidate keys against. The iterator
+is the single classification engine — `filter_unknown_env_vars()` is its
+unknown-only projection — and the scope predicate is the single per-root scope
+check, so an `extra_policy` load and any namespace inspection apply the same
+rules rather than drifting apart. `merge_env_schemas()` unions several trees'
+schemas into the one surface a multi-config namespace scan needs.
+
+`real_environ_keys()` is the single reader of the implicit process environment
+for those scans, so the platform handling `load()` relies on lives in one place
+rather than in every caller.
 """
 
 from __future__ import annotations
 
+import os
 import types
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, NoReturn, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, Union, get_args, get_origin
 
 from typing_extensions import TypeForm
 
@@ -261,11 +267,12 @@ class ConfigEnvSchema:
         dict_field_names: Every leaf's Python field name, which
             `load_from_dict()` accepts as a fallback to its env-var names.
         owned_prefixes: Every non-empty `env_prefix` declared anywhere in the
-            tree(s), sorted, independent of `unscoped`. Both candidate scoping
-            (when `unscoped` is false) and exemption specificity compare
-            against these, so a broad `extra_ignored_prefixes` entry cannot
-            shadow a more-specific declared section, and merging never erases
-            them.
+            tree(s), sorted, independent of `unscoped`. Candidate scoping
+            (when `unscoped` is false) compares against these case-
+            insensitively, and exemption specificity compares case-folded
+            lengths against them, so a broad `extra_ignored_prefixes` entry
+            cannot shadow a more-specific declared section and merging never
+            erases them.
         unscoped: Whether the tree has no usable candidate boundary of its own,
             so every candidate is in scope. True when the tree declares no
             prefix at all, or when the root has an empty `env_prefix` and also
@@ -281,10 +288,11 @@ class ConfigEnvSchema:
             visited config class in the tree allowlists, sorted. A candidate
             starting with one of them is a recognised input even though no
             field reads it; matching is literal and case-sensitive, and the
-            longest match against `owned_prefixes` decides, so a broad entry
-            never shadows a more-specific declared section. These are
-            exemptions only — they never join `owned_prefixes`, so they cannot
-            supply the prefix scope a strict `extra_policy` requires.
+            longest match against `owned_prefixes` decides, comparing lengths
+            case-folded on both sides, so a broad entry never shadows a
+            more-specific declared section. These are exemptions only — they
+            never join `owned_prefixes`, so they cannot supply the prefix scope
+            a strict `extra_policy` requires.
         unprefixed_field_names: The dotted Python paths of every leaf that
             resolves an unprefixed environment variable — its owning class
             has an empty `env_prefix` and it declares no alias (an empty
@@ -419,40 +427,49 @@ def env_schema(config_cls: type[DotEnvConfig]) -> ConfigEnvSchema:
     )
 
 
-def filter_unknown_env_vars(
+# What a candidate key is relative to one config tree's environment surface.
+type EnvVarDisposition = Literal["recognized", "ignored", "unknown"]
+
+
+def iter_env_var_dispositions(
     candidates: Iterable[str],
     schema: ConfigEnvSchema,
     *,
     extra_ignored_vars: Iterable[str] = (),
     extra_ignored_prefixes: Iterable[str] = (),
-) -> list[str]:
-    """Return the candidate keys no field in *schema*'s tree recognises, sorted.
+) -> Iterator[tuple[str, EnvVarDisposition]]:
+    """Classify each candidate key against one config tree, sorted by name.
 
-    The single unknown-key filter. A candidate survives when it is inside the
-    tree's candidate scope and is neither a variable some leaf reads nor a name
-    or prefix the tree exempts. Scope is the union of the tree's non-empty
-    `env_prefix` values, or an `unscoped` tree; a tree with none has no scope to
-    filter by, so every candidate is in scope (callers operating on the shared,
-    unbounded process environment gate that case with
-    `validate_strict_policy_scope()`).
+    The single classifier behind every namespace check: `extra_policy` reads it
+    through `filter_unknown_env_vars()`, and any inspection that reports the
+    full `recognized` / `ignored` / `unknown` split takes the same pass, so two
+    surfaces can never disagree about what a key is.
 
-    Exemptions match literally and case-sensitively: a name is recognised by
-    exact equality, a prefix by `str.startswith`, with no case folding,
-    stripping, or globbing. A name exemption is unconditional. A prefix
-    exemption is not: it follows Longest-Prefix-Wins specificity, so a broad
-    entry cannot shadow a more-specific section the tree declares. A candidate
-    is exempt when the longest `extra_ignored_prefixes` entry it starts with
-    (from the class or the caller) is at least as long as the longest declared
-    `env_prefix` it starts with. A tie exempts, so an entry equal to the
-    matching section's prefix still covers that section's own variables (an SDK
-    namespace under `APP_OTEL_` wins over `APP_`, while `APP_` does not win over
-    `APP_DB_`). An entry shorter than the section it sits under exempts
-    nothing, which is what stops `CLOUD_` from hiding typos under a declared
-    `CLOUD_AI_` section. The *extra* arguments add exemptions from the caller
-    on top of the tree's own declarations and follow the same rule — they never
-    widen the scope prefixes, so they cannot make a strict `extra_policy` look
-    scoped, and they cannot exempt a key from being read by the field that owns
-    it.
+    Classification order per candidate:
+
+    1. Exact recognition — the key is a variable some leaf reads (an absolute
+       alias included), or the root selector: `"recognized"`. This runs first,
+       so a real field also listed in `extra_ignored_vars` stays recognized.
+    2. Candidate scope — an `unscoped` tree accepts every key; any other tree
+       accepts only a key whose *case-folded* spelling starts with one of its
+       case-folded `owned_prefixes`. A key outside that scope yields nothing:
+       it belongs to some other namespace.
+    3. Exact exemption — the key is listed literally in `ignored_vars` or
+       `extra_ignored_vars`: `"ignored"`.
+    4. Prefix exemption, following Longest-Prefix-Wins — when the longest
+       matching exemption prefix is at least as long, measured by case-folded
+       length, as the longest declared prefix the key also matches:
+       `"ignored"`.
+    5. Otherwise: `"unknown"`.
+
+    Only the scope test and the declared-prefix side of step 4 fold case, and
+    the exemptions themselves stay literal: a key whose case differs from the
+    declared spelling (`app_port` under `APP_`) is still in scope and reported
+    unknown, because a case-mismatched variable is exactly the kind of surprise
+    a strict policy exists to reveal. Folding both lengths in step 4 keeps the
+    specificity rule intact for those literal exemptions: `"http_"` ties a
+    declared `HTTP_` and exempts an ambient `http_proxy`, while a broad
+    `CLOUD_` still loses to a more-specific declared `CLOUD_AI_`.
 
     Keys only: no value is ever read, so a secret sitting in an unknown
     variable cannot reach a log line or an exception.
@@ -466,39 +483,137 @@ def filter_unknown_env_vars(
         extra_ignored_prefixes: Additional prefixes to recognise, on top of the
             tree's `ignored_prefixes`.
 
+    Yields:
+        One `(name, disposition)` pair per in-scope unique candidate, sorted by
+        name for a deterministic report.
+    """
+    owned_folded = tuple(prefix.casefold() for prefix in schema.owned_prefixes)
+    ignored_names = schema.ignored_vars | frozenset(extra_ignored_vars)
+    # Each exemption matches the candidate literally but is measured folded, the
+    # same unit as the declared-prefix side of the specificity comparison.
+    exemptions = tuple(
+        (prefix, len(prefix.casefold()))
+        for prefix in dict.fromkeys((*schema.ignored_prefixes, *extra_ignored_prefixes))
+    )
+
+    for name in sorted(set(candidates)):
+        if name in schema.env_names:
+            yield name, "recognized"
+            continue
+        folded = name.casefold()
+        if not schema.unscoped and not folded.startswith(owned_folded):
+            continue
+        if name in ignored_names:
+            yield name, "ignored"
+            continue
+        exempt_length = max(
+            (length for prefix, length in exemptions if name.startswith(prefix)), default=0
+        )
+        if exempt_length:
+            declared_length = max(
+                (len(prefix) for prefix in owned_folded if folded.startswith(prefix)),
+                default=0,
+            )
+            if exempt_length >= declared_length:
+                yield name, "ignored"
+                continue
+        yield name, "unknown"
+
+
+def filter_unknown_env_vars(
+    candidates: Iterable[str],
+    schema: ConfigEnvSchema,
+) -> list[str]:
+    """Return the candidate keys no field in *schema*'s tree recognises, sorted.
+
+    The unknown-only projection of `iter_env_var_dispositions()`, so the
+    `extra_policy` scan and a namespace inspection cannot classify a key
+    differently. A key is reported when it is inside the tree's candidate scope
+    and the iterator finds it neither recognised nor exempted.
+
+    Candidate scope is the union of the tree's non-empty `env_prefix` values,
+    compared case-insensitively, or an `unscoped` tree; a tree with none has no
+    scope to filter by, so every candidate is in scope (callers operating on the
+    shared, unbounded process environment gate that case with
+    `validate_strict_policy_scope()`).
+
+    Exemptions match literally and case-sensitively: a name is recognised by
+    exact equality, a prefix by `str.startswith`, with no case folding,
+    stripping, or globbing. A name exemption never compares lengths. A prefix
+    exemption follows Longest-Prefix-Wins specificity against the case-folded
+    declared prefixes, so a broad entry cannot shadow a more-specific section
+    the tree declares. A key is exempt when the longest `extra_ignored_prefixes`
+    entry it starts with is at least as long, measured case-folded, as the
+    longest declared `env_prefix` it also matches. A tie exempts, so an entry
+    equal to the matching section's prefix still covers that section's own
+    variables (an SDK namespace under `APP_OTEL_` wins over `APP_`, while
+    `APP_` does not win over `APP_DB_`). An entry shorter than the section it
+    sits under exempts nothing, which is what stops `CLOUD_` from hiding typos
+    under a declared `CLOUD_AI_` section.
+
+    Keys only: no value is ever read, so a secret sitting in an unknown variable
+    cannot reach a log line or an exception.
+
+    Args:
+        candidates: The keys to classify, in any order and possibly with
+            duplicates.
+        schema: The tree's `ConfigEnvSchema`, already walked.
+
     Returns:
         The unknown keys, sorted for a deterministic report.
     """
-    scope = () if schema.unscoped else schema.owned_prefixes
-    recognized = schema.env_names | schema.ignored_vars | frozenset(extra_ignored_vars)
-    # Longest first, so the first match is the most specific declaration. Both
-    # sides are ordered once for the whole call rather than per candidate.
-    owned_desc = _longest_first(schema.owned_prefixes)
-    exempt_desc = _longest_first((*schema.ignored_prefixes, *extra_ignored_prefixes))
-
-    unknown: set[str] = set()
-    for name in set(candidates) - recognized:
-        if scope and not name.startswith(scope):
-            continue
-        exempt_length = _longest_match(name, exempt_desc)
-        if exempt_length and exempt_length >= _longest_match(name, owned_desc):
-            continue
-        unknown.add(name)
-    return sorted(unknown)
+    return [
+        name
+        for name, disposition in iter_env_var_dispositions(candidates, schema)
+        if disposition == "unknown"
+    ]
 
 
-def _longest_first(prefixes: Iterable[str]) -> tuple[str, ...]:
-    """Order *prefixes* longest-first so the first match is the most specific."""
-    return tuple(sorted(set(prefixes), key=lambda prefix: (-len(prefix), prefix)))
+def real_environ_keys(schema: ConfigEnvSchema) -> set[str]:
+    """Return the process environment's keys as a config tree reads them.
 
+    The process environment supplies values to every load and scan, so a key it
+    holds for a declared variable must never be reported unknown. On POSIX that
+    holds by identity: `os.environ` is case-sensitive and stores exactly the
+    spelling a field declares.
 
-def _longest_match(name: str, prefixes: tuple[str, ...]) -> int:
-    """Return the length of the longest prefix in *prefixes* that *name* starts with.
+    Windows differs. `os.environ` is a case-insensitive view that stores the
+    keys it is given in uppercase, and `load()` reads through that view, so a
+    tree declaring a mixed-case `env_prefix` or alias (`App_Host`) resolves the
+    OS-uppercased key `APP_HOST`. Grouping must use `str.upper()` rather than
+    `str.casefold()` to stay in exact parity with CPython's Windows
+    `os.environ` key normalization (`str.upper()`). Classifying that key by its
+    literal spelling would report the very variable the load just read, which
+    is why this function maps each ambient key back to every declared spelling
+    it matches.
 
-    Zero when none matches, which reads as "no declaration at this length" so
-    callers can compare lengths directly.
+    Only the implicit process environment gets this treatment. Dotfiles,
+    `load_from_dict()` mappings, and caller-supplied `environ` mappings are
+    case-sensitive on every platform, so an uppercased key in them remains a
+    real difference the caller asked to see.
+
+    Fast paths: off Windows the keys are returned unchanged, and so are they
+    when no declared name has a lowercase letter to preserve.
+
+    Args:
+        schema: The tree's `ConfigEnvSchema`, already walked.
+
+    Returns:
+        The process environment's keys, with every matching declared spelling
+        restored on Windows.
     """
-    return next((len(prefix) for prefix in prefixes if name.startswith(prefix)), 0)
+    keys = set(os.environ)
+    if os.name != "nt":
+        return keys
+    if all(name == name.upper() for name in schema.env_names):
+        return keys
+    # One ambient key backs every alias spelling a case-insensitive load can
+    # resolve. Keep all of them so a names-only report does not arbitrarily drop
+    # declared aliases that differ only by case.
+    declared: dict[str, list[str]] = {}
+    for name in sorted(schema.env_names):
+        declared.setdefault(name.upper(), []).append(name)
+    return {declared_name for key in keys for declared_name in declared.get(key.upper(), (key,))}
 
 
 def validate_strict_policy_scope(

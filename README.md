@@ -18,7 +18,7 @@
 - **Environment Prefixes**: Class-level `env_prefix` to namespace environment variables
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
 - **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables selected for the load's unknown-key scan, with `extra_ignored_vars` exempting known non-field names, `extra_ignored_prefixes` exempting whole shared namespaces, and `extra_policy_scope` limiting the check to the `.env` files while the process environment still supplies values
-- **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions
+- **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions; `inspect_env_vars()` returns the full names-only recognized / ignored / unknown report
 - **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
@@ -1399,7 +1399,7 @@ class AppConfig(DotEnvConfig):
     port: int = Field(default=8000)
 ```
 
-Process environment values, `override`, `${VAR}` interpolation, and `field_sources` provenance are unaffected — only the checked candidate set narrows. The root class's setting governs its load, a nested section's own value is inert until that section is loaded directly, and `find_unknown_env_vars()` uses its own `read_environ` / `read_dotfiles` arguments instead. An invalid value fails at class-definition time.
+Process environment values, `override`, `${VAR}` interpolation, and `field_sources` provenance are unaffected — only the checked candidate set narrows. The root class's setting governs its load, a nested section's own value is inert until that section is loaded directly, and `find_unknown_env_vars()` / `inspect_env_vars()` use their own `read_environ` / `read_dotfiles` arguments instead. An invalid value fails at class-definition time.
 
 When the prefix is shared with variables the model does not own — an orchestration flag, a runtime toggle, a `${VAR}` interpolation helper — exempt their exact names instead of disabling the policy (matching is exact and case-sensitive, so genuine typos still raise):
 
@@ -1467,7 +1467,7 @@ for unknown in find_unknown_env_vars([AppConfig, DatabaseConfig, RedisConfig], e
     # APP_PROT ('dotenv',) ('APP_PORT',)
 ```
 
-Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. Pass `environ=` to replace `os.environ` or `dotenv_layer=` to replace the dotfile cascade (use `read_dotfiles=False` or `read_environ=False` to skip the other source), and invalid arguments fail before any dotfile is read. See [Diagnostics](docs/api-reference/diagnostics.md).
+Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. Pass `environ=` to replace `os.environ` or `dotenv_layer=` to replace the dotfile cascade (use `read_dotfiles=False` or `read_environ=False` to skip the other source), and invalid arguments fail before any dotfile is read. Use `inspect_env_vars()` when you also want the recognized and ignored names; pass `include_ignored_in_suggestions=True` to either function to let a typo suggest an exact `extra_ignored_vars` entry. See [Diagnostics](docs/api-reference/diagnostics.md).
 
 ### Nested Configuration
 
@@ -1525,7 +1525,7 @@ Settings.load_from_dict({"WARDEN_FLAGS_ROLLOUT_PERCENT": "10"}).flags.rollout_pe
 - **An inactive section is `None`**, or the field's declared `default` / `default_factory`. A `default_factory` that only constructs the section is hydrated through a normal empty load, so its own field defaults are populated rather than leaking an all-`None` instance.
 - **An active section is a real load**: required leaves, constraints, validators, inherited policies, and `post_load()` all run exactly as for a plain nested section, and `reload()` switches cleanly between `None` and a loaded section as the environment changes.
 - **`Required` means “must be populated”**: an optional nested field declared with the `Required` sentinel raises `MissingFieldError` when no leaf has a value.
-- **Everything schema-aware follows the same tree**: `describe()`, `generate_env_example()`, `iter_fields()`, `env_var_names()`, `env_prefixes()`, `iter_sensitive_values()`, `extra_policy`, and `find_unknown_env_vars()` treat the optional section's leaves as real fields. In `describe()`/`iter_fields()` those leaves are never reported as required, because the section itself may be absent.
+- **Everything schema-aware follows the same tree**: `describe()`, `generate_env_example()`, `iter_fields()`, `env_var_names()`, `env_prefixes()`, `iter_sensitive_values()`, `extra_policy`, and `find_unknown_env_vars()` / `inspect_env_vars()` treat the optional section's leaves as real fields. In `describe()`/`iter_fields()` those leaves are never reported as required, because the section itself may be absent.
 
 A union that mixes a nested section with any other non-`None` type (for example `OIDCSettings | dict`) is not a loadable nested field and is rejected with a `TypeError` naming the supported spellings.
 
