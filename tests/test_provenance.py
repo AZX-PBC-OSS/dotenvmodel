@@ -1,10 +1,12 @@
 """Behavioural tests for load state and leaf-local value provenance.
 
-Covers the public `is_loaded`, `field_sources`, and `fields_set` properties and
-the `FieldSource` export: which layer supplied each leaf value, that the map is
-leaf-local and read-only, and that it survives a pickle round trip. Reload
-atomicity lives in `test_reload.py` and nested-section load state in
-`test_nested_config.py`, next to the behaviour they exercise.
+Covers the public `is_loaded`, `field_sources`, `field_env_vars`, and
+`fields_set` properties and the `FieldSource` export: which layer supplied each
+leaf value, which env-var alias won it, that the maps are leaf-local and
+read-only, and that they survive a pickle round trip. Reload atomicity lives
+in `test_reload.py`, override-derived maps in `test_overrides.py`, and
+nested-section load state in `test_nested_config.py`, next to the behaviour
+they exercise.
 """
 
 import pickle
@@ -16,8 +18,8 @@ from typing import Any, Literal, get_args
 import pytest
 
 import dotenvmodel
-from dotenvmodel import DotEnvConfig, Field, FieldSource, ValidatorContext
-from dotenvmodel.exceptions import ConstraintViolationError, MissingFieldError
+from dotenvmodel import DotEnvConfig, Field, FieldSource, SecretStr, ValidatorContext
+from dotenvmodel.exceptions import ConstraintViolationError, MissingFieldError, TypeCoercionError
 
 
 class Section(DotEnvConfig):
@@ -39,6 +41,7 @@ class ObservedSection(DotEnvConfig):
     def post_load(self) -> None:
         self.seen_loaded = self.is_loaded
         self.seen_sources = dict(self.field_sources)
+        self.seen_env_vars = dict(self.field_env_vars)
         self.seen_set = self.fields_set
 
 
@@ -50,6 +53,7 @@ class ObservedRoot(DotEnvConfig):
     def post_load(self) -> None:
         self.seen_loaded = self.is_loaded
         self.seen_sources = dict(self.field_sources)
+        self.seen_env_vars = dict(self.field_env_vars)
         self.seen_set = set(self.fields_set)
 
 
@@ -75,6 +79,23 @@ class EnvBlank(DotEnvConfig):
     number: int = Field(default=5)
 
 
+class AliasedProvenance(DotEnvConfig):
+    """Multi-alias leaves, for asserting which environment variable name won."""
+
+    env_prefix = "PROV_ALIAS_"
+    token: str = Field(default="default-token", alias=("NEW_TOKEN", "LEGACY_TOKEN"))
+    port: int = Field(default=8000, alias=("NEW_PORT", "LEGACY_PORT"))
+
+
+_ALIASED_ENV_VARS = ("NEW_TOKEN", "LEGACY_TOKEN", "NEW_PORT", "LEGACY_PORT")
+
+
+def _clear_aliased_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove ambient alias variables so a test sees only the variables it sets."""
+    for env_var in _ALIASED_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+
+
 def _write_env_file(directory: Path, content: str) -> None:
     (directory / ".env").write_text(content, encoding="utf-8")
 
@@ -98,15 +119,17 @@ class TestBareInstanceState:
 
         assert config.is_loaded is False
         assert dict(config.field_sources) == {}
+        assert dict(config.field_env_vars) == {}
         assert config.fields_set == frozenset()
 
     @pytest.mark.parametrize("loaded", [False, True], ids=["bare", "loaded"])
-    def test_field_sources_mapping_is_read_only(self, loaded: bool) -> None:
+    @pytest.mark.parametrize("view", ["field_sources", "field_env_vars"])
+    def test_provenance_mappings_are_read_only(self, loaded: bool, view: str) -> None:
         config = Root.load_from_dict({"APP_NAME": "x"}) if loaded else Root()
 
         # The mapping is dict-like for readers but must reject writes at runtime;
         # its declared `Mapping` type intentionally exposes no `__setitem__`.
-        read_only: Any = config.field_sources
+        read_only: Any = getattr(config, view)
         with pytest.raises(TypeError):
             read_only["name"] = "environ"
 
@@ -188,6 +211,181 @@ class TestPrecedence:
         assert config.number == 5
         assert dict(config.field_sources) == {"number": "default"}
         assert config.fields_set == frozenset()
+
+
+class TestWinningEnvVarProvenance:
+    """`field_env_vars` names the exact env var that supplied each leaf."""
+
+    def test_environ_reports_the_alias_that_won_by_alias_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_aliased_env(monkeypatch)
+        monkeypatch.setenv("NEW_TOKEN", "primary")
+        monkeypatch.setenv("LEGACY_TOKEN", "fallback")
+        monkeypatch.setenv("LEGACY_PORT", "9100")
+
+        config = AliasedProvenance.load(read_dotfiles=False)
+
+        # The primary alias wins within a layer even when the fallback is set;
+        # the port has only its fallback alias set.
+        assert (config.token, config.port) == ("primary", 9100)
+        assert dict(config.field_env_vars) == {"token": "NEW_TOKEN", "port": "LEGACY_PORT"}
+
+    def test_each_cascade_layer_reports_the_alias_it_supplied(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_aliased_env(monkeypatch)
+        _write_env_file(tmp_path, "NEW_TOKEN=from-file\nNEW_PORT=9000\n")
+        monkeypatch.setenv("LEGACY_TOKEN", "from-env")
+
+        # Layer precedence comes before alias order: one set env alias beats the
+        # dotfile primary alias, while a field with no env alias still reads the
+        # dotfile's primary name.
+        env_first = AliasedProvenance.load(env_dir=tmp_path, load_local=False)
+        assert dict(env_first.field_env_vars) == {
+            "token": "LEGACY_TOKEN",
+            "port": "NEW_PORT",
+        }
+
+        dotfiles_first = AliasedProvenance.load(env_dir=tmp_path, override=True, load_local=False)
+        assert dict(dotfiles_first.field_env_vars) == {
+            "token": "NEW_TOKEN",
+            "port": "NEW_PORT",
+        }
+
+    def test_read_environ_false_reports_the_dotfile_alias(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_aliased_env(monkeypatch)
+        _write_env_file(tmp_path, "LEGACY_TOKEN=from-file\n")
+        monkeypatch.setenv("NEW_TOKEN", "ignored")
+
+        config = AliasedProvenance.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert config.token == "from-file"
+        assert dict(config.field_sources) == {"token": "dotenv", "port": "default"}
+        assert dict(config.field_env_vars) == {"token": "LEGACY_TOKEN", "port": None}
+
+    def test_default_and_blank_fallbacks_report_no_env_var(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_aliased_env(monkeypatch)
+
+        defaults = AliasedProvenance.load(read_dotfiles=False)
+        assert dict(defaults.field_env_vars) == {"token": None, "port": None}
+
+        # A blank value that falls back to the default loses its provenance,
+        # while a blank `str` that keeps the external value keeps it.
+        monkeypatch.setenv("LEGACY_PORT", "   ")
+        monkeypatch.setenv("LEGACY_TOKEN", "")
+        blank = AliasedProvenance.load(read_dotfiles=False)
+
+        assert (blank.port, blank.token) == (8000, "")
+        assert dict(blank.field_sources) == {"token": "environ", "port": "default"}
+        assert dict(blank.field_env_vars) == {"token": "LEGACY_TOKEN", "port": None}
+
+        # The same loss of provenance applies when a dict load's blank value
+        # falls back to the field default.
+        dict_blank = AliasedProvenance.load_from_dict({"LEGACY_PORT": "   "})
+        assert dict_blank.port == 8000
+        assert dict_blank.field_sources["port"] == "default"
+        assert dict_blank.field_env_vars["port"] is None
+
+    def test_dict_load_reports_the_matched_alias_or_none_for_the_bare_field_name(self) -> None:
+        aliased = AliasedProvenance.load_from_dict({"LEGACY_TOKEN": "x", "NEW_PORT": "9"})
+        assert dict(aliased.field_env_vars) == {"token": "LEGACY_TOKEN", "port": "NEW_PORT"}
+        assert aliased.fields_set == frozenset({"token", "port"})
+
+        # A dict key that names the Python field is a documented fallback, not
+        # an environment variable, so it reports no winning alias while still
+        # counting as externally set.
+        bare = AliasedProvenance.load_from_dict({"token": "x", "port": "9"})
+        assert dict(bare.field_sources) == {"token": "dict", "port": "dict"}
+        assert dict(bare.field_env_vars) == {"token": None, "port": None}
+        assert bare.fields_set == frozenset({"token", "port"})
+
+    def test_dict_load_reports_an_alias_that_literally_matches_the_field_name(self) -> None:
+        class LiteralAlias(DotEnvConfig):
+            env_prefix = "PROV_LITERAL_"
+            port: int = Field(default=1, alias=("PORT_NUMBER", "port"))
+
+        aliased = LiteralAlias.load_from_dict({"port": "7"})
+        assert aliased.field_env_vars["port"] == "port"
+
+        class AliasedElsewhere(DotEnvConfig):
+            env_prefix = "PROV_LITERAL_"
+            port: int = Field(default=1, alias="PORT_NUMBER")
+
+        # Same dict key, but now it can only be the bare field-name fallback.
+        bare = AliasedElsewhere.load_from_dict({"port": "7"})
+        assert bare.field_sources["port"] == "dict"
+        assert bare.field_env_vars["port"] is None
+
+    def test_bare_field_name_fallback_keeps_primary_name_error_diagnostics(self) -> None:
+        class AliasedHost(DotEnvConfig):
+            env_prefix = "PROV_DIAG_"
+            host: str = Field(alias=("PROV_DIAG_PRIMARY_HOST", "PROV_DIAG_LEGACY_HOST"))
+
+        with pytest.raises(MissingFieldError) as exc_info:
+            AliasedHost.load_from_dict({})
+
+        assert exc_info.value.env_var_name == "PROV_DIAG_PRIMARY_HOST"
+
+    def test_invalid_bare_field_name_fallback_keeps_primary_name_error_diagnostics(self) -> None:
+        class AliasedPort(DotEnvConfig):
+            port: int = Field(alias=("PROV_DIAG_PRIMARY_PORT", "PROV_DIAG_LEGACY_PORT"))
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            AliasedPort.load_from_dict({"port": "not-an-integer"})
+
+        assert exc_info.value.env_var_name == "PROV_DIAG_PRIMARY_PORT"
+
+    def test_override_reports_no_env_var(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _clear_aliased_env(monkeypatch)
+        monkeypatch.setenv("LEGACY_TOKEN", "from-env")
+
+        config = AliasedProvenance.load(
+            read_dotfiles=False, overrides={"token": "from-override", "port": ""}
+        )
+
+        # The blank port override falls back to the default, so neither leaf
+        # reports an env var: one is caller-supplied, the other defaulted.
+        assert dict(config.field_sources) == {"token": "override", "port": "default"}
+        assert dict(config.field_env_vars) == {"token": None, "port": None}
+
+    def test_env_var_keys_always_match_source_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_aliased_env(monkeypatch)
+        _write_env_file(tmp_path, "LEGACY_TOKEN=file\n")
+        monkeypatch.setenv("NEW_PORT", "1")
+
+        loaded = AliasedProvenance.load(env_dir=tmp_path, load_local=False)
+        configs = (
+            AliasedProvenance(),
+            loaded,
+            AliasedProvenance.load_from_dict({"token": "x"}),
+            AliasedProvenance.load(read_dotfiles=False, overrides={"token": "x"}),
+            loaded.with_overrides(token="x"),
+        )
+
+        for config in configs:
+            assert set(config.field_env_vars) == set(config.field_sources)
+
+    def test_sensitive_field_records_the_env_var_name_not_the_value(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class SecretConfig(DotEnvConfig):
+            env_prefix = "PROV_SECRET_"
+            token: SecretStr = Field(alias=("NEW_SECRET_TOKEN", "LEGACY_SECRET_TOKEN"))
+
+        monkeypatch.delenv("NEW_SECRET_TOKEN", raising=False)
+        monkeypatch.setenv("LEGACY_SECRET_TOKEN", "hunter2-do-not-log")
+
+        config = SecretConfig.load(read_dotfiles=False)
+
+        assert config.field_env_vars["token"] == "LEGACY_SECRET_TOKEN"
+        assert "hunter2-do-not-log" not in repr(dict(config.field_env_vars))
 
 
 class TestBlankValueProvenance:
@@ -308,10 +506,12 @@ class TestPostLoadVisibility:
 
         assert config.seen_loaded is True
         assert config.seen_sources == {"value": "dict"}
+        assert config.seen_env_vars == {"value": "OBS_VALUE"}
         assert config.seen_set == {"value"}
         # The nested section's post_load ran too, and saw all of its own state.
         assert config.section.seen_loaded is True
         assert config.section.seen_sources == {"port": "dict"}
+        assert config.section.seen_env_vars == {"port": "OBS_SECTION_PORT"}
         assert config.section.seen_set == frozenset({"port"})
 
 
@@ -321,6 +521,7 @@ class TestPickleCompatibility:
 
         assert restored.is_loaded is False
         assert dict(restored.field_sources) == {}
+        assert dict(restored.field_env_vars) == {}
         assert restored.fields_set == frozenset()
 
     def test_loaded_instance_round_trips_with_provenance(self, monkeypatch) -> None:
@@ -331,10 +532,24 @@ class TestPickleCompatibility:
 
         assert restored.is_loaded is True
         assert dict(restored.field_sources) == dict(config.field_sources)
+        assert dict(restored.field_env_vars) == dict(config.field_env_vars)
         assert restored.fields_set == config.fields_set
         assert restored.name == "from-env"
         assert restored.section.is_loaded is True
         assert dict(restored.section.field_sources) == dict(config.section.field_sources)
+        assert dict(restored.section.field_env_vars) == dict(config.section.field_env_vars)
+
+    def test_alias_provenance_round_trips_through_pickle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_aliased_env(monkeypatch)
+        monkeypatch.setenv("LEGACY_TOKEN", "from-env")
+
+        config = AliasedProvenance.load(read_dotfiles=False)
+        restored = pickle.loads(pickle.dumps(config))
+
+        assert dict(restored.field_env_vars) == {"token": "LEGACY_TOKEN", "port": None}
+        assert dict(restored.field_env_vars) == dict(config.field_env_vars)
 
 
 class MetricsSection(DotEnvConfig):
@@ -390,10 +605,19 @@ class TestAssembledCascadeProvenance:
             "retries": "environ",
             "workers": "environ",
         }
+        assert dict(config.field_env_vars) == {
+            "name": "SVC_NAME",
+            "retries": "SVC_RETRIES",
+            "workers": "SVC_WORKERS",
+        }
         assert config.fields_set == frozenset({"name", "retries", "workers"})
         # The section container appears on neither map: provenance is
         # leaf-local, and the loaded section publishes its own view.
         assert dict(config.metrics.field_sources) == {"endpoint": "dotenv", "interval": "dotenv"}
+        assert dict(config.metrics.field_env_vars) == {
+            "endpoint": "SVC_METRICS_ENDPOINT",
+            "interval": "SVC_METRICS_INTERVAL",
+        }
         assert config.metrics.fields_set == frozenset({"endpoint", "interval"})
 
     def test_override_copy_and_reload_keep_provenance_coherent_across_sections(

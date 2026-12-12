@@ -21,8 +21,9 @@ The package exports the following public API:
 - [`resolve_load_params`][dotenvmodel.loading.resolve_load_params]: Resolve every load knob through the argument > environment variable > default tiers
 - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Apply the process-env / dotfile / default precedence rule to one variable without loading a config (reading either interpolated or raw dotfile values)
 - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata, as returned by `DotEnvConfig.get_fields()`
+- [`FieldDescription`][dotenvmodel.describe.formatters.FieldDescription]: One immutable, display-ready field row, as returned by `DotEnvConfig.describe_fields()`; carries every env var name the field reads in `env_vars` along with its formatted, redacted values
 - [`FieldSpec`][dotenvmodel._schema.FieldSpec]: One env-var-bearing leaf of a configuration schema, as yielded by `DotEnvConfig.iter_fields()`
-- [`FieldSource`][dotenvmodel.config.FieldSource]: The layer that supplied a field's value — `"environ"`, `"dotenv"`, `"dict"`, `"override"`, or `"default"` — as reported by `DotEnvConfig.field_sources`
+- [`FieldSource`][dotenvmodel.config.FieldSource]: The layer that supplied a field's value (`"environ"`, `"dotenv"`, `"dict"`, `"override"`, or `"default"`), as reported by `DotEnvConfig.field_sources`, whose winning env-var names `DotEnvConfig.field_env_vars` reports
 - [`UnknownEnvVar`][dotenvmodel.diagnostics.UnknownEnvVar]: One variable no scanned config class reads, as returned by `find_unknown_env_vars()`
 - [`find_unknown_env_vars`][dotenvmodel.diagnostics.find_unknown_env_vars]: Scan the process environment and `.env` cascade across several config classes and report the variables none of them reads
 - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's primary env var name, honouring its alias and prefix

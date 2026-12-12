@@ -3,13 +3,16 @@
 import json
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import FrozenInstanceError
 from decimal import Decimal
 from enum import StrEnum
 from itertools import pairwise
+from pathlib import Path
 from typing import Any, ClassVar, Literal, SupportsIndex, overload
 
 import pytest
 
+import dotenvmodel
 from dotenvmodel import (
     DotEnvConfig,
     Field,
@@ -21,7 +24,6 @@ from dotenvmodel import (
 )
 from dotenvmodel.describe import FieldDescription, describe_class, describe_single
 from dotenvmodel.describe.formatters import (
-    MAX_WIDTHS,
     TRUNCATE_THRESHOLD_MEDIUM,
     format_constraints,
     format_default,
@@ -1007,14 +1009,6 @@ class TestExampleColumn:
 
         assert rows == {"BLANK": '""', "ABSENT": "-"}
 
-    def test_table_truncates_a_long_example_to_the_column_cap(self) -> None:
-        class Config(DotEnvConfig):
-            token: str = Field(example="x" * 60)
-
-        output = Config.describe(output_format="table")
-
-        assert "x" * (MAX_WIDTHS[6] - 3) + "..." in output
-
     def test_table_preserves_pipes_and_fixed_column_alignment(self) -> None:
         class Config(DotEnvConfig):
             pattern: str | None = Field(regex="^(dev|prod)$", example="a|b")
@@ -1147,7 +1141,7 @@ class TestExampleColumn:
 
         field = json.loads(Config.describe(output_format="json"))["fields"][0]
 
-        assert set(field) == {
+        assert list(field) == [
             "env_var",
             "field_name",
             "type_name",
@@ -1156,7 +1150,7 @@ class TestExampleColumn:
             "description",
             "constraints",
             "separator",
-        }
+        ]
 
     def test_json_includes_the_key_only_on_declaring_fields(self) -> None:
         class Config(DotEnvConfig):
@@ -1184,6 +1178,28 @@ class TestExampleColumn:
         assert fields["blank"]["example"] == ""
         assert "example" not in fields["absent"]
 
+    def test_json_field_keys_are_a_fixed_ordered_allowlist(self) -> None:
+        class Config(DotEnvConfig):
+            documented: str = Field(
+                default="x", alias=("PRIMARY_VAR", "FALLBACK_VAR"), example="placeholder"
+            )
+
+        (field,) = json.loads(Config.describe(output_format="json"))["fields"]
+
+        assert list(field) == [
+            "env_var",
+            "field_name",
+            "type_name",
+            "required",
+            "default",
+            "description",
+            "constraints",
+            "separator",
+            "example",
+        ]
+        assert "fallback_aliases" not in field
+        assert "env_vars" not in field
+
     def test_describe_configs_adds_the_column_per_configuration(self) -> None:
         class Documented(DotEnvConfig):
             port: int = Field(default=8000, example="8080")
@@ -1197,6 +1213,177 @@ class TestExampleColumn:
         assert len(headers) == 2
         assert headers[0].count("|") == 8  # seven columns
         assert headers[1].count("|") == 7  # six columns
+
+
+_LONG_EXAMPLE_URL = "https://api.example.com/v1/" + "region/" * 4 + "resource"
+# A 25-character table cell retains 22 characters plus the ellipsis.
+_TABLE_EXAMPLE_PREFIX = _LONG_EXAMPLE_URL[:22]
+_LONG_EXAMPLE_DESCRIPTION = "Endpoint used by the primary upstream service " + "x" * 20
+_LONG_EXAMPLE_DEFAULT = "https://defaults.example.com/" + "y" * 30
+_LONG_EXAMPLE_REGEX = "^https://" + "a" * 40 + "$"
+_LONG_EXAMPLE_FIRST_CHOICE = "alpha-release-candidate-1"
+
+
+class _LongExampleConfig(DotEnvConfig):
+    endpoint: str = Field(
+        default=_LONG_EXAMPLE_DEFAULT,
+        description=_LONG_EXAMPLE_DESCRIPTION,
+        regex=_LONG_EXAMPLE_REGEX,
+        choices=[_LONG_EXAMPLE_FIRST_CHOICE, "beta-release-candidate-2"],
+        example=_LONG_EXAMPLE_URL,
+    )
+
+
+class TestExampleTruncationContract:
+    """A declared example is never truncated; only the ASCII table caps its column.
+
+    Values (description, default, regex, choices) follow the documented
+    per-format `truncate` rule, while the example reaches every renderer at its
+    declared length. The table's fixed-width layout is the single exception.
+    """
+
+    @pytest.mark.parametrize(
+        ("output_format", "truncate", "values_truncated"),
+        [
+            ("table", None, True),
+            ("table", True, True),
+            ("table", False, False),
+            ("markdown", None, True),
+            ("markdown", True, True),
+            ("markdown", False, False),
+            ("html", None, False),
+            ("html", True, True),
+            ("json", None, False),
+            ("json", True, True),
+            ("dotenv", None, False),
+            ("dotenv", True, True),
+        ],
+        ids=[
+            "table-default",
+            "table-truncate",
+            "table-full",
+            "markdown-default",
+            "markdown-truncate",
+            "markdown-full",
+            "html-default",
+            "html-truncate",
+            "json-default",
+            "json-truncate",
+            "dotenv-default",
+            "dotenv-truncate",
+        ],
+    )
+    def test_only_the_ascii_table_caps_the_example(
+        self,
+        output_format: Literal["table", "markdown", "json", "html", "dotenv"],
+        truncate: bool | None,
+        values_truncated: bool,
+    ) -> None:
+        output = _LongExampleConfig.describe(output_format=output_format, truncate=truncate)
+
+        if output_format == "table" and values_truncated:
+            assert _LONG_EXAMPLE_URL not in output
+            assert f"{_TABLE_EXAMPLE_PREFIX}..." in output
+        else:
+            assert _LONG_EXAMPLE_URL in output
+
+        if values_truncated:
+            assert _LONG_EXAMPLE_DESCRIPTION not in output
+            assert _LONG_EXAMPLE_DEFAULT not in output
+            assert _LONG_EXAMPLE_REGEX not in output
+            assert _LONG_EXAMPLE_FIRST_CHOICE not in output
+            assert "..." in output
+        else:
+            assert _LONG_EXAMPLE_DESCRIPTION in output
+            assert _LONG_EXAMPLE_DEFAULT in output
+            assert _LONG_EXAMPLE_REGEX in output
+            assert _LONG_EXAMPLE_FIRST_CHOICE in output
+
+    def test_describe_fields_keeps_the_example_full_while_truncating_values(self) -> None:
+        (row,) = _LongExampleConfig.describe_fields(truncate=True)
+
+        assert row.example == _LONG_EXAMPLE_URL
+        assert _LONG_EXAMPLE_DESCRIPTION not in row.description
+        assert _LONG_EXAMPLE_DEFAULT not in row.default
+        assert _LONG_EXAMPLE_REGEX not in row.constraints
+        assert _LONG_EXAMPLE_FIRST_CHOICE not in row.constraints
+
+    def test_describe_fields_defaults_to_complete_values(self) -> None:
+        (row,) = _LongExampleConfig.describe_fields()
+
+        assert row.example == _LONG_EXAMPLE_URL
+        assert row.description == _LONG_EXAMPLE_DESCRIPTION
+        assert _LONG_EXAMPLE_DEFAULT in row.default
+        assert _LONG_EXAMPLE_REGEX in row.constraints
+
+
+class TestAssembledPathAliasAndExampleDocumentation:
+    """One config's Path default, alias provenance, and long example agree.
+
+    Loading finalizes the Path default without rewriting the declaration,
+    runtime provenance names the alias that won, and every documentation
+    surface renders the declared path, the schema aliases, and the full
+    example without touching the filesystem.
+    """
+
+    def test_load_and_every_documentation_surface_agree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class AppConfig(DotEnvConfig):
+            env_prefix = "ASSEMBLED_"
+            log_dir: Path = Field(default=Path("logs/app"), description="Log directory")
+            api_token: str = Field(alias=("ASSEMBLED_TOKEN", "LEGACY_ASSEMBLED_TOKEN"))
+            endpoint: str = Field(
+                default="https://api.example.com/v1",
+                description="Upstream API",
+                example=_LONG_EXAMPLE_URL,
+            )
+
+        for env_var in ("ASSEMBLED_TOKEN", "ASSEMBLED_LOG_DIR", "ASSEMBLED_ENDPOINT"):
+            monkeypatch.delenv(env_var, raising=False)
+        monkeypatch.setenv("LEGACY_ASSEMBLED_TOKEN", "token-from-legacy-alias")
+
+        config = AppConfig.load(read_dotfiles=False)
+
+        assert config.log_dir == Path("logs/app").resolve()
+        assert config.api_token == "token-from-legacy-alias"
+        log_dir_spec = next(
+            spec for spec in AppConfig.iter_fields() if spec.field_name == "log_dir"
+        )
+        assert log_dir_spec.field_info.default == Path("logs/app")
+        assert config.field_env_vars["api_token"] == "LEGACY_ASSEMBLED_TOKEN"
+        assert config.field_env_vars["log_dir"] is None
+
+        def unexpected_path_io(_self: Path) -> None:
+            raise AssertionError("schema rendering must not access the filesystem")
+
+        # Rendering happens inside the patch context so a failure there cannot
+        # leak the stubbed Path into pytest's own traceback rendering.
+        with pytest.MonkeyPatch.context() as no_path_io:
+            no_path_io.setattr(Path, "resolve", unexpected_path_io)
+            no_path_io.setattr(Path, "exists", unexpected_path_io)
+
+            rows = AppConfig.describe_fields()
+            table = AppConfig.describe()
+            markdown = AppConfig.describe(output_format="markdown")
+            env_example = AppConfig.generate_env_example()
+
+        rows_by_name = {row.field_name: row for row in rows}
+        assert rows_by_name["log_dir"].default == "Path('logs/app')"
+        assert rows_by_name["api_token"].env_vars == (
+            "ASSEMBLED_TOKEN",
+            "LEGACY_ASSEMBLED_TOKEN",
+        )
+        assert config.field_env_vars["api_token"] in rows_by_name["api_token"].env_vars
+
+        assert "Path('logs/app')" in table
+        assert "fallback_aliases=LEGACY_ASSEMBLED_TOKEN" in table
+        assert "logs/app" in env_example
+        assert "fallback_aliases=LEGACY_ASSEMBLED_TOKEN" in env_example
+        assert _LONG_EXAMPLE_URL not in table
+        assert f"{_TABLE_EXAMPLE_PREFIX}..." in table
+        assert _LONG_EXAMPLE_URL in markdown
+        assert _LONG_EXAMPLE_URL in env_example
 
 
 class TestDescribeConfigs:
@@ -2117,6 +2304,50 @@ class TestDescribeClass:
         _, prefix, fields = describe_class(Config)
         assert prefix == "MYAPP_"
         assert fields[0].env_var == "MYAPP_PORT"
+
+
+class TestFieldDescription:
+    """`FieldDescription` is an immutable public value exposing schema aliases."""
+
+    def test_is_exported_from_the_package(self) -> None:
+        assert "FieldDescription" in dotenvmodel.__all__
+        assert dotenvmodel.FieldDescription is FieldDescription
+
+    def test_is_frozen_and_hashable(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=8000)
+
+        (field,) = Config.describe_fields()
+
+        # Assign through an Any view: the behaviour under test is the runtime
+        # guard, not a static read-only check.
+        mutable_view: Any = field
+        with pytest.raises(FrozenInstanceError):
+            mutable_view.env_var = "OTHER_PORT"
+        assert hash(field) == hash(Config.describe_fields()[0])
+
+    def test_positional_example_keeps_its_constructor_slot(self) -> None:
+        field = FieldDescription(
+            "APP_PORT", "port", "int", False, "8000", "Server port", "-", ",", "8080"
+        )
+
+        assert field.example == "8080"
+        assert field.fallback_aliases == ()
+        assert field.env_vars == ("APP_PORT",)
+
+    def test_env_vars_lists_every_schema_alias_primary_first(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000, alias=("APP_PORT", "LEGACY_PORT", "ANCIENT_PORT"))
+            plain: int = Field(default=1)
+
+        aliased_row, plain_row = Config.describe_fields()
+
+        assert aliased_row.env_var == "APP_PORT"
+        assert aliased_row.fallback_aliases == ("LEGACY_PORT", "ANCIENT_PORT")
+        assert aliased_row.env_vars == ("APP_PORT", "LEGACY_PORT", "ANCIENT_PORT")
+        assert plain_row.fallback_aliases == ()
+        assert plain_row.env_vars == ("APP_PLAIN",)
 
 
 class TestNewFormats:

@@ -153,7 +153,7 @@ class TestFutureAnnotations:
         assert config.price == Decimal("19.99")
         assert config.created == datetime(2025, 1, 15, 10, 30, 0)  # noqa: DTZ001
         assert config.ttl == timedelta(hours=1, minutes=30)
-        assert config.path == Path("/tmp")
+        assert config.path == Path("/tmp").resolve()
         assert config.secret.get_secret_value() == "my-secret"
 
     def test_validation_with_future_annotations(self) -> None:

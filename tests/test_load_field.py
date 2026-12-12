@@ -1205,7 +1205,7 @@ class TestAssembledLeafParity:
         assert loaded.database_url.host == "db.example.com"
         assert loaded.auth.token.get_secret_value() == "local-secret"
         assert loaded.service_name == "stack"
-        assert loaded.data_dir == Path("/var/lib/stack")
+        assert loaded.data_dir == Path("/var/lib/stack").resolve()
 
         assert StackRoot.load_field("db.host", env_dir=tmp_path) == "env-host"
         assert StackRoot.load_field("db.port", env_dir=tmp_path) == 6500
@@ -1214,7 +1214,9 @@ class TestAssembledLeafParity:
             "local-secret"
         )
         assert StackRoot.load_field("service_name", env_dir=tmp_path) == "stack"
-        assert StackRoot.load_field("data_dir", env_dir=tmp_path) == Path("/var/lib/stack")
+        assert (
+            StackRoot.load_field("data_dir", env_dir=tmp_path) == Path("/var/lib/stack").resolve()
+        )
 
     def test_load_field_stays_isolated_from_whole_config_side_effects(
         self, tmp_path: Path, monkeypatch

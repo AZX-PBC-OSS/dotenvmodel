@@ -1691,6 +1691,57 @@ class TestProvenanceAndPostLoad:
         assert copy.section.field_sources["port"] == "dict"
         assert copy.section.field_sources["host"] == "override"
 
+    def test_with_overrides_clears_the_winning_env_var_only_for_overridden_leaves(self) -> None:
+        config = Root.load_from_dict(
+            {
+                "OVR_NAME": "base",
+                "OVR_SECTION_PORT": "11",
+                "OVR_SECTION_HOST": "db.base",
+            }
+        )
+
+        copy = config.with_overrides({"section": {"port": 22}})
+
+        assert dict(copy.field_env_vars) == {"name": "OVR_NAME"}
+        assert dict(copy.section.field_env_vars) == {
+            "port": None,
+            "host": "OVR_SECTION_HOST",
+        }
+        # Overriding an alias-backed leaf clears only the copy's map; the
+        # source keeps OVR_SECTION_PORT untouched, proving its dict is not mutated.
+        assert dict(config.field_env_vars) == {"name": "OVR_NAME"}
+        assert dict(config.section.field_env_vars) == {
+            "port": "OVR_SECTION_PORT",
+            "host": "OVR_SECTION_HOST",
+        }
+        assert set(copy.field_env_vars) == set(copy.field_sources)
+        assert set(copy.section.field_env_vars) == set(copy.section.field_sources)
+
+    def test_layered_load_override_reports_no_env_var_and_keeps_sibling_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LAYERED_DEBUG", "true")
+        monkeypatch.setenv("LAYERED_SECTION_HOST", "db.local")
+
+        config = LayeredRoot.load(
+            read_dotfiles=False,
+            overrides={"name": "overridden", "section": {"port": 5433}},
+        )
+
+        # Overridden leaves carry no env-var name; their siblings keep the
+        # alias each one actually read.
+        assert dict(config.field_env_vars) == {
+            "name": None,
+            "debug": "LAYERED_DEBUG",
+            "token": None,
+            "labels": None,
+        }
+        assert dict(config.section.field_env_vars) == {
+            "host": "LAYERED_SECTION_HOST",
+            "port": None,
+            "region": None,
+        }
+
     def test_copy_reports_loaded_state_and_keeps_load_parameters(self, monkeypatch) -> None:
         monkeypatch.setenv("OVR_NAME", "from-envorin")
 
@@ -1716,13 +1767,23 @@ class TestProvenanceAndPostLoad:
             value: str = Field(default="default")
 
             def post_load(self) -> None:
-                self.seen = (self.is_loaded, dict(self.field_sources), set(self.fields_set))
+                self.seen = (
+                    self.is_loaded,
+                    dict(self.field_sources),
+                    dict(self.field_env_vars),
+                    set(self.fields_set),
+                )
 
-        config = Observed.load_from_dict({})
+        config = Observed.load_from_dict({"OVR_OBS_VALUE": "from-dict"})
 
         copy = config.with_overrides(value="overridden")
 
-        assert copy.seen == (True, {"value": "override"}, {"value"})
+        assert copy.seen == (
+            True,
+            {"value": "override"},
+            {"value": None},
+            {"value"},
+        )
 
     def test_post_load_runs_bottom_up_on_changed_sections_only(self) -> None:
         order: list[str] = []
@@ -2424,7 +2485,8 @@ class TestOptionalNestedSectionOverrides:
         assert activated.cache.host == "override-host"
         assert activated.cache.port == 6379
         assert dict(activated.cache.field_sources) == {"host": "override", "port": "default"}
-        assert "cache" not in activated.field_sources
+        assert dict(activated.cache.field_env_vars) == {"host": None, "port": None}
+        assert "cache" not in activated.field_env_vars
 
         # Partial mapping override merges cleanly with env/dotenv siblings.
         (tmp_path / ".env").write_text("OVR_OPT_CACHE_PORT=6381\n")
@@ -2435,6 +2497,10 @@ class TestOptionalNestedSectionOverrides:
         assert merged.cache.host == "override-host"
         assert merged.cache.port == 6381
         assert dict(merged.cache.field_sources) == {"host": "override", "port": "dotenv"}
+        assert dict(merged.cache.field_env_vars) == {
+            "host": None,
+            "port": "OVR_OPT_CACHE_PORT",
+        }
 
         # Empty mapping override activates the optional section with defaults/cascade.
         empty_activated = App.load(read_dotfiles=False, overrides={"cache": {}})
@@ -2504,6 +2570,14 @@ class TestOptionalNestedSectionOverrides:
             "port": "default",
             "ratio": "default",
         }
+        # The activated section publishes its own map, and the container never
+        # appears on the parent's.
+        assert dict(activated.metrics.field_env_vars) == {
+            "host": None,
+            "port": None,
+            "ratio": None,
+        }
+        assert "metrics" not in activated.field_env_vars
         assert hook_order == ["metrics:otel.prod", "root:otel.prod"]
 
         # Inherited allow_non_finite=False is enforced when activating from None.

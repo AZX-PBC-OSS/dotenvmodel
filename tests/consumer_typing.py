@@ -17,6 +17,7 @@ from dotenvmodel import (
     DotEnvConfig,
     DotenvLayer,
     Field,
+    FieldDescription,
     FieldInfo,
     HttpUrl,
     Json,
@@ -97,6 +98,18 @@ def dotfile_layer(path: Path) -> DotenvLayer:
 
 def field_metadata() -> FieldInfo:
     return Settings.get_fields()["mode"][1]
+
+
+def described_rows() -> tuple[list[FieldDescription], tuple[str, ...]]:
+    """Structured rows from `describe_fields()` and their typed alias tuple."""
+    rows = Settings.describe_fields(recursive=True, truncate=False)
+    aliases = rows[0].env_vars if rows else ()
+    return rows, aliases
+
+
+def winning_env_vars(config: Settings) -> Mapping[str, str | None]:
+    """Read-only per-leaf provenance naming the winning env var."""
+    return config.field_env_vars
 
 
 def loaded_values(config: Settings) -> tuple[str, str, dict[str, bool], str]:

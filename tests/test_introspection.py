@@ -21,6 +21,7 @@ from dotenvmodel import (
     BaseDsn,
     DotEnvConfig,
     Field,
+    FieldDescription,
     FieldSpec,
     HttpUrl,
     Json,
@@ -476,6 +477,72 @@ class TestEnvPrefixes:
         # The scope still covers the section's namespace while no leaf value
         # is set, so a strict unknown-key scan can recognise it.
         assert Root.env_prefixes() == frozenset({"APP_SECTION_"})
+
+
+class TestDescribeFields:
+    """`describe_fields()` returns the formatted documentation rows as values."""
+
+    def test_returns_redacted_rows_in_declaration_order(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000, description="Server port")
+            token: SecretStr = Field(default=SecretStr("hunter2"))
+            mode: str = Field(default="prod", choices=["prod", "staging"], sensitive=True)
+
+        rows = Config.describe_fields()
+
+        assert all(isinstance(row, FieldDescription) for row in rows)
+        assert [row.env_var for row in rows] == ["APP_PORT", "APP_TOKEN", "APP_MODE"]
+        assert rows[0].description == "Server port"
+        # A rendered row is already redacted, never the raw declaration.
+        assert rows[1].default == "<secret>"
+        assert rows[2].default == "<secret>"
+        assert "prod" not in rows[2].constraints
+        assert "<secret>" in rows[2].constraints
+
+    def test_recursive_false_emits_one_opaque_section_row(self) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_DB_"
+            host: str = Field(default="localhost")
+
+        class Config(DotEnvConfig):
+            db: Section = Field(default_factory=Section)
+
+        (row,) = Config.describe_fields(recursive=False)
+
+        assert row.env_var == "DB"
+        assert row.field_name == "db"
+        assert row.type_name == "Section"
+        # Introspection never fabricates that section row.
+        assert [spec.field_name for spec in Config.iter_fields(recursive=False)] == []
+        assert [leaf.field_name for leaf in Config.describe_fields()] == ["db.host"]
+
+    def test_dotenv_selects_loadable_values(self) -> None:
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=Path("/srv/data"))
+
+        (dotenv_row,) = Config.describe_fields(dotenv=True)
+        (display_row,) = Config.describe_fields()
+
+        assert dotenv_row.default == "/srv/data"
+        assert display_row.default == "Path('/srv/data')"
+
+    def test_include_validators_false_hides_hook_names(self) -> None:
+        def my_check(value: object, ctx: object) -> object:
+            return value
+
+        class Config(DotEnvConfig):
+            value: str = Field(
+                default="x",
+                # Loose hook signature: only its name reaches the constraints row.
+                validator=my_check,  # type: ignore[arg-type]
+            )
+
+        (with_validators,) = Config.describe_fields()
+        (without_validators,) = Config.describe_fields(include_validators=False)
+
+        assert "validator=my_check" in with_validators.constraints
+        assert "validator=" not in without_validators.constraints
 
 
 def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:

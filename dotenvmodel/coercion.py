@@ -365,8 +365,8 @@ def _finalize_path(
 ) -> Path:
     """Apply a ``Path`` field's ``resolve_path`` and ``require_exists`` options.
 
-    Shared by string coercion and typed override adoption so both surfaces
-    treat a ``Path`` value identically. A sensitive field never renders its
+    Shared by string coercion, typed defaults, and typed override adoption so
+    every surface treats a ``Path`` value identically. A sensitive field never renders its
     path in the resolution warning or the error message, and its failure
     reports the shared mask in place of the path.
 
@@ -381,7 +381,9 @@ def _finalize_path(
         The resolved and/or verified path
 
     Raises:
-        TypeCoercionError: If ``require_exists`` is set and the path is absent.
+        TypeCoercionError: If ``require_exists`` is set and the path is absent,
+            or if a sensitive field's existence check fails. Non-sensitive
+            filesystem errors propagate unchanged.
     """
     sensitive = field_info is not None and is_field_sensitive(
         sensitive=field_info.sensitive, field_type=field_type
@@ -399,14 +401,32 @@ def _finalize_path(
                 SENSITIVE_MASK if sensitive else path,
                 type(e).__name__ if sensitive else e,
             )
-    if field_info is not None and field_info.require_exists and not path.exists():
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=SENSITIVE_MASK if sensitive else path,
-            error_msg="Path does not exist" if sensitive else f"Path does not exist: {path}",
-            field_type=field_type,
-            env_var_name=env_var_name,
-        )
+    if field_info is not None and field_info.require_exists:
+        try:
+            path_exists = path.exists()
+        except (OSError, RuntimeError):
+            if not sensitive:
+                raise
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=SENSITIVE_MASK,
+                    error_msg=(
+                        "Path existence could not be verified; "
+                        "value was redacted because the field is sensitive"
+                    ),
+                    field_type=field_type,
+                    env_var_name=env_var_name,
+                )
+            )
+        if not path_exists:
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=SENSITIVE_MASK if sensitive else path,
+                error_msg="Path does not exist" if sensitive else f"Path does not exist: {path}",
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
     return path
 
 

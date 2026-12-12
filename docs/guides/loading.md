@@ -106,6 +106,7 @@ Every instance exposes read-only load state, so callers — and `post_load()` ho
 
 - `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, a successful `reload()`, or `with_overrides()`. A loaded nested section reports its own `True`.
 - `field_sources` — a read-only `Mapping[str, FieldSource]` from each direct leaf field to the layer that supplied its value: `"environ"` (the process environment), `"dotenv"` (the merged `.env` cascade), `"dict"` (`load_from_dict()`), `"override"` (an explicit override), or `"default"` (the field's own default or `default_factory` produced the value, including a blank external value that fell back to it).
+- `field_env_vars`: a read-only `Mapping[str, str | None]` with exactly the same keys, reporting the environment variable name that supplied each field: the matched alias in the winning layer, or `None` when no environment variable name did. That covers `"default"`, `"override"`, and a `load_from_dict()` value matched by the bare Python field name rather than one of the field's aliases. A field declaring `Field(alias=("NEW_KEY", "LEGACY_KEY"))` therefore reports which of the two names won, which is what deprecation logs and migration telemetry need.
 - `fields_set` — a `frozenset` of the leaf fields an external source supplied: exactly the fields in `field_sources` whose source is not `"default"`.
 
 ```python
@@ -117,20 +118,24 @@ from dotenvmodel import DotEnvConfig, Field
 class AppConfig(DotEnvConfig):
     env_prefix = "APP_"
     port: int = Field(default=8000)
+    api_key: str = Field(default="dev-key", alias=("APP_API_KEY", "LEGACY_API_KEY"))
 
 
 config = AppConfig.load(read_dotfiles=False)  # no APP_PORT in the environment
 assert config.is_loaded is True
-assert dict(config.field_sources) == {"port": "default"}
+assert dict(config.field_sources) == {"port": "default", "api_key": "default"}
+assert dict(config.field_env_vars) == {"port": None, "api_key": None}
 assert config.fields_set == frozenset()
 
 os.environ["APP_PORT"] = "9000"
+os.environ["LEGACY_API_KEY"] = "configured"
 config.reload()
-assert dict(config.field_sources) == {"port": "environ"}
-assert config.fields_set == frozenset({"port"})
+assert dict(config.field_sources) == {"port": "environ", "api_key": "environ"}
+assert dict(config.field_env_vars) == {"port": "APP_PORT", "api_key": "LEGACY_API_KEY"}
+assert config.fields_set == frozenset({"port", "api_key"})
 ```
 
-The map is **leaf-local**: only this instance's own fields appear. A nested section container field is never listed on its parent — the section is a loaded instance and publishes its own `field_sources` and `fields_set`. Both views are read-only (mutating `field_sources` raises `TypeError`), `fields_set` is derived from `field_sources` so the two cannot disagree, and `reload()` commits them atomically with the values: a failed reload leaves the previous mappings untouched. `field_sources` records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()` or later code. Plain config instances (bare or loaded, nested sections included) survive `pickle.dumps()` / `pickle.loads()` with their provenance intact.
+The maps are **leaf-local**: only this instance's own fields appear. A nested section container field is never listed on its parent; the section is a loaded instance and publishes its own `field_sources`, `field_env_vars`, and `fields_set`. All views are read-only: item assignment on either mapping raises `TypeError`, and `fields_set` is a `frozenset`. `field_env_vars` is built alongside `field_sources` with the same keys, while `fields_set` is derived from `field_sources`, so none of them can disagree. `reload()` commits them atomically with the values: a failed reload leaves the previous mappings untouched. Provenance records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()` or later code. Plain config instances (bare or loaded, nested sections included) survive `pickle.dumps()` / `pickle.loads()` with their provenance intact. Only environment variable names or `None` are stored, never field values, so the map is safe to log.
 
 `FieldSource` is exported from `dotenvmodel` for annotating that provenance:
 
@@ -746,7 +751,7 @@ Override values are held privately and render as field paths only (`_RecordedOve
 
 !!! info "A failed reload is atomic for instance state"
 
-    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, recorded load parameters, recorded overrides, and provenance (`is_loaded`, `field_sources`, `fields_set`) are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
+    A reload stages every field — nested sections, `extra_policy` checks, `@field_validator` hooks, and `post_load()` included — on an isolated clone of the instance. Your instance's field values, custom attributes, `__slots__` bindings, recorded load parameters, recorded overrides, and provenance (`is_loaded`, `field_sources`, `field_env_vars`, `fields_set`) are replaced only after all of that succeeds, so a `reload()` that raises leaves the instance exactly as it was.
 
     Both instance-bound `@field_validator` methods and `post_load()` execute against that temporary staging clone during `reload()`, not your live instance, and the clone's attributes are cleared once `reload()` completes. Hooks must not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks — register the instance after `load()` or `reload()` returns instead.
 

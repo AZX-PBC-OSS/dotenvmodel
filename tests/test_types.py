@@ -58,7 +58,7 @@ class TestPathType:
             log_dir: Path = Field(default=Path("/var/log"))
 
         config = Config.load_from_dict({})
-        assert config.log_dir == Path("/var/log")
+        assert config.log_dir == Path("/var/log").resolve()
 
     def test_path_relative(self) -> None:
         """Test relative path is resolved by default."""

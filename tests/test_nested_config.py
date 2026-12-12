@@ -952,6 +952,87 @@ class TestNestedConfigIntrospection:
         assert "port=10" in rendered
 
 
+class TestNestedEnvVarProvenance:
+    """Each section publishes its own winning env-var names; the parent omits it."""
+
+    def test_dict_load_keeps_the_container_off_the_parent_maps(self) -> None:
+        config = Outer.load_from_dict({"APP_NESTED_NAME": "from-dict", "top": "from-dict"})
+
+        # `top` was matched by its bare Python field name, which is not an env
+        # var; the section container appears on neither parent map.
+        assert dict(config.field_sources) == {"top": "dict"}
+        assert dict(config.field_env_vars) == {"top": None}
+        assert "nested" not in config.field_env_vars
+        assert dict(config.nested.field_sources) == {
+            "port": "default",
+            "name": "dict",
+            "enabled": "default",
+        }
+        assert dict(config.nested.field_env_vars) == {
+            "port": None,
+            "name": "APP_NESTED_NAME",
+            "enabled": None,
+        }
+
+    def test_active_optional_section_reports_its_own_alias(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_ambient_nested_env(monkeypatch)
+        (tmp_path / ".env").write_text("APP_NESTED_PORT=37\n")
+
+        config = OuterOptional.load(env_dir=tmp_path, load_local=False)
+
+        assert config.nested is not None
+        assert dict(config.field_sources) == {}
+        assert dict(config.field_env_vars) == {}
+        assert dict(config.nested.field_env_vars) == {
+            "port": "APP_NESTED_PORT",
+            "name": None,
+            "enabled": None,
+        }
+
+    def test_inactive_optional_section_leaves_both_parent_maps_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _clear_ambient_nested_env(monkeypatch)
+
+        config = OuterOptional.load(read_dotfiles=False)
+
+        assert config.nested is None
+        assert dict(config.field_sources) == {}
+        assert dict(config.field_env_vars) == {}
+
+    def test_section_maps_always_share_their_keys(self) -> None:
+        config = Outer.load_from_dict({"APP_NESTED_PORT": "42"})
+
+        assert set(config.field_env_vars) == set(config.field_sources)
+        assert set(config.nested.field_env_vars) == set(config.nested.field_sources)
+
+    def test_reload_replaces_a_sections_winning_alias(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class AliasedSection(DotEnvConfig):
+            token: str = Field(
+                default="default",
+                alias=("NESTED_RELOAD_NEW_TOKEN", "NESTED_RELOAD_OLD_TOKEN"),
+            )
+
+        class Root(DotEnvConfig):
+            section: AliasedSection = Field(default_factory=AliasedSection)
+
+        monkeypatch.delenv("NESTED_RELOAD_NEW_TOKEN", raising=False)
+        monkeypatch.setenv("NESTED_RELOAD_OLD_TOKEN", "from-old")
+        config = Root.load(read_dotfiles=False)
+        assert config.section.field_env_vars["token"] == "NESTED_RELOAD_OLD_TOKEN"
+
+        monkeypatch.delenv("NESTED_RELOAD_OLD_TOKEN")
+        monkeypatch.setenv("NESTED_RELOAD_NEW_TOKEN", "from-new")
+        config.reload()
+
+        assert config.section.token == "from-new"
+        assert dict(config.section.field_env_vars) == {"token": "NESTED_RELOAD_NEW_TOKEN"}
+
+
 class TestDeeplyNestedConfig:
     def test_two_levels_of_nesting_resolve_defaults(self) -> None:
         class Inner(DotEnvConfig):
