@@ -1839,7 +1839,7 @@ class TestAssembledApplicationJourney:
     def test_markdown_guides_parse_with_code_span_headings_and_intact_tables(
         self, deployed_app: _DeployedApp
     ) -> None:
-        import markdown as md_lib  # type: ignore[import-untyped]
+        import markdown as md_lib
 
         guides = deployed_app.guides
         html = md_lib.markdown(guides, extensions=["tables"])

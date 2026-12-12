@@ -13,10 +13,10 @@ help:
 	@echo "  make build        - Build package (locked build backend, no build isolation)"
 
 install:
-	uv sync --group dev
+	uv sync --locked --group dev
 
 test:
-	uv run pytest
+	uv run pytest --cov=dotenvmodel --cov-report=term-missing tests/
 
 lint:
 	uv run ruff check .

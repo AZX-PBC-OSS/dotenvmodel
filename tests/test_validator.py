@@ -1040,7 +1040,7 @@ class TestValidatorNameRendering:
         partial_check = partial(base_check)
 
         # FieldInfo repr
-        info = FieldInfo(validator=partial_check)  # type: ignore[arg-type]
+        info = FieldInfo(validator=partial_check)
         assert "validator=partial" in repr(info)
 
         # Error path
@@ -1055,7 +1055,7 @@ class TestValidatorNameRendering:
     def test_lambda_name_in_repr(self) -> None:
         """A lambda validator renders '<lambda>' in FieldInfo repr."""
 
-        info = FieldInfo(validator=lambda v, ctx: v)  # type: ignore[arg-type]
+        info = FieldInfo(validator=lambda v, ctx: v)
         assert "validator=<lambda>" in repr(info)
 
 

@@ -40,6 +40,12 @@ from dotenvmodel.types import (
     RedisDsn,
     SecretStr,
     _json_inner_type,
+    coerce_date,
+    coerce_datetime,
+    coerce_decimal,
+    coerce_json,
+    coerce_timedelta,
+    coerce_uuid,
     contains_sensitive_type,
     is_field_sensitive,
     is_sensitive_type,
@@ -1003,9 +1009,6 @@ def coerce_value(
     if value == "" and not _is_unusable_json(field_type):
         return _empty_json_value(field_type)
 
-    # Import types module here to avoid circular imports
-    from dotenvmodel import types as dotenv_types
-
     # Handle basic and special types using match/case
     match field_type:
         case type() if field_type is int:
@@ -1036,27 +1039,27 @@ def coerce_value(
             return _finalize_path(field_name, Path(value), field_type, field_info, env_var_name)
 
         case type() if field_type is UUID:
-            return dotenv_types.coerce_uuid(value, field_name, env_var_name)
+            return coerce_uuid(value, field_name, env_var_name)
 
         case type() if field_type is Decimal:
-            return dotenv_types.coerce_decimal(value, field_name, env_var_name)
+            return coerce_decimal(value, field_name, env_var_name)
 
         case type() if field_type is datetime:
-            return dotenv_types.coerce_datetime(value, field_name, env_var_name)
+            return coerce_datetime(value, field_name, env_var_name)
 
         case type() if field_type is date:
-            return dotenv_types.coerce_date(value, field_name, env_var_name)
+            return coerce_date(value, field_name, env_var_name)
 
         case type() if field_type is timedelta:
-            return dotenv_types.coerce_timedelta(value, field_name, env_var_name)
+            return coerce_timedelta(value, field_name, env_var_name)
 
-        case type() if field_type is dotenv_types.SecretStr:
+        case type() if field_type is SecretStr:
             # Apply URL unquoting if requested (default: True)
             if field_info and field_info.url_unquote:
                 from urllib.parse import unquote
 
                 value = unquote(value)
-            return dotenv_types.SecretStr(value)
+            return SecretStr(value)
 
         case type() if issubclass(field_type, BaseDsn):
             # A DSN is a connection string, so it may carry a password in the
@@ -1087,7 +1090,7 @@ def coerce_value(
 
         case type() if (json_inner := _json_inner_type(field_type)) is not _NOT_JSON:
             # Handle Json[T] type
-            return dotenv_types.coerce_json(value, field_name, env_var_name, json_inner)
+            return coerce_json(value, field_name, env_var_name, json_inner)
 
         case _:
             # If we get here, the type is not supported

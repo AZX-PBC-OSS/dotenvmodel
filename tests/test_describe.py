@@ -80,8 +80,8 @@ class TestFormatTypeName:
 
     def test_optional_types(self) -> None:
         """Test optional type formatting."""
-        assert format_type_name(str | None) == "str | None"  # type: ignore[arg-type]
-        assert format_type_name(int | None) == "int | None"  # type: ignore[arg-type]
+        assert format_type_name(str | None) == "str | None"
+        assert format_type_name(int | None) == "int | None"
 
     def test_generic_types(self) -> None:
         """Test generic type formatting."""
@@ -103,42 +103,42 @@ class TestFormatTypeName:
         from collections.abc import Callable
 
         # Test with specific parameter types
-        result = format_type_name(Callable[[int, str], bool])  # type: ignore[arg-type]
+        result = format_type_name(Callable[[int, str], bool])
         assert result == "Callable[[int, str], bool]"
 
         # Test with ellipsis
-        result = format_type_name(Callable[..., str])  # type: ignore[arg-type]
+        result = format_type_name(Callable[..., str])
         assert result == "Callable[[...], str]"
 
         # Test with no parameters
-        result = format_type_name(Callable[[], int])  # type: ignore[arg-type]
+        result = format_type_name(Callable[[], int])
         assert result == "Callable[[], int]"
 
         # Test with single parameter
-        result = format_type_name(Callable[[str], None])  # type: ignore[arg-type]
+        result = format_type_name(Callable[[str], None])
         assert result == "Callable[[str], None]"
 
         # Test with nested types
-        result = format_type_name(Callable[[list[int], dict[str, str]], bool])  # type: ignore[arg-type]
+        result = format_type_name(Callable[[list[int], dict[str, str]], bool])
         assert result == "Callable[[list[int], dict[str, str]], bool]"
 
     def test_annotated_type_formatting(self) -> None:
         """Test Annotated type formatting."""
         from typing import Annotated
 
-        result = format_type_name(Annotated[str, "metadata"])  # type: ignore[arg-type]
+        result = format_type_name(Annotated[str, "metadata"])
         assert "str" in result
 
     def test_literal_type_formatting(self) -> None:
         """Test Literal type formatting."""
         from typing import Literal
 
-        result = format_type_name(Literal["a", "b", "c"])  # type: ignore[arg-type]
+        result = format_type_name(Literal["a", "b", "c"])
         assert "Literal" in result
 
     def test_union_multiple_types(self) -> None:
         """Test Union with multiple non-None types."""
-        result = format_type_name(str | int | float)  # type: ignore[arg-type]
+        result = format_type_name(str | int | float)
         # Should show all types joined with " | "
         assert "str" in result
         assert "int" in result
@@ -149,7 +149,7 @@ class TestFormatTypeName:
         """Test Callable with ellipsis parameter."""
         from collections.abc import Callable
 
-        result = format_type_name(Callable[..., str])  # type: ignore[arg-type]
+        result = format_type_name(Callable[..., str])
         assert "Callable[[...], str]" in result
 
     def test_callable_no_args(self) -> None:
@@ -345,7 +345,7 @@ class TestFormatConstraints:
         def my_check(value: object, ctx: object) -> object:
             return value
 
-        field_info = FieldInfo(validator=my_check)  # type: ignore[arg-type]
+        field_info = FieldInfo(validator=my_check)
         result = format_constraints(field_info)
         assert "validator=my_check" in result
 
@@ -355,7 +355,7 @@ class TestFormatConstraints:
         def my_check(value: object, ctx: object) -> object:
             return value
 
-        field_info = FieldInfo(min_length=3, starts_with="sk-", strip=True, validator=my_check)  # type: ignore[arg-type]
+        field_info = FieldInfo(min_length=3, starts_with="sk-", strip=True, validator=my_check)
         result = format_constraints(field_info)
         assert "min_length=3" in result
         assert "starts_with='sk-'" in result
@@ -374,7 +374,7 @@ class TestFormatDefault:
     def test_none_default(self) -> None:
         """Test None default formatting."""
         field_info = FieldInfo(default=None)
-        assert format_default(field_info, str | None) == "None"  # type: ignore[arg-type]
+        assert format_default(field_info, str | None) == "None"
 
     def test_string_default(self) -> None:
         """Test string default formatting."""
@@ -520,7 +520,7 @@ class TestFormatDefault:
         from dotenvmodel.types import Json
 
         field_info = FieldInfo(default=[f"role{i:02d}" for i in range(20)])
-        result = format_default(field_info, Json[list[str]], truncate=True)  # type: ignore[arg-type]
+        result = format_default(field_info, Json[list[str]], truncate=True)
         assert len(result) == TRUNCATE_THRESHOLD_MEDIUM
         assert result.endswith("...")
 
@@ -730,7 +730,7 @@ class TestDescribeClassmethod:
             return value
 
         class Config(DotEnvConfig):
-            api_key: str = Field(  # type: ignore[arg-type]
+            api_key: str = Field(
                 starts_with="sk-", ends_with=".sig", strip=True, validator=my_check
             )
 
@@ -762,10 +762,10 @@ class TestDescribeClassmethod:
         partial_check = partial(base_check)
 
         class Config(DotEnvConfig):
-            value: str = Field(validator=partial_check)  # type: ignore[arg-type]
+            value: str = Field(validator=partial_check)
 
         # FieldInfo repr uses _validator_name
-        info = FieldInfo(validator=partial_check)  # type: ignore[arg-type]
+        info = FieldInfo(validator=partial_check)
         assert "validator=partial" in repr(info)
 
         # describe() -> format_constraints must render the same name
@@ -834,7 +834,7 @@ class TestDescribeFormats:
             port: int = Field(default=8000)
 
         with pytest.raises(ValueError, match="Unknown output_format"):
-            Config.describe(output_format="xml")  # type: ignore
+            Config.describe(output_format="xml")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid Literal exercises the runtime guard.
 
 
 class TestMarkdownLayoutControls:
@@ -940,7 +940,7 @@ class TestIncludeValidators:
             return value
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, ge=1, validator=mycheck)  # type: ignore[arg-type]
+            port: int = Field(default=8000, ge=1, validator=mycheck)
 
         hidden = Config.describe(
             output_format=output_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
@@ -958,7 +958,7 @@ class TestIncludeValidators:
         def mycheck(value: object, ctx: object) -> object:
             return value
 
-        info = FieldInfo(ge=1, validator=mycheck)  # type: ignore[arg-type]
+        info = FieldInfo(ge=1, validator=mycheck)
 
         assert format_constraints(info, include_validators=False) == "ge=1"
         assert format_constraints(info) == "ge=1, validator=mycheck"
@@ -1036,7 +1036,7 @@ class TestExampleColumn:
         assert r"\|" not in output
 
     def test_markdown_code_spans_keep_types_defaults_and_constraints_clean(self) -> None:
-        import markdown as md_lib  # type: ignore[import-untyped]
+        import markdown as md_lib
 
         class Config(DotEnvConfig):
             optional_name: str | None = Field(
@@ -1064,7 +1064,7 @@ class TestExampleColumn:
         assert row_cell_counts == [6] * 3
 
     def test_markdown_adds_an_escaped_example_column(self) -> None:
-        import markdown as md_lib  # type: ignore[import-untyped]
+        import markdown as md_lib
 
         class Config(DotEnvConfig):
             url: str = Field(example="https://api.example.com/a_b")
@@ -1490,7 +1490,7 @@ class TestDescribeConfigs:
             return value
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, ge=1, validator=my_check)  # type: ignore[arg-type]
+            port: int = Field(default=8000, ge=1, validator=my_check)
 
         data = json.loads(
             describe_configs([Config], output_format="json", include_validators=False)
@@ -1504,7 +1504,7 @@ class TestDescribeConfigs:
             return value
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, ge=1, validator=my_check)  # type: ignore[arg-type]
+            port: int = Field(default=8000, ge=1, validator=my_check)
 
         output = describe_configs([Config], output_format="markdown", include_validators=False)
 
@@ -1746,7 +1746,7 @@ class TestRenderFunctions:
         must be fenced verbatim (with a longer fence for embedded backticks and
         control whitespace sanitized) rather than backslash-escaped.
         """
-        import markdown as md_lib  # type: ignore[import-untyped]
+        import markdown as md_lib
 
         field = FieldDescription(
             env_var="APP_PORT",
@@ -3213,7 +3213,7 @@ class TestDescribeFormattingEdgeCases:
         from dotenvmodel.describe.formatters import format_type_name
 
         # Bare Callable without type args
-        result = format_type_name(Callable)  # type: ignore[arg-type]
+        result = format_type_name(Callable)
         assert result == "Callable"
 
         # Create a Callable with args that are not a list/tuple (edge case)
@@ -3221,7 +3221,7 @@ class TestDescribeFormattingEdgeCases:
             from collections.abc import Callable as TypingCallable
 
             # Create partial callable annotation (edge case)
-            result2 = format_type_name(TypingCallable)  # type: ignore[arg-type]
+            result2 = format_type_name(TypingCallable)
             # Should return "Callable" as fallback
             assert "Callable" in result2
         except Exception:
@@ -3717,7 +3717,7 @@ class TestDescribeStringConstraintGating:
         """starts_with on an int field is absent from table format."""
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, starts_with="8")  # type: ignore[arg-type]
+            port: int = Field(default=8000, starts_with="8")
 
         output = Config.describe(output_format="table")
         assert "starts_with" not in output
@@ -3726,7 +3726,7 @@ class TestDescribeStringConstraintGating:
         """ends_with on an int field is absent from dotenv format."""
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, ends_with="0")  # type: ignore[arg-type]
+            port: int = Field(default=8000, ends_with="0")
 
         output = Config.describe(output_format="dotenv")
         assert "ends_with" not in output
@@ -3735,7 +3735,7 @@ class TestDescribeStringConstraintGating:
         """strip on an int field is absent from json format."""
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, strip=True)  # type: ignore[arg-type]
+            port: int = Field(default=8000, strip=True)
 
         output = Config.describe(output_format="json")
         data = json.loads(output)
@@ -3745,9 +3745,7 @@ class TestDescribeStringConstraintGating:
         """All string-only constraints on an int field are absent from every format."""
 
         class Config(DotEnvConfig):
-            port: int = Field(  # type: ignore[arg-type]
-                default=8000, starts_with="8", ends_with="0", strip=True
-            )
+            port: int = Field(default=8000, starts_with="8", ends_with="0", strip=True)
 
         for fmt in ["table", "markdown", "json", "html", "dotenv"]:
             output = Config.describe(output_format=fmt)  # type: ignore[arg-type]

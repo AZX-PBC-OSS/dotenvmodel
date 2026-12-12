@@ -516,7 +516,7 @@ class TestFiniteDeclarationValidation:
     @pytest.mark.parametrize("finite", [1, 0, "true", Decimal("1")], ids=repr)
     def test_non_bool_finite_is_rejected(self, finite: Any) -> None:
         with pytest.raises(TypeError, match="finite must be bool or None"):
-            Field(finite=finite)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+            Field(finite=finite)  # Deliberately invalid declaration.
 
     @pytest.mark.parametrize(
         "field_type",
@@ -698,7 +698,8 @@ class TestChoicesDeclaration:
         self, choices: Any, type_name: str, case_sensitive: bool
     ) -> None:
         with pytest.raises(TypeError) as exc_info:
-            Field(choices=choices, case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+            # Deliberately invalid declaration.
+            Field(choices=choices, case_sensitive=case_sensitive)
 
         message = str(exc_info.value)
         assert message == (
@@ -714,7 +715,7 @@ class TestCaseSensitiveDeclaration:
     @pytest.mark.parametrize("case_sensitive", [1, 0, "false", None], ids=repr)
     def test_non_bool_case_sensitive_is_rejected(self, case_sensitive: Any) -> None:
         with pytest.raises(TypeError, match="case_sensitive must be bool"):
-            Field(case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+            Field(case_sensitive=case_sensitive)  # Deliberately invalid declaration.
 
     def test_choices_that_collide_under_casefold_are_rejected(self) -> None:
         """Two choices casefolding to one spelling report their positions without echoing values."""

@@ -694,10 +694,10 @@ class TestSharedVariableReconciliation:
             return value * 3
 
         class First(DotEnvConfig):
-            port: int = Field(alias="SHARED_PORT", default=80, validator=double)  # type: ignore[arg-type]
+            port: int = Field(alias="SHARED_PORT", default=80, validator=double)
 
         class Second(DotEnvConfig):
-            port: int = Field(alias="SHARED_PORT", default=80, validator=triple)  # type: ignore[arg-type]
+            port: int = Field(alias="SHARED_PORT", default=80, validator=triple)
 
         with pytest.raises(ValueError, match=r"SHARED_PORT.*differ in constraints"):
             generate_env_example([First, Second], include_validators=False)

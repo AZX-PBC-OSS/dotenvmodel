@@ -86,7 +86,7 @@ jobs:
         run: uv run --no-sync python -c "import os, sys; actual = f'{sys.version_info.major}.{sys.version_info.minor}'; expected = os.environ['EXPECTED_PYTHON']; assert actual == expected, f'Expected Python {expected}, got {actual}'"
 
       - name: Run tests
-        run: uv run --no-sync pytest tests/
+        run: uv run --no-sync pytest --cov=dotenvmodel --cov-report=term-missing tests/
 
   security:
     runs-on: ubuntu-latest

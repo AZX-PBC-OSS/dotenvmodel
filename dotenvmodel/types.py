@@ -18,6 +18,7 @@ from typing import (
     Literal,
     Self,
     Union,
+    cast,
     get_args,
     get_origin,
     override,
@@ -2077,4 +2078,6 @@ def coerce_json[T](
                 )
             )
 
-    return parsed  # type: ignore[return-value]
+    # Only the root container was validated above, so `parsed` is trusted to be
+    # `T`: element types inside a `Json[...]` shape stay unchecked.
+    return cast(T, parsed)

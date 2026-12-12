@@ -21,8 +21,10 @@ Thank you for your interest in contributing to dotenvmodel! We appreciate your t
 
    This project uses `uv` for dependency management (the required uv version is pinned in `pyproject.toml`). Install development dependencies with:
    ```bash
-   uv sync --group dev
+   uv sync --locked --group dev
    ```
+
+   `--locked` installs exactly the versions recorded in `uv.lock`; drop it only when you are deliberately changing dependencies.
 
    This creates a virtual environment and installs everything CI uses: pytest, pyright, ty, ruff, pip-audit, hatchling, and the MkDocs toolchain.
 
@@ -41,7 +43,7 @@ Using `uv run` ensures that:
 ### Test Commands
 
 ```bash
-# Run all tests
+# Run all tests (fast: no coverage collection)
 uv run pytest
 
 # Run specific test file
@@ -56,8 +58,11 @@ uv run pytest tests/test_basic.py::TestBasicTypes::test_string_field
 # Run with verbose output
 uv run pytest -v
 
-# Run with coverage report
-uv run pytest --cov=dotenvmodel --cov-report=html
+# Run with coverage and the 95% floor from pyproject.toml
+uv run pytest --cov=dotenvmodel --cov-report=term-missing tests/
+
+# Same run, plus a browsable HTML report in htmlcov/
+uv run pytest --cov=dotenvmodel --cov-report=term-missing --cov-report=html tests/
 
 # Run tests matching a pattern
 uv run pytest -k "test_validation"
@@ -66,12 +71,15 @@ uv run pytest -k "test_validation"
 uv run pytest -s
 ```
 
+Coverage is opt-in so that a targeted run stays fast: a bare `uv run pytest` only executes the tests, while `--cov` adds measurement and enforces the coverage floor.
+
 ### Understanding Test Output
 
 The project is configured with the following pytest settings (in `pyproject.toml`):
-- Coverage is automatically collected for the `dotenvmodel` package
-- HTML coverage reports are generated in `htmlcov/`
-- Tests must maintain at least 95% code coverage
+- Warnings are errors, so a `DeprecationWarning` from a dependency fails the test that triggered it
+- `faulthandler_timeout = 60` dumps every thread's stack when a single test stalls, so a hang is diagnosable
+- Coverage is not collected unless you pass `--cov`; `make test` passes the flags and enforces the floor
+- The coverage floor (`fail_under = 95`) lives in `[tool.coverage.report]`, the single place it is defined
 - Coverage reports exclude test files and implementation details
 
 ## Code Quality
@@ -115,7 +123,7 @@ Before submitting a PR, run all quality checks (or their `make` equivalents: `ma
 
 ```bash
 # Run tests with coverage
-uv run pytest
+uv run pytest --cov=dotenvmodel --cov-report=term-missing tests/
 
 # Run type checking
 uv run pyright dotenvmodel tests
@@ -179,7 +187,7 @@ Full history lives in [CHANGELOG.md](CHANGELOG.md).
    - Update existing tests if modifying behavior
    - Ensure tests are clear and well-documented
    - Test edge cases and error conditions
-   - Run tests with `uv run pytest`
+   - Run tests with `uv run pytest` (or `make test` for the coverage floor)
 
 4. **Update documentation:**
    - Update README.md and the matching `docs/` guide for user-facing changes (the published guides live in `docs/`)
@@ -189,8 +197,8 @@ Full history lives in [CHANGELOG.md](CHANGELOG.md).
 
 5. **Verify your changes:**
    ```bash
-   # Run all tests
-   uv run pytest
+   # Run all tests with the coverage floor
+   make test
 
    # Check types
    uv run pyright dotenvmodel tests
@@ -209,7 +217,7 @@ Full history lives in [CHANGELOG.md](CHANGELOG.md).
 
 1. **Ensure all tests pass:**
    ```bash
-   uv run pytest
+   make test
    ```
 
 2. **Ensure type checking passes:**
@@ -226,10 +234,10 @@ Full history lives in [CHANGELOG.md](CHANGELOG.md).
 
 4. **Verify coverage hasn't decreased:**
    ```bash
-   uv run pytest --cov=dotenvmodel --cov-report=term-missing
+   make test
    ```
 
-   Coverage should remain at or above 95%.
+   The run prints the total and fails below the floor. Coverage should remain at or above 95%.
 
 ### Submitting Your PR
 
@@ -341,7 +349,7 @@ uv run pytest -s tests/test_describe.py::test_specific_function
 After running tests with coverage, view the HTML report:
 
 ```bash
-uv run pytest --cov=dotenvmodel --cov-report=html
+uv run pytest --cov=dotenvmodel --cov-report=html tests/
 # Open htmlcov/index.html in your browser
 ```
 

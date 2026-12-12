@@ -12,7 +12,7 @@ authors = [
     { name = "AZX, PBC.", email = "oss@azx.io" }
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -97,6 +97,7 @@ select = [
     "DTZ",    # flake8-datetimez
     "SIM",    # flake8-simplify
     "RUF",    # ruff-specific rules
+    "PGH",    # pygrep-hooks (no bare or over-broad type: ignore)
     "TID251", # flake8-tidy-imports banned-api
 ]
 ignore = [
@@ -110,6 +111,13 @@ ignore = [
 "dotenv.parser".msg = "Import from the public `dotenv` root API (e.g. `dotenv.dotenv_values`) instead of private `python-dotenv` submodules."
 "dotenv.variables".msg = "Import from the public `dotenv` root API (e.g. `dotenv.dotenv_values`) instead of private `python-dotenv` submodules."
 
+[tool.pyright]
+include = ["dotenvmodel", "tests"]
+typeCheckingMode = "standard"
+pythonVersion = "3.12"
+# A stale `# type: ignore` hides the next real error on that line.
+reportUnnecessaryTypeIgnoreComment = "error"
+
 [tool.ty]
 # ty will use the project's Python version for type checking
 # See: https://docs.astral.sh/ty/configuration/
@@ -119,18 +127,17 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
-addopts = [
-    "--cov=dotenvmodel",
-    "--cov-report=term-missing",
-    "--cov-report=html",
-    "--cov-fail-under=95",
-]
+# Treat every warning as an error, so a new deprecation cannot ship unnoticed.
+filterwarnings = ["error"]
+# Dump every thread's stack when a single test stalls, so a hang is diagnosable.
+faulthandler_timeout = 60
 
 [tool.coverage.run]
 source = ["dotenvmodel"]
 omit = ["tests/*", "**/__pycache__/*"]
 
 [tool.coverage.report]
+fail_under = 95
 exclude_lines = [
     "pragma: no cover",
     "def __repr__",
