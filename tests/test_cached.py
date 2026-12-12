@@ -1097,8 +1097,8 @@ class TestHookReentrancy:
     def test_nested_config_field_hook_reentrancy_raises(self, monkeypatch) -> None:
         """A nested config field's own post_load() calling its own cached() raises RuntimeError.
 
-        Nested DotEnvConfig fields load via _process_field -> nested
-        ._load_fields(), which does NOT mark the nested class in the loading
+        Nested DotEnvConfig fields load via _process_field() ->
+        _field_pipeline._load_fields(), which does NOT mark the nested class in the loading
         set, so the first B.cached() call from B's post_load() starts a fresh
         full load of B; that recursive load's hook calls B.cached() again and
         collapses onto the now-marked B, raising. The RuntimeError propagates

@@ -542,7 +542,7 @@ class TestPostLoadNested:
 
     def test_nested_raised_validation_error_aggregates_with_parent_errors(self) -> None:
         # A ValidationError subclass raised (not returned) by a nested hook
-        # exits nested._load_fields() inside the parent's _process_field, where
+        # exits _field_pipeline._load_fields() inside the parent's _process_field(), where
         # the parent's field loop catches it exactly like a nested field
         # failure: with other parent-level errors present it aggregates into
         # MultipleValidationErrors instead of propagating unchanged.
