@@ -8,8 +8,9 @@ its schema as data through the `describe_fields()`, `iter_fields()`,
 plaintext secrets it holds through `iter_sensitive_values()`.
 
 `describe_fields()` returns the formatted, redacted `FieldDescription` rows
-`describe()` renders; `iter_fields()` returns raw typed `FieldSpec` leaves with
-the full `FieldInfo` for tooling that needs the declaration itself.
+`describe()` renders for the same options; `iter_fields()` returns raw typed
+`FieldSpec` leaves with the full `FieldInfo` for tooling that needs the
+declaration itself.
 
 Each instance also reports its load state through the read-only `is_loaded`
 boolean, its leaf-local `field_sources` mapping (each direct field's
@@ -19,8 +20,9 @@ did), and `fields_set`, the leaf fields an external source supplied. The four
 are visible inside `post_load()`, are committed atomically by `reload()`, and
 survive pickle round trips whenever the instance's field values are otherwise
 picklable. `field_env_vars` reports the alias that actually supplied each value
-on this instance; the aliases a field is declared to read are the schema's,
-reported by `FieldDescription.env_vars` on a `describe_fields()` row.
+on this instance; the aliases a leaf field is declared to read are the schema's,
+reported by `FieldDescription.env_vars` on a recursive `describe_fields()` row
+(or `FieldSpec.env_vars` from `iter_fields()`).
 
 `with_overrides()` derives an independent copy of a loaded instance with only
 the named fields changed, keeping untouched values and provenance and running

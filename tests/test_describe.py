@@ -1339,6 +1339,8 @@ class TestAssembledPathAliasAndExampleDocumentation:
                 example=_LONG_EXAMPLE_URL,
             )
 
+        for env_var in ("ASSEMBLED_TOKEN", "ASSEMBLED_LOG_DIR", "ASSEMBLED_ENDPOINT"):
+            monkeypatch.delenv(env_var, raising=False)
         monkeypatch.setenv("LEGACY_ASSEMBLED_TOKEN", "token-from-legacy-alias")
 
         config = AppConfig.load(read_dotfiles=False)

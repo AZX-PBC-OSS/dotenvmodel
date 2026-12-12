@@ -112,7 +112,10 @@ class FieldDescription:
     only the fixed-width ASCII table caps it, at render time.
 
     Attributes:
-        env_var: The primary environment variable name (with prefix applied).
+        env_var: For a loadable leaf row, the primary environment variable name
+            (with prefix applied). For an opaque nested-section row emitted by
+            `describe_fields(recursive=False)`, this is a display placeholder
+            for the section rather than an environment variable `load()` reads.
         field_name: The Python field name, or dotted path for a nested leaf.
         type_name: Human-readable type string (e.g., "list[str]").
         required: Whether the field is required.
@@ -126,9 +129,10 @@ class FieldDescription:
             column at its width, while Markdown, HTML, JSON, and dotenv keep
             the full text, escaping only the characters their own syntax would
             otherwise interpret.
-        fallback_aliases: The remaining env var names the field reads, in
-            declaration order after the primary `env_var`. Empty when the
-            field declares no fallback alias.
+        fallback_aliases: For a loadable leaf row, the remaining env var names
+            the field reads, in declaration order after the primary `env_var`.
+            Empty when the field declares no fallback alias, and always empty
+            on a shallow `recursive=False` nested-section placeholder row.
     """
 
     env_var: str
@@ -145,12 +149,18 @@ class FieldDescription:
 
     @property
     def env_vars(self) -> tuple[str, ...]:
-        """Every env var name this field reads, the primary name first.
+        """Primary and fallback env var names for a loadable leaf row.
 
-        These are the schema's class-level aliases, in declaration order. They
-        describe what `load()` would read for the field, not which name supplied
-        a particular loaded instance; see `DotEnvConfig.field_env_vars` for the
-        latter.
+        For a loadable leaf row, these are the schema's class-level aliases in
+        declaration order (primary first): they describe what `load()` would
+        read for that leaf, not which name supplied a particular loaded
+        instance (see `DotEnvConfig.field_env_vars` for runtime provenance).
+
+        For an opaque nested-section row emitted by
+        `describe_fields(recursive=False)`, this returns only the single-item
+        display placeholder `(self.env_var,)` rather than loadable environment
+        variable names. Use `DotEnvConfig.iter_fields()` or `env_var_names()`
+        when you need only loadable variables.
         """
         return (self.env_var, *self.fallback_aliases)
 

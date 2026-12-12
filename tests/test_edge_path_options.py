@@ -309,6 +309,18 @@ class TestTypedPathDefaults:
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 
+    def test_non_sensitive_existence_failure_propagates_unchanged(self) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(default=Path("/nonexistent/public-cert.pem"), require_exists=True)
+
+        def fail_exists(_self: Path) -> bool:
+            raise PermissionError("cannot stat /nonexistent/public-cert.pem")
+
+        with pytest.MonkeyPatch.context() as existence_failure:
+            existence_failure.setattr(Path, "exists", fail_exists)
+            with pytest.raises(PermissionError, match=r"cannot stat /nonexistent/public-cert\.pem"):
+                Config.load_from_dict({})
+
     def test_sensitive_resolution_failure_masks_warning(
         self,
         caplog: pytest.LogCaptureFixture,

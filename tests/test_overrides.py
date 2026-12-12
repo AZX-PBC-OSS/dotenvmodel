@@ -1692,23 +1692,30 @@ class TestProvenanceAndPostLoad:
         assert copy.section.field_sources["host"] == "override"
 
     def test_with_overrides_clears_the_winning_env_var_only_for_overridden_leaves(self) -> None:
-        config = _loaded_root()
+        config = Root.load_from_dict(
+            {
+                "OVR_NAME": "base",
+                "OVR_SECTION_PORT": "11",
+                "OVR_SECTION_HOST": "db.base",
+            }
+        )
 
-        copy = config.with_overrides({"section": {"host": "db.internal"}})
+        copy = config.with_overrides({"section": {"port": 22}})
 
         assert dict(copy.field_env_vars) == {"name": "OVR_NAME"}
         assert dict(copy.section.field_env_vars) == {
-            "port": "OVR_SECTION_PORT",
-            "host": None,
+            "port": None,
+            "host": "OVR_SECTION_HOST",
         }
-        # The copy never mutates the source's maps: every name the source
-        # loaded with is still there.
+        # Overriding an alias-backed leaf clears only the copy's map; the
+        # source keeps OVR_SECTION_PORT untouched, proving its dict is not mutated.
         assert dict(config.field_env_vars) == {"name": "OVR_NAME"}
         assert dict(config.section.field_env_vars) == {
             "port": "OVR_SECTION_PORT",
-            "host": None,
+            "host": "OVR_SECTION_HOST",
         }
         assert set(copy.field_env_vars) == set(copy.field_sources)
+        assert set(copy.section.field_env_vars) == set(copy.section.field_sources)
 
     def test_layered_load_override_reports_no_env_var_and_keeps_sibling_names(
         self, monkeypatch: pytest.MonkeyPatch

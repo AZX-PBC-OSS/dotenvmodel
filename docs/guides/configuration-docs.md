@@ -272,7 +272,7 @@ Pass `recursive=False` to stop at this class's own scalar fields. Unlike `descri
 
 ### Rendered Rows as Data
 
-`describe_fields()` returns the rows `describe()` renders, already formatted and redacted, so a tool can build its own page instead of parsing rendered text:
+`describe_fields()` returns the rows `describe()` renders for the same options, already formatted and redacted, so a tool can build its own page instead of parsing rendered text:
 
 ```python
 from dotenvmodel import FieldDescription
@@ -283,7 +283,7 @@ for row in AppConfig.describe_fields():
 # APP_OIDC_ISSUER str False ('APP_OIDC_ISSUER',)
 ```
 
-Each [`FieldDescription`][dotenvmodel.describe.formatters.FieldDescription] (importable from `dotenvmodel`) is immutable and hashable. It carries `env_var`, `field_name`, `type_name`, `required`, `default`, `description`, `constraints`, `separator`, `fallback_aliases`, `example`, and the derived `env_vars` listing every name the field reads, primary first. A sensitive field's default, choices, and type members are already masked, so a row can be logged or embedded without further redaction. `describe_fields(recursive=False)` emits one opaque row per nested section, matching `describe(recursive=False)`, and `truncate=True` bounds long descriptions, defaults, and constraints without touching `example`.
+Each [`FieldDescription`][dotenvmodel.describe.formatters.FieldDescription] (importable from `dotenvmodel`) is immutable and hashable; use `dataclasses.replace()` when a renderer or tool needs a modified copy of a row. It carries `env_var`, `field_name`, `type_name`, `required`, `default`, `description`, `constraints`, `separator`, `fallback_aliases`, `example`, and the derived `env_vars` property. On loadable leaf rows, `env_var`, `fallback_aliases`, and `env_vars` list every environment variable name the field reads, primary first. A sensitive field's default, choices, and type members are already masked, so a row can be logged or embedded without further redaction. `describe_fields(recursive=False)` emits one opaque row per nested section, matching `describe(recursive=False)` — on those shallow section rows, `env_var` and `env_vars` hold display placeholders rather than loadable environment variable names, and `fallback_aliases` is empty. `truncate=True` bounds long descriptions, defaults, and constraints without touching `example`.
 
 Four surfaces answer four different questions, and picking the wrong one either loses data or misleads:
 
@@ -291,10 +291,10 @@ Four surfaces answer four different questions, and picking the wrong one either 
 |---|---|
 | Which env vars would a load read, and what did the field declare? | `iter_fields()`, returning raw typed `FieldSpec` values with the full `FieldInfo` |
 | What does the documentation say for this field, formatted and redacted? | `describe_fields()`, returning `FieldDescription` rows |
-| Which aliases could this field read, per the schema? | `FieldDescription.env_vars` on a described row, or `FieldSpec.env_vars` on an introspection spec |
+| Which aliases could this leaf field read, per the schema? | `FieldDescription.env_vars` on a leaf row from `describe_fields()`, or `FieldSpec.env_vars` on an introspection spec |
 | Which alias actually supplied the value this instance holds? | `config.field_env_vars` on a loaded instance |
 
-The last two are not interchangeable. `FieldDescription.env_vars` and `FieldSpec.env_vars` are class-level declarations: they name every alias in priority order and say nothing about which one ran. `config.field_env_vars` is per-instance runtime provenance: one name per loaded leaf, or `None` when no environment variable supplied it, keyed exactly like `config.field_sources`.
+The last two are not interchangeable. `FieldDescription.env_vars` (for leaf rows) and `FieldSpec.env_vars` are class-level declarations: they name every alias in priority order and say nothing about which one ran. `config.field_env_vars` is per-instance runtime provenance: one name per loaded leaf, or `None` when no environment variable supplied it, keyed exactly like `config.field_sources`.
 
 ## Extracting Secret Values for Log Scrubbing
 
