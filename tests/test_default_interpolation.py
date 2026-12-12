@@ -31,27 +31,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import read_env_files
-
-
-def _assert_secret_absent_from_chain(exc: BaseException, secret: str) -> None:
-    """Walk the full __cause__/__context__ graph and assert *secret* never appears."""
-    seen: set[int] = set()
-    stack: list[BaseException] = [exc]
-    while stack:
-        current = stack.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        assert secret not in str(current)
-        value = getattr(current, "value", "")
-        assert secret not in str(value)
-        assert secret not in repr(value)
-        if current.__cause__ is not None:
-            stack.append(current.__cause__)
-        if current.__context__ is not None:
-            stack.append(current.__context__)
-    assert exc.__cause__ is None
-    assert exc.__context__ is None
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestInterpolateValueContract:
@@ -421,7 +401,9 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         assert "supersecret123" not in str(exc_info.value)
         assert "${SECRET_TOKEN}" in str(exc_info.value)
         assert "supersecret123" not in "".join(traceback.format_exception(exc_info.value))
-        _assert_secret_absent_from_chain(exc_info.value, "supersecret123")
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "supersecret123")
 
     def test_constraint_failure_does_not_leak_a_secret_pulled_in_by_a_template(
         self, tmp_path: Path
@@ -444,7 +426,9 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         assert "supersecret123" not in str(exc_info.value)
         assert "${SECRET_TOKEN}" in str(exc_info.value)
         assert "supersecret123" not in "".join(traceback.format_exception(exc_info.value))
-        _assert_secret_absent_from_chain(exc_info.value, "supersecret123")
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "supersecret123")
 
     @pytest.mark.parametrize("external_data", [{}, {"DB": ""}], ids=["missing", "empty"])
     @pytest.mark.parametrize("dsn_kind", ["postgres", "http", "redis"])
@@ -480,7 +464,9 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         assert "${DB_URL}" in str(exc_info.value)
         assert secret not in str(exc_info.value)
         assert secret not in "".join(traceback.format_exception(exc_info.value))
-        _assert_secret_absent_from_chain(exc_info.value, secret)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, secret)
 
     @pytest.mark.parametrize(
         ("case", "env_value", "leaked_fragment", "expected_template"),
@@ -530,7 +516,9 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         assert leaked_fragment not in exc_info.value.error_msg
         assert leaked_fragment not in str(exc_info.value)
         assert leaked_fragment not in "".join(traceback.format_exception(exc_info.value))
-        _assert_secret_absent_from_chain(exc_info.value, leaked_fragment)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, leaked_fragment)
 
     def test_list_template_coercion_failure_hides_resolved_elements(
         self, monkeypatch: pytest.MonkeyPatch

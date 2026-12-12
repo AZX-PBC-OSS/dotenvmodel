@@ -212,10 +212,12 @@ def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None
         if id(current) in seen:
             continue
         seen.add(id(current))
+        value = getattr(current, "value", "")
         for needle in needles:
             assert needle not in str(current)
             assert needle not in repr(current)
-            assert needle not in repr(getattr(current, "value", ""))
+            assert needle not in repr(value)
+            assert needle not in str(value)
             assert needle not in str(getattr(current, "error_msg", ""))
             assert needle not in str(getattr(current, "constraint", ""))
         if current.__cause__ is not None:

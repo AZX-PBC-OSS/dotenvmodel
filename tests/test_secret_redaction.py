@@ -1384,6 +1384,12 @@ class TestSecretStrExceptionChain:
 class TestSecretChainAssertionHelper:
     """Positive controls proving the shared chain helper traverses both links."""
 
+    def test_detects_password_in_raw_dsn_string_value(self) -> None:
+        error = TypeCoercionError("database_url", PostgresDsn(DSN), "clean error")
+
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(error, SECRET)
+
     def test_detects_secret_in_context_when_explicit_cause_is_clean(self) -> None:
         outer = ValueError("clean outer error")
         try:
