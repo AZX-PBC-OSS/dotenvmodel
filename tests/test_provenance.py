@@ -18,6 +18,7 @@ from typing import Any, Literal, get_args
 import pytest
 
 import dotenvmodel
+import dotenvmodel.config
 from dotenvmodel import DotEnvConfig, Field, FieldSource, SecretStr, ValidatorContext
 from dotenvmodel.exceptions import ConstraintViolationError, MissingFieldError, TypeCoercionError
 
@@ -103,6 +104,8 @@ def _write_env_file(directory: Path, content: str) -> None:
 class TestFieldSourceExport:
     def test_field_source_is_public_and_enumerates_every_origin(self) -> None:
         assert dotenvmodel.FieldSource is FieldSource
+        assert dotenvmodel.config.FieldSource is FieldSource
+        assert DotEnvConfig.__module__ == "dotenvmodel.config"
         assert "FieldSource" in dotenvmodel.__all__
         assert set(get_args(FieldSource)) == {
             "environ",

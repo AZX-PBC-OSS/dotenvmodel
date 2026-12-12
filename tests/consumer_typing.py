@@ -13,6 +13,7 @@ from types import MappingProxyType
 from typing import Literal
 
 import dotenvmodel
+import dotenvmodel.config
 from dotenvmodel import (
     DotEnvConfig,
     DotenvLayer,
@@ -20,6 +21,7 @@ from dotenvmodel import (
     Field,
     FieldDescription,
     FieldInfo,
+    FieldSource,
     HttpUrl,
     Json,
     LoadParams,
@@ -114,6 +116,15 @@ def described_rows() -> tuple[list[FieldDescription], tuple[str, ...]]:
 def winning_env_vars(config: Settings) -> Mapping[str, str | None]:
     """Read-only per-leaf provenance naming the winning env var."""
     return config.field_env_vars
+
+
+def winning_source(
+    config: Settings, field_name: str
+) -> tuple[FieldSource, dotenvmodel.config.FieldSource]:
+    """A leaf's provenance, typed through both public spellings of `FieldSource`."""
+    exported: FieldSource = config.field_sources[field_name]
+    qualified: dotenvmodel.config.FieldSource = config.field_sources[field_name]
+    return exported, qualified
 
 
 def scan_env_report(
