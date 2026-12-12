@@ -16,6 +16,7 @@ import dotenvmodel
 from dotenvmodel import (
     DotEnvConfig,
     DotenvLayer,
+    EnvScanReport,
     Field,
     FieldDescription,
     FieldInfo,
@@ -23,9 +24,12 @@ from dotenvmodel import (
     Json,
     LoadParams,
     SecretStr,
+    UnknownEnvVar,
     describe_configs,
+    find_unknown_env_vars,
     generate_env_example,
     get_env_var_name,
+    inspect_env_vars,
     read_env_file,
     resolve_load_params,
 )
@@ -110,6 +114,32 @@ def described_rows() -> tuple[list[FieldDescription], tuple[str, ...]]:
 def winning_env_vars(config: Settings) -> Mapping[str, str | None]:
     """Read-only per-leaf provenance naming the winning env var."""
     return config.field_env_vars
+
+
+def scan_env_report(
+    configs: Sequence[type[DotEnvConfig]],
+    values: Mapping[str, str],
+) -> tuple[
+    EnvScanReport,
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[UnknownEnvVar, ...],
+    list[UnknownEnvVar],
+]:
+    """Covariant inputs and typed buckets on `inspect_env_vars()` / `EnvScanReport`."""
+    report = inspect_env_vars(
+        configs,
+        read_dotfiles=False,
+        environ=values,
+        include_ignored_in_suggestions=True,
+    )
+    unknowns = find_unknown_env_vars(
+        [Settings, Database],
+        read_dotfiles=False,
+        environ=MappingProxyType(dict(values)),
+        include_ignored_in_suggestions=True,
+    )
+    return report, report.recognized, report.ignored, report.unknown, unknowns
 
 
 def loaded_values(config: Settings) -> tuple[str, str, dict[str, bool], str]:
