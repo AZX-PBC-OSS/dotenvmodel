@@ -617,6 +617,54 @@ class TestImmutability:
         assert copy.get_section().is_loaded is True
         assert config.section.port == 33
 
+    @pytest.mark.parametrize(
+        "retention",
+        ["default", "keyword-default", "function-attribute"],
+    )
+    def test_successful_hook_preserves_a_section_referenced_by_a_function(
+        self, retention: str
+    ) -> None:
+        class FunctionHolder(DotEnvConfig):
+            env_prefix = "OVR_SUCCESS_FUNCTION_"
+            remove: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                if not self.remove:
+                    return
+                captured = self.section
+                if retention == "default":
+
+                    def retrieve_with_default(section: Section = captured) -> Section:
+                        return section
+
+                    retrieve = retrieve_with_default
+                elif retention == "keyword-default":
+
+                    def retrieve_with_keyword_default(*, section: Section = captured) -> Section:
+                        return section
+
+                    retrieve = retrieve_with_keyword_default
+                else:
+
+                    def retrieve_with_attribute() -> Section:
+                        return cast(Section, retrieve_with_attribute.__dict__["section"])
+
+                    retrieve_with_attribute.__dict__["section"] = captured
+                    retrieve = retrieve_with_attribute
+                self.get_section = retrieve
+                del self.section
+
+        config = FunctionHolder.load_from_dict({"OVR_SECTION_PORT": "11"})
+
+        copy = config.with_overrides(remove=True)
+
+        retained = copy.get_section()
+        assert retained.port == 11
+        assert retained.host == "localhost"
+        assert retained.is_loaded is True
+        assert config.section.port == 11
+
     def test_nested_override_rejects_deleted_or_replaced_section(self) -> None:
         class DeletedSectionRoot(DotEnvConfig):
             env_prefix = "OVR_DEL_SEC_"
