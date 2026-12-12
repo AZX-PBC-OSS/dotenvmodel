@@ -263,6 +263,13 @@ class TestTypedPathDefaults:
         config = Config.load_from_dict({}, validate=False)
         assert config.log_dir == (Path.home() / "typed-unvalidated-logs").resolve()
 
+    def test_validate_false_still_enforces_require_exists(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(default=tmp_path / "missing-cert.pem", require_exists=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({}, validate=False)
+
     def test_sensitive_missing_default_masks_path_and_detaches_chain(self) -> None:
         secret_path = "/nonexistent/typed-default-secret/cert.pem"
 
@@ -276,6 +283,28 @@ class TestTypedPathDefaults:
                 Config.load_from_dict({})
 
         assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_sensitive_existence_failure_masks_path_and_detaches_chain(self) -> None:
+        secret_path = "/nonexistent/typed-default-secret/permission-denied.pem"
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(default=Path(secret_path), require_exists=True, sensitive=True)
+
+        def fail_exists(_self: Path) -> bool:
+            raise OSError(f"permission denied for {secret_path}")
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.MonkeyPatch.context() as existence_failure:
+                existence_failure.setattr(Path, "exists", fail_exists)
+                with pytest.raises(TypeCoercionError) as exc_info:
+                    Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path, "permission denied")
         assert exc_info.value.value == "**********"
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None

@@ -108,8 +108,8 @@ class FieldDescription:
     renderings, and hashable so callers can group or cache rows safely.
 
     Every value is already display-ready: a sensitive field's default, choices,
-    and type members are masked. The one value kept at its declared length is
-    `example`; only the fixed-width ASCII table caps it, at render time.
+    and type members are masked. A declared `example` keeps its full length;
+    only the fixed-width ASCII table caps it, at render time.
 
     Attributes:
         env_var: The primary environment variable name (with prefix applied).

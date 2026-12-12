@@ -949,7 +949,8 @@ def _resolve_default_value(
         report the template in place of the resolution.
 
     Raises:
-        TypeCoercionError: If a str default does not coerce to the field type.
+        TypeCoercionError: If a str default does not coerce to the field type,
+            or a typed Path default fails its existence check.
     """
     template: str | None = None
     value = field_info.get_default()

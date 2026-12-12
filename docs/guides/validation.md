@@ -544,9 +544,7 @@ logger = logging.getLogger(__name__)
 
 
 class ServiceConfig(DotEnvConfig):
-    api_key: str = Field(
-        default="development-key", alias=("SERVICE_API_KEY", "LEGACY_API_KEY")
-    )
+    api_key: str = Field(default="development-key", alias=("SERVICE_API_KEY", "LEGACY_API_KEY"))
 
     def post_load(self) -> None:
         if "api_key" not in self.fields_set:

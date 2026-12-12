@@ -19,7 +19,7 @@ import pytest
 
 import dotenvmodel
 from dotenvmodel import DotEnvConfig, Field, FieldSource, SecretStr, ValidatorContext
-from dotenvmodel.exceptions import ConstraintViolationError, MissingFieldError
+from dotenvmodel.exceptions import ConstraintViolationError, MissingFieldError, TypeCoercionError
 
 
 class Section(DotEnvConfig):
@@ -330,6 +330,15 @@ class TestWinningEnvVarProvenance:
             AliasedHost.load_from_dict({})
 
         assert exc_info.value.env_var_name == "PROV_DIAG_PRIMARY_HOST"
+
+    def test_invalid_bare_field_name_fallback_keeps_primary_name_error_diagnostics(self) -> None:
+        class AliasedPort(DotEnvConfig):
+            port: int = Field(alias=("PROV_DIAG_PRIMARY_PORT", "PROV_DIAG_LEGACY_PORT"))
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            AliasedPort.load_from_dict({"port": "not-an-integer"})
+
+        assert exc_info.value.env_var_name == "PROV_DIAG_PRIMARY_PORT"
 
     def test_override_reports_no_env_var(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _clear_aliased_env(monkeypatch)

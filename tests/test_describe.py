@@ -24,7 +24,6 @@ from dotenvmodel import (
 )
 from dotenvmodel.describe import FieldDescription, describe_class, describe_single
 from dotenvmodel.describe.formatters import (
-    MAX_WIDTHS,
     TRUNCATE_THRESHOLD_MEDIUM,
     format_constraints,
     format_default,
@@ -1217,6 +1216,8 @@ class TestExampleColumn:
 
 
 _LONG_EXAMPLE_URL = "https://api.example.com/v1/" + "region/" * 4 + "resource"
+# A 25-character table cell retains 22 characters plus the ellipsis.
+_TABLE_EXAMPLE_PREFIX = _LONG_EXAMPLE_URL[:22]
 _LONG_EXAMPLE_DESCRIPTION = "Endpoint used by the primary upstream service " + "x" * 20
 _LONG_EXAMPLE_DEFAULT = "https://defaults.example.com/" + "y" * 30
 _LONG_EXAMPLE_REGEX = "^https://" + "a" * 40 + "$"
@@ -1248,6 +1249,7 @@ class TestExampleTruncationContract:
             ("table", True, True),
             ("table", False, False),
             ("markdown", None, True),
+            ("markdown", True, True),
             ("markdown", False, False),
             ("html", None, False),
             ("html", True, True),
@@ -1261,6 +1263,7 @@ class TestExampleTruncationContract:
             "table-truncate",
             "table-full",
             "markdown-default",
+            "markdown-truncate",
             "markdown-full",
             "html-default",
             "html-truncate",
@@ -1280,7 +1283,7 @@ class TestExampleTruncationContract:
 
         if output_format == "table" and values_truncated:
             assert _LONG_EXAMPLE_URL not in output
-            assert f"{_LONG_EXAMPLE_URL[: MAX_WIDTHS[6] - 3]}..." in output
+            assert f"{_TABLE_EXAMPLE_PREFIX}..." in output
         else:
             assert _LONG_EXAMPLE_URL in output
 
@@ -1376,7 +1379,7 @@ class TestAssembledPathAliasAndExampleDocumentation:
         assert "logs/app" in env_example
         assert "fallback_aliases=LEGACY_ASSEMBLED_TOKEN" in env_example
         assert _LONG_EXAMPLE_URL not in table
-        assert f"{_LONG_EXAMPLE_URL[: MAX_WIDTHS[6] - 3]}..." in table
+        assert f"{_TABLE_EXAMPLE_PREFIX}..." in table
         assert _LONG_EXAMPLE_URL in markdown
         assert _LONG_EXAMPLE_URL in env_example
 
