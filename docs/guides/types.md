@@ -879,6 +879,15 @@ strings inside collections (`list[SecretStr]`, `dict[str, HttpUrl]`, and so on)
 construct the declared `SecretStr` or `BaseDsn` instances safely so
 `model_validate_json(model.model_dump_json())` round-trips cleanly.
 
+An already-loaded config instance is accepted by identity: validation returns
+the same object without reloading it, reading a dotfile, or re-running
+`post_load()`. A config instance that was never loaded — a bare `Database()`,
+or a loaded root whose declared nested section was replaced with an unloaded
+one — is rejected with a `pydantic.ValidationError` naming the instance or the
+dotted path of the unloaded nested section (for example
+`nested section 'database.credentials' is not loaded`), because an unloaded
+instance's fields are unpopulated placeholders rather than configuration.
+
 Serialization depends on the mode:
 
 - `model_dump(mode="python")` returns a dict of field values, preserving
@@ -904,7 +913,12 @@ A `DotEnvModelError` raised while loading the config becomes a
 diagnostic naming the Python field key, and Pydantic's echoed `input_value` is
 a value-free placeholder rather than the mapping. An exception dotenvmodel does
 not translate — a programming error inside `post_load()`, for example —
-propagates unchanged.
+propagates unchanged. The same placeholder covers a rejected config instance:
+every config mapping and config instance this hook receives is echoed as
+`<redacted config mapping>` or `<redacted config instance>`, so a rejected
+instance's field values — including a plaintext secret held in a plain `str`
+field — never appear in the message, `errors()`, `json()`, or an exception
+chain.
 
 Every error these hooks raise replaces the input Pydantic would echo with the
 shared mask, so a rejected `SecretStr` or DSN value never appears in
@@ -925,7 +939,11 @@ hook has succeeded, and Pydantic reports it against the input the model itself
 received, exactly as it does for Pydantic's own `SecretStr`. Such a model owns
 that echo: declare `ConfigDict(hide_input_in_errors=True)` to keep it out of
 the rendered message, and read `errors()` / `json()` with
-`include_input=False` when the structured form is logged.
+`include_input=False` when the structured form is logged. A non-config sibling
+in a host-declared union has the same ownership boundary: in `Config | int`,
+for example, every config branch redacts its own input, but the `int` branch
+receives the original mapping or instance and may render its values. Apply the
+same host configuration and structured-error filtering when using such unions.
 
 ---
 

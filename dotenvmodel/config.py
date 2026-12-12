@@ -1057,7 +1057,7 @@ def _check_unknown_env_vars(
         cls: The root config class whose policy and `extra_policy_scope` govern
             this load. The scope selects which layers are checked and never
             changes value loading.
-        env_source: The dict of a `load_from_dict()` call, else None.
+        env_source: The mapping of a `load_from_dict()` call, else None.
         dotenv_layer: The merged dotfile layer, or None when the load has no
             file layer (a dict load).
         read_environ: Whether `os.environ` joins the candidate set — an
@@ -1596,7 +1596,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         env_var_name: str,
         *,
         raw_source: FieldSource,
-        env_source: builtins.dict[str, str] | None = None,
+        env_source: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
         dotenv_layer: DotenvLayer | None = None,
@@ -2092,7 +2092,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         override_value: object,
         env_var_name: str,
         *,
-        env_source: builtins.dict[str, str] | None,
+        env_source: Mapping[str, str] | None,
         validate: bool,
         dotenv_layer: DotenvLayer | None,
         override: bool,
@@ -2274,7 +2274,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
     def _load_fields(
         self,
-        env_source: dict[str, str] | None,
+        env_source: Mapping[str, str] | None,
         *,
         validate: bool = True,
         dotenv_layer: DotenvLayer | None = None,
@@ -2290,8 +2290,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         """Process all fields from the given source, setting attributes on self.
 
         Args:
-            env_source: If None, reads from environment variables. If a dict,
-                reads from the dict (for load_from_dict / testing).
+            env_source: If None, reads from environment variables. If a
+                mapping (a dict, `MappingProxyType`, or any other `Mapping`),
+                reads from it without copying or mutating it
+                (for load_from_dict / testing).
             validate: Whether to perform validation (default True). Also
                 gates `extra_policy` enforcement: a `validate=False` load
                 neither warns about nor rejects unknown keys.
@@ -3306,7 +3308,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
     @classmethod
     def load_from_dict(
         cls,
-        data: dict[str, str],
+        data: Mapping[str, str],
         *,
         validate: bool = True,
     ) -> Self:
@@ -3322,25 +3324,28 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Note:
             `load_from_dict()` has no `read_dotfiles` / `read_environ`
-            knobs: its values come from the dict, and a string default's
+            knobs: its values come from the mapping, and a string default's
             `${VAR}` template resolves against `os.environ` — the documented
             behavior, kept unchanged. Callers wanting a hermetic template
             load should use `load(read_dotfiles=False, read_environ=False)`
             instead.
 
         Args:
-            data: Dictionary mapping environment variable names (or field names) to
-                string values. Keys can be either an env var name (e.g., "DATABASE_URL",
-                including any declared fallback alias) or the field name (e.g.,
-                "database_url") — a field's declared aliases are consulted in
-                declaration order before its field name. For a config with nested
-                sections, key nested overrides by their emitted leaf env var names
-                (e.g., "APP_OIDC_PORT"); dotted identities such as "oidc.port" (as
-                published in describe() output) and a nested section's own env var
-                (e.g., "APP_OIDC" as emitted by recursive=False describe output) are
+            data: Mapping of environment variable names (or field names) to
+                string values. Any `Mapping` is accepted and is read in place,
+                never copied or mutated. Keys can be either an env var name
+                (e.g., "DATABASE_URL", including any declared fallback alias)
+                or the field name (e.g., "database_url") — a field's declared
+                aliases are consulted in declaration order before its field
+                name. For a config with nested sections, key nested overrides
+                by their emitted leaf env var names (e.g., "APP_OIDC_PORT");
+                dotted identities such as "oidc.port" (as published in
+                describe() output) and a nested section's own env var (e.g.,
+                "APP_OIDC" as emitted by recursive=False describe output) are
                 not accepted keys and are silently ignored. A bare field name
                 ("port") resolves independently in the parent and every nested
-                section, so it can set the same field name in more than one section
+                section, so it can set the same field name in more than one
+                section
             validate: Whether to perform validation (default True). Set to False
                 to skip validation for performance or testing edge cases
 
@@ -3348,7 +3353,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Instance of the config class with all fields populated
 
         Raises:
-            MissingFieldError: If a required field is missing from the dict
+            MissingFieldError: If a required field is missing from the mapping
             TypeCoercionError: If a value cannot be coerced to the field type
             ConstraintViolationError: If a value fails validation constraints
             UnknownFieldError: If `extra_policy="forbid"` finds an unknown key

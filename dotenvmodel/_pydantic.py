@@ -21,6 +21,7 @@ form (see the Pydantic integration notes in ``docs/guides/types.md``).
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import Mapping
 from decimal import Decimal
 from enum import Enum
@@ -95,21 +96,24 @@ class _RedactedTextInput(str):
 
 
 class _RedactedConfigInput:
-    """A config mapping whose displayed form hides every field value.
+    """A config mapping or instance whose displayed form hides every field value.
 
     A failed config validation is reported by Pydantic with the ``input`` it
-    received. The mapping can hold plaintext secrets (a ``str`` field declared
-    ``sensitive=True``, for example), so validation runs on this wrapper and
-    Pydantic echoes a value-free placeholder instead of the mapping.
+    received. Either shape can hold plaintext secrets (a ``str`` field declared
+    ``sensitive=True``, or any field a caller assigned before loading), so
+    validation runs on this wrapper and Pydantic echoes a value-free placeholder
+    instead of the mapping or the instance's ``repr``. ``raw`` holds the real
+    input only for the duration of one validation.
     """
 
-    __slots__ = ("raw",)
+    __slots__ = ("_label", "raw")
 
-    def __init__(self, raw: Mapping[str, object]) -> None:
+    def __init__(self, raw: object, *, label: str = "<redacted config mapping>") -> None:
         self.raw = raw
+        self._label = label
 
     def __repr__(self) -> str:
-        return "<redacted config mapping>"
+        return self._label
 
 
 def _construct_secret_str(cls: type[SecretStr], value: object) -> SecretStr:
@@ -260,6 +264,63 @@ def _is_missing_section_error(exc: MissingFieldError) -> bool:
         return resolve_nested_section(exc.field_type) is not None
     except TypeAliasResolutionError:
         return False
+
+
+def _validate_loaded_instance(
+    instance: DotEnvConfig,
+    *,
+    root_cls: type[DotEnvConfig],
+    path: tuple[str, ...],
+    seen: set[int],
+) -> None:
+    """Reject an unloaded config instance or an unloaded declared nested section.
+
+    Only the internal ``_loaded`` flag is consulted: a subclass may declare a
+    schema field named ``is_loaded``, which shadows the public property.
+
+    The walk follows the class's declared nested sections rather than the
+    instance's attributes, so ``None`` for an optional section and any other
+    non-section value are simply not descended into. ``seen`` holds the ids of
+    the instances already visited, so a section graph that references itself
+    terminates instead of recursing without bound.
+    """
+    child: object = _MISSING
+    try:
+        instance_id = id(instance)
+        if instance_id in seen:
+            return
+        seen.add(instance_id)
+        if not instance._loaded:
+            if not path:
+                name = type(instance).__name__
+                _raise_without_context(
+                    ValueError(
+                        f"{name} instance is not loaded; load it with {name}.load() or "
+                        f"{name}.load_from_dict(), or pass a configuration mapping"
+                    )
+                )
+            _raise_without_context(
+                ValueError(
+                    f"{root_cls.__name__} nested section {'.'.join(path)!r} is not loaded; "
+                    "load it before passing it to Pydantic"
+                )
+            )
+        for field_name, (field_type, _field_info) in type(instance)._fields.items():
+            section = resolve_nested_section(field_type)
+            if section is None:
+                continue
+            section_cls, _optional = section
+            child = getattr(instance, field_name, _MISSING)
+            if isinstance(child, section_cls):
+                _validate_loaded_instance(
+                    child,
+                    root_cls=root_cls,
+                    path=(*path, field_name),
+                    seen=seen,
+                )
+    finally:
+        # Pydantic retains these traceback frames in its structured error.
+        del instance, child
 
 
 def _format_mapping_load_error(exc: DotEnvModelError) -> str:
@@ -433,22 +494,35 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
     ``pydantic.ValidationError``) with a mapping-oriented, already-redacted
     diagnostic; other exceptions, including programming errors in
     ``post_load()``, propagate.
+
+    A ``cls`` instance is accepted by identity, without reloading it or re-running
+    ``post_load()``, once it and every present declared nested section are loaded.
+    An unloaded instance is rejected with a secret-free diagnostic naming the
+    instance or the dotted path of the unloaded nested section, because a bare
+    instance's fields are unpopulated placeholders rather than configuration.
     """
     from pydantic_core import core_schema
+
+    from dotenvmodel.config import DotEnvConfig
 
     input_schema, output_schema, ser_schema, _has_required = _config_typed_dict_schemas(
         cls, handler, ancestors=(cls,)
     )
 
     def redact_input(value: object) -> object:
-        if isinstance(value, cls) or not isinstance(value, Mapping):
-            return value
-        return _RedactedConfigInput(value)
+        # Another config class's union branch must not echo this instance either.
+        if isinstance(value, DotEnvConfig):
+            return _RedactedConfigInput(value, label="<redacted config instance>")
+        if isinstance(value, Mapping):
+            return _RedactedConfigInput(value)
+        return value
 
     def validate(input_value: object) -> DotEnvConfig:
         data = input_value.raw if isinstance(input_value, _RedactedConfigInput) else input_value
+        normalized: dict[str, object] | None = None
         try:
             if isinstance(data, cls):
+                _validate_loaded_instance(data, root_cls=type(data), path=(), seen=set())
                 return data
             if not isinstance(data, Mapping):
                 _raise_without_context(
@@ -464,7 +538,14 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
                 validated_overrides(cls, data, subject="pydantic validation")
             except (TypeError, ValueError) as exc:
                 _raise_without_context(ValueError(str(exc)))
-            normalized = _normalize_mapping_for_load(cls, data)
+            try:
+                normalized = _normalize_mapping_for_load(cls, data)
+            except Exception as exc:
+                # The first traceback frame is this still-executing validator.
+                # Clear every unwound normalization frame, including hidden
+                # comprehension frames, before Pydantic retains the error.
+                traceback.clear_frames(exc.__traceback__.tb_next if exc.__traceback__ else None)
+                raise
             try:
                 return cls.load(
                     env="dev",
@@ -480,6 +561,8 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
         finally:
             if isinstance(input_value, _RedactedConfigInput):
                 del input_value.raw
+            # The wrapper and derived mapping are traceback locals too.
+            del data, normalized
 
     return core_schema.chain_schema(
         [

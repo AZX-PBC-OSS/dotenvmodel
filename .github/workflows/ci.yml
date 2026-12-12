@@ -158,6 +158,19 @@ jobs:
           uv pip install --python test-env/bin/python dist/*.whl
           cd /tmp && $GITHUB_WORKSPACE/test-env/bin/python -c "import dotenvmodel, importlib.metadata; meta = importlib.metadata.version('dotenvmodel'); assert dotenvmodel.__version__ == meta, f'{dotenvmodel.__version__} != {meta}'; print(meta)"
 
+      - name: Type check consumer against wheel
+        run: |
+          set -euo pipefail
+          # Check from outside the workspace so only the wheel installed into
+          # test-env above can satisfy the imports; no network is touched.
+          consumer_dir="$(mktemp -d)"
+          trap 'rm -rf "$consumer_dir"' EXIT
+          cp tests/consumer_typing.py "$consumer_dir/consumer.py"
+          printf '{"include":["consumer.py"],"typeCheckingMode":"strict","pythonVersion":"3.12"}\n' > "$consumer_dir/pyrightconfig.json"
+          cd "$consumer_dir"
+          "$GITHUB_WORKSPACE/.venv/bin/pyright" --project pyrightconfig.json --pythonpath "$GITHUB_WORKSPACE/test-env/bin/python" --warnings
+          "$GITHUB_WORKSPACE/.venv/bin/ty" check --project . --python "$GITHUB_WORKSPACE/test-env/bin/python" --error-on-warning consumer.py
+
       - name: Test installation from source distribution
         run: |
           uv venv test-src-env

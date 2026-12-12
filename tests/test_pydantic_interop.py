@@ -105,6 +105,23 @@ FLAT_INPUT = {
 }
 
 
+def _assert_traceback_does_not_retain(error: BaseException, value: object) -> None:
+    traceback = error.__traceback__
+    while traceback is not None:
+        assert all(local is not value for local in traceback.tb_frame.f_locals.values())
+        traceback = traceback.tb_next
+
+
+def _assert_traceback_omits(error: BaseException, *needles: str) -> None:
+    traceback = error.__traceback__
+    assert traceback is not None
+    while traceback is not None:
+        frame_locals = repr(traceback.tb_frame.f_locals)
+        for needle in needles:
+            assert needle not in frame_locals
+        traceback = traceback.tb_next
+
+
 class TestSecretStrInterop:
     """`SecretStr` keeps its wrapper in Python mode and masks every JSON surface."""
 
@@ -827,6 +844,90 @@ class TestDotEnvConfigInterop:
         assert "a-plain-secret" not in serialized_error
         assert "section-secret" not in serialized_error
 
+    def test_mapping_error_traceback_does_not_retain_sensitive_values(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {**FLAT_INPUT, "endpoint": "not-a-url"}})
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "s3cr3t-api-key", "a-plain-secret", "section-secret")
+
+    def test_mapping_normalization_error_does_not_retain_other_sensitive_values(self) -> None:
+        class Config(DotEnvConfig):
+            scopes: list[SecretStr] = Field(default_factory=list)
+            endpoints: list[HttpUrl] = Field(default_factory=list)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {
+                    "cfg": {
+                        "scopes": ["valid-scope-secret"],
+                        "endpoints": ["http://user:invalid-dsn-secret@example.com:notaport"],
+                    }
+                }
+            )
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "valid-scope-secret")
+
+    def test_nested_normalization_error_does_not_retain_other_sensitive_values(self) -> None:
+        class Credentials(DotEnvConfig):
+            password: SecretStr = Field()
+            endpoints: list[HttpUrl] = Field()
+
+        class Config(DotEnvConfig):
+            credentials: Credentials = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate(
+                {
+                    "cfg": {
+                        "credentials": {
+                            "password": "valid-nested-secret",
+                            "endpoints": ["http://user:invalid-dsn-secret@example.com:notaport"],
+                        }
+                    }
+                }
+            )
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "valid-nested-secret")
+
+    def test_collection_normalization_error_does_not_retain_earlier_sensitive_items(
+        self,
+    ) -> None:
+        class Config(DotEnvConfig):
+            scopes: list[list[SecretStr]] = Field()
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {"scopes": [["valid-scope-secret"], [b"invalid-scope"]]}})
+
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_omits(context_error, "valid-scope-secret")
+
     def test_cyclic_section_schema_generation_terminates(self) -> None:
         class Model(BaseModel):
             cfg: _CyclicSectionA
@@ -1119,6 +1220,296 @@ class TestDotEnvConfigInterop:
             read_environ=False,
             load_local=False,
         )
+
+
+class TestLoadedInstanceRequirement:
+    """An embedded config instance must be loaded, and never echoed when it is not."""
+
+    def test_unloaded_root_instance_is_rejected_without_echoing_its_values(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field()
+            port: int = Field(default=8000)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        # A bare instance holds unpopulated placeholders; a value assigned by
+        # hand stays on an instance that was never loaded.
+        unloaded = Config()
+        unloaded.api_key = "sk-live-example"
+
+        try:
+            raise ValueError("ambient-secret")
+        except ValueError:
+            with pytest.raises(ValidationError) as exc_info:
+                Model.model_validate({"cfg": unloaded})
+
+        message = str(exc_info.value)
+        assert "Config instance is not loaded" in message
+        assert "Config.load()" in message
+        assert "Config.load_from_dict()" in message
+        assert "configuration mapping" in message
+        assert_secret_absent_from_chain(exc_info.value, "sk-live-example", "ambient-secret")
+        error = exc_info.value.errors()[0]
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+        _assert_traceback_does_not_retain(context_error, unloaded)
+        error_input = error["input"]
+        assert repr(error_input) == "<redacted config instance>"
+        assert not hasattr(error_input, "raw")
+        assert "sk-live-example" not in exc_info.value.json()
+
+    def test_unloaded_instance_is_redacted_across_config_union_branches(self) -> None:
+        class Primary(DotEnvConfig):
+            api_key: str = Field(default="")
+
+        class Secondary(DotEnvConfig):
+            port: int = Field(default=1)
+
+        class Model(BaseModel):
+            cfg: Primary | Secondary
+
+        unloaded = Primary()
+        unloaded.api_key = "union-secret"
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": unloaded})
+
+        assert_secret_absent_from_chain(exc_info.value, "union-secret")
+        assert "union-secret" not in exc_info.value.json()
+        errors = exc_info.value.errors()
+        assert len(errors) == 2
+        for error in errors:
+            context = error.get("ctx")
+            assert isinstance(context, dict)
+            context_error = context.get("error")
+            assert isinstance(context_error, ValueError)
+            _assert_traceback_does_not_retain(context_error, unloaded)
+            error_input = error["input"]
+            assert repr(error_input) == "<redacted config instance>"
+            assert not hasattr(error_input, "raw")
+
+    def test_loaded_instance_is_accepted_across_config_union_branches(self) -> None:
+        class Primary(DotEnvConfig):
+            name: str = Field(default="primary")
+
+        class Secondary(DotEnvConfig):
+            port: int = Field(default=1)
+
+        class Model(BaseModel):
+            cfg: Primary | Secondary
+
+        loaded = Secondary.load_from_dict({"PORT": "9000"})
+
+        model = Model.model_validate({"cfg": loaded})
+
+        assert isinstance(model.cfg, Secondary)
+        assert model.cfg is loaded
+        assert model.cfg.port == 9000
+
+    def test_host_hide_input_in_errors_covers_mixed_union_branches(self) -> None:
+        class Config(DotEnvConfig):
+            api_key: str = Field(default="")
+
+        class Model(BaseModel):
+            model_config = ConfigDict(hide_input_in_errors=True)
+            cfg: Config | int
+
+        unloaded = Config()
+        unloaded.api_key = "mixed-union-secret"
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": unloaded})
+
+        assert_secret_absent_from_chain(exc_info.value, "mixed-union-secret")
+        assert "mixed-union-secret" not in exc_info.value.json(include_input=False)
+        assert "mixed-union-secret" not in repr(exc_info.value.errors(include_input=False))
+
+    def test_unloaded_nested_section_is_rejected_with_its_dotted_path(self) -> None:
+        class Telemetry(DotEnvConfig):
+            endpoint: str = Field(default="http://localhost:4317")
+
+        class Platform(DotEnvConfig):
+            telemetry: Telemetry = Field(default_factory=Telemetry)
+
+        class Config(DotEnvConfig):
+            api_key: str = Field()
+            platform: Platform = Field(default_factory=Platform)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        loaded = Config.load_from_dict({"api_key": "sk-live-example"})
+        unloaded_section = Telemetry()
+        loaded.platform.telemetry = unloaded_section
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": loaded})
+
+        message = str(exc_info.value)
+        assert "Config nested section 'platform.telemetry' is not loaded" in message
+        assert "load it before passing it to Pydantic" in message
+        # The rejected root held a plaintext secret in a plain `str` field, which
+        # its own repr renders verbatim.
+        assert_secret_absent_from_chain(exc_info.value, "sk-live-example")
+        context = exc_info.value.errors()[0].get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        _assert_traceback_does_not_retain(context_error, loaded)
+        _assert_traceback_does_not_retain(context_error, unloaded_section)
+        error_input = exc_info.value.errors()[0]["input"]
+        assert repr(error_input) == "<redacted config instance>"
+        assert not hasattr(error_input, "raw")
+        assert "sk-live-example" not in exc_info.value.json()
+
+    def test_unloaded_optional_section_instance_is_rejected(self) -> None:
+        class Cache(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        class Config(DotEnvConfig):
+            cache: Cache | None = Field(default=None)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        loaded = Config.load_from_dict({})
+        assert loaded.cache is None
+        loaded.cache = Cache()
+
+        with pytest.raises(ValidationError, match="nested section 'cache' is not loaded"):
+            Model.model_validate({"cfg": loaded})
+
+    def test_optional_none_and_non_section_values_are_not_walked(self) -> None:
+        class Cache(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        class Config(DotEnvConfig):
+            labels: dict[str, str] = Field(default_factory=dict)
+            cache: Cache | None = Field(default=None)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        inactive = Model.model_validate({"cfg": {"labels": {"team": "core"}}}).cfg
+        assert inactive.cache is None
+        assert inactive.labels == {"team": "core"}
+
+        # A dict-valued leaf is not a nested section: it is neither walked nor
+        # mistaken for an unloaded section instance.
+        assert Model.model_validate({"cfg": inactive}).cfg is inactive
+
+        # Post-load mutation is otherwise outside this boundary's remit. A
+        # non-section value in a declared section slot is skipped, not rejected.
+        inactive.cache = {"host": "cache.internal"}  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
+        assert Model.model_validate({"cfg": inactive}).cfg is inactive
+
+    def test_a_field_named_is_loaded_does_not_decide_the_loaded_state(self) -> None:
+        class Config(DotEnvConfig):
+            is_loaded: bool = Field(default=False)  # pyright: ignore[reportIncompatibleMethodOverride]
+            port: int = Field(default=1)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        loaded = Config.load_from_dict({})
+        assert loaded.is_loaded is False
+        assert Model.model_validate({"cfg": loaded}).cfg is loaded
+
+        unloaded = Config()
+        # The shadowing field claims a loaded instance; the load state is separate.
+        unloaded.is_loaded = True
+
+        with pytest.raises(ValidationError, match="Config instance is not loaded"):
+            Model.model_validate({"cfg": unloaded})
+
+    def test_nested_section_field_named_is_loaded_does_not_decide_loaded_state(self) -> None:
+        class SectionWithShadowingField(DotEnvConfig):
+            is_loaded: bool = Field(default=False)  # pyright: ignore[reportIncompatibleMethodOverride]
+
+        class Config(DotEnvConfig):
+            section: SectionWithShadowingField = Field(default_factory=SectionWithShadowingField)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        loaded = Config.load_from_dict({})
+        assert loaded.section.is_loaded is False
+        model = Model.model_validate({"cfg": loaded})
+        assert model.cfg is loaded
+        assert model.cfg.section is loaded.section
+
+        unloaded = SectionWithShadowingField()
+        unloaded.is_loaded = True
+        loaded.section = unloaded
+
+        with pytest.raises(ValidationError, match="nested section 'section' is not loaded"):
+            Model.model_validate({"cfg": loaded})
+
+    def test_self_referential_section_graph_terminates(self) -> None:
+        class Node(DotEnvConfig):
+            name: str = Field(default="node")
+
+        class Branch(Node):
+            child: Node | None = Field(default=None)
+
+        class Model(BaseModel):
+            cfg: Branch
+
+        # A section annotated with a base class can hold a subclass that declares
+        # that same section, so a loaded graph can legitimately reference itself.
+        branch = Branch.load_from_dict({})
+        branch.child = branch
+
+        assert Model.model_validate({"cfg": branch}).cfg is branch
+
+    def test_loaded_instance_passes_through_by_identity_without_reloading(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        post_load_calls: list[int] = []
+
+        class Config(DotEnvConfig):
+            env_prefix = "PYD_LOADED_IDENTITY_"
+            port: int = Field(default=1)
+
+            def post_load(self) -> None:
+                post_load_calls.append(self.port)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        monkeypatch.delenv("PYD_LOADED_IDENTITY_PORT", raising=False)
+        config = Config.load(read_dotfiles=False)
+        assert post_load_calls == [1]
+
+        # A reload during validation would pick up this value and run the hook again.
+        monkeypatch.setenv("PYD_LOADED_IDENTITY_PORT", "9")
+
+        assert Model.model_validate({"cfg": config}).cfg is config
+        assert config.port == 1
+        assert post_load_calls == [1]
+
+    def test_mapping_with_a_bare_nested_instance_is_rejected_without_echoing_values(self) -> None:
+        class Model(BaseModel):
+            cfg: FlatConfig
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {**FLAT_INPUT, "section": Section()}})
+
+        message = str(exc_info.value)
+        assert "override for nested section 'section'" in message
+        assert "must be a mapping of field names, got Section" in message
+        assert_secret_absent_from_chain(
+            exc_info.value, "s3cr3t-api-key", "a-plain-secret", "section-secret"
+        )
+        error_input = exc_info.value.errors()[0]["input"]
+        assert repr(error_input) == "<redacted config mapping>"
+        assert not hasattr(error_input, "raw")
+        assert "s3cr3t-api-key" not in exc_info.value.json()
 
 
 class ObservabilitySettings(DotEnvConfig):

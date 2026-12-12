@@ -1,7 +1,8 @@
 """Tests for Field constraint declaration and ge/le/gt/lt enforcement."""
 
 import math
-from collections.abc import Callable
+from collections import UserList
+from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum
@@ -12,6 +13,7 @@ import pytest
 
 from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, HttpUrl, Json, SecretStr
 from dotenvmodel.fields import FieldInfo
+from tests.conftest import assert_secret_absent_from_chain
 
 type ReleaseDate = date
 type RatioSetting = float
@@ -631,6 +633,79 @@ class TestFiniteDeclarationValidation:
         assert "finite=False" in repr(FieldInfo(finite=False))
         assert "finite=True" in repr(FieldInfo(finite=True))
         assert "finite" not in repr(FieldInfo())
+
+
+class TestChoicesDeclaration:
+    """`Field(choices=...)` accepts any sequence and snapshots it into a list."""
+
+    @pytest.mark.parametrize(
+        "choices",
+        [
+            pytest.param(None, id="none"),
+            pytest.param(["dev", "prod"], id="list"),
+            pytest.param(("dev", "prod"), id="tuple"),
+            pytest.param(range(2), id="range"),
+            pytest.param(UserList(["dev", "prod"]), id="custom-sequence"),
+        ],
+    )
+    def test_accepted_sequences_are_snapshotted_into_a_list(
+        self, choices: Sequence[Any] | None
+    ) -> None:
+        field_info = Field(choices=choices)
+
+        if choices is None:
+            assert field_info.choices is None
+        else:
+            assert field_info.choices == list(choices)
+            assert isinstance(field_info.choices, list)
+
+    def test_snapshot_is_isolated_from_later_mutation_of_the_declared_sequence(self) -> None:
+        choices = ["dev", "prod"]
+
+        class Config(DotEnvConfig):
+            environment: str = Field(choices=choices, case_sensitive=False)
+
+        choices.extend(["DEV", "staging"])
+        field_info = Config.get_fields()["environment"][1]
+
+        assert field_info.choices == ["dev", "prod"]
+        assert Config.load_from_dict({"ENVIRONMENT": "DEV"}).environment == "dev"
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"ENVIRONMENT": "staging"})
+
+    def test_casefold_collision_is_detected_in_a_tuple(self) -> None:
+        with pytest.raises(ValueError, match="same casefolded spelling"):
+            Field(choices=("Dev", "dev"), case_sensitive=False)
+
+    @pytest.mark.parametrize(
+        ("choices", "type_name"),
+        [
+            pytest.param("s3cr3t-token", "str", id="str"),
+            pytest.param(b"s3cr3t-token", "bytes", id="bytes"),
+            pytest.param(bytearray(b"s3cr3t-token"), "bytearray", id="bytearray"),
+            pytest.param(memoryview(b"s3cr3t-token"), "memoryview", id="memoryview"),
+            pytest.param({"s3cr3t-token"}, "set", id="set"),
+            pytest.param({"s3cr3t-token": 1}, "dict", id="dict"),
+            pytest.param((entry for entry in ("s3cr3t-token",)), "generator", id="generator"),
+            pytest.param(42, "int", id="int"),
+            pytest.param(3.5, "float", id="float"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "case_sensitive", [True, False], ids=["case-sensitive", "case-insensitive"]
+    )
+    def test_non_sequence_choices_are_rejected_without_leaking_values(
+        self, choices: Any, type_name: str, case_sensitive: bool
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            Field(choices=choices, case_sensitive=case_sensitive)  # type: ignore[arg-type]  # Deliberately invalid declaration.
+
+        message = str(exc_info.value)
+        assert message == (
+            "choices must be a Sequence of allowed values (such as a list or tuple), "
+            f"got {type_name}"
+        )
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t")
 
 
 class TestCaseSensitiveDeclaration:

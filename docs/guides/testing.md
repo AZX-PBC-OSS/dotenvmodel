@@ -229,12 +229,12 @@ class Settings(DotEnvConfig):
 
 def test_dotfiles_are_read_inside_the_isolation(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("APP_HOST=base\n")
-    (tmp_path / ".env.test").write_text("APP_HOST=test\n")
+    (tmp_path / ".env.local").write_text("APP_HOST=local\n")
 
-    with isolated_env(Settings, read_dotfiles=True):
-        settings = Settings.load(env="test", env_dir=tmp_path)
+    with isolated_env(Settings, read_dotfiles=True, load_local=True, env_dir=tmp_path):
+        settings = Settings.load(env="test")
 
-    assert settings.host == "test"
+    assert settings.host == "local"
 ```
 
 Inside the block:
@@ -242,17 +242,30 @@ Inside the block:
 - every knob variable, the config's recursive field env vars (nested sections
   included), every `env_selector_var` in the passed config trees, and every
   variable starting with one of its recursive `env_prefix` values are removed;
+- `DOTENV_READ_DOTFILES` is pinned to `"false"` when `read_dotfiles` is
+  `False` (the default). With `read_dotfiles=True` the variable is left
+  *absent*, so `load()` applies its own default (`True`) rather than a value
+  the helper invented;
 - `DOTENV_LOAD_LOCAL` is pinned to `"false"` by default, suppressing
-  `.env.local` and `.env.{env}.local` even when `read_dotfiles=True`;
-- `DOTENV_READ_DOTFILES` follows the `read_dotfiles` argument (default
-  `False`);
+  `.env.local` and `.env.{env}.local` even when `read_dotfiles=True`. Pass
+  `load_local=True` to include them, or `load_local=None` to leave the
+  variable absent so `load()` applies its own default (skipped when the
+  resolved environment is `"test"`, included otherwise). `load_local` has no
+  effect unless dotfile reading is enabled (`read_dotfiles=True`, or a caller
+  passes `read_dotfiles=True` to `load()`);
+- `env_dir` assigns `DOTENV_DIR`, so a load inside the block discovers its
+  files there without passing `env_dir=` to every `load()` call (an explicit
+  `load(env_dir=...)` still overrides `DOTENV_DIR`). It is independent of
+  `read_dotfiles` — naming a directory never turns dotfile reading on. A `str`
+  is installed verbatim, so `env_dir=""` sets an empty `DOTENV_DIR`, which
+  `load()` treats like an unset one and resolves to the cwd;
 - every section class in each config's tree has its `cached()` entry cleared
   (pass `reset_caches=False` to keep caches);
-- `env={...}` values are installed last, so they win over both the scrub and
-  the default `DOTENV_LOAD_LOCAL` / `DOTENV_READ_DOTFILES` pins (for example,
-  passing `env={"DOTENV_LOAD_LOCAL": "true"}` re-enables local dotfiles). Pass
-  only the explicit overrides the test requires — passing `os.environ` or a
-  copy of the ambient environment reinstates scrubbed variables and knobs.
+- `env={...}` values are installed last, so they win over all of the above
+  (for example, `env={"DOTENV_LOAD_LOCAL": "true", "DOTENV_DIR": "/srv/app"}`
+  overrides both the `load_local` and `env_dir` arguments). Pass only the
+  explicit overrides the test requires — passing `os.environ` or a copy of the
+  ambient environment reinstates scrubbed variables and knobs.
 
 On exit — including when the block raises — `os.environ` is restored
 differentially to its exact pre-entry keys and values, and every cleared cache
@@ -260,8 +273,10 @@ is restored to the instance it held before the block (or to cold). Nested
 blocks and an enclosing fixture's environment therefore compose cleanly.
 
 Invalid arguments are rejected before anything changes: the flags must be
-`bool`, every positional argument must be a concrete `DotEnvConfig` subclass,
-and `env` must map `str` to `str`.
+`bool`, `load_local` must be a `bool` or `None`, `env_dir` must be a `Path` or
+`str` (or `None`), every positional argument must be a concrete `DotEnvConfig`
+subclass, and `env` must map `str` to `str`. Error messages name the type they
+received, never the value.
 
 Scrubbing removes the knob variables, the config classes' declared field/alias
 names and every `env_selector_var` in the passed config trees, and every

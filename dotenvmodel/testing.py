@@ -3,9 +3,9 @@
 A configuration test that reads the real process environment inherits whatever
 the developer's shell, a CI runner, or a previous test left behind. This module
 provides the one helper that makes such a test hermetic: `isolated_env()`
-scrubs every environment variable the given config classes read, pins the
-dotfile knobs, clears their cached instances, and restores the exact prior
-environment and cache state on exit — including after an exception.
+scrubs every environment variable the given config classes read, sets the
+dotfile knobs for the block, clears their cached instances, and restores the
+exact prior environment and cache state on exit — including after an exception.
 
 `DOTENV_KNOB_VARS` is the single source of truth for the six `load()` knob
 variables, re-exported from the package root so a test that needs to scrub the
@@ -17,8 +17,10 @@ from __future__ import annotations
 import os
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from pathlib import Path
 
 from dotenvmodel._constants import (
+    DOTENV_DIR,
     DOTENV_KNOB_VARS,
     DOTENV_LOAD_LOCAL,
     DOTENV_READ_DOTFILES,
@@ -27,11 +29,18 @@ from dotenvmodel._schema import iter_section_classes
 from dotenvmodel.caching import begin_isolation, end_isolation
 from dotenvmodel.config import DotEnvConfig
 
+# Declaring the re-export here is what makes it public: without __all__, a
+# strict external type checker reports DOTENV_KNOB_VARS as a private import
+# of dotenvmodel._constants.
+__all__ = ["DOTENV_KNOB_VARS", "isolated_env"]
+
 
 @contextmanager
 def isolated_env(
     *config_classes: type[DotEnvConfig],
     read_dotfiles: bool = False,
+    load_local: bool | None = False,
+    env_dir: Path | str | None = None,
     reset_caches: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> Generator[None, None, None]:
@@ -42,6 +51,9 @@ def isolated_env(
           environment, environment selection) and must not inherit ambient
           variables, an ambient `ENV`, or a previously cached singleton.
         - A test needs `.env` reading without `.env.local` bleeding into it.
+        - A test exercises `.env.local` precedence, or fixtures its `.env`
+          files in a directory other than the cwd, without spelling the
+          `DOTENV_LOAD_LOCAL` / `DOTENV_DIR` variables by hand.
         - A fixture must guarantee that a failure inside the block still
           restores the environment and caches for the tests that follow.
 
@@ -54,17 +66,31 @@ def isolated_env(
             instance cleared. Pass none to scrub only the knob variables
             (`DOTENV_KNOB_VARS`).
         read_dotfiles: Whether `.env` files may be read inside the block
-            (default `False`). Independent of this flag, `DOTENV_LOAD_LOCAL`
-            is pinned to `"false"` before *env* is applied, suppressing
-            `.env.local` and `.env.{env}.local` unless *env* overrides
-            `DOTENV_LOAD_LOCAL`.
+            (default `False`). `False` pins `DOTENV_READ_DOTFILES="false"`;
+            `True` leaves `DOTENV_READ_DOTFILES` absent so `load()` applies
+            its own default (`True`).
+        load_local: Whether `.env.local` and `.env.{env}.local` are included
+            inside the block when dotfile reading is enabled. `False` (the
+            default) pins `DOTENV_LOAD_LOCAL="false"`; `True` pins `"true"`;
+            `None` leaves `DOTENV_LOAD_LOCAL` absent so `load()` applies its
+            own default (skipped when the resolved environment is `"test"`,
+            otherwise enabled). This setting only takes effect when dotfile
+            reading is enabled (`read_dotfiles=True`, or when a caller passes
+            `read_dotfiles=True` to `load()`).
+        env_dir: Base directory for `.env` discovery inside the block.
+            Assigns `DOTENV_DIR` for the duration of the block (an explicit
+            `load(env_dir=...)` still overrides it), independent of
+            *read_dotfiles* — setting a directory never enables dotfile
+            reading. A `str` is installed verbatim, so `env_dir=""` sets an
+            empty `DOTENV_DIR`, which a load treats like an unset one and
+            resolves to the cwd; `None` leaves `DOTENV_DIR` absent.
         reset_caches: Whether to clear the cached instances of every section
             class in *config_classes* (default `True`), so `cached()` inside
             the block loads afresh. With `False`, caches are left exactly as
             they are and no cache state is snapshotted.
         env: Values to install in `os.environ` inside the block, applied last
-            so they win over both the scrub and the default
-            `DOTENV_LOAD_LOCAL` / `DOTENV_READ_DOTFILES` pins (for example,
+            so they win over the scrub, the *read_dotfiles* / *load_local* /
+            *env_dir* pins, and `DOTENV_DIR` (for example,
             `env={"DOTENV_LOAD_LOCAL": "true"}` re-enables local dotfiles).
             Use this instead of `monkeypatch` when the values must also be
             visible to a nested load with `read_environ=True`. Pass only the
@@ -73,9 +99,11 @@ def isolated_env(
 
     Raises:
         TypeError: Before any state is mutated, if *read_dotfiles* or
-            *reset_caches* is not a `bool`, if a *config_classes* entry is not
-            a concrete `DotEnvConfig` subclass, or if *env* is not a mapping of
-            `str` to `str`. Messages never include a supplied environment value.
+            *reset_caches* is not a `bool`, if *load_local* is neither a
+            `bool` nor `None`, if *env_dir* is neither a `Path`, a `str`, nor
+            `None`, if a *config_classes* entry is not a concrete
+            `DotEnvConfig` subclass, or if *env* is not a mapping of `str` to
+            `str`. Messages name the offending type, never the supplied value.
         RuntimeError: If entered from within any selected class's own in-flight
             cached load. Rejection happens before the environment or caches change.
         ValueError: If a config tree contains a cyclic nested section, or the
@@ -104,6 +132,8 @@ def isolated_env(
 
     Example:
         ```python
+        from pathlib import Path
+
         from dotenvmodel import DotEnvConfig, Field
         from dotenvmodel.testing import isolated_env
 
@@ -113,16 +143,32 @@ def isolated_env(
             host: str = Field(default="localhost")
 
 
-        def test_reads_the_local_dotfile() -> None:
-            with isolated_env(Settings, env={"APP_HOST": "db.internal"}):
-                assert Settings.load(read_dotfiles=False).host == "db.internal"
+        def test_local_dotfiles_beat_the_base_file(tmp_path: Path) -> None:
+            (tmp_path / ".env").write_text("APP_HOST=file.internal\n")
+            (tmp_path / ".env.local").write_text("APP_HOST=local.internal\n")
+
+            with isolated_env(Settings, read_dotfiles=True, env_dir=tmp_path):
+                assert Settings.load().host == "file.internal"
+
+            with isolated_env(Settings, read_dotfiles=True, load_local=True, env_dir=tmp_path):
+                assert Settings.load().host == "local.internal"
             # The ambient environment and any cached() instance are back.
         ```
     """
     if not isinstance(read_dotfiles, bool):
         raise TypeError(f"read_dotfiles must be a bool, got {type(read_dotfiles).__name__}")
+    if load_local is not None and not isinstance(load_local, bool):
+        raise TypeError(f"load_local must be a bool or None, got {type(load_local).__name__}")
+    if env_dir is not None and not isinstance(env_dir, (Path, str)):
+        # Type name only: a rejected path-like may carry a value in its repr.
+        raise TypeError(f"env_dir must be a Path, str, or None, got {type(env_dir).__name__}")
     if not isinstance(reset_caches, bool):
         raise TypeError(f"reset_caches must be a bool, got {type(reset_caches).__name__}")
+
+    # Stringify once, before the first mutation: an empty string reaches
+    # DOTENV_DIR verbatim, where resolve_env_dir() treats it like a missing
+    # value and falls back to the cwd.
+    env_dir_str = None if env_dir is None else str(env_dir)
 
     roots = tuple(dict.fromkeys(config_classes))
     for config_cls in roots:
@@ -172,8 +218,12 @@ def isolated_env(
     cached_entries = begin_isolation(section_classes) if reset_caches else ()
     try:
         _scrub_environ(scrub_names, tuple(scrub_prefixes))
-        os.environ[DOTENV_LOAD_LOCAL] = "false"
-        os.environ[DOTENV_READ_DOTFILES] = "true" if read_dotfiles else "false"
+        if not read_dotfiles:
+            os.environ[DOTENV_READ_DOTFILES] = "false"
+        if load_local is not None:
+            os.environ[DOTENV_LOAD_LOCAL] = "true" if load_local else "false"
+        if env_dir_str is not None:
+            os.environ[DOTENV_DIR] = env_dir_str
         if env is not None:
             os.environ.update(env)
         yield
