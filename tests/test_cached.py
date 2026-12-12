@@ -527,7 +527,7 @@ class TestCached:
                     # A second loader means the lock is not excluding; open
                     # the gate so the run fails fast on load_count below.
                     all_cold.set()
-            all_cold.wait(timeout=5)
+            assert all_cold.wait(timeout=5), "timed out waiting for cold-cache observers"
             return original_load(*args, **kwargs)
 
         monkeypatch.setattr(dotenvmodel.caching, "get_cached", observing_get_cached)
@@ -554,6 +554,7 @@ class TestCached:
                 "not all 8 workers observed a cold cache before the load completed"
             )
         finally:
+            all_cold.set()
             for t in threads:
                 t.join(timeout=10)
 

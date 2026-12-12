@@ -5,12 +5,10 @@ import gc
 import inspect
 import logging
 import os
-import sys
 from collections import ChainMap
-from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, datetime
 from pathlib import Path
 from types import (
     CodeType,
@@ -21,12 +19,21 @@ from types import (
     ModuleType,
     TracebackType,
 )
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast, get_args, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
 
 from typing_extensions import TypeForm
 
-from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
+from dotenvmodel._extra_policy import (
+    _check_strict_policy_scope,
+    _check_unknown_env_vars,
+)
+from dotenvmodel._hooks import (
+    _raise_collected,
+    _run_field_validator,
+    _typed_before_hook_result,
+    _validate_and_apply_hooks,
+)
 from dotenvmodel._overrides import (
     _RecordedOverrides,
     merge_override_updates,
@@ -40,13 +47,11 @@ from dotenvmodel._schema import (
     ConfigEnvSchema,
     FieldSpec,
     SectionPolicies,
+    _resolve_parent_policies,
     env_schema,
-    filter_unknown_env_vars,
     leaf_fields,
-    real_environ_keys,
     resolve_nested_section,
     resolve_section_policies,
-    validate_strict_policy_scope,
 )
 from dotenvmodel._sensitive_values import iter_secret_strings
 from dotenvmodel._typing import (
@@ -64,7 +69,6 @@ from dotenvmodel.caching import (
 )
 from dotenvmodel.coercion import (
     _adopt_override_value,
-    _declared_type_name,
     _finalize_path,
     _is_sensitive_field,
     _is_unusable_json,
@@ -78,17 +82,14 @@ from dotenvmodel.coercion import (
     matches_declared_member,
 )
 from dotenvmodel.exceptions import (
-    ConstraintViolationError,
     MissingFieldError,
     MultipleValidationErrors,
     TypeAliasResolutionError,
     TypeCoercionError,
-    UnknownFieldError,
     ValidationError,
-    _has_empty_exception_chain,
     _raise_without_context,
 )
-from dotenvmodel.fields import FieldInfo, ValidatorContext, _validator_name, smart_deepcopy
+from dotenvmodel.fields import FieldInfo, smart_deepcopy
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
@@ -105,10 +106,8 @@ from dotenvmodel.metaclass import ConfigMeta
 from dotenvmodel.types import (
     BaseDsn,
     SecretStr,
-    is_sensitive_type,
     is_sensitive_value,
 )
-from dotenvmodel.validation import validate_field
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -349,379 +348,6 @@ def _is_unloaded_section_instance(value: object, section_cls: "type[DotEnvConfig
         and not value._loaded
         and all(field_name not in vars(value) for field_name in section_cls._fields)
     )
-
-
-def _curated_sensitive_message(exc: Exception) -> str | None:
-    """Return a sensitive-validator failure's opted-in message, or ``None``.
-
-    A hook author may opt in with ``safe_message=True`` to surface a curated,
-    actionable diagnostic for a sensitive field. The claim is honoured only
-    for an *exact* built-in ``ValidationError``/``ConstraintViolationError``
-    (never a subclass, whose extra semantics this policy cannot vouch for),
-    with ``value=None`` and a non-blank message. Anything else may embed the
-    plaintext secret or a URL password, so it stays masked.
-    """
-    if not isinstance(exc, (ValidationError, ConstraintViolationError)):
-        return None
-    if type(exc) not in (ValidationError, ConstraintViolationError):
-        return None
-    if exc.safe_message is not True or exc.value is not None:
-        return None
-    if not isinstance(exc.error_msg, str) or exc.error_msg.strip() == "":
-        return None
-    return exc.error_msg
-
-
-def _run_sensitive_validator(
-    field_name: str,
-    value: Any,
-    report_value: Any,
-    unwrapped_type: TypeForm[Any],
-    validator: Callable[[Any, ValidatorContext], Any],
-    env_var_name: str,
-    is_optional: bool,
-    name: str,
-    context: ValidatorContext,
-    *,
-    rewrap_result: bool = True,
-) -> Any:
-    """Run a validator hook under the sensitive-field error policy.
-
-    Any hook failure is masked by default: the raised error uses a generic
-    ``validator=<name>`` constraint and message, reports the shared mask as
-    its ``value``, and is raised via ``_raise_without_context`` with
-    ``__cause__``/``__context__`` cleared (an empty chain), so nothing from
-    the hook exception — message, ``constraint``, or any other text, any of
-    which may embed the plaintext secret or a URL password — reaches the
-    caller. An exact built-in ``ValidationError``/``ConstraintViolationError``
-    may opt in with ``safe_message=True`` to contribute its ``error_msg``, but
-    only when it also carries ``value=None``; the message is re-attached to a
-    freshly constructed error, so its ``constraint``, ``value``, and other
-    attributes are still replaced with ``validator=<name>`` and the shared
-    mask. ``report_value`` is what a ``None`` return on a non-Optional field
-    reports — a self-masking wrapper, or the shared mask for a plain-typed
-    sensitive field. For declared ``SecretStr``/DSN fields, a plain-``str``
-    return value is re-wrapped so the secret stays masked in ``repr``; opt-in
-    plain fields pass it through unchanged. ``rewrap_result`` is False for
-    ``mode="before"`` decorator hooks whose raw-string result must flow on to
-    strip/coercion.
-
-    Note:
-        Traceback frame locals across the load path still reference the live
-        value (this frame's ``value``, caller frames' ``raw_value`` and
-        ``value``), so locals-capturing error reporting must not be enabled
-        for processes loading secrets — see SECURITY.md.
-    """
-    failed = False
-    result: Any = None
-    curated_error_msg: str | None = None
-    try:
-        result = validator(value, context)
-        # Only declared SecretStr/DSN types re-wrap a bare str. Opt-in plain
-        # types (including Literal strings) pass through unchanged; runtime
-        # isinstance/constructor calls against those typing forms are invalid.
-        # A ValueError from DSN reconstruction is caught below and masked.
-        if rewrap_result and is_sensitive_type(unwrapped_type) and isinstance(result, str):
-            # The predicate proves this is a constructible SecretStr/DSN class.
-            sensitive_type = cast(type[Any], unwrapped_type)
-            if not isinstance(result, sensitive_type):
-                result = sensitive_type(result)
-    except Exception as exc:
-        # Carry nothing over from the hook exception by default — message,
-        # constraint, or any other text may embed the plaintext secret. Raising
-        # via _raise_without_context below clears __context__ (ambient included).
-        curated_error_msg = _curated_sensitive_message(exc)
-        failed = True
-
-    if failed:
-        _raise_without_context(
-            ConstraintViolationError(
-                field_name=field_name,
-                value=SENSITIVE_MASK,
-                constraint=f"validator={name}",
-                error_msg=(
-                    curated_error_msg
-                    if curated_error_msg is not None
-                    else f"validator={name} rejected the value"
-                ),
-                env_var_name=env_var_name,
-            )
-        )
-
-    # A None return is only valid for Optional fields.
-    if result is None and not is_optional:
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=report_value,
-            error_msg=f"validator={name} returned None for non-optional field",
-            field_type=unwrapped_type,
-            env_var_name=env_var_name,
-        )
-    return result
-
-
-def _run_plain_validator(
-    field_name: str,
-    value: Any,
-    validator: Callable[[Any, ValidatorContext], Any],
-    env_var_name: str,
-    is_optional: bool,
-    name: str,
-    context: ValidatorContext,
-    unwrapped_type: Any,
-) -> Any:
-    """Run a validator hook for a non-sensitive field.
-
-    ``ConstraintViolationError`` passes through untouched;
-    ``ValueError``/``TypeError`` are wrapped in ``ConstraintViolationError``
-    (chained to the original) so they aggregate into ``MultipleValidationErrors``;
-    other exceptions bubble up as programming errors. An empty hook message uses
-    a fallback so the error never renders a bare ``"Error:"`` line.
-    """
-    constraint = f"validator={name}"
-    hook_error: ValueError | TypeError | None = None
-    result: Any = None
-    try:
-        result = validator(value, context)
-    except ConstraintViolationError:
-        raise  # Custom messages pass through untouched
-    except (ValueError, TypeError) as e:
-        hook_error = e
-
-    if hook_error is not None:
-        msg = str(hook_error) or "validator failed"
-        raise ConstraintViolationError(
-            field_name=field_name,
-            value=value,
-            constraint=constraint,
-            error_msg=msg,
-            env_var_name=env_var_name,
-        ) from hook_error
-
-    # A None return is only valid for Optional fields.
-    if result is None and not is_optional:
-        raise TypeCoercionError(
-            field_name=field_name,
-            value=value,
-            error_msg=f"validator={name} returned None for non-optional field",
-            field_type=unwrapped_type,
-            env_var_name=env_var_name,
-        )
-    return result
-
-
-def _run_field_validator(
-    field_name: str,
-    value: Any,
-    field_type: TypeForm[Any],
-    field_info: FieldInfo,
-    validator: Callable[[Any, ValidatorContext], Any],
-    env_var_name: str,
-    *,
-    rewrap_result: bool = True,
-) -> Any:
-    """Run one field validator hook (inline or decorator-attached) and return its result.
-
-    The hook receives the value plus a ``ValidatorContext``; its return value
-    replaces the value for the next pipeline stage. For the inline
-    ``validator=`` hook and ``mode="after"`` decorator hooks the value is the
-    coerced, built-in-constraint-validated one and a bare-``str`` result is
-    re-wrapped in a declared sensitive type; ``mode="before"`` decorator hooks
-    pass the raw external string with ``rewrap_result=False`` so their result
-    stays raw for the strip/coerce pipeline.
-
-    Masking is decided by the field's declared type and its ``sensitive`` flag,
-    not by ``isinstance(value)``, so a default-path value that has not been
-    wrapped cannot bypass redaction. For sensitive fields (``SecretStr``,
-    ``BaseDsn``, a collection holding either, or ``sensitive=True``) any hook
-    failure is masked generically with the secret appearing nowhere in the
-    error or its chain; for non-sensitive
-    fields ``ValueError``/``TypeError`` text is embedded and chained. An exact
-    built-in validation error can opt into a curated sensitive-field message
-    under the four-guard policy implemented by ``_curated_sensitive_message``.
-
-    Raises:
-        ConstraintViolationError: If the hook raises, or returns ``None`` for a
-            non-optional field's type-coercion counterpart.
-        TypeCoercionError: If the hook returns ``None`` for a non-optional field.
-    """
-    unwrapped_type = unwrap_optional(field_type)
-    sensitive = _is_sensitive_field(field_info, field_type)
-    is_optional = is_optional_type(field_type)
-    name = _validator_name(validator)
-    context = ValidatorContext(field_name=field_name, env_var_name=env_var_name)
-
-    if sensitive:
-        # Declared sensitive types and opt-in plain fields share the masked
-        # error policy; only the former re-wrap string results inside.
-        return _run_sensitive_validator(
-            field_name,
-            value,
-            _masked_report_value(value, field_type),
-            unwrapped_type,
-            validator,
-            env_var_name,
-            is_optional,
-            name,
-            context,
-            rewrap_result=rewrap_result,
-        )
-    return _run_plain_validator(
-        field_name,
-        value,
-        validator,
-        env_var_name,
-        is_optional,
-        name,
-        context,
-        unwrapped_type,
-    )
-
-
-def _typed_before_hook_result(
-    field_name: str,
-    value: Any,
-    field_type: TypeForm[Any],
-    field_info: FieldInfo,
-    env_var_name: str,
-) -> Any:
-    """Adopt a non-``str`` raw value coming out of the before-hook pipeline.
-
-    ``None`` keeps its Optional meaning. A value already of the field's
-    Optional-unwrapped declared type is used as-is: parameterized generics
-    such as ``list[str]`` match by their origin, and ``Literal`` members match
-    by exact type. A ``datetime`` is never adopted by a ``date`` field even
-    though ``datetime`` subclasses ``date``. Re-coercing a typed value would
-    at best rebuild it and at worst die on a string-only method (``bool`` has
-    no ``lower``, ``list`` no ``split``, ``UUID`` no ``replace``). ``Any``
-    names no concrete type to instance-check against, so it adopts nothing
-    either. Every other non-``str`` value is a hook-contract violation and
-    fails with the library's coercion error, never a bare ``AttributeError``
-    from inside a coercer.
-
-    Raises:
-        TypeCoercionError: If the value is neither ``None`` nor an instance
-            of the declared type (a declared member for ``Literal``).
-    """
-    if value is None:
-        # None returns were already gated to Optional fields by the hook
-        # runner; coercion would only map None to None again.
-        return None
-    declared = unwrap_optional(field_type)
-    origin = get_origin(declared)
-    declared_name = _declared_type_name(declared)
-    if origin is Literal and any(
-        type(value) is type(member) and value == member for member in get_args(declared)
-    ):
-        # Literal has no runtime class for isinstance(); membership with
-        # exact types keeps True distinct from 1 and IntEnum distinct from int.
-        return value
-    if inspect.isclass(origin):
-        # list[str] and friends are not classes; an already-shaped
-        # collection is accepted by its origin, elements untouched.
-        declared = origin
-    # datetime subclasses date, so a non-str date value must not be adopted by
-    # a `date` field: coercing a date string can only ever produce a plain
-    # date, and adopting a datetime would smuggle in a value the declared type
-    # cannot express.
-    if (
-        inspect.isclass(declared)
-        and declared is not Any
-        and not (declared is date and isinstance(value, datetime))
-    ):
-        try:
-            if isinstance(value, declared):
-                return value
-        except TypeError:
-            # Special typing forms can pass inspect.isclass yet reject
-            # isinstance (Any does); a non-match must reach the coercion
-            # error below, never escape as a bare internal TypeError.
-            pass
-    raise TypeCoercionError(
-        field_name=field_name,
-        # Masking is decided by the field's declared type and sensitive flag,
-        # like every other hook error path: a value returned for a sensitive
-        # field may itself carry a secret even though it is the wrong type.
-        value=_masked_report_value(value, field_type)
-        if _is_sensitive_field(field_info, field_type)
-        else value,
-        error_msg=(
-            f"non-str value of type {type(value).__name__} for a field declared "
-            f"{declared_name}; a before-hook must return the raw str or a value "
-            f"already typed as the declared type"
-        ),
-        field_type=field_type,
-        env_var_name=env_var_name,
-    )
-
-
-def _iter_exception_graph(errors: list[ValidationError]) -> Generator[BaseException, None, None]:
-    """Yield every distinct error reachable through cause/context links."""
-    pending: list[BaseException] = [*errors]
-    seen: set[int] = set()
-    while pending:
-        error = pending.pop()
-        if id(error) in seen:
-            continue
-        seen.add(id(error))
-        yield error
-        if error.__cause__ is not None:
-            pending.append(error.__cause__)
-        if error.__context__ is not None:
-            pending.append(error.__context__)
-
-
-def _requires_detached_raise(error: BaseException) -> bool:
-    """Whether propagation must not acquire the caller's ambient exception."""
-    if _has_empty_exception_chain(error):
-        return True
-    if not isinstance(error, ValidationError):
-        return False
-    # Sensitive constraint/coercion paths already replace the value with a
-    # self-masking object or the shared plain mask. Reuse that boundary signal
-    # rather than reimplementing detachment at every constraint raise site.
-    return is_sensitive_value(error.value) or (
-        type(error.value) is str and error.value == SENSITIVE_MASK
-    )
-
-
-def _raise_collected(errors: list[ValidationError] | None) -> None:
-    """Raise collected validation errors, preserving single-error types.
-
-    Shared by the field-error loop and the `post_load` hook in
-    `DotEnvConfig._load_fields`. A single error is raised unchanged so its
-    specific type (e.g. `MissingFieldError`, `ConstraintViolationError`)
-    reaches the caller; several are aggregated into
-    `MultipleValidationErrors`. `None` and an empty list both mean success.
-
-    Args:
-        errors: Collected errors, or `None` when the source reports success.
-
-    Raises:
-        ValidationError: The single collected error, raised unchanged.
-        MultipleValidationErrors: If two or more errors were collected.
-    """
-    if not errors:
-        return
-    if len(errors) == 1:
-        error = errors[0]
-        if any(_requires_detached_raise(item) for item in _iter_exception_graph([error])):
-            # Re-raising would otherwise attach an exception active in the
-            # caller, undoing the sensitive diagnostic's empty-chain policy.
-            _raise_without_context(error)
-        raise error
-    aggregate = MultipleValidationErrors(errors)
-    if any(_requires_detached_raise(item) for item in _iter_exception_graph(errors)):
-        ambient = sys.exception()
-        if ambient is not None:
-            for error in _iter_exception_graph(errors):
-                if error.__context__ is ambient:
-                    # Ordinary siblings and their explicit causes can acquire
-                    # the caller's exception. Do not let an aggregate entry
-                    # reintroduce it beside a safe diagnostic.
-                    error.__context__ = None
-        _raise_without_context(aggregate)
-    raise aggregate
 
 
 def _layer_for(params: LoadParams) -> DotenvLayer:
@@ -1027,168 +653,6 @@ def _resolve_default_value(
     return value, template
 
 
-def _unknown_env_var_names(
-    schema: ConfigEnvSchema,
-    *,
-    env_source: Mapping[str, str] | None,
-    dotenv_layer: DotenvLayer | None,
-    read_environ: bool,
-    extra_policy_scope: Literal["all", "dotenv"],
-) -> list[str]:
-    """Candidate keys in scope that no field in the tree recognises, sorted.
-
-    Gathers this load's candidate keys, then hands them to the shared
-    `filter_unknown_env_vars()` engine, so `extra_policy` applies exactly the
-    scope, recognition, and exemption rules every other namespace inspection
-    uses. A dict load's candidates are exactly its keys, before prefix-scope
-    filtering; each leaf's Python name is also recognised there, matching
-    `load_from_dict()`'s documented field-name fallback. An environment load
-    inspects the merged dotfile values and, unless *extra_policy_scope* is
-    `"dotenv"`, the process environment (only when *read_environ*) — even
-    though `override` picks only one of them as the value source: a key that
-    would be ignored today is still a typo worth reporting. That process
-    environment is read through `real_environ_keys()`, so on Windows an
-    OS-uppercased key is matched to the declared spelling `load()` itself
-    resolves, while the dotfile layer and a dict load stay strictly
-    case-sensitive.
-
-    The scope only narrows which sources are *checked*; it never changes which
-    sources supply field values, so a `"dotenv"` load still reads the process
-    environment for a field with no dotfile value and for `${VAR}` references.
-
-    A tree with no boundary of its own has no scope to filter by, so every
-    candidate is in scope: either it declares no `env_prefix` anywhere, or its
-    empty-prefix root keeps a leaf that reads an unprefixed variable next to
-    prefixed child sections. Both cases are reachable for the application's
-    own dotfiles with `read_environ=False`, for a `"dotenv"`-scoped load, and
-    for validating dict loads (whose candidates the caller's dict bounds);
-    loads that read the ambient process environment are gated by
-    `_check_strict_policy_scope`.
-    """
-    if env_source is not None:
-        candidates = set(env_source) - schema.dict_field_names
-    else:
-        include_environ = read_environ and extra_policy_scope == "all"
-        candidates = real_environ_keys(schema) if include_environ else set()
-        if dotenv_layer is not None:
-            candidates.update(dotenv_layer.values)
-    return filter_unknown_env_vars(candidates, schema)
-
-
-def _check_unknown_env_vars(
-    cls: "type[DotEnvConfig]",
-    *,
-    env_source: Mapping[str, str] | None,
-    dotenv_layer: DotenvLayer | None,
-    read_environ: bool,
-    errors: list[ValidationError],
-    schema: ConfigEnvSchema | None = None,
-) -> None:
-    """Apply the root class's `extra_policy` to one load.
-
-    Called once per root load: the policy of the class named in `load()`,
-    `reload()`, or `load_from_dict()` governs its whole nested tree, so
-    nested loads never run it again — no duplicate warnings or errors.
-    `warn` logs one names-only warning listing every unknown key, sorted;
-    `forbid` appends one `UnknownFieldError` per key to *errors* so they
-    aggregate with field errors like any other validation failure. Names and
-    prefixes allowlisted through any class's `extra_ignored_vars` /
-    `extra_ignored_prefixes` are recognised and never reported.
-
-    Args:
-        cls: The root config class whose policy and `extra_policy_scope` govern
-            this load. The scope selects which layers are checked and never
-            changes value loading.
-        env_source: The mapping of a `load_from_dict()` call, else None.
-        dotenv_layer: The merged dotfile layer, or None when the load has no
-            file layer (a dict load).
-        read_environ: Whether `os.environ` joins the candidate set — an
-            environment load only; a dict load's candidates are its own keys.
-        errors: The root load's collected errors; `forbid` appends to it.
-        schema: The tree's already-computed `ConfigEnvSchema`, when the caller
-            has one: `load()` / `reload()` compute it once for a strict policy
-            and hand it on. `None` computes it here, as a dict load does (an
-            ignored policy returns before either).
-    """
-    policy = cls.extra_policy
-    if policy == "ignore":
-        return
-    if schema is None:
-        try:
-            schema = env_schema(cls)
-        except TypeAliasResolutionError:
-            # Field processing resolves the same annotation and reports a
-            # field-scoped TypeCoercionError with its input masked. A partial
-            # schema cannot support unknown-key classification, so defer to it.
-            return
-    unknown = _unknown_env_var_names(
-        schema,
-        env_source=env_source,
-        dotenv_layer=dotenv_layer,
-        read_environ=read_environ,
-        extra_policy_scope=cls.extra_policy_scope,
-    )
-    if not unknown:
-        return
-    if policy == "warn":
-        logger.warning(
-            f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
-            f"scope: {', '.join(unknown)}. Remove them, add matching fields, list them "
-            "in extra_ignored_vars or extra_ignored_prefixes, or set "
-            "extra_policy='forbid' to raise instead."
-        )
-        return
-    errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
-
-
-def _check_strict_policy_scope(
-    cls: "type[DotEnvConfig]", *, read_environ: bool
-) -> ConfigEnvSchema | None:
-    """Build a strict load's schema and reject an unscoped ambient scan.
-
-    Only guards process-environment scans (`load()` / `reload()` with
-    `read_environ=True` and `extra_policy_scope="all"`): `os.environ` is a
-    shared, unbounded namespace, so without a prefix scope every unrelated
-    variable would be reported as unknown. A dotfile-only load is config-owned
-    and needs no prefix, a dict load's candidates are bounded by the caller's
-    dict, and an `extra_policy_scope="dotenv"` load checks only the dotfiles
-    while still reading the process environment for values.
-
-    Args:
-        cls: The root config class being loaded.
-        read_environ: Whether this load reads the process environment.
-
-    Returns:
-        The tree's `ConfigEnvSchema` for every strict policy, so the caller can
-        reuse it for unknown-key scanning without a second tree walk. `None`
-        for an ignored policy.
-
-    Raises:
-        ValueError: If *cls* sets `extra_policy` to `warn`/`forbid`, the load
-            reads the process environment, `extra_policy_scope` is `"all"`,
-            and the tree has no prefix scope covering every leaf (see
-            `validate_strict_policy_scope`).
-    """
-    if cls.extra_policy == "ignore":
-        return None
-    # Cyclic configs raise their existing ValueError from this walk, before
-    # any dotfile I/O — the same fail-fast point as the scope check itself.
-    try:
-        schema = env_schema(cls)
-    except TypeAliasResolutionError:
-        # _load_fields() reports the bad annotation through _process_field(),
-        # preserving the public TypeCoercionError and redacted field value.
-        return None
-    if read_environ and cls.extra_policy_scope == "all":
-        validate_strict_policy_scope(
-            cls,
-            schema,
-            subject=f"sets extra_policy={cls.extra_policy!r}",
-            suggest_dotenv_scope=True,
-        )
-    return schema
-
-
 def _iter_slot_names(cls: type) -> list[str]:
     """Instance attribute names declared in ``__slots__`` across *cls*'s MRO.
 
@@ -1253,22 +717,6 @@ def _commit_staged_state(target: "DotEnvConfig", staging: "DotEnvConfig") -> Non
                 object.__delattr__(target, name)
         else:
             object.__setattr__(target, name, staged_value)
-
-
-def _resolve_parent_policies(
-    chain: "tuple[type[DotEnvConfig], ...]",
-) -> SectionPolicies | None:
-    """Fold section policies across an ancestor class chain, outermost first.
-
-    Returns ``None`` when *chain* is empty (a root or standalone instance).
-    Re-folding on ``reload()`` rather than replaying a cached snapshot ensures
-    direct nested reloads observe class-level policy changes on any ancestor,
-    matching a root reload.
-    """
-    policies: SectionPolicies | None = None
-    for ancestor in chain:
-        policies = resolve_section_policies(ancestor, policies)
-    return policies
 
 
 def _clear_staging_instance(staging: "DotEnvConfig") -> None:
@@ -2053,7 +1501,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                     read_environ=read_environ,
                 )
 
-        value = self._validate_and_apply_hooks(
+        value = _validate_and_apply_hooks(
+            self,
             field_name,
             value,
             field_type,
@@ -2136,8 +1585,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 section_ancestors=(*self._parent_section_chain, type(self)),
             )
         adopted = _adopt_override_value(field_name, value, field_type, field_info, env_var_name)
-        adopted = self._validate_and_apply_hooks(
-            field_name, adopted, field_type, field_info, env_var_name, validate=validate
+        adopted = _validate_and_apply_hooks(
+            self, field_name, adopted, field_type, field_info, env_var_name, validate=validate
         )
         return _ProcessedField(adopted, "override")
 
@@ -2207,127 +1656,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ=read_environ,
             section_policies=section_policies,
         )
-
-    def _validate_and_apply_hooks(
-        self,
-        field_name: str,
-        value: Any,
-        field_type: TypeForm[Any],
-        field_info: FieldInfo,
-        env_var_name: str,
-        *,
-        validate: bool,
-        template: str | None = None,
-    ) -> Any:
-        """Apply built-in constraints and the custom hook chain to one value.
-
-        Shared by the raw-string pipeline in `_process_field()` and typed
-        override adoption, so both honour `validate`, sensitive masking, and
-        the inline-then-decorator hook order identically.
-
-        Args:
-            field_name: Name of the field
-            value: The coerced (or already-typed) value
-            field_type: The field's declared type, for sensitive masking
-            field_info: Field metadata
-            env_var_name: Environment variable name for error messages
-            validate: Whether to run built-in constraints. The custom hooks
-                run either way — they may transform the value, and
-                transformation is part of loading rather than validation.
-            template: The unresolved ``${VAR}`` string default this value was
-                resolved from, reported in place of the resolution when a
-                constraint fails (see `_resolve_default_value`). None for
-                every other path.
-
-        Returns:
-            The validated and hook-transformed value.
-
-        Raises:
-            ConstraintViolationError: If a built-in constraint or a hook fails.
-            TypeCoercionError: If a hook returns ``None`` for a non-optional field.
-        """
-        # Case-insensitive choices: rewrite a value that matches a declared
-        # choice only by casefolding, before validation, so `validate=False`
-        # and `validate=True` return the same spelling. A non-match is left
-        # untouched (validate=True rejects it, validate=False keeps the
-        # caller's text). A declared Literal member is skipped: choices
-        # validation still casefold-compares it, but re-spelling it to a
-        # choices spelling could return a value outside the field's type.
-        if (
-            not field_info.case_sensitive
-            and isinstance(value, str)
-            and field_info.choices is not None
-            and not matches_declared_member(field_type, value)
-        ):
-            canonical_choice = canonical_spelling(plain_str_members(field_info.choices), value)
-            if canonical_choice is not None:
-                value = canonical_choice
-
-        # Validate the value (whether from default, coerced, or overridden)
-        if validate:
-            # One declared-type decision shared by both constraint paths below,
-            # so an unwrapped collection default or before-hook result cannot
-            # leak through a size/choice failure on a sensitive field.
-            is_sensitive = _is_sensitive_field(field_info, field_type)
-            # A sensitive field already masks its own value to
-            # "**********" and that is the stronger guarantee, so the
-            # template substitution defers to it rather than replacing it.
-            if template is None or is_sensitive:
-                validate_field(
-                    field_name,
-                    value,
-                    field_info,
-                    env_var_name,
-                    sensitive=is_sensitive,
-                    field_type=field_type,
-                )
-            else:
-                # A str field skips the coercion route above, so the
-                # constraint path needs the same template substitution
-                # rather than inheriting it. Built-in constraints in
-                # validation.py never embed the field value in constraint or
-                # error_msg (see validation._reported_value), and raising
-                # outside the ``except`` block keeps both ``__cause__`` and
-                # ``__context__`` None.
-                constraint_failure: tuple[str, str] | None = None
-                try:
-                    validate_field(
-                        field_name,
-                        value,
-                        field_info,
-                        env_var_name,
-                        sensitive=is_sensitive,
-                        field_type=field_type,
-                    )
-                except ConstraintViolationError as err:
-                    constraint_failure = (err.constraint, err.error_msg)
-                if constraint_failure is not None:
-                    constraint, error_msg = constraint_failure
-                    raise ConstraintViolationError(
-                        field_name=field_name,
-                        value=template,
-                        constraint=constraint,
-                        env_var_name=env_var_name,
-                        error_msg=error_msg,
-                    )
-
-        # Custom validator hooks: runs even when validate=False (they may
-        # transform the value — transformation is part of loading, not
-        # validation), but never on None values. The inline
-        # Field(validator=...) hook runs first, then @field_validator
-        # decorator hooks in definition order; a hook returning None (valid
-        # only for Optional fields) ends the chain.
-        if field_info.validator is not None and value is not None:
-            value = _run_field_validator(
-                field_name, value, field_type, field_info, field_info.validator, env_var_name
-            )
-        for hook in field_info.after_validators:
-            if value is None:
-                break
-            value = _run_field_validator(
-                field_name, value, field_type, field_info, hook.resolve(self), env_var_name
-            )
-        return value
 
     def _load_fields(
         self,
