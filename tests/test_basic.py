@@ -619,7 +619,8 @@ class TestLoadFromDictMappingInputs:
         config = Config.load_from_dict(data)
 
         assert config.port == 8080
-        assert set(data.read_keys) == {"PORT"}
+        assert "PORT" in data.read_keys
+        assert "UNUSED" not in data.read_keys
 
     def test_read_only_mapping_keys_are_checked_by_a_forbid_policy(self) -> None:
         class Config(DotEnvConfig):

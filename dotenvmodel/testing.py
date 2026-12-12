@@ -68,17 +68,19 @@ def isolated_env(
         read_dotfiles: Whether `.env` files may be read inside the block
             (default `False`). `False` pins `DOTENV_READ_DOTFILES="false"`;
             `True` leaves `DOTENV_READ_DOTFILES` absent so `load()` applies
-            its own default (`True`). Independent of this flag, the
-            `DOTENV_LOAD_LOCAL` pin below decides `.env.local` reading.
+            its own default (`True`).
         load_local: Whether `.env.local` and `.env.{env}.local` are included
-            inside the block. `False` (the default) pins
-            `DOTENV_LOAD_LOCAL="false"`; `True` pins `"true"`; `None` leaves
-            `DOTENV_LOAD_LOCAL` absent so `load()` applies its own default
-            (skipped when the resolved environment is `"test"`, otherwise
-            enabled).
+            inside the block when dotfile reading is enabled. `False` (the
+            default) pins `DOTENV_LOAD_LOCAL="false"`; `True` pins `"true"`;
+            `None` leaves `DOTENV_LOAD_LOCAL` absent so `load()` applies its
+            own default (skipped when the resolved environment is `"test"`,
+            otherwise enabled). This setting only takes effect when dotfile
+            reading is enabled (`read_dotfiles=True`, or when a caller passes
+            `read_dotfiles=True` to `load()`).
         env_dir: Base directory for `.env` discovery inside the block.
-            Assigns `DOTENV_DIR` for the duration of the block, independent
-            of *read_dotfiles* — setting a directory never enables dotfile
+            Assigns `DOTENV_DIR` for the duration of the block (an explicit
+            `load(env_dir=...)` still overrides it), independent of
+            *read_dotfiles* — setting a directory never enables dotfile
             reading. A `str` is installed verbatim, so `env_dir=""` sets an
             empty `DOTENV_DIR`, which a load treats like an unset one and
             resolves to the cwd; `None` leaves `DOTENV_DIR` absent.

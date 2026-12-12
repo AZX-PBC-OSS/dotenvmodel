@@ -230,12 +230,11 @@ class Settings(DotEnvConfig):
 def test_dotfiles_are_read_inside_the_isolation(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text("APP_HOST=base\n")
     (tmp_path / ".env.local").write_text("APP_HOST=local\n")
-    (tmp_path / ".env.test").write_text("APP_HOST=test\n")
 
     with isolated_env(Settings, read_dotfiles=True, load_local=True, env_dir=tmp_path):
         settings = Settings.load(env="test")
 
-    assert settings.host == "test"
+    assert settings.host == "local"
 ```
 
 Inside the block:
@@ -251,12 +250,15 @@ Inside the block:
   `.env.local` and `.env.{env}.local` even when `read_dotfiles=True`. Pass
   `load_local=True` to include them, or `load_local=None` to leave the
   variable absent so `load()` applies its own default (skipped when the
-  resolved environment is `"test"`, included otherwise);
+  resolved environment is `"test"`, included otherwise). `load_local` has no
+  effect unless dotfile reading is enabled (`read_dotfiles=True`, or a caller
+  passes `read_dotfiles=True` to `load()`);
 - `env_dir` assigns `DOTENV_DIR`, so a load inside the block discovers its
-  files there without passing `env_dir=` to every `load()` call. It is
-  independent of `read_dotfiles` — naming a directory never turns dotfile
-  reading on. A `str` is installed verbatim, so `env_dir=""` sets an empty
-  `DOTENV_DIR`, which `load()` treats like an unset one and resolves to the cwd;
+  files there without passing `env_dir=` to every `load()` call (an explicit
+  `load(env_dir=...)` still overrides `DOTENV_DIR`). It is independent of
+  `read_dotfiles` — naming a directory never turns dotfile reading on. A `str`
+  is installed verbatim, so `env_dir=""` sets an empty `DOTENV_DIR`, which
+  `load()` treats like an unset one and resolves to the cwd;
 - every section class in each config's tree has its `cached()` entry cleared
   (pass `reset_caches=False` to keep caches);
 - `env={...}` values are installed last, so they win over all of the above

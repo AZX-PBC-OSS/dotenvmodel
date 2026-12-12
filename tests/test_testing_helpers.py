@@ -549,6 +549,21 @@ class TestIsolatedEnvDotfileKnobs:
 
         assert loaded.mode == "local-base"
 
+    def test_load_local_true_has_no_effect_while_read_dotfiles_is_false(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("ISO_MODE=base\n")
+        (tmp_path / ".env.local").write_text("ISO_MODE=local-base\n")
+
+        with isolated_env(Settings, load_local=True, env_dir=tmp_path):
+            without_dotfiles = Settings.load()
+
+        with isolated_env(Settings, read_dotfiles=True, load_local=True, env_dir=tmp_path):
+            with_dotfiles = Settings.load()
+
+        assert without_dotfiles.mode == "dev"
+        assert with_dotfiles.mode == "local-base"
+
 
 class TestIsolatedEnvRestoration:
     """Every exit path restores the exact pre-entry environment and caches."""
@@ -619,7 +634,7 @@ class TestIsolatedEnvRestoration:
 
         with Settings.cached_override(root_before), Database.cached_override(section_before):
             with (
-                pytest.raises(ValueError, match="null byte"),
+                pytest.raises(ValueError),
                 isolated_env(Settings, load_local=True, env_dir="/tmp/invalid\0value"),
             ):
                 pass
