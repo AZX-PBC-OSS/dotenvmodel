@@ -50,6 +50,12 @@ type EnvVarSource = Literal["dotenv", "environ"]
 # dotfile layer is named before the process environment.
 _SOURCES: tuple[EnvVarSource, ...] = ("dotenv", "environ")
 
+# Close-match tuning, internal by design: stripping a variable's own declared
+# prefix removes the shared stem that inflates `difflib`'s ratio, so callers
+# never need to retune the similarity scale themselves.
+_SUGGESTION_CUTOFF = 0.6
+_MAX_SUGGESTIONS = 3
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UnknownEnvVar:
@@ -62,7 +68,14 @@ class UnknownEnvVar:
             `("dotenv",)`, `("environ",)`, or `("dotenv", "environ")`.
         suggestions: Close matches among the scanned configs' declared env-var
             names and root selectors, nearest first (at most three, similarity
-            at least 0.6). Empty when suggestions were not requested.
+            at least 0.6). A variable's own declared `env_prefix` is stripped
+            before comparing, so a prefix shared by many declared names cannot
+            make unrelated suffixes look alike; a variable that matches no
+            declared prefix is compared by its full name and can therefore
+            suggest a misspelled prefix. A prefixed variable also draws from
+            the unprefixed names (absolute aliases, bare fields, and root
+            selectors), so a name written with its prefix still finds its
+            unprefixed alias. Empty when suggestions were not requested.
     """
 
     name: str
@@ -151,6 +164,9 @@ def find_unknown_env_vars(
             top of the trees' own `extra_ignored_prefixes`. They follow the
             same longest-prefix-wins rule against every declared prefix.
         include_suggestions: Whether to attach typo suggestions (default True).
+            Suggestions compare a variable against the declared names with its
+            own declared `env_prefix` stripped, so a shared prefix stem does
+            not inflate the similarity of unrelated suffixes.
 
     Returns:
         The unknown variables, sorted by name. Empty when every candidate is
@@ -269,13 +285,19 @@ def find_unknown_env_vars(
         extra_ignored_vars=caller_ignored_vars,
         extra_ignored_prefixes=caller_ignored_prefixes,
     )
-    known_names = sorted(merged.env_names) if include_suggestions and unknowns else []
+    # One index for the whole scan: building it is only worth it when the scan
+    # reports something and the caller asked for suggestions.
+    index = (
+        _build_suggestion_index(merged.owned_prefixes, merged.env_names)
+        if include_suggestions and unknowns
+        else None
+    )
 
     return [
         UnknownEnvVar(
             name=name,
             sources=tuple(source for source in _SOURCES if name in keys_by_source[source]),
-            suggestions=tuple(difflib.get_close_matches(name, known_names, n=3, cutoff=0.6)),
+            suggestions=() if index is None else _suggestions_for(name, index),
         )
         for name in unknowns
     ]
@@ -404,3 +426,148 @@ def _resolve_selector(
         )
     selector = next(iter(effective_selectors))
     return None if selector == ENV else selector
+
+
+@dataclass(frozen=True, slots=True)
+class _SuggestionPool:
+    """One set of comparison keys and the declared names each key stands for.
+
+    Keys are always case-folded. A prefixed pool's keys are the suffixes left
+    after a declared prefix; the unscoped pool's keys are whole declared names.
+    Several names can share one key (declared aliases differing only in case),
+    so each key maps to the names to suggest for it, already in tie-break
+    order: names declared under the same prefix first, then the unprefixed
+    fallback, each group ordered by name. `keys` is sorted once so every
+    lookup in the scan passes the same deterministic candidate list to
+    `difflib.get_close_matches()` without re-sorting it.
+    """
+
+    by_key: Mapping[str, tuple[str, ...]]
+    keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _SuggestionIndex:
+    """A scan-local, case-folded view of the names a scan may suggest.
+
+    Attributes:
+        prefixes: The tree's declared `env_prefix` values, case-folded and
+            ordered longest first, so choosing a variable's own prefix never
+            re-sorts them and the most specific prefix always wins. Matching
+            and slicing use these folded strings only, so a prefix whose
+            casefold spelling is longer than its literal spelling (`ß` -> `ss`)
+            slices correctly.
+        prefix_pools: One pool per folded prefix, keyed by the suffix left
+            after that prefix. Each pool also carries the tree's unprefixed
+            names, so a variable written with its prefix can still suggest an
+            absolute alias or a root selector.
+        unscoped_pool: Whole declared names, used for a variable that matches
+            no declared prefix (including a misspelled prefix).
+    """
+
+    prefixes: tuple[str, ...]
+    prefix_pools: Mapping[str, _SuggestionPool]
+    unscoped_pool: _SuggestionPool
+
+
+def _build_suggestion_index(
+    owned_prefixes: Iterable[str], names: Iterable[str]
+) -> _SuggestionIndex:
+    """Index *names* for prefix-stripped, casefolded close-match lookups.
+
+    Each name is filed under the suffix left after every declared prefix it
+    starts with, so a suffix typo is compared against the corresponding part
+    of a declared name instead of against the shared prefix stem that used to
+    push unrelated names over the similarity cutoff. A name that matches no
+    declared prefix — an absolute alias, a bare field, or a root selector — is
+    unprefixed, which keeps it eligible for prefixed variables too.
+
+    Args:
+        owned_prefixes: The tree's declared `env_prefix` values, in any order.
+        names: The declared names the scan may suggest, in any order.
+
+    Returns:
+        The index for the whole scan.
+    """
+    prefixes = tuple(
+        sorted({prefix.casefold() for prefix in owned_prefixes}, key=lambda p: (-len(p), p))
+    )
+    scoped: dict[str, dict[str, list[str]]] = {prefix: {} for prefix in prefixes}
+    unprefixed: dict[str, list[str]] = {}
+    unscoped: dict[str, list[str]] = {}
+
+    for name in sorted(names):
+        folded = name.casefold()
+        unscoped.setdefault(folded, []).append(name)
+        matches_prefix = False
+        for prefix in prefixes:
+            if not folded.startswith(prefix):
+                continue
+            matches_prefix = True
+            suffix = folded[len(prefix) :]
+            # An empty suffix is the prefix itself: it has nothing to compare.
+            if suffix:
+                scoped[prefix].setdefault(suffix, []).append(name)
+        if not matches_prefix:
+            unprefixed.setdefault(folded, []).append(name)
+
+    return _SuggestionIndex(
+        prefixes=prefixes,
+        prefix_pools={
+            prefix: _suggestion_pool(suffixes, fallback=unprefixed)
+            for prefix, suffixes in scoped.items()
+        },
+        unscoped_pool=_suggestion_pool(unscoped),
+    )
+
+
+def _suggestion_pool(
+    groups: Mapping[str, list[str]],
+    *,
+    fallback: Mapping[str, list[str]] | None = None,
+) -> _SuggestionPool:
+    """Freeze one pool, putting *groups* ahead of *fallback* on a shared key."""
+    by_key = {key: tuple(names) for key, names in fallback.items()} if fallback else {}
+    for key, names in groups.items():
+        # Same-prefix names outrank the unprefixed fallback when both fold to
+        # the same comparison key.
+        by_key[key] = (*names, *by_key.get(key, ()))
+    return _SuggestionPool(by_key=by_key, keys=tuple(sorted(by_key)))
+
+
+def _suggestions_for(name: str, index: _SuggestionIndex) -> tuple[str, ...]:
+    """Return the declared names closest to *name*, nearest first.
+
+    The variable is compared under its single longest declared prefix: a typo
+    inside a more specific nested prefix is never retried under a shorter
+    ancestor prefix, which is what keeps `APP_TELEMETRY_PORT` from suggesting
+    the unrelated `APP_PORT`. A variable that matches no declared prefix — a
+    misspelled prefix included — is compared by its full name against every
+    declared name, so an unscoped typo can still find the right spelling.
+    """
+    folded = name.casefold()
+    prefix = _owning_prefix(folded, index.prefixes)
+    if prefix is None:
+        word = folded
+        pool = index.unscoped_pool
+    else:
+        word = folded[len(prefix) :]
+        if not word:
+            return ()
+        pool = index.prefix_pools[prefix]
+
+    suggestions: list[str] = []
+    for key in difflib.get_close_matches(
+        word, pool.keys, n=_MAX_SUGGESTIONS, cutoff=_SUGGESTION_CUTOFF
+    ):
+        for canonical in pool.by_key[key]:
+            if canonical != name and canonical not in suggestions:
+                suggestions.append(canonical)
+                if len(suggestions) == _MAX_SUGGESTIONS:
+                    return tuple(suggestions)
+    return tuple(suggestions)
+
+
+def _owning_prefix(folded: str, prefixes: tuple[str, ...]) -> str | None:
+    """Return the longest folded declared prefix *folded* starts with, if any."""
+    return next((prefix for prefix in prefixes if folded.startswith(prefix)), None)

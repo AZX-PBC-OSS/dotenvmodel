@@ -278,6 +278,17 @@ class TestWarnPolicy:
         assert "APP_LEAKED_SECRET" in message
         assert "hunter2" not in message
 
+    def test_warning_does_not_add_close_match_suggestions(self, monkeypatch, caplog) -> None:
+        config_cls = _simple_config(policy="warn")
+        monkeypatch.setenv("APP_PROT", "9000")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load(read_dotfiles=False)
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert "APP_PROT" in message
+        assert "APP_PORT" not in message
+
     def test_no_warning_when_every_key_is_recognized(self, tmp_path: Path, caplog) -> None:
         class Config(DotEnvConfig):
             env_prefix = "APP_"
@@ -322,6 +333,7 @@ class TestForbidPolicy:
         assert error.value is None
         assert isinstance(error, ValidationError)
         assert "APP_PROT" in str(error)
+        assert "APP_PORT" not in str(error)
         assert "9000" not in str(error)
 
     def test_multiple_unknown_keys_aggregate_sorted(self) -> None:

@@ -92,6 +92,43 @@ class _CloudConfig(DotEnvConfig):
     ai: _CloudAiConfig = Field(default_factory=_CloudAiConfig)
 
 
+class _TaskQueueConfig(DotEnvConfig):
+    """A ``TASKQ_`` tree whose shared stem must not inflate typo similarity."""
+
+    env_prefix = "TASKQ_"
+    log_level: str = Field(default="info")
+    worker_count: int = Field(default=4)
+
+
+class _OtlpSection(DotEnvConfig):
+    """The longer-prefixed ``APP_TELEMETRY_`` section of its root."""
+
+    env_prefix = "APP_TELEMETRY_"
+    otlp_url: str = Field(default="")
+
+
+class _TelemetryRootConfig(DotEnvConfig):
+    """An ``APP_`` root mixing a bare field with a longer nested prefix."""
+
+    env_prefix = "APP_"
+    port: int = Field(default=8000)
+    telemetry: _OtlpSection = Field(default_factory=_OtlpSection)
+
+
+class _NamedServiceConfig(DotEnvConfig):
+    """A ``MY_SERVICE_`` tree for an unscoped prefix-typo suggestion."""
+
+    env_prefix = "MY_SERVICE_"
+    port: int = Field(default=8000)
+
+
+class _CasefoldPrefixConfig(DotEnvConfig):
+    """A prefix whose casefold spelling is longer than its literal spelling."""
+
+    env_prefix = "STRAßE_"
+    port: int = Field(default=8000)
+
+
 # PEP 695 aliases keep these cross-references lazy, so the cycle is declared
 # the way a user would declare it.
 type _CyclicChild = _CyclicSection | None
@@ -528,11 +565,146 @@ class TestSuggestions:
 
         assert reports[0].suggestions == ("APP_POOL_MIN", "APP_POOL_MAX", "APP_POOL_SIZE")
 
-    def test_suggestions_use_the_documented_similarity_cutoff(self) -> None:
-        # APP_ has 2/3 similarity to APP_PORT: accepted at 0.6, rejected at 0.7.
-        reports = find_unknown_env_vars([_AppConfig], environ={"APP_": "1"}, read_dotfiles=False)
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("APP_", ()),
+            ("app_", ()),
+            ("APP_PR", ("APP_PORT",)),
+            ("APP_P", ()),
+        ],
+        ids=["empty-prefix", "lowercase-empty-prefix", "suffix-near-miss", "suffix-too-distant"],
+    )
+    def test_suggestions_use_the_documented_similarity_cutoff(
+        self, name: str, expected: tuple[str, ...]
+    ) -> None:
+        # Only the suffix is scored: APP_PR's "pr" scores 0.667 against "port"
+        # and clears the 0.6 cutoff, while APP_P's "p" scores 0.4 and does not.
+        # An empty suffix is the prefix itself and has nothing to compare.
+        reports = find_unknown_env_vars([_AppConfig], environ={name: "1"}, read_dotfiles=False)
+
+        assert reports[0].suggestions == expected
+
+    def test_shared_prefix_stem_does_not_inflate_matches(self) -> None:
+        # Both names share the TASKQ_ stem with every declared name; comparing
+        # the suffixes keeps the unrelated one out and the real typo in.
+        reports = find_unknown_env_vars(
+            [_TaskQueueConfig],
+            environ={"TASKQ_BOGUS_VAR": "1", "TASKQ_LOG_LEVL": "debug"},
+            read_dotfiles=False,
+        )
+
+        assert {report.name: report.suggestions for report in reports} == {
+            "TASKQ_BOGUS_VAR": (),
+            "TASKQ_LOG_LEVL": ("TASKQ_LOG_LEVEL",),
+        }
+
+    def test_case_mismatched_name_suggests_the_declared_spelling(self) -> None:
+        reports = find_unknown_env_vars(
+            [_AppConfig], environ={"app_port": "1"}, read_dotfiles=False
+        )
 
         assert reports[0].suggestions == ("APP_PORT",)
+
+    def test_nested_prefix_does_not_fall_back_to_an_ancestor(self) -> None:
+        # The suffix under APP_TELEMETRY_ is "port", which only APP_PORT (filed
+        # under APP_) matches; retrying under APP_ would suggest it wrongly.
+        reports = find_unknown_env_vars(
+            [_TelemetryRootConfig], environ={"APP_TELEMETRY_PORT": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ()
+
+    def test_prefixed_typo_matches_a_more_specific_prefix_under_the_root(self) -> None:
+        reports = find_unknown_env_vars(
+            [_TelemetryRootConfig], environ={"APP_OTLP_URL": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("APP_TELEMETRY_OTLP_URL",)
+
+    def test_prefixed_typo_falls_back_to_an_unprefixed_alias(self) -> None:
+        reports = find_unknown_env_vars(
+            [_AppConfig], environ={"APP_API_BASE_URL": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("API_BASE_URL",)
+
+    def test_prefixed_typo_never_suggests_another_trees_prefix(self) -> None:
+        class Worker(DotEnvConfig):
+            env_prefix = "WORKER_"
+            port: int = Field(default=8000)
+
+        reports = find_unknown_env_vars(
+            [_AppConfig, Worker], environ={"APP_PROT": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("APP_PORT",)
+
+    def test_collisions_prefer_the_same_prefix_then_the_declared_name(self) -> None:
+        class Colliding(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000)
+            bare_port: int = Field(default=0, alias="PORT")
+            upper_tier: str = Field(default="", alias="APP_TIER")
+            lower_tier: str = Field(default="", alias="app_tier")
+
+        reports = find_unknown_env_vars(
+            [Colliding],
+            environ={"APP_PR": "1", "APP_TIER_TYPO": "1"},
+            read_dotfiles=False,
+        )
+
+        assert {report.name: report.suggestions for report in reports} == {
+            "APP_PR": ("APP_PORT", "PORT"),
+            "APP_TIER_TYPO": ("APP_TIER", "app_tier"),
+        }
+
+    def test_unscoped_alias_typo_suggests_the_declared_name(self) -> None:
+        reports = find_unknown_env_vars(
+            [_AppConfig, _UnprefixedConfig],
+            environ={"api_base_ur": "https://example.com"},
+            read_dotfiles=False,
+        )
+
+        assert reports[0].suggestions == ("API_BASE_URL",)
+
+    def test_unscoped_prefix_typos_suggest_the_declared_name(self) -> None:
+        # An unscoped sibling widens the scan, so a name whose own prefix is
+        # misspelled matches no declared prefix and is compared by full name.
+        app_port = find_unknown_env_vars(
+            [_AppConfig, _UnprefixedConfig], environ={"AP_PORT": "1"}, read_dotfiles=False
+        )
+        service_port = find_unknown_env_vars(
+            [_NamedServiceConfig, _UnprefixedConfig],
+            environ={"MY_SERVCE_PORT": "1"},
+            read_dotfiles=False,
+        )
+
+        assert app_port[0].name == "AP_PORT"
+        assert app_port[0].suggestions[0] == "APP_PORT"
+        assert service_port[0].name == "MY_SERVCE_PORT"
+        assert service_port[0].suggestions[0] == "MY_SERVICE_PORT"
+
+    def test_casefolded_prefix_slicing_stays_unicode_safe(self) -> None:
+        # STRAßE_ casefolds to strasse_, one character longer: the suffix is
+        # sliced from the folded name by the folded prefix length.
+        reports = find_unknown_env_vars(
+            [_CasefoldPrefixConfig], environ={"STRASSE_PROT": "1"}, read_dotfiles=False
+        )
+
+        assert reports[0].suggestions == ("STRAßE_PORT",)
+
+    def test_colliding_names_still_respect_the_suggestion_cap(self) -> None:
+        class Colliding(DotEnvConfig):
+            env_prefix = "APP_"
+            port: int = Field(default=8000)
+            mixed_port: int = Field(default=0, alias="App_Port")
+            bare_port: int = Field(default=0, alias="PORT")
+            lower_bare_port: int = Field(default=0, alias="port")
+
+        reports = find_unknown_env_vars([Colliding], environ={"APP_PR": "1"}, read_dotfiles=False)
+
+        assert reports[0].suggestions == ("APP_PORT", "App_Port", "PORT")
 
     def test_distant_name_gets_no_suggestion(self) -> None:
         reports = find_unknown_env_vars(

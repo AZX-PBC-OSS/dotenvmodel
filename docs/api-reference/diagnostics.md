@@ -27,7 +27,7 @@ Each `UnknownEnvVar` carries:
 |---|---|
 | `name` | The variable name, exactly as spelled in its source |
 | `sources` | Every source it was found in: `("dotenv",)`, `("environ",)`, or `("dotenv", "environ")` |
-| `suggestions` | Up to three close matches among the scanned schemas' declared env-var names and root selectors |
+| `suggestions` | Up to three close matches among the scanned schemas' declared env-var names and root selectors, compared with the variable's own declared `env_prefix` stripped so a shared prefix stem cannot make unrelated suffixes look alike |
 
 Reports are sorted by name. Scanned source values are never returned or
 logged, and dotfile values are not interpolated: dotfiles are parsed with
