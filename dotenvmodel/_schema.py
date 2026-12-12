@@ -598,7 +598,7 @@ def real_environ_keys(schema: ConfigEnvSchema) -> set[str]:
     tree declaring a mixed-case `env_prefix` or alias (`App_Host`) resolves the
     OS-uppercased key `APP_HOST`. Classifying that key by its literal spelling
     would report the very variable the load just read, which is why this
-    function maps each ambient key back to the declared spelling it matches.
+    function maps each ambient key back to every declared spelling it matches.
 
     Only the implicit process environment gets this treatment. Dotfiles,
     `load_from_dict()` mappings, and caller-supplied `environ` mappings are
@@ -612,19 +612,21 @@ def real_environ_keys(schema: ConfigEnvSchema) -> set[str]:
         schema: The tree's `ConfigEnvSchema`, already walked.
 
     Returns:
-        The process environment's keys, with declared spellings restored on
-        Windows.
+        The process environment's keys, with every matching declared spelling
+        restored on Windows.
     """
     keys = set(os.environ)
     if os.name != "nt":
         return keys
-    # Sorted so the mapping is deterministic when two declared names differ only
-    # by case: either spelling is recognized, so a stable choice costs nothing
-    # and keeps reports reproducible.
-    declared = {name.upper(): name for name in sorted(schema.env_names) if name != name.upper()}
-    if not declared:
+    if all(name == name.upper() for name in schema.env_names):
         return keys
-    return {declared.get(key.upper(), key) for key in keys}
+    # One ambient key backs every alias spelling a case-insensitive load can
+    # resolve. Keep all of them so a names-only report does not arbitrarily drop
+    # declared aliases that differ only by case.
+    declared: dict[str, list[str]] = {}
+    for name in sorted(schema.env_names):
+        declared.setdefault(name.upper(), []).append(name)
+    return {declared_name for key in keys for declared_name in declared.get(key.upper(), (key,))}
 
 
 def validate_strict_policy_scope(

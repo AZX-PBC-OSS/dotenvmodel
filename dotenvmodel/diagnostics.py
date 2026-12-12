@@ -3,12 +3,13 @@
 An application that composes sibling `DotEnvConfig` classes over one set of
 `.env` files or one process environment can see sibling variables reported as
 unknown when it runs a single config's `extra_policy="forbid"` inside an
-overlapping prefix scope. `find_unknown_env_vars()` scans the same two sources
-for a whole set of config classes, reports the variables none of them reads,
-and attributes each one to the source it came from.
+overlapping prefix scope. `inspect_env_vars()` scans the same two sources for a
+whole set of config classes and partitions the candidates into the recognized,
+ignored, and unknown names. `find_unknown_env_vars()` is its unknown-only
+projection.
 
 The classification is not reimplemented here. `dotenvmodel._schema` owns the
-unknown-key engine and the per-root prefix-scope predicate, and
+disposition engine and the per-root prefix-scope predicate, and
 `merge_env_schemas()` unions the sibling trees, so a scan and an `extra_policy`
 load can never disagree about what a key is or which prefixes bound it.
 
@@ -28,7 +29,7 @@ from typing import Literal
 from dotenvmodel._constants import DOTENV_READ_DOTFILES, ENV
 from dotenvmodel._schema import (
     env_schema,
-    filter_unknown_env_vars,
+    iter_env_var_dispositions,
     merge_env_schemas,
     real_environ_keys,
     validate_strict_policy_scope,
@@ -75,7 +76,9 @@ class UnknownEnvVar:
             suggest a misspelled prefix. A prefixed variable also draws from
             the unprefixed names (absolute aliases, bare fields, and root
             selectors), so a name written with its prefix still finds its
-            unprefixed alias. Empty when suggestions were not requested.
+            unprefixed alias. With `include_ignored_in_suggestions=True`, the
+            pool also holds the exact-ignored names, after the declared ones.
+            Empty when suggestions were not requested.
     """
 
     name: str
@@ -83,7 +86,37 @@ class UnknownEnvVar:
     suggestions: tuple[str, ...] = ()
 
 
-def find_unknown_env_vars(
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EnvScanReport:
+    """Names-only partition of every candidate variable a scan inspected.
+
+    Returned by `inspect_env_vars()`. Each bucket is sorted, unique, and holds
+    variable names only: the three tuples are pairwise disjoint, and a
+    variable appears in exactly one of them.
+
+    Attributes:
+        recognized: Names present in a scanned source that some scanned
+            config class reads: every leaf field's env-var name (aliases
+            included) and the root classes' `env_selector_var` names.
+        ignored: Names no field reads but an exact or prefix exemption
+            allowlists: the scanned classes' `extra_ignored_vars` /
+            `extra_ignored_prefixes` plus the caller's `extra_ignored_vars` /
+            `extra_ignored_prefixes`. Exact names appear in their literal
+            spelling; prefix exemptions keep the candidate's own name.
+        unknown: The variables none of the scanned classes reads or exempts,
+            each with the source(s) it was found in and its typo suggestions.
+            Identical to `find_unknown_env_vars()`'s result.
+
+    The report retains no source mappings, dotfile layer, load parameters,
+    schemas, or config classes, so its `repr` contains no variable values.
+    """
+
+    recognized: tuple[str, ...] = ()
+    ignored: tuple[str, ...] = ()
+    unknown: tuple[UnknownEnvVar, ...] = ()
+
+
+def inspect_env_vars(
     configs: Iterable[type[DotEnvConfig]],
     *,
     env: str | None = None,
@@ -97,15 +130,17 @@ def find_unknown_env_vars(
     extra_ignored_vars: Iterable[str] = (),
     extra_ignored_prefixes: Iterable[str] = (),
     include_suggestions: bool = True,
-) -> list[UnknownEnvVar]:
-    """Report variables none of *configs* reads, sorted by name.
+    include_ignored_in_suggestions: bool = False,
+) -> EnvScanReport:
+    """Partition every candidate variable into recognized, ignored, and unknown names.
 
     When to use:
         - As a pre-flight check for a multi-config application whose configs
           share `.env` files or the process environment, so a typo or a stale
           variable is reported once for the whole set instead of tripping one
           config's `extra_policy="forbid"` on a sibling's legitimate keys
-        - To inspect a deployment's variables without loading any config
+        - To audit which ambient variables a deployment actually supplies and
+          which ones are exempted, not only the ones nothing reads
 
     A variable is unknown when it is inside the combined candidate scope and none
     of the scanned trees reads it or exempts it. Recognition is exactly
@@ -132,7 +167,7 @@ def find_unknown_env_vars(
     Args:
         configs: The config classes whose combined surface defines what is
             known. Duplicates are collapsed; an empty iterable scans nothing
-            and returns immediately without touching the filesystem.
+            and returns an empty report without touching the filesystem.
         env: Environment name for the `.env.{env}` files, or None to use the
             config classes' `env_selector_var` and then `ENV`. When the scan
             reads the dotfile cascade and the classes resolve to more than one
@@ -163,27 +198,38 @@ def find_unknown_env_vars(
         extra_ignored_prefixes: Additional literal prefixes to recognise, on
             top of the trees' own `extra_ignored_prefixes`. They follow the
             same longest-prefix-wins rule against every declared prefix.
-        include_suggestions: Whether to attach typo suggestions (default True).
-            Suggestions compare a variable against the declared names with its
-            own declared `env_prefix` stripped, so a shared prefix stem does
-            not inflate the similarity of unrelated suffixes.
+        include_suggestions: Whether to attach typo suggestions to unknown
+            variables (default True). Suggestions compare a variable against
+            the declared names with its own declared `env_prefix` stripped, so
+            a shared prefix stem does not inflate the similarity of unrelated
+            suffixes.
+        include_ignored_in_suggestions: Whether exact-ignored names join the
+            pool unknown variables are compared against (default False). It
+            adds every exact `extra_ignored_vars` name declared by the scanned
+            classes or passed here, whether or not it is currently set, and
+            never a prefix exemption. Declared names still rank ahead of
+            ignored ones on a tie. Requires *include_suggestions*; combining it
+            with `include_suggestions=False` raises.
 
     Returns:
-        The unknown variables, sorted by name. Empty when every candidate is
-        understood or out of scope.
+        An `EnvScanReport` whose buckets are sorted, unique, pairwise disjoint,
+        and hold names only. The report retains no source values.
 
     Raises:
-        TypeError: If *include_suggestions* is not a `bool`, an ignore iterable
-            is a bare `str`/`bytes`/`bytearray` or holds a non-`str` item,
-            *environ* is not a `str`-keyed mapping, or *configs* is not an
-            iterable of concrete `DotEnvConfig` subclasses.
-        ValueError: If an ignore entry is blank, *read_dotfiles* is False while
-            *dotenv_layer* is given, *read_environ* is False while *environ* is
-            given, the config classes declare conflicting selectors with *env*
-            None when the scan reads the dotfile cascade, the environment name
-            is invalid, or a tree has no usable prefix scope while the scan
-            would read the unbounded ambient environment. All of these are
-            raised before any dotfile is read.
+        TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
+            is not a `bool`, an ignore iterable is a bare
+            `str`/`bytes`/`bytearray` or holds a non-`str` item, *environ* is
+            not a `str`-keyed mapping, or *configs* is not an iterable of
+            concrete `DotEnvConfig` subclasses.
+        ValueError: If *include_ignored_in_suggestions* is True while
+            *include_suggestions* is False, an ignore entry is blank,
+            *read_dotfiles* is False while *dotenv_layer* is given,
+            *read_environ* is False while *environ* is given, the config
+            classes declare conflicting selectors with *env* None when the scan
+            reads the dotfile cascade, the environment name is invalid, or a
+            tree has no usable prefix scope while the scan would read the
+            unbounded ambient environment. All of these are raised before any
+            dotfile is read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
@@ -191,18 +237,29 @@ def find_unknown_env_vars(
 
     Example:
         ```python
-        from dotenvmodel import find_unknown_env_vars
+        from dotenvmodel import inspect_env_vars
 
-        for unknown in find_unknown_env_vars([AppConfig, WorkerConfig]):
-            print(unknown.name, unknown.sources, unknown.suggestions)
+        report = inspect_env_vars([AppConfig, WorkerConfig])
+        print(report.recognized, report.ignored, report.unknown)
         ```
 
     See Also:
+        - [`find_unknown_env_vars`][dotenvmodel.diagnostics.find_unknown_env_vars]:
+            The unknown-only projection of this report.
         - [`DotEnvConfig.extra_policy`][dotenvmodel.config.DotEnvConfig.extra_policy]:
             The same rules applied to one tree at load time.
         - [`read_env_files`][dotenvmodel.loading.read_env_files]: The cascade read this uses.
     """
     include_suggestions = _require_bool(include_suggestions, "include_suggestions")
+    include_ignored_in_suggestions = _require_bool(
+        include_ignored_in_suggestions, "include_ignored_in_suggestions"
+    )
+    if include_ignored_in_suggestions and not include_suggestions:
+        raise ValueError(
+            "include_ignored_in_suggestions=True contradicts include_suggestions=False: "
+            "ignored names only ever widen the pool suggestions are drawn from. "
+            "Enable suggestions or drop include_ignored_in_suggestions."
+        )
     caller_ignored_vars = _validate_ignore_entries(extra_ignored_vars, "extra_ignored_vars")
     caller_ignored_prefixes = _validate_ignore_entries(
         extra_ignored_prefixes, "extra_ignored_prefixes"
@@ -218,7 +275,7 @@ def find_unknown_env_vars(
 
     roots = _materialize_configs(configs)
     if not roots:
-        return []
+        return EnvScanReport()
 
     # One walk per distinct root; a cyclic tree raises here, before any I/O.
     schemas = [env_schema(config_cls) for config_cls in roots]
@@ -279,28 +336,154 @@ def find_unknown_env_vars(
         "dotenv": set(layer.values) if layer is not None else set(),
         "environ": environ_keys,
     }
-    unknowns = filter_unknown_env_vars(
+    recognized: list[str] = []
+    ignored: list[str] = []
+    unknowns: list[str] = []
+    for name, disposition in iter_env_var_dispositions(
         keys_by_source["dotenv"] | keys_by_source["environ"],
         merged,
         extra_ignored_vars=caller_ignored_vars,
         extra_ignored_prefixes=caller_ignored_prefixes,
-    )
+    ):
+        if disposition == "recognized":
+            recognized.append(name)
+        elif disposition == "ignored":
+            ignored.append(name)
+        else:
+            unknowns.append(name)
+
     # One index for the whole scan: building it is only worth it when the scan
-    # reports something and the caller asked for suggestions.
+    # reports something and the caller asked for suggestions. Exact-ignored
+    # names are a declared surface, so they join the pool whether or not they
+    # are currently set; prefix exemptions never do, because they name no
+    # complete variable to suggest.
+    ignored_targets = (
+        merged.ignored_vars | frozenset(caller_ignored_vars)
+        if include_ignored_in_suggestions
+        else ()
+    )
     index = (
-        _build_suggestion_index(merged.owned_prefixes, merged.env_names)
+        _build_suggestion_index(merged.owned_prefixes, merged.env_names, ignored_targets)
         if include_suggestions and unknowns
         else None
     )
 
-    return [
-        UnknownEnvVar(
-            name=name,
-            sources=tuple(source for source in _SOURCES if name in keys_by_source[source]),
-            suggestions=() if index is None else _suggestions_for(name, index),
-        )
-        for name in unknowns
-    ]
+    return EnvScanReport(
+        recognized=tuple(recognized),
+        ignored=tuple(ignored),
+        unknown=tuple(
+            UnknownEnvVar(
+                name=name,
+                sources=tuple(source for source in _SOURCES if name in keys_by_source[source]),
+                suggestions=() if index is None else _suggestions_for(name, index),
+            )
+            for name in unknowns
+        ),
+    )
+
+
+def find_unknown_env_vars(
+    configs: Iterable[type[DotEnvConfig]],
+    *,
+    env: str | None = None,
+    env_dir: Path | str | None = None,
+    override: bool | None = None,
+    read_dotfiles: bool | None = None,
+    read_environ: bool | None = None,
+    load_local: bool | None = None,
+    environ: Mapping[str, str] | None = None,
+    dotenv_layer: DotenvLayer | None = None,
+    extra_ignored_vars: Iterable[str] = (),
+    extra_ignored_prefixes: Iterable[str] = (),
+    include_suggestions: bool = True,
+    include_ignored_in_suggestions: bool = False,
+) -> list[UnknownEnvVar]:
+    """Report variables none of *configs* reads, sorted by name.
+
+    The unknown-only projection of `inspect_env_vars()`: it takes the identical
+    arguments and returns `list(inspect_env_vars(...).unknown)` from one schema
+    walk and one source read, so the two surfaces can never disagree. Prefer
+    this when only the unknown names matter; call `inspect_env_vars()` to see
+    the recognized and ignored names as well.
+
+    Args:
+        configs: The config classes whose combined surface defines what is
+            known. Duplicates are collapsed; an empty iterable scans nothing
+            and returns immediately without touching the filesystem.
+        env: Environment name for the `.env.{env}` files, or None to use the
+            config classes' `env_selector_var` and then `ENV`.
+        env_dir: Base directory for the `.env` cascade, or None for
+            `DOTENV_DIR` and then the current working directory.
+        override: Passed through to the load-parameter resolution for parity
+            with `load()`; it does not change which keys are reported.
+        read_dotfiles: Whether to read the `.env` cascade at all, or None for
+            `DOTENV_READ_DOTFILES`.
+        read_environ: Whether the process environment joins the scan, or None
+            for `DOTENV_READ_ENVIRON`.
+        load_local: Whether to include `.local` files, or None for the
+            environment-aware default.
+        environ: An explicit environment mapping to scan instead of
+            `os.environ`.
+        dotenv_layer: An already-read dotfile layer to scan instead of reading
+            the cascade.
+        extra_ignored_vars: Additional exact names to recognise, on top of the
+            trees' own `extra_ignored_vars`.
+        extra_ignored_prefixes: Additional literal prefixes to recognise, on
+            top of the trees' own `extra_ignored_prefixes`.
+        include_suggestions: Whether to attach typo suggestions (default True).
+        include_ignored_in_suggestions: Whether exact-ignored names join the
+            suggestion pool (default False). Requires *include_suggestions*.
+
+    Returns:
+        The unknown variables, sorted by name. Empty when every candidate is
+        understood or out of scope.
+
+    Raises:
+        TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
+            is not a `bool`, an ignore iterable is a bare
+            `str`/`bytes`/`bytearray` or holds a non-`str` item, *environ* is
+            not a `str`-keyed mapping, or *configs* is not an iterable of
+            concrete `DotEnvConfig` subclasses.
+        ValueError: If *include_ignored_in_suggestions* is True while
+            *include_suggestions* is False, or any other documented
+            `inspect_env_vars()` argument contradiction occurs. All of these
+            are raised before any dotfile is read.
+        TypeAliasResolutionError: If a scanned field's annotation contains a
+            type alias that cannot be expanded.
+        FileNotFoundError: If the resolved `.env` directory does not exist.
+        NotADirectoryError: If the resolved `.env` directory is not a directory.
+
+    Example:
+        ```python
+        from dotenvmodel import find_unknown_env_vars
+
+        for unknown in find_unknown_env_vars([AppConfig, WorkerConfig]):
+            print(unknown.name, unknown.sources, unknown.suggestions)
+        ```
+
+    See Also:
+        - [`inspect_env_vars`][dotenvmodel.diagnostics.inspect_env_vars]:
+            The full recognized / ignored / unknown report this projects.
+        - [`DotEnvConfig.extra_policy`][dotenvmodel.config.DotEnvConfig.extra_policy]:
+            The same rules applied to one tree at load time.
+    """
+    return list(
+        inspect_env_vars(
+            configs,
+            env=env,
+            env_dir=env_dir,
+            override=override,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+            environ=environ,
+            dotenv_layer=dotenv_layer,
+            extra_ignored_vars=extra_ignored_vars,
+            extra_ignored_prefixes=extra_ignored_prefixes,
+            include_suggestions=include_suggestions,
+            include_ignored_in_suggestions=include_ignored_in_suggestions,
+        ).unknown
+    )
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -430,20 +613,27 @@ def _resolve_selector(
 
 @dataclass(frozen=True, slots=True)
 class _SuggestionPool:
-    """One set of comparison keys and the declared names each key stands for.
+    """One set of comparison keys and the suggestion targets each key stands for.
 
     Keys are always case-folded. A prefixed pool's keys are the suffixes left
-    after a declared prefix; the unscoped pool's keys are whole declared names.
+    after a declared prefix; the unscoped pool's keys are whole target names.
     Several names can share one key (declared aliases differing only in case),
     so each key maps to the names to suggest for it, already in tie-break
     order: names declared under the same prefix first, then the unprefixed
-    fallback, each group ordered by name. `keys` is sorted once so every
-    lookup in the scan passes the same deterministic candidate list to
+    fallback, with declared names ahead of ignored ones inside each group and
+    each subgroup ordered by name. `keys` is sorted once so every lookup in the
+    scan passes the same deterministic candidate list to
     `difflib.get_close_matches()` without re-sorting it.
     """
 
     by_key: Mapping[str, tuple[str, ...]]
     keys: tuple[str, ...]
+
+
+# One name a scan may suggest: its original spelling and whether it reached the
+# scan through an exact-ignore allowlist rather than a field or selector. The
+# flag sorts declared names ahead of ignored ones on a shared comparison key.
+type _SuggestionTarget = tuple[bool, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -461,7 +651,7 @@ class _SuggestionIndex:
             after that prefix. Each pool also carries the tree's unprefixed
             names, so a variable written with its prefix can still suggest an
             absolute alias or a root selector.
-        unscoped_pool: Whole declared names, used for a variable that matches
+        unscoped_pool: Whole target names, used for a variable that matches
             no declared prefix (including a misspelled prefix).
     """
 
@@ -471,9 +661,11 @@ class _SuggestionIndex:
 
 
 def _build_suggestion_index(
-    owned_prefixes: Iterable[str], names: Iterable[str]
+    owned_prefixes: Iterable[str],
+    declared_names: Iterable[str],
+    ignored_names: Iterable[str] = (),
 ) -> _SuggestionIndex:
-    """Index *names* for prefix-stripped, casefolded close-match lookups.
+    """Index *declared_names* and *ignored_names* for case-folded close matches.
 
     Each name is filed under the suffix left after every declared prefix it
     starts with, so a suffix typo is compared against the corresponding part
@@ -482,9 +674,13 @@ def _build_suggestion_index(
     declared prefix — an absolute alias, a bare field, or a root selector — is
     unprefixed, which keeps it eligible for prefixed variables too.
 
+    Declared names are filed first, so a name that is both declared and
+    exact-ignored keeps its declared rank and appears once.
+
     Args:
         owned_prefixes: The tree's declared `env_prefix` values, in any order.
-        names: The declared names the scan may suggest, in any order.
+        declared_names: The declared names the scan may suggest, in any order.
+        ignored_names: Exact-ignored names the caller opted into suggesting.
 
     Returns:
         The index for the whole scan.
@@ -492,24 +688,30 @@ def _build_suggestion_index(
     prefixes = tuple(
         sorted({prefix.casefold() for prefix in owned_prefixes}, key=lambda p: (-len(p), p))
     )
-    scoped: dict[str, dict[str, list[str]]] = {prefix: {} for prefix in prefixes}
-    unprefixed: dict[str, list[str]] = {}
-    unscoped: dict[str, list[str]] = {}
+    scoped: dict[str, dict[str, list[_SuggestionTarget]]] = {prefix: {} for prefix in prefixes}
+    unprefixed: dict[str, list[_SuggestionTarget]] = {}
+    unscoped: dict[str, list[_SuggestionTarget]] = {}
+    seen: set[str] = set()
 
-    for name in sorted(names):
-        folded = name.casefold()
-        unscoped.setdefault(folded, []).append(name)
-        matches_prefix = False
-        for prefix in prefixes:
-            if not folded.startswith(prefix):
+    for is_ignored, names in ((False, declared_names), (True, ignored_names)):
+        for name in sorted(names):
+            if name in seen:
                 continue
-            matches_prefix = True
-            suffix = folded[len(prefix) :]
-            # An empty suffix is the prefix itself: it has nothing to compare.
-            if suffix:
-                scoped[prefix].setdefault(suffix, []).append(name)
-        if not matches_prefix:
-            unprefixed.setdefault(folded, []).append(name)
+            seen.add(name)
+            folded = name.casefold()
+            target: _SuggestionTarget = (is_ignored, name)
+            unscoped.setdefault(folded, []).append(target)
+            matches_prefix = False
+            for prefix in prefixes:
+                if not folded.startswith(prefix):
+                    continue
+                matches_prefix = True
+                suffix = folded[len(prefix) :]
+                # An empty suffix is the prefix itself: it has nothing to compare.
+                if suffix:
+                    scoped[prefix].setdefault(suffix, []).append(target)
+            if not matches_prefix:
+                unprefixed.setdefault(folded, []).append(target)
 
     return _SuggestionIndex(
         prefixes=prefixes,
@@ -522,28 +724,34 @@ def _build_suggestion_index(
 
 
 def _suggestion_pool(
-    groups: Mapping[str, list[str]],
+    groups: Mapping[str, list[_SuggestionTarget]],
     *,
-    fallback: Mapping[str, list[str]] | None = None,
+    fallback: Mapping[str, list[_SuggestionTarget]] | None = None,
 ) -> _SuggestionPool:
-    """Freeze one pool, putting *groups* ahead of *fallback* on a shared key."""
-    by_key = {key: tuple(names) for key, names in fallback.items()} if fallback else {}
-    for key, names in groups.items():
-        # Same-prefix names outrank the unprefixed fallback when both fold to
-        # the same comparison key.
-        by_key[key] = (*names, *by_key.get(key, ()))
+    """Freeze one pool in the documented tie-break order.
+
+    Same-prefix names come ahead of the unprefixed fallback, and inside each
+    group declared names come ahead of exact-ignored ones, each ordered by its
+    original spelling.
+    """
+    by_key: dict[str, tuple[str, ...]] = {}
+    for key in set(groups) | set(fallback or ()):
+        names = sorted(groups.get(key, ()))
+        if fallback is not None:
+            names.extend(sorted(fallback.get(key, ())))
+        by_key[key] = tuple(name for _, name in names)
     return _SuggestionPool(by_key=by_key, keys=tuple(sorted(by_key)))
 
 
 def _suggestions_for(name: str, index: _SuggestionIndex) -> tuple[str, ...]:
-    """Return the declared names closest to *name*, nearest first.
+    """Return the declared or opted-in ignored names closest to *name*, nearest first.
 
     The variable is compared under its single longest declared prefix: a typo
     inside a more specific nested prefix is never retried under a shorter
     ancestor prefix, which is what keeps `APP_TELEMETRY_PORT` from suggesting
     the unrelated `APP_PORT`. A variable that matches no declared prefix — a
     misspelled prefix included — is compared by its full name against every
-    declared name, so an unscoped typo can still find the right spelling.
+    target name, so an unscoped typo can still find the right spelling.
     """
     folded = name.casefold()
     prefix = _owning_prefix(folded, index.prefixes)

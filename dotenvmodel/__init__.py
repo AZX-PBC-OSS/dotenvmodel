@@ -74,9 +74,13 @@ Public API:
       (`ENV`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
       `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL`), for hermetically scrubbing a
       test environment (`dotenvmodel.testing.isolated_env` does this for you)
+    - `EnvScanReport` / `inspect_env_vars`: The names-only recognized /
+      ignored / unknown partition of every variable a multi-config scan sees,
+      and the scan that produces it
     - `UnknownEnvVar` / `find_unknown_env_vars`: A variable no scanned config
       class reads, and the multi-config scan that reports them with the source
-      each came from and typo suggestions
+      each came from and typo suggestions (the unknown-only projection of
+      `inspect_env_vars()`)
     - `get_env_var_name`: Compute a field's primary env var name, honouring its
       alias and prefix
     - `get_env_var_names`: Compute every env var name a field reads, in priority
@@ -113,7 +117,12 @@ from dotenvmodel._constants import DOTENV_KNOB_VARS, LOGGER_NAME
 from dotenvmodel._schema import FieldSpec
 from dotenvmodel.config import DotEnvConfig, FieldSource
 from dotenvmodel.describe import FieldDescription, describe_configs, generate_env_example
-from dotenvmodel.diagnostics import UnknownEnvVar, find_unknown_env_vars
+from dotenvmodel.diagnostics import (
+    EnvScanReport,
+    UnknownEnvVar,
+    find_unknown_env_vars,
+    inspect_env_vars,
+)
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     DotEnvModelError,
@@ -153,6 +162,7 @@ __all__ = [
     "DotEnvConfig",
     "DotEnvModelError",
     "DotenvLayer",
+    "EnvScanReport",
     "Field",
     "FieldDescription",
     "FieldInfo",
@@ -182,6 +192,7 @@ __all__ = [
     "generate_env_example",
     "get_env_var_name",
     "get_env_var_names",
+    "inspect_env_vars",
     "read_env_file",
     "read_env_files",
     "resolve_env_value",
