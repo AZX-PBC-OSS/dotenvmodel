@@ -20,7 +20,6 @@ Dotfiles are parsed with interpolation off for the same reason — a
 from __future__ import annotations
 
 import difflib
-import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +30,7 @@ from dotenvmodel._schema import (
     env_schema,
     filter_unknown_env_vars,
     merge_env_schemas,
+    real_environ_keys,
     validate_strict_policy_scope,
 )
 from dotenvmodel.config import DotEnvConfig
@@ -108,9 +108,13 @@ def find_unknown_env_vars(
 
     The process environment and the merged `.env` files are both inspected,
     as *read_environ* and *read_dotfiles* select: a key that would be ignored
-    today is still a typo worth reporting. A class's `extra_policy_scope`
-    narrows a `load()` scan only; pass `read_environ=False` here to leave the
-    ambient environment out of this one.
+    today is still a typo worth reporting. Candidate scope compares
+    case-insensitively, while exact and prefix exemptions stay literal. On
+    Windows the real process environment is matched to declared spellings the
+    way `load()` reads it; a `.env` key or an explicit *environ* mapping stays
+    case-sensitive on every platform. A class's `extra_policy_scope` narrows a
+    `load()` scan only; pass `read_environ=False` here to leave the ambient
+    environment out of this one.
 
     Args:
         configs: The config classes whose combined surface defines what is
@@ -248,11 +252,16 @@ def find_unknown_env_vars(
         # DOTENV_READ_DOTFILES=false env var inside read_env_files().
         layer = read_env_files(params=params, interpolate=False)
 
+    # Only the implicit process environment gets the declared-spelling parity
+    # `load()` has on Windows; a caller-supplied mapping stays case-sensitive
+    # exactly as given on every platform.
+    if params.read_environ:
+        environ_keys = set(environ) if environ is not None else real_environ_keys(merged)
+    else:
+        environ_keys = set()
     keys_by_source: dict[EnvVarSource, set[str]] = {
         "dotenv": set(layer.values) if layer is not None else set(),
-        "environ": (
-            set(environ if environ is not None else os.environ) if params.read_environ else set()
-        ),
+        "environ": environ_keys,
     }
     unknowns = filter_unknown_env_vars(
         keys_by_source["dotenv"] | keys_by_source["environ"],

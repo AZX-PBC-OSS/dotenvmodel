@@ -38,7 +38,9 @@ from dotenvmodel import (
     UnknownFieldError,
     ValidationError,
 )
+from dotenvmodel._schema import env_schema, iter_env_var_dispositions
 from dotenvmodel.exceptions import ConstraintViolationError
+from tests.conftest import simulate_windows_environ
 
 # PEP 695 aliases keep these cross-references lazy, so the cycle is declared
 # the way a user would declare it.
@@ -203,6 +205,33 @@ def _dotenv_scoped_config(policy: Literal["warn", "forbid"] = "forbid") -> type[
         extra_policy_scope = "dotenv"
         port: int = Field(default=8000)
         url: str = Field(default="${BASE}/api")
+
+    return Config
+
+
+def _case_folded_config(
+    policy: Literal["warn", "forbid"] = "forbid",
+    scope: Literal["all", "dotenv"] = "all",
+) -> type[Any]:
+    """A strict ``APP_`` config whose field spellings are its only exact inputs."""
+
+    class Config(DotEnvConfig):
+        env_prefix = "APP_"
+        extra_policy = policy
+        extra_policy_scope = scope
+        port: int = Field(default=1)
+        host: str = Field(default="localhost")
+
+    return Config
+
+
+def _mixed_case_prefix_config() -> type[Any]:
+    """A strict tree whose declared spelling is mixed case, as Windows reads it."""
+
+    class Config(DotEnvConfig):
+        env_prefix = "App_"
+        extra_policy = "forbid"
+        host: str = Field(default="localhost")
 
     return Config
 
@@ -668,6 +697,349 @@ class TestCandidateScope:
         monkeypatch.setenv("APP_TYPO", "1")
 
         assert config_cls.load_from_dict({"APP_PORT": "2"}).port == 2
+
+
+class TestEnvVarDispositions:
+    """The one classifier `extra_policy` and namespace inspection both read."""
+
+    def test_reports_each_disposition_sorted_by_name(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        assert list(
+            iter_env_var_dispositions(
+                ["APP_TYPO", "APP_PORT", "APP_LEGACY_FLAG"], env_schema(Config)
+            )
+        ) == [
+            ("APP_LEGACY_FLAG", "ignored"),
+            ("APP_PORT", "recognized"),
+            ("APP_TYPO", "unknown"),
+        ]
+
+    def test_duplicate_candidates_are_reported_once(self) -> None:
+        config_cls = _simple_config(policy="forbid")
+
+        assert list(
+            iter_env_var_dispositions(["APP_PORT", "APP_PORT"], env_schema(config_cls))
+        ) == [("APP_PORT", "recognized")]
+
+    def test_candidate_outside_every_owned_prefix_has_no_disposition(self) -> None:
+        """A key in another namespace is neither recognized, ignored, nor unknown."""
+        config_cls = _simple_config(policy="forbid")
+
+        assert list(
+            iter_env_var_dispositions(["UNRELATED", "APP_TYPO"], env_schema(config_cls))
+        ) == [("APP_TYPO", "unknown")]
+
+    def test_unscoped_tree_classifies_every_candidate(self) -> None:
+        class Config(DotEnvConfig):
+            debug: bool = Field(default=False)
+
+        assert list(iter_env_var_dispositions(["DEBG"], env_schema(Config))) == [
+            ("DEBG", "unknown")
+        ]
+
+    def test_exact_recognition_wins_over_an_exemption(self) -> None:
+        """A real field also allowlisted by name is still recognized, not ignored."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_PORT"})
+            port: int = Field(default=1)
+
+        assert list(iter_env_var_dispositions(["APP_PORT"], env_schema(Config))) == [
+            ("APP_PORT", "recognized")
+        ]
+
+    def test_present_absolute_alias_and_root_selector_are_recognized(self) -> None:
+        """Recognition precedes the scope gate, so absolute names are never unknown."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            api_key: str = Field(default="", alias="SERVICE_API_KEY")
+            port: int = Field(default=1)
+
+        assert list(
+            iter_env_var_dispositions(
+                ["SERVICE_API_KEY", "APP_ENVIRONMENT", "APP_PORT"], env_schema(Config)
+            )
+        ) == [
+            ("APP_ENVIRONMENT", "recognized"),
+            ("APP_PORT", "recognized"),
+            ("SERVICE_API_KEY", "recognized"),
+        ]
+
+    def test_exemptions_stay_literal_and_case_sensitive(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=1)
+
+        assert list(
+            iter_env_var_dispositions(["APP_LEGACY_FLAG", "APP_legacy_flag"], env_schema(Config))
+        ) == [
+            ("APP_LEGACY_FLAG", "ignored"),
+            ("APP_legacy_flag", "unknown"),
+        ]
+
+    def test_prefix_exemption_length_is_compared_case_folded(self) -> None:
+        """A literal exemption tying a case-mismatched declaration exempts the key."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "HTTP_"
+            extra_ignored_prefixes = frozenset({"http_"})
+            port: int = Field(default=1)
+
+        assert list(iter_env_var_dispositions(["http_proxy", "HTTP_typo"], env_schema(Config))) == [
+            ("HTTP_typo", "unknown"),
+            ("http_proxy", "ignored"),
+        ]
+
+    @pytest.mark.parametrize(
+        ("declared_prefix", "exemption", "candidate", "expected"),
+        [
+            ("APP_ß_", "APP_SS", "APP_SS_typo", "unknown"),
+            ("APP_SS", "APP_ß", "APP_ß_proxy", "ignored"),
+        ],
+        ids=["declared-prefix-expands", "exemption-expands"],
+    )
+    def test_unicode_casefold_expansion_determines_prefix_specificity(
+        self,
+        declared_prefix: str,
+        exemption: str,
+        candidate: str,
+        expected: Literal["ignored", "unknown"],
+    ) -> None:
+        """Specificity uses folded lengths when ``ß`` expands to ``ss`` on either side."""
+
+        class Config(DotEnvConfig):
+            env_prefix = declared_prefix
+            extra_ignored_prefixes = frozenset({exemption})
+            port: int = Field(default=1)
+
+        assert list(iter_env_var_dispositions([candidate], env_schema(Config))) == [
+            (candidate, expected)
+        ]
+
+    def test_broader_exemption_still_loses_to_a_more_specific_section(self) -> None:
+        config_cls = _cloud_tree("forbid", frozenset({"CLOUD_"}))
+
+        assert list(
+            iter_env_var_dispositions(["CLOUD_ai_typo", "CLOUD_REGION"], env_schema(config_cls))
+        ) == [
+            ("CLOUD_REGION", "recognized"),
+            ("CLOUD_ai_typo", "unknown"),
+        ]
+
+
+class TestCaseFoldedPrefixScope:
+    """A key whose case differs from a declared prefix is still checked."""
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_environment_load_reports_case_mismatched_keys(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _case_folded_config(policy)
+        monkeypatch.setenv("APP_PORT", "9000")
+        monkeypatch.setenv("app_port", "9001")
+        monkeypatch.setenv("App_Host", "db.internal")
+
+        if policy == "forbid":
+            with pytest.raises(MultipleValidationErrors) as exc_info:
+                config_cls.load(read_dotfiles=False)
+
+            assert [error.env_var_name for error in exc_info.value.errors] == [
+                "App_Host",
+                "app_port",
+            ]
+        else:
+            with caplog.at_level("WARNING", logger="dotenvmodel"):
+                config = config_cls.load(read_dotfiles=False)
+
+            message = " ".join(record.getMessage() for record in caplog.records)
+            assert "App_Host" in message
+            assert "app_port" in message
+            assert "APP_PORT" not in message
+            assert config.port == 9000
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_reload_reports_a_case_mismatched_key(
+        self,
+        policy: Literal["warn", "forbid"],
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _case_folded_config(policy)
+        config = config_cls.load(read_dotfiles=False)
+        monkeypatch.setenv("app_port", "9001")
+
+        if policy == "forbid":
+            with pytest.raises(UnknownFieldError) as exc_info:
+                config.reload()
+
+            assert exc_info.value.env_var_name == "app_port"
+        else:
+            with caplog.at_level("WARNING", logger="dotenvmodel"):
+                config.reload()
+
+            assert "app_port" in " ".join(record.getMessage() for record in caplog.records)
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_dict_load_reports_a_case_mismatched_key(
+        self, policy: Literal["warn", "forbid"], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _case_folded_config(policy)
+        payload = {"APP_PORT": "9000", "app_port": "9001"}
+
+        if policy == "forbid":
+            with pytest.raises(UnknownFieldError) as exc_info:
+                config_cls.load_from_dict(payload)
+
+            assert exc_info.value.env_var_name == "app_port"
+        else:
+            with caplog.at_level("WARNING", logger="dotenvmodel"):
+                config = config_cls.load_from_dict(payload)
+
+            assert "app_port" in " ".join(record.getMessage() for record in caplog.records)
+            assert config.port == 9000
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_dotenv_scoped_load_reports_a_case_mismatched_dotfile_key(
+        self,
+        policy: Literal["warn", "forbid"],
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        config_cls = _case_folded_config(policy, scope="dotenv")
+        (tmp_path / ".env").write_text("APP_PORT=9000\nApp_Host=db.internal\n")
+
+        if policy == "forbid":
+            with pytest.raises(UnknownFieldError) as exc_info:
+                config_cls.load(env_dir=tmp_path)
+
+            assert exc_info.value.env_var_name == "App_Host"
+        else:
+            with caplog.at_level("WARNING", logger="dotenvmodel"):
+                config_cls.load(env_dir=tmp_path)
+
+            assert "App_Host" in " ".join(record.getMessage() for record in caplog.records)
+
+    def test_prefix_exemption_ties_a_case_mismatched_declared_prefix(self) -> None:
+        """The literal ``http_`` entry ties a declared ``HTTP_`` namespace."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "HTTP_"
+            extra_policy = "forbid"
+            extra_ignored_prefixes = frozenset({"http_"})
+            port: int = Field(default=1)
+
+        config = Config.load_from_dict({"HTTP_PORT": "2", "http_proxy": "http://proxy"})
+
+        assert config.port == 2
+
+    @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
+    def test_broader_exemption_still_loses_to_a_more_specific_section(
+        self, policy: Literal["warn", "forbid"], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _cloud_tree(policy, frozenset({"CLOUD_"}))
+
+        if policy == "forbid":
+            with pytest.raises(UnknownFieldError) as exc_info:
+                config_cls.load_from_dict({"CLOUD_ai_typo": "1"})
+
+            assert exc_info.value.env_var_name == "CLOUD_ai_typo"
+        else:
+            with caplog.at_level("WARNING", logger="dotenvmodel"):
+                config_cls.load_from_dict({"CLOUD_ai_typo": "1"})
+
+            assert "CLOUD_ai_typo" in " ".join(record.getMessage() for record in caplog.records)
+
+    def test_exact_exemption_stays_case_sensitive(self) -> None:
+        config_cls = _allowlisted_config("forbid")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"APP_legacy_flag": "on"})
+
+        assert exc_info.value.env_var_name == "APP_legacy_flag"
+
+
+class TestWindowsEnvironSpellingParity:
+    """Windows uppercases real ``os.environ`` keys, so the scan reads them as ``load()`` does."""
+
+    def test_uppercased_ambient_key_is_recognized_for_a_mixed_case_tree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An OS-uppercased key is not reported unknown for its declared spelling.
+
+        The simulation cannot reproduce Windows' case-insensitive value read, so
+        the field keeps its default here; the unknown-key classification is what
+        is under test.
+        """
+        config_cls = _mixed_case_prefix_config()
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        config = config_cls.load(read_dotfiles=False)
+
+        assert config.host == "localhost"
+
+    def test_uppercased_dotfile_key_is_still_reported_when_the_env_holds_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The Windows mapping is for the real process environment only."""
+        config_cls = _mixed_case_prefix_config()
+        (tmp_path / ".env").write_text("APP_HOST=from-file\n")
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(env_dir=tmp_path)
+
+        assert exc_info.value.env_var_name == "APP_HOST"
+
+    def test_uppercased_ambient_key_is_reported_off_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """POSIX ``os.environ`` is case-sensitive, so the spelling is a real typo."""
+        config_cls = _mixed_case_prefix_config()
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "APP_HOST"
+
+    def test_dict_load_reports_an_uppercased_key_the_env_holds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dict load's own keys are case-sensitive, so the process env cannot excuse one."""
+        config_cls = _mixed_case_prefix_config()
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load_from_dict({"APP_HOST": "from-dict"})
+
+        assert exc_info.value.env_var_name == "APP_HOST"
+
+    def test_uppercase_tree_still_reports_an_ambient_typo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tree with no mixed-case spelling has nothing to map."""
+        config_cls = _case_folded_config()
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_TYPO", "1")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config_cls.load(read_dotfiles=False)
+
+        assert exc_info.value.env_var_name == "APP_TYPO"
 
 
 class TestPrefixRequirement:

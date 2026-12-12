@@ -4,6 +4,7 @@ import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,6 +55,7 @@ _AMBIENT_SCANNED_PREFIXES = (
     "EMPTY_",
     "WORKER_",
 )
+_AMBIENT_SCANNED_PREFIXES_FOLDED = tuple(prefix.casefold() for prefix in _AMBIENT_SCANNED_PREFIXES)
 
 
 def _all_dotenv_subclasses() -> Iterator[type[DotEnvConfig]]:
@@ -122,7 +124,7 @@ def _snapshot_and_restore_environ() -> Iterator[None]:
     for var in (*_KNOB_ENV_VARS, *_AMBIENT_FIELD_ENV_VARS):
         os.environ.pop(var, None)
     for name in list(os.environ):
-        if name.startswith(_AMBIENT_SCANNED_PREFIXES):
+        if name.casefold().startswith(_AMBIENT_SCANNED_PREFIXES_FOLDED):
             os.environ.pop(name, None)
     yield
     os.environ.clear()
@@ -178,6 +180,20 @@ def _snapshot_and_restore_cached_state() -> Iterator[None]:
             setattr(cls, _CACHED_ATTR, before[cls])
         elif _CACHED_ATTR in cls.__dict__:
             delattr(cls, _CACHED_ATTR)
+
+
+def simulate_windows_environ(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the key classifier see Windows' case-insensitive ``os.environ``.
+
+    Windows stores the keys it is given in uppercase, so the schema module's
+    platform check must be simulated for tests on this host. Patching
+    ``os.name`` globally is not an option: ``pathlib`` consults it whenever a
+    path is built, so the real load path would try to construct
+    ``WindowsPath``. Only the module that reads the platform for environment
+    classification is switched, and the real mapping stays in place so the
+    classifier still reads the live process environment.
+    """
+    monkeypatch.setattr("dotenvmodel._schema.os", SimpleNamespace(name="nt", environ=os.environ))
 
 
 def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None:

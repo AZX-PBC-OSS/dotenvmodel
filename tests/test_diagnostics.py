@@ -28,6 +28,7 @@ from dotenvmodel import (
     Field,
     FieldSpec,
     HttpUrl,
+    MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
     UnknownEnvVar,
@@ -35,7 +36,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.exceptions import UnknownFieldError
 from dotenvmodel.loading import DotenvLayer
-from tests.conftest import assert_secret_absent_from_chain
+from tests.conftest import assert_secret_absent_from_chain, simulate_windows_environ
 
 
 class _DatabaseSection(DotEnvConfig):
@@ -60,6 +61,13 @@ class _WorkerConfig(DotEnvConfig):
 
     env_prefix = "WORKER_"
     queue: str = Field(default="default")
+
+
+class _MixedCasePrefixConfig(DotEnvConfig):
+    """A tree whose declared spelling is mixed case, as Windows reads it."""
+
+    env_prefix = "App_"
+    host: str = Field(default="localhost")
 
 
 class _UnprefixedConfig(DotEnvConfig):
@@ -1212,6 +1220,106 @@ class TestParityWithExtraPolicy:
             StrictConfig.load(env_dir=tmp_path, read_environ=False)
 
         assert _names(scan) == [exc_info.value.env_var_name] == ["APP_PROT"]
+
+    def test_scan_reports_case_mismatched_keys_a_strict_load_rejects(self, tmp_path: Path) -> None:
+        class StrictConfig(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            port: int = Field(default=8000)
+            host: str = Field(default="localhost")
+
+        (tmp_path / ".env").write_text("APP_PORT=9000\napp_port=9001\nApp_Host=db.internal\n")
+
+        scan = find_unknown_env_vars([StrictConfig], env_dir=tmp_path, read_environ=False)
+        assert _names(scan) == ["App_Host", "app_port"]
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            StrictConfig.load(env_dir=tmp_path, read_environ=False)
+
+        assert [error.env_var_name for error in exc_info.value.errors] == [
+            "App_Host",
+            "app_port",
+        ]
+
+
+class TestWindowsEnvironSpellingParity:
+    """Windows uppercases real ``os.environ`` keys, so the scan reads them as ``load()`` does."""
+
+    def test_uppercased_ambient_key_is_not_reported_for_a_mixed_case_tree(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars([_MixedCasePrefixConfig], read_dotfiles=False)
+
+        assert reports == []
+
+    def test_uppercased_ambient_alias_and_selector_are_recognized(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Declared-spelling parity covers absolute aliases and root selectors too."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "App_Environment"
+            extra_policy = "forbid"
+            api_key: str = Field(default="", alias="App_ServiceKey")
+
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_ENVIRONMENT", "prod")
+        monkeypatch.setenv("APP_SERVICEKEY", "secret")
+
+        Config.load(read_dotfiles=False)
+        reports = find_unknown_env_vars([Config], read_dotfiles=False)
+
+        assert reports == []
+
+    def test_uppercased_dotfile_key_is_still_reported_when_the_env_holds_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The mapping applies to the real process environment only."""
+        (tmp_path / ".env").write_text("APP_HOST=from-file\n")
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars([_MixedCasePrefixConfig], env_dir=tmp_path)
+
+        assert [(report.name, report.sources) for report in reports] == [("APP_HOST", ("dotenv",))]
+
+    def test_explicit_environ_mapping_stays_case_sensitive(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A caller-supplied mapping is not the process environment."""
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars(
+            [_MixedCasePrefixConfig], environ={"APP_HOST": "x"}, read_dotfiles=False
+        )
+
+        assert [(report.name, report.sources) for report in reports] == [("APP_HOST", ("environ",))]
+
+    def test_uppercased_ambient_key_is_reported_off_windows(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """POSIX ``os.environ`` is case-sensitive, so the spelling is a real typo."""
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        reports = find_unknown_env_vars([_MixedCasePrefixConfig], read_dotfiles=False)
+
+        assert _names(reports) == ["APP_HOST"]
+
+    def test_uppercase_tree_still_reports_an_ambient_typo(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A tree with no mixed-case spelling has nothing to map."""
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_TYPO", "1")
+
+        reports = find_unknown_env_vars([_AppConfig], read_dotfiles=False)
+
+        assert _names(reports) == ["APP_TYPO"]
 
 
 # --- The assembled multi-config journey -------------------------------------
