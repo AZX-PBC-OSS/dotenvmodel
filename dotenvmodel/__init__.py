@@ -107,7 +107,7 @@ Public API:
       `MultipleValidationErrors`, `TypeAliasResolutionError`: Exception hierarchy
 """
 
-__version__ = "1.8.0"  # x-release-please-version
+__version__ = "1.9.0"  # x-release-please-version
 __author__ = "AZX, PBC."
 __email__ = "oss@azx.io"
 __license__ = "MIT"
