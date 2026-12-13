@@ -396,6 +396,22 @@ print(config.api_key.get_secret_value())  # 'super-secret-key-with-at-least-32-c
 !!! warning "SecretStr cannot be pickled"
     `SecretStr` prevents pickling for security reasons. Extract the value with `get_secret_value()` before serializing if needed.
 
+### Truthiness and blank secrets
+
+`SecretStr` follows plain-string truthiness: it is falsy exactly when the value is empty. An all-whitespace value is truthy but blank, so `bool(secret)` alone cannot tell you whether a secret is usable. Use `is_blank()` to treat empty and whitespace-only values the same, without calling `get_secret_value()` or exposing plaintext:
+
+```python
+secret = SecretStr("   ")
+
+bool(secret)  # True: non-empty, like any whitespace-only str
+secret.is_blank()  # True: empty or Unicode whitespace only
+
+if config.api_key.is_blank():
+    raise RuntimeError("API_KEY is missing or blank")
+```
+
+`is_blank()` matches `not value.strip()` for every value, including non-breaking and other Unicode whitespace; U+200B ZERO WIDTH SPACE is not whitespace, so a value containing only it is neither falsy nor blank.
+
 ### Sensitive plain types
 
 When a secret must stay a plain type at runtime — for example a `str` handed to a client that rejects subclasses — use `Field(sensitive=True)` instead of `SecretStr`. Errors, `repr()`, `describe()`, and `.env.example` output mask the value while the field keeps its declared type. See [Field Definitions](fields.md#sensitive-fields).

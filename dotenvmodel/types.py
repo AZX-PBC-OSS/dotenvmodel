@@ -73,6 +73,7 @@ class SecretStr:
         - Name-mangled attribute to prevent accidental access
         - Prevents pickling to avoid serialization leaks
         - Immutable to prevent modification after creation
+        - `is_blank()` reports emptiness or whitespace without exposing plaintext
         - Constructed only from `str` (anything else raises `TypeError`),
           so a `SecretStr` can never nest inside another and
           `get_secret_value()` always returns `str`
@@ -110,6 +111,24 @@ class SecretStr:
     def get_secret_value(self) -> str:
         """Get the actual secret value."""
         return self.__secret
+
+    def is_blank(self) -> bool:
+        """Return True when the secret is empty or contains only whitespace.
+
+        Whitespace here means Unicode whitespace, matching ``str.isspace()``
+        and ``str.strip()``: a value of only spaces, tabs, newlines, or code
+        points such as U+00A0 NO-BREAK SPACE is blank, while U+200B ZERO
+        WIDTH SPACE is not whitespace and so is not blank.
+
+        Use this for blank-secret guards instead of calling
+        ``get_secret_value()`` and unwrapping the plaintext into a local
+        variable. Truthiness is a different question: an all-whitespace
+        secret is truthy (it is non-empty) but blank, so ``bool(secret)``
+        alone cannot tell you whether a secret is usable.
+        """
+        # Equivalent to ``not self.__secret.strip()`` but without allocating
+        # a stripped copy of the plaintext.
+        return not self.__secret or self.__secret.isspace()
 
     def __str__(self) -> str:
         return SENSITIVE_MASK
@@ -164,6 +183,15 @@ class SecretStr:
         precisely because this method is never consulted.
         """
         return self
+
+    def __bool__(self) -> bool:
+        """Return True when the secret is non-empty, matching plain-string truthiness.
+
+        Note this says nothing about blankness: ``SecretStr("   ")`` is
+        truthy. Use `is_blank` when whitespace-only values should count as
+        missing.
+        """
+        return bool(self.__secret)
 
     def __len__(self) -> int:
         return len(self.__secret)

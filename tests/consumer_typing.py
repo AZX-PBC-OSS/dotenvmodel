@@ -234,6 +234,12 @@ def loaded_values(config: Settings) -> tuple[str, str, dict[str, bool], str]:
     )
 
 
+def secret_blankness(config: Settings) -> tuple[bool, bool]:
+    """Typed reads of SecretStr truthiness and blankness."""
+    assert_type(config.api_key.is_blank(), bool)
+    return bool(config.api_key), config.api_key.is_blank()
+
+
 def class_knob_types() -> None:
     """Every DSN knob keeps its exact declared type on built-ins and subclasses."""
     assert_type(BaseDsn.allowed_schemes, tuple[str, ...])
