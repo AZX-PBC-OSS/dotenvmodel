@@ -300,9 +300,9 @@ class BaseDsn(str):
             declared `ClassVar[int | None]` so a `default_port = None`
             override stays type-safe.
 
-    These knobs are class-level configuration rather than per-instance state,
-    which is why every DSN subclass repeats the exact parent `ClassVar[...]`
-    annotation on the knobs it overrides.
+    These knobs are class-level configuration rather than per-instance state.
+    The built-in subclasses repeat the exact parent `ClassVar[...]` annotation
+    on the knobs they override.
 
     Properties:
         parsed: The `urllib.parse.ParseResult` for the URL. `parsed.params`

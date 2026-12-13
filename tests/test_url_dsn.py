@@ -1062,6 +1062,31 @@ class TestPostgresDriverPolicy:
         assert dsn.driver == "asyncpg"
         assert dsn.database == "db"
 
+    def test_pinned_driver_scheme_supports_recovered_ipv6(self) -> None:
+        """Explicit driver pinning survives IPv6 multi-host parsing and component decoding."""
+        dsn = PinnedAsyncpgDsn(
+            "postgresql+asyncpg://user%40x:p%40ss@[::1],[2001:db8::1]/my%20db#primary"
+        )
+
+        assert dsn.hosts == (("::1", 5432), ("2001:db8::1", 5432))
+        assert dsn.username == "user@x"
+        assert dsn.database == "my db"
+        assert dsn.fragment == "primary"
+
+    def test_allow_driver_false_rejects_driver_after_ipv6_recovery(self) -> None:
+        """The wildcard remains disabled when the authority needs IPv6 recovery."""
+        secret = "recovered-driver-s3cr3t"
+
+        with pytest.raises(ValueError) as exc_info:
+            LibpqOnlyDsn(f"postgresql+asyncpg://dbuser:{secret}@[::1],[2001:db8::1]/db")
+
+        assert str(exc_info.value) == (
+            "URL scheme must be postgresql or postgres, got: postgresql+asyncpg"
+        )
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, secret)
+
     @pytest.mark.parametrize("scheme", ["postgresql", "postgresql+psycopg"])
     def test_pinned_driver_scheme_rejects_every_other_scheme(self, scheme: str) -> None:
         """Pinning one driver rejects the other libpq and driver forms."""
@@ -1628,6 +1653,7 @@ class TestUrlDsnProperties:
             (HttpUrl, "https://api.example.com/v1#a;b=c", "a;b=c"),
             (HttpUrl, "https://api.example.com/v1#a%3Bb", "a%3Bb"),
             (PostgresDsn, "postgresql://localhost:5432/db#section-1", "section-1"),
+            (PostgresDsn, "postgresql://[::1],[2001:db8::1]/db#section-1", "section-1"),
             (PostgresDsn, "postgresql://localhost:5432/db", ""),
             (PostgresDsn, "postgresql://localhost:5432/db#", ""),
             (RedisDsn, "redis://localhost:6379/0#section-1", "section-1"),
@@ -1644,6 +1670,7 @@ class TestUrlDsnProperties:
             "http-semicolon",
             "http-percent-encoded",
             "postgres-fragment",
+            "postgres-ipv6-multi-host-fragment",
             "postgres-absent",
             "postgres-bare-hash",
             "redis-fragment",
