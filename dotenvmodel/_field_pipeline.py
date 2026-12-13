@@ -1282,7 +1282,6 @@ def _process_field(
                 # `_strip_external_value`.
                 raw_value = _strip_external_value(
                     raw_value,
-                    field_type,
                     union,
                     strip_mode,
                     case_sensitive=field_info.case_sensitive,
@@ -1534,14 +1533,15 @@ def _check_deactivated_section_declarations(
     does not require that annotation.
     """
     with suppress(TypeAliasResolutionError):
-        _optional_section_is_active(
-            section_cls,
-            env_source={},
-            dotenv_layer=None,
-            override=False,
-            read_environ=False,
-            parent_policies=parent_policies,
-        )
+        for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
+            _reject_invalid_declaration(
+                leaf.section_cls,
+                leaf.field_name,
+                leaf.field_type,
+                None,
+                leaf.field_info,
+                leaf.env_var,
+            )
 
 
 def _process_overridden_field(

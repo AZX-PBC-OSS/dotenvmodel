@@ -2521,9 +2521,24 @@ class TestDisjointLiteralUnionExampleRendering:
         assert _generated_value(example, "TTL_LITERAL") == "never"
         assert _generated_value(example, "HISTORY") == "2025-01-01,never"
 
-        _write_generated_env_file(tmp_path, example)
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {
+            "COUNT": "8",
+            "RATIO": "1.5",
+            "PRICE": "19.99",
+            "ENABLED": "True",
+            "RELEASED": "2025-01-15",
+            "MOMENT": "2025-01-15T10:30:00+00:00",
+            "TTL": "PT30M",
+            "IDENT": "12345678-1234-5678-1234-567812345678",
+            "MODE": "red",
+            "COUNT_LITERAL": "auto",
+            "TTL_LITERAL": "never",
+            "HISTORY": "2025-01-01,never",
+        }
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
 
+        assert loaded.field_sources == dict.fromkeys(Config.get_fields(), "dotenv")
         assert loaded.count == 8
         assert type(loaded.count) is int
         assert loaded.ratio == 1.5
@@ -2550,9 +2565,11 @@ class TestDisjointLiteralUnionExampleRendering:
         assert _generated_value(example, "COUNT") == "8"
         assert _generated_value(example, "TTL") == "10s"
 
-        _write_generated_env_file(tmp_path, example)
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {"COUNT": "8", "TTL": "10s"}
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
 
+        assert loaded.field_sources == {"count": "dotenv", "ttl": "dotenv"}
         assert loaded.count == 8
         assert type(loaded.count) is int
         assert loaded.ttl == timedelta(seconds=10)
@@ -2571,9 +2588,11 @@ class TestDisjointLiteralUnionExampleRendering:
         assert _generated_value(example, "PRICE") == "sNaN"
         assert not [record for record in caplog.records if record.levelno == logging.WARNING]
 
-        _write_generated_env_file(tmp_path, example)
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {"RATIO": "nan", "PRICE": "sNaN"}
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
 
+        assert loaded.field_sources == {"ratio": "dotenv", "price": "dotenv"}
         assert isinstance(loaded.ratio, float)
         assert math.isnan(loaded.ratio)
         assert isinstance(loaded.price, Decimal)
@@ -2588,8 +2607,10 @@ class TestDisjointLiteralUnionExampleRendering:
         example = Config.generate_env_example()
 
         assert _generated_value(example, "WORKERS") == "auto"
-        _write_generated_env_file(tmp_path, example)
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {"WORKERS": "auto"}
         loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.field_sources == {"workers": "dotenv"}
         assert loaded.workers == Config.load_from_dict({}).workers == "AUTO"
 
     def test_a_default_the_scalar_arm_cannot_reload_uses_the_placeholder(self) -> None:
@@ -2661,8 +2682,10 @@ class TestDisjointLiteralUnionExampleRendering:
 
         assert _generated_value(mismatched_example, "MISMATCHED") == "<<set per environment>>"
         assert _generated_value(valid_example, "VALID") == "count,auto"
-        _write_generated_env_file(tmp_path, valid_example)
+        raw = _write_generated_env_file(tmp_path, valid_example)
+        assert raw == {"VALID": "count,auto"}
         loaded = ValidConfig.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.field_sources == {"valid": "dotenv"}
         assert loaded.valid == ("count", "auto")
 
     def test_fixed_tuple_arity_mismatch_only_uses_the_dotenv_placeholder(self) -> None:
@@ -2809,9 +2832,18 @@ class TestAssembledDisjointUnionPipeline:
         assert "# Type: int | Literal[auto] | Constraints: ge=1, le=64" in example
         assert "# Type: timedelta | Literal[never] | None" in example
 
-        _write_generated_env_file(tmp_path, example)
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {
+            "APP_WORKERS": "8",
+            "APP_RELEASED": "2025-01-15",
+            "APP_LIMITS_WORKERS": "4",
+            "APP_LIMITS_TIMEOUT": "",
+            "APP_RATIO": "0.5",
+        }
         loaded = _FirstService.load(env_dir=tmp_path, read_environ=False, load_local=False)
 
+        assert loaded.field_sources == {"workers": "dotenv", "released": "dotenv"}
+        assert loaded.limits.field_sources == {"workers": "dotenv", "timeout": "dotenv"}
         assert loaded.workers == 8
         assert loaded.released == date(2025, 1, 15)
         assert loaded.limits.workers == 4
@@ -2826,3 +2858,73 @@ class TestAssembledDisjointUnionPipeline:
         assert rows["released"].type_name == "date | Literal[never]"
         assert rows["limits.workers"].type_name == "int | Literal[auto]"
         assert rows["limits.workers"].constraints == "ge=1, le=64"
+
+
+class TestPlainCollectionTupleDefaultRendering:
+    """Plain non-union collections with tuple defaults render and reload without arity placeholders."""
+
+    def test_non_empty_tuple_defaults_on_plain_collections_round_trip(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            items: list[int] = Field(default=(1, 2))
+            unique: set[int] = Field(default=(1, 2))
+            variadic: tuple[int, ...] = Field(default=(1, 2))
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "ITEMS") == "1,2"
+        assert _generated_value(example, "UNIQUE") == "1,2"
+        assert _generated_value(example, "VARIADIC") == "1,2"
+
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {"ITEMS": "1,2", "UNIQUE": "1,2", "VARIADIC": "1,2"}
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.field_sources == {
+            "items": "dotenv",
+            "unique": "dotenv",
+            "variadic": "dotenv",
+        }
+        assert loaded.items == [1, 2]
+        assert loaded.unique == {1, 2}
+        assert loaded.variadic == (1, 2)
+
+    def test_empty_tuple_defaults_on_plain_collections_and_empty_fixed_tuple_round_trip(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            items: list[int] = Field(default=())
+            unique: set[int] = Field(default=())
+            variadic: tuple[int, ...] = Field(default=())
+            empty_fixed: tuple[()] = Field(default=())
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "ITEMS") == ""
+        assert _generated_value(example, "UNIQUE") == ""
+        assert _generated_value(example, "VARIADIC") == ""
+        assert _generated_value(example, "EMPTY_FIXED") == ""
+
+        raw = _write_generated_env_file(tmp_path, example)
+        assert raw == {"ITEMS": "", "UNIQUE": "", "VARIADIC": "", "EMPTY_FIXED": ""}
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.field_sources == {
+            "items": "dotenv",
+            "unique": "dotenv",
+            "variadic": "dotenv",
+            "empty_fixed": "dotenv",
+        }
+        assert loaded.items == []
+        assert loaded.unique == set()
+        assert loaded.variadic == ()
+        assert loaded.empty_fixed == ()
+
+    def test_fixed_tuple_arity_mismatches_still_render_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            pair_empty: tuple[int, str] = Field(default=())
+            empty_nonempty: tuple[()] = Field(default=(1,))
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "PAIR_EMPTY") == "<<set per environment>>"
+        assert _generated_value(example, "EMPTY_NONEMPTY") == "<<set per environment>>"

@@ -20,6 +20,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, MissingFieldError
 from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel._declared_members import declared_disjoint_union
 from dotenvmodel.coercion import (
     coerce_value,
     is_bool_scalar_type,
@@ -232,9 +233,13 @@ class TestDisjointLiteralUnionDeclaration:
     def test_legacy_unions_without_a_literal_arm_stay_tolerated(self, field_type: Any) -> None:
         """A union with no Literal arm keeps its existing load-time rejection."""
 
-        assert _declaring_config(field_type, Field(default=None)).get_fields()["value"][0] == (
-            field_type
-        )
+        config_cls = _declaring_config(field_type, Field(default=None))
+        assert config_cls.get_fields()["value"][0] == field_type
+        with pytest.raises(
+            TypeCoercionError,
+            match="Union types with multiple non-None types are not supported",
+        ):
+            config_cls.load_from_dict({"VALUE": "1"})
 
     def test_numeric_enum_value_with_custom_display_rejects_shared_integer_spelling(self) -> None:
         class DisplayInt(int):
@@ -366,6 +371,32 @@ class TestDisjointLiteralUnionCoercion:
         assert coerce_value("field", "b", _type_form(field_type), "FIELD") == "b"
         assert coerce_value("field", "3", _type_form(field_type), "FIELD") == 3
 
+    def test_reordered_literal_unions_preserve_their_distinct_declaration_orders(self) -> None:
+        """Memoised analysis keeps equal-but-reordered unions in separate cache slots."""
+        # ``int | Literal["alpha-order", "beta-order"]`` and
+        # ``Literal["beta-order", "alpha-order"] | int`` are distinct runtime
+        # union objects that compare equal with identical hashes in CPython;
+        # memoisation must still preserve each order.
+        first = int | Literal["alpha-order", "beta-order"]
+        second = Literal["beta-order", "alpha-order"] | int
+        assert first == second
+        assert hash(first) == hash(second)
+
+        split_first = Literal["split-alpha"] | int | Literal["split-beta"]
+        split_second = Literal["split-beta"] | Literal["split-alpha"] | int
+        assert split_first == split_second
+        assert hash(split_first) == hash(split_second)
+
+        ab = declared_disjoint_union(_type_form(first))
+        ba = declared_disjoint_union(_type_form(second))
+        split_ab = declared_disjoint_union(_type_form(split_first))
+        split_ba = declared_disjoint_union(_type_form(split_second))
+
+        assert ab is not None and ab.literal_values == ("alpha-order", "beta-order")
+        assert ba is not None and ba.literal_values == ("beta-order", "alpha-order")
+        assert split_ab is not None and split_ab.literal_values == ("split-alpha", "split-beta")
+        assert split_ba is not None and split_ba.literal_values == ("split-beta", "split-alpha")
+
     def test_optional_blank_value_is_none_before_literal_matching(self) -> None:
         """An optional union's blank value is ``None`` even with a declared ``""``."""
         field_type = int | Literal[""] | None
@@ -495,6 +526,14 @@ class TestDisjointLiteralUnionRejection:
         )
 
         with pytest.raises(TypeCoercionError, match="disjoint Literal union"):
+            coerce_value("field", "1", field_type, "FIELD")
+
+    def test_unhashable_bare_literal_member_still_coerces_without_hashing_error(self) -> None:
+        field_type = _type_form(
+            Literal[[1]]  # ty: ignore[invalid-type-form]  # Runtime rejection is the contract under test.
+        )
+
+        with pytest.raises(TypeCoercionError, match="Value must be one of"):
             coerce_value("field", "1", field_type, "FIELD")
 
     def test_nested_config_section_is_not_a_scalar_arm(self) -> None:
@@ -1313,6 +1352,30 @@ class Config(DotEnvConfig):
         module.__dict__["Scalar"] = int
         with pytest.raises(TypeCoercionError, match="cannot carry it"):
             config.with_overrides({"section": None})
+
+    def test_unresolved_forward_alias_resolves_cleanly_once_defined(self) -> None:
+        """A first-load alias failure is never cached once the target name is bound."""
+        module = _module_from_source(
+            "tests._late_bound_alias",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = LateScalar | Literal["auto"]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default="auto")
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match="could not evaluate type alias 'Worker'"):
+            module.Config.load_from_dict({"WORKER": "4"})
+
+        module.__dict__["LateScalar"] = int
+        assert module.Config.load_from_dict({"WORKER": "4"}).worker == 4
+        assert module.Config.load_from_dict({"WORKER": "auto"}).worker == "auto"
 
 
 class TestDisjointLiteralUnionBlankValues:

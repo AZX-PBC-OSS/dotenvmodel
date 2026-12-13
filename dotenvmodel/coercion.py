@@ -367,6 +367,18 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
     return inspect.isclass(resolved) and issubclass(resolved, Enum)
 
 
+def _matches_disjoint_union_member(union: DisjointLiteralUnion, value: str) -> bool:
+    """Whether *value* matches a declared ``Literal`` or ``Enum`` member of *union*."""
+    if _match_literal_members(union.literal_values, value):
+        return True
+    scalar = union.scalar_type
+    return (
+        inspect.isclass(scalar)
+        and issubclass(scalar, Enum)
+        and _match_enum_member(cast("type[Enum]", scalar), value) is not None
+    )
+
+
 def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
     """Check whether ``value`` is already one of the type's declared members.
 
@@ -396,14 +408,7 @@ def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
         return False
     union = declared_disjoint_union(resolved)
     if union is not None:
-        if _match_literal_members(union.literal_values, value):
-            return True
-        scalar = union.scalar_type
-        return (
-            inspect.isclass(scalar)
-            and issubclass(scalar, Enum)
-            and _match_enum_member(cast("type[Enum]", scalar), value) is not None
-        )
+        return _matches_disjoint_union_member(union, value)
     flattened = flatten_literal_union(resolved)
     if flattened is not None:
         return bool(_match_literal_members(flattened.literal_values, value))
@@ -458,7 +463,6 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
 
 def _strip_external_value(
     raw_value: str,
-    field_type: TypeForm[Any],
     union: DisjointLiteralUnion,
     strip_mode: bool | str | re.Pattern[str],
     *,
@@ -480,7 +484,7 @@ def _strip_external_value(
     would as a standalone field: stripping ``int``, ``datetime``, or ``UUID``
     input is not this library's contract for those types.
     """
-    if matches_declared_member(field_type, raw_value):
+    if _matches_disjoint_union_member(union, raw_value):
         return raw_value
     stripped = apply_strip(raw_value, strip_mode)
     if stripped == raw_value:
@@ -1617,6 +1621,42 @@ def coerce_value(
     sensitive = sensitive or is_field_sensitive(
         sensitive=bool(field_info and field_info.sensitive), field_type=field_type
     )
+    try:
+        return _coerce_resolved_value(
+            field_name,
+            value,
+            field_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+    except TypeCoercionError as exc:
+        if not sensitive or _is_value_free_coercion_error(exc):
+            raise
+
+    _raise_without_context(
+        TypeCoercionError(
+            field_name=field_name,
+            value=None if value is None else _masked_report_value(value, field_type),
+            error_msg="value was redacted because the field is sensitive",
+            field_type=field_type,
+            env_var_name=env_var_name,
+        )
+    )
+
+
+def _coerce_resolved_value(
+    field_name: str,
+    value: str | None,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    field_info: "FieldInfo | None",
+    *,
+    base_dir: Path | None,
+    sensitive: bool,
+) -> Any:
+    """Coerce *value* against an already alias-expanded annotation."""
     case_sensitive = field_info is None or field_info.case_sensitive
     try:
         literal_union = resolve_literal_union(
@@ -1669,7 +1709,7 @@ def coerce_value(
     # Handle non-optional Enum types directly
     # Note: Optional[Enum] is handled by Union handler first, which then recursively calls this
     if inspect.isclass(field_type) and issubclass(field_type, Enum):
-        return _coerce_enum(field_name, value, field_type, env_var_name)
+        return _coerce_enum(field_name, value, field_type, env_var_name, sensitive=sensitive)
 
     # Handle Union types (including Optional[T] and str | None)
     # types.UnionType is for `str | None` syntax, typing.Union is for `Union[str, None]`
@@ -1683,28 +1723,42 @@ def coerce_value(
             type_names = ", ".join(
                 str(arg.__name__ if hasattr(arg, "__name__") else arg) for arg in args
             )
-            raise TypeCoercionError(
+            error = TypeCoercionError(
                 field_name=field_name,
-                value=_coercion_error_value(value, field_type),
+                value=(
+                    None
+                    if value is None
+                    else (_masked_report_value(value, field_type) if sensitive else value)
+                ),
                 error_msg=f"Union types with multiple non-None types are not supported. "
                 f"Use Optional[T] or T | None for nullable fields. Got: Union[{type_names}]",
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
+            if sensitive:
+                _raise_without_context(error)
+            raise error
 
         if len(non_none_types) != 1:
             # Multiple non-None types (e.g., Union[str, int, None])
             type_names = ", ".join(
                 str(arg.__name__ if hasattr(arg, "__name__") else arg) for arg in non_none_types
             )
-            raise TypeCoercionError(
+            error = TypeCoercionError(
                 field_name=field_name,
-                value=_coercion_error_value(value, field_type),
+                value=(
+                    None
+                    if value is None
+                    else (_masked_report_value(value, field_type) if sensitive else value)
+                ),
                 error_msg=f"Union types with multiple non-None types are not supported. "
                 f"Got non-None types: {type_names}",
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
+            if sensitive:
+                _raise_without_context(error)
+            raise error
 
         # This is Optional[T] or T | None. A blank value still reaches an
         # unusable Json payload so its declaration error cannot be bypassed.
@@ -1852,13 +1906,21 @@ def coerce_value(
 
         case _:
             # If we get here, the type is not supported
-            raise TypeCoercionError(
+            rendered_type = _declared_type_name(field_type) if sensitive else field_type
+            error = TypeCoercionError(
                 field_name=field_name,
-                value=_coercion_error_value(value, field_type),
-                error_msg=f"Unsupported type: {field_type}",
+                value=(
+                    None
+                    if value is None
+                    else (_masked_report_value(value, field_type) if sensitive else value)
+                ),
+                error_msg=f"Unsupported type: {rendered_type}",
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
+            if sensitive:
+                _raise_without_context(error)
+            raise error
 
 
 def _coerce_enum(
@@ -1866,6 +1928,8 @@ def _coerce_enum(
     value: str | None,
     field_type: type[Enum],
     env_var_name: str,
+    *,
+    sensitive: bool | None = None,
 ) -> Enum:
     """
     Coerce a string value to an Enum member.
@@ -1878,6 +1942,8 @@ def _coerce_enum(
         value: String value from environment variable
         field_type: Enum class to coerce to
         env_var_name: Environment variable name
+        sensitive: Whether the owning field or Enum type is sensitive; defaults
+            to ``contains_sensitive_type(field_type)``
 
     Returns:
         Enum member instance
@@ -1885,6 +1951,8 @@ def _coerce_enum(
     Raises:
         TypeCoercionError: If value doesn't match any enum member
     """
+    if sensitive is None:
+        sensitive = contains_sensitive_type(field_type)
     if value is not None:
         # Match members before rejecting a blank value, so an enum that
         # declares ``""`` (or a whitespace-only value) stays reachable from the
@@ -1894,25 +1962,42 @@ def _coerce_enum(
             return matched
 
     if value is None or value == "":
-        raise TypeCoercionError(
+        error = TypeCoercionError(
             field_name=field_name,
-            value=value,
+            value=(
+                None
+                if value is None
+                else (_masked_report_value(value, field_type) if sensitive else value)
+            ),
             error_msg="Value cannot be None or empty for Enum type",
             field_type=field_type,
             env_var_name=env_var_name,
         )
+        if sensitive:
+            _raise_without_context(error)
+        raise error
 
-    # No match found - provide helpful error (redacting sensitive member values)
-    has_sensitive_member = contains_sensitive_type(field_type)
-    valid_values = [
-        redact_url_password(str.__str__(m.value)) if isinstance(m.value, BaseDsn) else str(m.value)
-        for m in field_type
-    ]
+    if sensitive:
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=_masked_report_value(value, field_type),
+                error_msg=(
+                    f"Invalid {field_type.__name__} value. "
+                    "Value must be one of the allowed sensitive values"
+                ),
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
+        )
+
+    # No match found - provide helpful error
+    valid_values = [str(m.value) for m in field_type]
     valid_names = [m.name for m in field_type]
 
     raise TypeCoercionError(
         field_name=field_name,
-        value=_REDACTED_VALUE if has_sensitive_member else value,
+        value=value,
         error_msg=(
             f"Invalid {field_type.__name__} value. "
             f"Must be one of: {', '.join(valid_values)} "
@@ -2287,13 +2372,20 @@ def _coerce_generic(
             sensitive=sensitive,
         )
 
-    raise TypeCoercionError(
+    error = TypeCoercionError(
         field_name=field_name,
-        value=_coercion_error_value(value, field_type),
+        value=(
+            None
+            if value is None
+            else (_masked_report_value(value, field_type) if sensitive else value)
+        ),
         error_msg=f"Unsupported generic type: {origin}",
         field_type=field_type,
         env_var_name=env_var_name,
     )
+    if sensitive:
+        _raise_without_context(error)
+    raise error
 
 
 def _coerce_collection_member(

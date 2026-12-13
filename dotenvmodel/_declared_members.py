@@ -21,6 +21,7 @@ raises :class:`InvalidLiteralUnionError` for a ``Literal``-bearing union that
 cannot be loaded unambiguously.
 """
 
+import functools
 import inspect
 import types
 from collections.abc import Iterable, Sequence
@@ -141,17 +142,35 @@ def declared_disjoint_union(field_type: TypeForm[Any]) -> DisjointLiteralUnion |
         The normalised union, or ``None`` for any other annotation
     """
     try:
-        union = resolve_literal_union(field_type)
+        union = resolve_literal_union(field_type, sensitive=False)
     except (TypeAliasResolutionError, InvalidLiteralUnionError):
         return None
     return union if isinstance(union, DisjointLiteralUnion) else None
+
+
+def _analysis_cache_key(node: Any) -> Any:
+    """Build an order- and exact-type-preserving cache key for an annotation.
+
+    CPython considers ``Literal["a", "b"]`` equal to ``Literal["b", "a"]`` and
+    ``Literal["a"] | Literal["b"]`` equal to ``Literal["b"] | Literal["a"]``
+    with identical hashes. Encoding exact member types and argument order keeps
+    distinct declaration orders in separate cache entries.
+    """
+    origin = get_origin(node)
+    if origin is Literal:
+        return (Literal, tuple((type(arg), arg) for arg in get_args(node)))
+    if origin is not None:
+        return (origin, tuple(_analysis_cache_key(arg) for arg in get_args(node)))
+    if isinstance(node, list):
+        return (list, tuple(_analysis_cache_key(arg) for arg in node))
+    return (type(node), node)
 
 
 def resolve_literal_union(
     field_type: TypeForm[Any],
     *,
     case_sensitive: bool = True,
-    sensitive: bool = False,
+    sensitive: bool,
 ) -> DisjointLiteralUnion | FlattenedLiteralUnion | None:
     """Normalise a ``Literal``-bearing union, or report why it cannot be one.
 
@@ -160,6 +179,10 @@ def resolve_literal_union(
     scalar arm normalises to :class:`DisjointLiteralUnion`, independent of arm
     order. A union of ``Literal`` arms alone normalises to
     :class:`FlattenedLiteralUnion`.
+
+    Alias expansion runs outside the bounded memoisation cache so an unresolved
+    PEP 695 forward alias is never cached as a permanent failure; unhashable
+    runtime annotations bypass the cache cleanly instead of raising ``TypeError``.
 
     Args:
         field_type: The field's type annotation (aliases are expanded here)
@@ -183,6 +206,37 @@ def resolve_literal_union(
             expanded.
     """
     resolved = resolve_type_aliases(field_type)
+    key = _analysis_cache_key(resolved)
+    try:
+        hash(key)
+        hash(resolved)
+    except TypeError:
+        return _analyze_resolved_literal_union(
+            resolved, case_sensitive=case_sensitive, sensitive=sensitive
+        )
+    return _analyze_resolved_literal_union_cached(key, resolved, case_sensitive, sensitive)
+
+
+@functools.lru_cache(maxsize=512)
+def _analyze_resolved_literal_union_cached(
+    _key: Any,
+    resolved: Any,
+    case_sensitive: bool,
+    sensitive: bool,
+) -> DisjointLiteralUnion | FlattenedLiteralUnion | None:
+    """Memoised wrapper for post-alias literal-union analysis."""
+    return _analyze_resolved_literal_union(
+        resolved, case_sensitive=case_sensitive, sensitive=sensitive
+    )
+
+
+def _analyze_resolved_literal_union(
+    resolved: Any,
+    *,
+    case_sensitive: bool,
+    sensitive: bool,
+) -> DisjointLiteralUnion | FlattenedLiteralUnion | None:
+    """Analyse an already alias-expanded annotation for ``Literal``-bearing unions."""
     partition = _partition_union(resolved)
     if partition is None:
         if get_origin(resolved) is Literal and not case_sensitive:
@@ -196,7 +250,7 @@ def resolve_literal_union(
     optional, literal_arms, scalar_arms = partition
     if not literal_arms:
         if optional and len(scalar_arms) == 1:
-            resolve_literal_union(
+            _analyze_resolved_literal_union(
                 scalar_arms[0], case_sensitive=case_sensitive, sensitive=sensitive
             )
         return None
@@ -260,7 +314,7 @@ def _validate_collection_literal_unions(
         return
     for arg in get_args(field_type):
         if arg is not Ellipsis:
-            resolve_literal_union(arg, case_sensitive=case_sensitive, sensitive=sensitive)
+            _analyze_resolved_literal_union(arg, case_sensitive=case_sensitive, sensitive=sensitive)
 
 
 def dedupe_literal_members(members: Iterable[Any]) -> tuple[Any, ...]:
@@ -534,6 +588,8 @@ def _parser_accepts(scalar_type: type[Any], spelling: str) -> bool:
             UUID(spelling)
         elif (enum_type := _enum_class(scalar_type)) is not None:
             return _match_enum_member(enum_type, spelling) is not None
+        else:
+            raise AssertionError(f"unsupported scalar type: {scalar_type!r}")  # pragma: no cover
     except (ValueError, TypeError, ArithmeticError):
         # Every parser reports a rejected spelling as an exception. Catching the
         # families above keeps a malformed spelling a clean "no overlap" answer.

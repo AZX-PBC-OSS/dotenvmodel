@@ -86,7 +86,8 @@ def validate_field(
     sentinel is a declared constant, not a value those constraints describe.
     `choices` is still enforced for both arms, and any value that is not a
     declared sentinel — including a wrong-type default — runs the full scalar
-    validation, so a mismatched default fails closed.
+    validation, so a mismatched default still runs every declared scalar
+    constraint rather than bypassing them.
 
     Args:
         field_name: Name of the field being validated (for error messages)

@@ -39,6 +39,7 @@ from dotenvmodel._typing import (
     unwrap_type_alias,
 )
 from dotenvmodel.coercion import (
+    _is_empty_tuple_annotation,
     _strip_external_value,
     coerce_value,
     contains_path_type,
@@ -262,7 +263,7 @@ def _literal_member_is_masked(
 
 
 def _render_literal_member(
-    member: TypeForm[Any],
+    member: Any,
     *,
     mask_sensitive_values: bool,
     mask_plain_values: bool,
@@ -272,8 +273,10 @@ def _render_literal_member(
         member,
         mask_sensitive_values=mask_sensitive_values,
         mask_plain_values=mask_plain_values,
-    ):
+    ) or isinstance(member, SecretStr):
         return "<secret>"
+    if isinstance(member, BaseDsn):
+        return redact_url_password(str.__str__(member))
     # A Literal member is a value, not an annotation; rendering it through the
     # type formatter is how describe has always shown its spelling.
     return _format_type_name(
@@ -377,17 +380,12 @@ def _format_type_name(
             return f"Callable[[{params}], {ret}]"
         return "Callable"
 
-    if origin is Literal and (mask_sensitive_values or mask_plain_values):
-        values = [
-            (
-                "<secret>"
-                if mask_sensitive_values
-                or (mask_plain_values and isinstance(value, str) and not isinstance(value, BaseDsn))
-                else str(value)
-            )
-            for value in get_args(field_type)
-        ]
-        return f"Literal[{', '.join(values)}]"
+    if origin is Literal:
+        return _format_literal_type(
+            get_args(field_type),
+            mask_sensitive_values=mask_sensitive_values,
+            mask_plain_values=mask_plain_values,
+        )
 
     if origin is not None:
         args = get_args(field_type)
@@ -959,6 +957,28 @@ def _collection_arguments(field_type: TypeForm[Any]) -> tuple[Any, ...]:
     return get_args(members[0]) if len(members) == 1 else ()
 
 
+def _fixed_tuple_element_types(field_type: TypeForm[Any]) -> tuple[Any, ...] | None:
+    """Return positional element types for a fixed-length ``tuple`` annotation, else ``None``.
+
+    Returns ``()`` for ``tuple[()]``, the positional type arguments for
+    ``tuple[T1, T2, ...]``, and ``None`` for variadic ``tuple[T, ...]``,
+    unparameterized ``tuple``/``typing.Tuple``, or any non-``tuple`` collection
+    such as ``list[int]`` or ``set[int]``.
+    """
+    members = _union_members(field_type)
+    if len(members) != 1:
+        return None
+    declared = members[0]
+    if get_origin(declared) is not tuple:
+        return None
+    if _is_empty_tuple_annotation(declared):
+        return ()
+    args = get_args(declared)
+    if args and args[-1] is not Ellipsis:
+        return args
+    return None
+
+
 def _typed_default_shape_mismatch(field_type: TypeForm[Any], value: object) -> bool:
     """Whether a typed default's shape cannot belong to its declaration.
 
@@ -1179,7 +1199,6 @@ def _scalar_default_needs_placeholder(
         strip_mode = field_info.strip if field_info.strip is not None else False
         parsed = _strip_external_value(
             parsed,
-            field_type,
             union,
             strip_mode,
             case_sensitive=field_info.case_sensitive,
@@ -1402,8 +1421,8 @@ def _render_default_value(
     # sits after the Json branch so an empty Json default keeps its "[]".
     if isinstance(value, (list, set, frozenset, tuple, dict)) and not value:
         if dotenv and isinstance(value, tuple):
-            args = _collection_arguments(field_type)
-            if args and args[-1] is not Ellipsis:
+            fixed_types = _fixed_tuple_element_types(field_type)
+            if fixed_types:
                 return SET_PER_ENVIRONMENT
         return ""
 
@@ -1502,10 +1521,10 @@ def _render_default_value(
         item_type = _collection_argument(field_type, 0)
         item_types = (item_type,) * len(value)
         if isinstance(value, tuple):
-            args = _collection_arguments(field_type)
-            if args and args[-1] is not Ellipsis:
-                if len(args) == len(value):
-                    item_types = args
+            fixed_types = _fixed_tuple_element_types(field_type)
+            if fixed_types is not None:
+                if len(fixed_types) == len(value):
+                    item_types = fixed_types
                 elif dotenv:
                     return SET_PER_ENVIRONMENT
         joined = field_info.separator.join(
