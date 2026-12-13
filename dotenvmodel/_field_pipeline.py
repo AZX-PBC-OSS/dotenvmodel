@@ -3,9 +3,10 @@
 One load resolves every declared field from up to three external value sources
 (the process environment, the merged dotfile layer, and a dictionary or
 override mapping) and then runs the same post-resolution pipeline: type-alias
-expansion, declared-type checks, optional-section activation, string stripping,
-coercion, default and ``${VAR}`` default-template resolution, built-in
-constraints, and the custom validator hooks.
+expansion, declared-type checks (including ``Literal``-union loadability),
+optional-section activation, string stripping, coercion, default and
+``${VAR}`` default-template resolution, built-in constraints, and the custom
+validator hooks.
 
 This module owns that pipeline:
 
@@ -46,6 +47,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import re
 from collections import ChainMap
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -54,7 +56,14 @@ from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
+from dotenvmodel._declared_members import (
+    DisjointLiteralUnion,
+    InvalidLiteralUnionError,
+    declared_disjoint_union,
+    resolve_literal_union,
+)
 from dotenvmodel._extra_policy import _check_unknown_env_vars
 from dotenvmodel._hooks import (
     _raise_collected,
@@ -88,8 +97,10 @@ from dotenvmodel.coercion import (
     _is_sensitive_field,
     _is_unusable_json,
     _masked_report_value,
+    _raise_literal_union_rejection,
     apply_strip,
     coerce_value,
+    is_bool_scalar_type,
     is_date_type,
     is_literal_or_enum_type,
     is_non_string_scalar_type,
@@ -219,6 +230,85 @@ def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info:
     )
 
 
+def _reject_unloadable_literal_union(
+    field_name: str,
+    field_type: TypeForm[Any],
+    raw_value: str | None,
+    field_info: FieldInfo,
+    env_var_name: str,
+) -> None:
+    """Fail closed on a union declaration no external value could load through.
+
+    Class definition already rejects an invalid or overlapping ``Literal | ...``
+    union, but a PEP 695 alias is evaluated lazily: an alias whose body was not
+    yet resolvable when the class was created can resolve to an unloadable
+    union by the time a load runs. A present value meets the same rejection in
+    `coerce_value`; this check owns the paths that never reach coercion — a
+    missing variable, a blank value, and a typed default — so the declaration
+    fails instead of quietly resolving its default.
+
+    Raises:
+        TypeCoercionError: If the declared union is not loadable; masked and
+            detached when the field is sensitive.
+    """
+    sensitive = _is_sensitive_field(field_info, field_type)
+    try:
+        resolve_literal_union(
+            field_type, case_sensitive=field_info.case_sensitive, sensitive=sensitive
+        )
+    except InvalidLiteralUnionError as exc:
+        _raise_literal_union_rejection(
+            field_name,
+            field_type,
+            env_var_name,
+            exc,
+            reported_value=(
+                _masked_report_value(raw_value, field_type) if sensitive else raw_value
+            ),
+            sensitive=sensitive,
+        )
+
+
+def _strip_external_value(
+    raw_value: str,
+    field_type: TypeForm[Any],
+    union: DisjointLiteralUnion,
+    strip_mode: bool | str | re.Pattern[str],
+    *,
+    case_sensitive: bool,
+) -> str:
+    """Strip one external string according to the union arm it can reach.
+
+    A disjoint union pairs sentinel members with a scalar arm, so ``strip`` is
+    decided per value rather than per field:
+
+    1. a spelling the declaration names verbatim (a ``Literal`` or ``Enum``
+       member, whitespace included) is that member and is never rewritten;
+    2. the stripped spelling is used when it selects a plain-``str`` ``Literal``
+       member, respecting the field's ``case_sensitive`` matching;
+    3. it is also used for a scalar arm that strips standalone — exact ``date``
+       and string-like scalars (``StrEnum`` / ``str``-mixing ``Enum``).
+
+    Every other scalar arm receives the caller's text untouched, exactly as it
+    would as a standalone field: stripping ``int``, ``datetime``, or ``UUID``
+    input is not this library's contract for those types.
+    """
+    if matches_declared_member(field_type, raw_value):
+        return raw_value
+    stripped = apply_strip(raw_value, strip_mode)
+    if stripped == raw_value:
+        return raw_value
+    plain_members = plain_str_members(union.literal_values)
+    selects_member = (
+        stripped in plain_members
+        if case_sensitive
+        else canonical_spelling(plain_members, stripped) is not None
+    )
+    if selects_member or is_string_like_type(union.scalar_type) or is_date_type(union.scalar_type):
+        return stripped
+    return raw_value
+
+
 @dataclass(frozen=True, slots=True)
 class _ResolvedDictValue:
     """One dict load's per-field resolution, with the alias that matched.
@@ -300,6 +390,8 @@ def _optional_section_is_active(
         ValueError: If the section's tree contains a cyclic nested section.
         TypeAliasResolutionError: If a leaf annotation contains a type alias
             that cannot be expanded.
+        TypeCoercionError: If a leaf declares an unloadable Literal-bearing
+            annotation, even when the section would otherwise stay inactive.
     """
     for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
         if env_source is not None:
@@ -312,6 +404,11 @@ def _optional_section_is_active(
                 read_environ=read_environ,
                 interpolate=leaf.field_info.interpolate,
             ).raw_value
+        # An inactive section must not hide a declaration no value could load:
+        # its leaves would otherwise resolve defaults without reaching coercion.
+        _reject_unloadable_literal_union(
+            leaf.field_name, leaf.field_type, raw_value, leaf.field_info, leaf.env_var
+        )
         if not _leaf_value_is_unset(raw_value, leaf.field_type, leaf.field_info):
             return True
     return False
@@ -329,11 +426,15 @@ def _leaf_value_is_unset(
     non-`Optional` `Literal`/`Enum` that matches no declared member (so a
     `Literal`/`Enum` author who declared that exact whitespace string as a
     member still activates the section, and required or `Optional`
-    `Literal`/`Enum` leaves activate it so `TypeCoercionError` surfaces).
+    `Literal`/`Enum` leaves activate it so `TypeCoercionError` surfaces). The
+    same membership check preserves a declared whitespace member on a disjoint
+    union whose scalar arm would otherwise treat it as unset.
     """
     if raw_value is None or raw_value == "":
         return True
     if not isinstance(raw_value, str) or raw_value.strip():
+        return False
+    if matches_declared_member(field_type, raw_value):
         return False
     return is_non_string_scalar_type(field_type) or _blank_value_is_unset(
         raw_value, field_type, field_info
@@ -910,8 +1011,9 @@ def _process_field(
         MissingFieldError: If required field is missing
         TypeCoercionError: If the value cannot be coerced to the field type,
             if a custom validator returns None for a non-optional field,
-            or if the field's declared type contains an alias that cannot
-            be expanded
+            if the field's declared type contains an alias that cannot
+            be expanded, or if it declares a ``Literal`` union no value can
+            be loaded through
         ConstraintViolationError: If the value fails a built-in constraint
             or the custom validator hook rejects it
         ValidationError: If validation fails (umbrella; the specific
@@ -1086,6 +1188,10 @@ def _process_field(
             return _load_section(empty=True, existing=value)
         return _ProcessedField(value, None)
 
+    # A deferred alias can resolve to a union no value could load through;
+    # reject it here so the missing-value and default paths cannot hide it.
+    _reject_unloadable_literal_union(field_name, field_type, raw_value, field_info, env_var_name)
+
     # Missing-field errors always direct the caller to the primary name,
     # even when a present-but-empty fallback supplied the winning value.
     primary_env_var_name = field_info.aliases[0] if field_info.aliases else env_var_name
@@ -1145,21 +1251,35 @@ def _process_field(
             )
 
         if isinstance(raw_value, str):
-            # Strip string-like raw values before coercion. This is value
-            # processing, not validation — it runs regardless of the
-            # validate flag, so min_length etc. see the final string. A
-            # `date` joins the string-like branch explicitly: temporal
-            # scalars are not string-like, and a calendar date string is
-            # the only temporal field whose declared stripping applies.
-            if is_string_like_type(field_type) or is_date_type(field_type):
-                strip_mode = field_info.strip
-                if strip_mode is None:
-                    strip_mode = section_policies.strip_strings
+            strip_mode = field_info.strip
+            if strip_mode is None:
+                strip_mode = section_policies.strip_strings
+            union = declared_disjoint_union(field_type)
+            if union is not None:
+                # A union's two arms accept different spellings, so strip is
+                # decided per value rather than per field; see
+                # `_strip_external_value`.
+                raw_value = _strip_external_value(
+                    raw_value,
+                    field_type,
+                    union,
+                    strip_mode,
+                    case_sensitive=field_info.case_sensitive,
+                )
+            elif (
+                # Strip string-like raw values before coercion. This is value
+                # processing, not validation — it runs regardless of the
+                # validate flag, so min_length etc. see the final string. A
+                # `date` joins the string-like branch explicitly: temporal
+                # scalars are not string-like, and a calendar date string is
+                # the only temporal field whose declared stripping applies.
                 # A value the declaration names verbatim is that member:
                 # member matching outranks normalization, so stripping
                 # never rewrites it.
-                if not matches_declared_member(field_type, raw_value):
-                    raw_value = apply_strip(raw_value, strip_mode)
+                (is_string_like_type(field_type) or is_date_type(field_type))
+                and not matches_declared_member(field_type, raw_value)
+            ):
+                raw_value = apply_strip(raw_value, strip_mode)
 
             # A whitespace-only external value is "unset" for a
             # non-string scalar, exactly like "". Normalizing here
@@ -1170,14 +1290,28 @@ def _process_field(
             # Before-hooks above already saw the raw string and may have
             # replaced it. A date with stripping turned off keeps this
             # unset path: whitespace alone is not a date, it is a blank.
-            if is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
+            # A declared whitespace member stays verbatim: it is a value the
+            # author asked for, not a blank.
+            if (
+                is_non_string_scalar_type(field_type)
+                and raw_value
+                and not raw_value.strip()
+                and not matches_declared_member(field_type, raw_value)
+            ):
                 raw_value = ""
 
             # An empty external value means "unset" (None) for a bool
             # field, but _coerce_bool maps "" to False. Take the unset path
             # here instead of changing _coerce_bool, which also serves empty
             # items inside list[bool] and direct coerce_value() callers.
-            if raw_value == "" and unwrap_optional(field_type) is bool:
+            # A union with a bool arm follows it, unless it declares "" as a
+            # member; an optional union keeps its own blank-value contract.
+            if (
+                raw_value == ""
+                and is_bool_scalar_type(field_type)
+                and not is_optional_type(field_type)
+                and not matches_declared_member(field_type, "")
+            ):
                 value = None
             else:
                 try:

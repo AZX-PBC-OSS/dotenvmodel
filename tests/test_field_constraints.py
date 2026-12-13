@@ -350,6 +350,17 @@ class TestBoundAnnotationCompatibility:
 
         assert exc_info.value.constraint == "ge=1"
 
+    def test_split_integer_literals_keep_the_combined_declarations_bounds(self) -> None:
+        class Config(DotEnvConfig):
+            replicas: Literal[2] | Literal[3] = Field(ge=3)
+
+        assert Config.load_from_dict({"REPLICAS": "3"}).replicas == 3
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"REPLICAS": "2"})
+
+        assert exc_info.value.constraint == "ge=3"
+
     def test_scalar_json_field_keeps_its_numeric_bounds(self) -> None:
         """Numeric JSON values retain the bounds enforced before annotation checks."""
 

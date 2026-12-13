@@ -20,6 +20,14 @@ def _format_field_type(field_type: TypeForm[Any]) -> str:
     (including ``typing.Optional[T]`` and ``T | None``) render their formatted
     members joined with ``" | "``.
     """
+    # Runtime Json[T] classes carry T outside typing's origin/args protocol;
+    # their __name__ embeds it, including any Literal values.
+    if (
+        isinstance(field_type, type)
+        and field_type.__name__.startswith("Json[")
+        and hasattr(field_type, "__inner_type__")
+    ):
+        return f"Json[{_format_field_type(field_type.__inner_type__)}]"
     origin = get_origin(field_type)
     if origin is Literal:
         return "Literal"

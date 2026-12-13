@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path, PurePath
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Final,
     Literal,
@@ -37,6 +38,7 @@ from dotenvmodel._declared_members import (
     _parse_bool_value,
     declared_disjoint_union,
     flatten_literal_union,
+    match_exact_members,
     resolve_literal_union,
 )
 from dotenvmodel._redaction import redact_url_password
@@ -137,7 +139,7 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     ``Literal[...]`` whose every argument is ``str`` (e.g.
     ``Literal["dev", "prod"]``), so that strip is applied before coercion.
     A flattened multi-``Literal`` union (``Literal["a"] | Literal["b"]``) is
-    string-like only when every member is a plain ``str``, while a
+    string-like only when every member is a ``str`` (including subclasses), while a
     ``DisjointLiteralUnion`` is never string-like: its ``Literal`` arm must be
     stripped arm-aware by the caller instead. Aliases are expanded first; a
     type whose aliases cannot be resolved is reported as non-string-like so
@@ -162,7 +164,7 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
         return bool(args) and all(isinstance(arg, str) for arg in args)
     flattened = flatten_literal_union(resolved)
     if flattened is not None:
-        return all(type(member) is str for member in flattened.literal_values)
+        return all(isinstance(member, str) for member in flattened.literal_values)
     return False
 
 
@@ -203,6 +205,36 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     if inner_type is _NOT_JSON:
         return False
     return (get_origin(inner_type) or inner_type) not in (list, dict)
+
+
+def is_bool_scalar_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type's scalar arm is exactly ``bool``.
+
+    A plain ``bool`` field and a ``DisjointLiteralUnion`` whose scalar arm is
+    ``bool`` share ``bool``'s blank-value contract, which the loader implements
+    itself instead of changing ``_coerce_bool``: an empty external value means
+    "unset", so the default resolves (or a required field fails), rather than
+    the ``False`` a direct ``coerce_value(..., "", bool)`` returns for
+    ``list[bool]`` items and direct callers. ``Literal`` members stay members:
+    ``bool | Literal[""]`` declares ``""`` as a value and keeps it.
+
+    Optional forms are unwrapped and aliases expanded first; a type whose
+    aliases cannot be resolved is reported as not a bool scalar.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``bool`` field type or a union whose scalar arm is ``bool``
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return union.scalar_type is bool
+    return unwrap_optional(resolved) is bool
 
 
 def is_date_type(field_type: TypeForm[Any]) -> bool:
@@ -362,9 +394,7 @@ def is_disjoint_union_literal_value(value: Any, field_type: TypeForm[Any]) -> bo
         True when *value* is exactly one of the union's declared members
     """
     union = declared_disjoint_union(field_type)
-    return union is not None and any(
-        type(value) is type(member) and value == member for member in union.literal_values
-    )
+    return union is not None and bool(match_exact_members(union.literal_values, value))
 
 
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
@@ -469,6 +499,9 @@ def _declared_type_name(field_type: TypeForm[Any]) -> str:
         return "Literal"
     if origin is types.UnionType or origin is Union:
         return _format_field_type(field_type)
+    if origin is Annotated:
+        # Metadata is arbitrary authored data, not part of the declared type.
+        return f"Annotated[{_declared_type_name(get_args(field_type)[0])}]"
     if origin is not None:
         args = get_args(field_type)
         if args:
@@ -476,7 +509,7 @@ def _declared_type_name(field_type: TypeForm[Any]) -> str:
             rendered_args = ", ".join(_declared_type_name(arg) for arg in args)
             return f"{origin_name}[{rendered_args}]"
         return str(field_type)
-    return getattr(field_type, "__name__", str(field_type))
+    return _format_field_type(field_type)
 
 
 def contains_path_type(field_type: TypeForm[Any]) -> bool:
@@ -1084,9 +1117,7 @@ def _adopt_literal_union_override(
             "None is only a valid override for an Optional[...] field; declare the "
             "field Optional to clear it",
         )
-    matches = [
-        member for member in union.literal_values if type(member) is type(value) and member == value
-    ]
+    matches = match_exact_members(union.literal_values, value)
     if len(matches) == 1:
         return matches[0]
     if isinstance(union, FlattenedLiteralUnion):
@@ -1134,9 +1165,7 @@ def _adopt_literal_members(
     env_var_name: str,
 ) -> Any:
     """Adopt one exact-type member of *allowed_values*, or reject the value."""
-    matches = [
-        member for member in allowed_values if type(member) is type(value) and member == value
-    ]
+    matches = match_exact_members(allowed_values, value)
     if len(matches) == 1:
         return matches[0]
     if _is_sensitive_field(field_info, declared):
@@ -1378,6 +1407,36 @@ def _adopt_declared_scalar(
     reject(f"Unsupported type: {declared_name}")
 
 
+def _raise_literal_union_rejection(
+    field_name: str,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    reason: InvalidLiteralUnionError,
+    *,
+    reported_value: Any,
+    sensitive: bool,
+) -> NoReturn:
+    """Reject a load whose declared ``Literal``-bearing union is not loadable.
+
+    The one place the grammar's :class:`InvalidLiteralUnionError` becomes the
+    load-time `TypeCoercionError`, shared by value coercion and the field
+    pipeline's declaration check so both report the same diagnostic. The caller
+    decides the reported value (already masked when the field is sensitive); a
+    sensitive rejection also detaches its cause, whose analysis text can render
+    declared member values.
+    """
+    rejection = TypeCoercionError(
+        field_name=field_name,
+        value=reported_value,
+        error_msg=str(reason),
+        field_type=field_type,
+        env_var_name=env_var_name,
+    )
+    if sensitive:
+        _raise_without_context(rejection)
+    raise rejection from reason
+
+
 def coerce_value(
     field_name: str,
     value: str | None,
@@ -1469,16 +1528,14 @@ def coerce_value(
             field_type, case_sensitive=case_sensitive, sensitive=sensitive
         )
     except InvalidLiteralUnionError as exc:
-        error = TypeCoercionError(
-            field_name=field_name,
-            value=_REDACTED_VALUE if sensitive else value,
-            error_msg=str(exc),
-            field_type=field_type,
-            env_var_name=env_var_name,
+        _raise_literal_union_rejection(
+            field_name,
+            field_type,
+            env_var_name,
+            exc,
+            reported_value=_REDACTED_VALUE if sensitive else value,
+            sensitive=sensitive,
         )
-        if sensitive:
-            _raise_without_context(error)
-        raise error from exc
     if isinstance(literal_union, DisjointLiteralUnion):
         return _coerce_disjoint_literal_union(
             field_name,

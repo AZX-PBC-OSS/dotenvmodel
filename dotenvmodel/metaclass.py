@@ -364,14 +364,16 @@ def _field_bound_family(field_type: Any) -> str | None:
     union = declared_disjoint_union(resolved)
     if union is not None:
         return _field_bound_family(union.scalar_type)
-    if get_origin(resolved) is Literal:
+    flattened = flatten_literal_union(resolved)
+    if get_origin(resolved) is Literal or flattened is not None:
         # Literal members are runtime values, so classify them with the same
         # helper as declared bounds. This covers numeric members and temporal
         # Enum mixins without duplicating their subclass rules here. A bool is
         # a numeric field value even though it is not a meaningful bound.
+        members = get_args(resolved) if flattened is None else flattened.literal_values
         families = {
             "numeric" if isinstance(member, bool) else _bound_family(member)
-            for member in get_args(resolved)
+            for member in members
             if member is not None
         }
         return families.pop() if len(families) == 1 else None

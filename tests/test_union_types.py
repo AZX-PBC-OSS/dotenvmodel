@@ -6,10 +6,11 @@ one shared representation: coercion, ambiguous/overlapping declaration
 rejection, typed override adoption, and the shared type predicates.
 """
 
+import types
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from enum import Enum, IntEnum, StrEnum
+from enum import Enum, IntEnum, IntFlag, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
@@ -17,10 +18,11 @@ from uuid import UUID
 import pytest
 from typing_extensions import TypeForm
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, MissingFieldError
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.coercion import (
     coerce_value,
+    is_bool_scalar_type,
     is_date_type,
     is_disjoint_union_literal_value,
     is_literal_or_enum_type,
@@ -53,6 +55,19 @@ def _type_form(field_type: object) -> TypeForm[Any]:
     return cast("TypeForm[Any]", field_type)
 
 
+def _module_from_source(name: str, source: str) -> types.ModuleType:
+    """Execute *source* as a fresh module, exactly as an import would.
+
+    A PEP 695 alias evaluates its body on first access, so a module that
+    declares an alias before the names its body references is only able to
+    resolve it once the module has finished executing — the lazy-alias seam
+    the field pipeline's declaration check exists for.
+    """
+    module = types.ModuleType(name)
+    exec(source, module.__dict__)
+    return module
+
+
 class _Mode(StrEnum):
     RED = "red"
     BLUE = "blue"
@@ -65,6 +80,11 @@ class _Shade(Enum):
 class _Priority(IntEnum):
     LOW = 1
     HIGH = 2
+
+
+class _Permission(IntFlag):
+    READ = 1
+    WRITE = 2
 
 
 _NEVER_UUID = UUID("12345678-1234-5678-1234-567812345678")
@@ -305,6 +325,12 @@ class TestDisjointLiteralUnionCoercion:
             pytest.param(_Mode | Literal["auto"], "red", _Mode.RED, id="strenum-scalar"),
             pytest.param(_Shade | Literal["auto"], "auto", "auto", id="enum-literal"),
             pytest.param(_Shade | Literal["auto"], "red", _Shade.SCARLET, id="enum-scalar"),
+            pytest.param(
+                _Permission | Literal["all"],
+                "3",
+                _Permission.READ | _Permission.WRITE,
+                id="intflag-combined-scalar",
+            ),
         ],
     )
     def test_each_family_coerces_sentinels_and_scalar_values(
@@ -591,6 +617,17 @@ class TestDisjointLiteralUnionRejection:
         assert error.__cause__ is None
         assert error.__context__ is None
 
+    def test_sensitive_rejection_does_not_render_a_json_payload_literal(self) -> None:
+        field_type = _type_form(Json[Literal["hunter2-secret"]] | Literal["auto"])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("field", "auto", field_type, "FIELD", Field(sensitive=True))
+
+        error = exc_info.value
+        assert "hunter2-secret" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
     def test_sensitive_flattened_literal_union_masks_members_and_input(self) -> None:
         field_type = _type_form(Literal["hunter2"] | Literal["token-value"])
 
@@ -874,6 +911,29 @@ class TestDisjointLiteralUnionPredicates:
         assert is_disjoint_union_literal_value(True, field_type) is False
         assert is_disjoint_union_literal_value(_NEVER_UUID, field_type) is False
 
+    @pytest.mark.parametrize(
+        ("field_type", "expected"),
+        [
+            pytest.param(bool, True, id="bool"),
+            pytest.param(bool | None, True, id="optional-bool"),
+            pytest.param(bool | Literal["auto"], True, id="bool-union"),
+            pytest.param(bool | Literal["auto"] | None, True, id="optional-bool-union"),
+            pytest.param(int | Literal["auto"], False, id="int-union"),
+            pytest.param(int, False, id="int"),
+            pytest.param(_Mode | Literal["auto"], False, id="enum-union"),
+        ],
+    )
+    def test_is_bool_scalar_type_follows_the_scalar_arm(
+        self, field_type: object, expected: bool
+    ) -> None:
+        assert is_bool_scalar_type(_type_form(field_type)) is expected
+
+    def test_is_bool_scalar_type_tolerates_an_unresolvable_alias(self) -> None:
+        namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", namespace)  # the cycle needs lazy alias source
+
+        assert is_bool_scalar_type(_type_form(namespace["Loop"])) is False
+
     def test_predicates_tolerate_an_invalid_union_without_raising(self) -> None:
         invalid = _type_form(int | Literal["1"])
 
@@ -912,3 +972,245 @@ class TestDisjointLiteralUnionLoading:
             items: list[int | Literal["auto"]] = Field()
 
         assert Config.load_from_dict({"ITEMS": "1,auto,3"}).items == [1, "auto", 3]
+
+    def test_a_deferred_alias_resolving_to_an_unloadable_union_fails_the_load(self) -> None:
+        """A lazily evaluated alias can only become invalid after class creation.
+
+        PEP 695 evaluates an alias body on first access, so an alias whose
+        names are not yet bound when the class is created is tolerated at class
+        definition; a missing variable and a typed default must not then hide
+        the unloadable union it resolves to.
+        """
+        module = _module_from_source(
+            "tests._deferred_union",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = int | Literal[SENTINEL]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default=7)
+
+
+SENTINEL = 1
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match="also a valid int value"):
+            module.Config.load_from_dict({})
+
+    def test_a_deferred_sensitive_alias_rejection_is_masked_and_detached(self) -> None:
+        module = _module_from_source(
+            "tests._deferred_sensitive_union",
+            """
+from datetime import date
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Day = date | Literal[PADDED]
+
+
+class Config(DotEnvConfig):
+    day: Day = Field(default=date(2025, 1, 15), case_sensitive=False, sensitive=True)
+
+
+PADDED = " 2025-01-15 "
+""",
+        )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            module.Config.load_from_dict({})
+
+        error = exc_info.value
+        assert error.value == SENSITIVE_MASK
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert "2025-01-15" not in str(error)
+
+    @pytest.mark.parametrize(
+        "declaration",
+        ["Literal[FIRST, SECOND]", "Literal[FIRST] | Literal[SECOND]"],
+        ids=["combined", "split"],
+    )
+    def test_a_deferred_literal_casefold_collision_fails_the_load(self, declaration: str) -> None:
+        module = _module_from_source(
+            "tests._deferred_literal_union",
+            f"""
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Level = {declaration}
+
+
+class Config(DotEnvConfig):
+    level: Level = Field(default="Dev", case_sensitive=False)
+
+
+FIRST = "Dev"
+SECOND = "dev"
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match="indistinguishable"):
+            module.Config.load_from_dict({})
+
+
+class TestDisjointLiteralUnionBlankValues:
+    """Blank and whitespace-only values keep each union arm's own contract."""
+
+    def test_a_declared_whitespace_member_loads_verbatim(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["   "] = Field()
+
+        assert Config.load_from_dict({"VALUE": "   "}).value == "   "
+
+    def test_unmatched_whitespace_resolves_the_scalar_arm_default(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field(default=5)
+
+        assert Config.load_from_dict({"VALUE": "   "}).value == 5
+        assert Config.load_from_dict({"VALUE": ""}).value == 5
+        assert Config.load_from_dict({}).value == 5
+
+    def test_unmatched_whitespace_fails_a_required_scalar_arm(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"VALUE": "   "})
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"VALUE": ""})
+
+    def test_a_bool_arm_treats_blank_and_whitespace_as_unset(self) -> None:
+        class Config(DotEnvConfig):
+            value: bool | Literal["auto"] = Field(default=True)
+
+        assert Config.load_from_dict({"VALUE": ""}).value is True
+        assert Config.load_from_dict({"VALUE": "   "}).value is True
+
+    def test_a_bool_arm_blank_value_fails_a_required_field(self) -> None:
+        class Config(DotEnvConfig):
+            value: bool | Literal["auto"] = Field()
+
+        with pytest.raises(MissingFieldError):
+            Config.load_from_dict({"VALUE": ""})
+
+    def test_a_declared_empty_bool_member_loads_verbatim(self) -> None:
+        class Config(DotEnvConfig):
+            value: bool | Literal[""] = Field()
+
+        assert Config.load_from_dict({"VALUE": ""}).value == ""
+
+    def test_an_optional_bool_arm_maps_blank_to_none(self) -> None:
+        class Config(DotEnvConfig):
+            value: bool | Literal["auto"] | None = Field(default=False)
+
+        assert Config.load_from_dict({"VALUE": ""}).value is None
+        assert Config.load_from_dict({"VALUE": "   "}).value is None
+
+
+class TestDisjointLiteralUnionEntryPoints:
+    """Every loading entry point carries the union contract end to end."""
+
+    def test_load_adopts_both_arms_from_overrides(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default=1)
+            items: list[int | Literal["auto"]] = Field(default_factory=list)
+
+        raw = Config.load(
+            read_dotfiles=False,
+            read_environ=False,
+            overrides={"worker": "auto", "items": [1, "auto"]},
+        )
+        typed = Config.load(
+            read_dotfiles=False,
+            read_environ=False,
+            overrides={"worker": 4, "items": [4, "auto"]},
+        )
+
+        assert raw.worker == "auto"
+        assert raw.items == [1, "auto"]
+        assert typed.worker == 4
+        assert typed.items == [4, "auto"]
+
+    def test_reload_adopts_raw_and_scalar_overrides(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default=1)
+
+        config = Config.load(read_dotfiles=False, read_environ=False)
+
+        config.reload(read_dotfiles=False, read_environ=False, overrides={"worker": "auto"})
+        assert config.worker == "auto"
+
+        config.reload(read_dotfiles=False, read_environ=False, overrides={"worker": 4})
+        assert config.worker == 4
+
+    def test_with_overrides_adopts_both_arms(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default=1)
+            items: list[int | Literal["auto"]] = Field(default_factory=list)
+
+        config = Config.load(read_dotfiles=False, read_environ=False)
+        derived = config.with_overrides(worker="auto", items=[1, "auto"])
+
+        assert derived.worker == "auto"
+        assert derived.items == [1, "auto"]
+        assert config.worker == 1
+
+    def test_load_field_resolves_either_arm(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default=1)
+
+        assert (
+            Config.load_field("worker", environ={"WORKER": "auto"}, read_dotfiles=False) == "auto"
+        )
+        assert Config.load_field("worker", environ={"WORKER": "4"}, read_dotfiles=False) == 4
+        assert Config.load_field("worker", environ={}, read_dotfiles=False) == 1
+
+    def test_choices_never_respell_a_declared_member(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(choices=["AUTO"], case_sensitive=False)
+
+        assert Config.load_from_dict({"WORKER": "auto"}).worker == "auto"
+        assert Config.load_from_dict({"WORKER": "AUTO"}).worker == "auto"
+
+    def test_choices_still_apply_to_both_arms(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(choices=[1, 2])
+
+        assert Config.load_from_dict({"WORKER": "1"}).worker == 1
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"WORKER": "auto"})
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"WORKER": "3"})
+
+    def test_a_sensitive_union_coercion_error_masks_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"WORKER": "hunter2"})
+
+        error = exc_info.value
+        assert error.value == SENSITIVE_MASK
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert "hunter2" not in str(error)
+
+    def test_a_sensitive_union_choice_failure_masks_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["hunter2"] = Field(choices=[1], sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"WORKER": "hunter2"})
+
+        error = exc_info.value
+        assert error.value == SENSITIVE_MASK
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert "hunter2" not in str(error)

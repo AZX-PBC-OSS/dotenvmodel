@@ -1,14 +1,21 @@
 """Tests for the Field(strip=...) string-processing option and strip_strings."""
 
 import re
-from datetime import date
-from enum import StrEnum
+from datetime import date, datetime
+from enum import Enum, StrEnum
 from typing import Literal, Optional
+from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, HttpUrl, SecretStr
+from dotenvmodel import DotEnvConfig, Field, HttpUrl, SecretStr, TypeCoercionError
 from dotenvmodel.fields import FieldInfo
+
+_UUID = UUID("12345678-1234-5678-1234-567812345678")
+
+
+class _PlainShade(Enum):
+    RED = "red"
 
 
 class TestStripBasicModes:
@@ -429,6 +436,115 @@ class TestStripOnStringLikeTypes:
         assert config.hosts == ["a", "b"]
 
 
+class TestStripOnDisjointLiteralUnions:
+    """``strip`` follows the union arm a value can reach, never a declared member."""
+
+    def test_a_declared_whitespace_member_is_never_rewritten(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["   "] = Field(strip=True)
+
+        assert Config.load_from_dict({"VALUE": "   "}).value == "   "
+
+    def test_a_padded_literal_member_strips_to_the_declared_member(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field(strip=True)
+
+        assert Config.load_from_dict({"VALUE": "  auto  "}).value == "auto"
+
+    def test_class_level_strip_reaches_a_union_literal_member(self) -> None:
+        class Config(DotEnvConfig):
+            strip_strings = True
+            value: int | Literal["auto"] = Field()
+
+        assert Config.load_from_dict({"VALUE": "  auto  "}).value == "auto"
+
+    def test_a_padded_literal_member_strips_case_insensitively(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field(strip=True, case_sensitive=False)
+
+        assert Config.load_from_dict({"VALUE": "  AUTO  "}).value == "auto"
+
+    @pytest.mark.parametrize(
+        ("strip_mode", "raw"),
+        [
+            pytest.param(",", ",auto,", id="character-set"),
+            pytest.param(re.compile(r"\s+"), " a u t o ", id="pattern"),
+        ],
+    )
+    def test_non_boolean_strip_modes_select_a_literal_member(
+        self, strip_mode: bool | str | re.Pattern[str], raw: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field(strip=strip_mode)
+
+        assert Config.load_from_dict({"VALUE": raw}).value == "auto"
+
+    def test_a_verbatim_enum_member_is_never_rewritten(self) -> None:
+        class Mode(StrEnum):
+            PADDED = "  red  "
+
+        class Config(DotEnvConfig):
+            value: int | Literal[Mode.PADDED] = Field(strip=True)
+
+        assert Config.load_from_dict({"VALUE": "  red  "}).value is Mode.PADDED
+
+    def test_a_case_sensitive_union_does_not_match_a_recased_member(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field(strip=True)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"VALUE": "  AUTO  "})
+
+    def test_strip_disabled_leaves_a_padded_member_unmatched(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["auto"] = Field(strip=False)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"VALUE": "  auto  "})
+
+    def test_a_date_scalar_arm_receives_the_stripped_value(self) -> None:
+        class Config(DotEnvConfig):
+            value: date | Literal["never"] = Field(strip=True)
+
+        assert Config.load_from_dict({"VALUE": " 2025-01-15 "}).value == date(2025, 1, 15)
+        assert Config.load_from_dict({"VALUE": "  never  "}).value == "never"
+
+    def test_a_strenum_scalar_arm_receives_the_stripped_value(self) -> None:
+        class Mode(StrEnum):
+            RED = "red"
+
+        class Config(DotEnvConfig):
+            value: Mode | Literal["auto"] = Field(strip=True)
+
+        assert Config.load_from_dict({"VALUE": " red "}).value is Mode.RED
+
+    def test_a_str_mixing_enum_scalar_arm_receives_the_stripped_value(self) -> None:
+        class Shade(str, Enum):  # noqa: UP042 - the pre-StrEnum mixin matches members differently
+            RED = "red"
+
+        class Config(DotEnvConfig):
+            value: Shade | Literal["auto"] = Field(strip=True)
+
+        assert Config.load_from_dict({"VALUE": " red "}).value is Shade.RED
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw"),
+        [
+            pytest.param(datetime | Literal["never"], " 2025-01-15T00:00:00 ", id="datetime"),
+            pytest.param(UUID | Literal["auto"], f" {_UUID} ", id="uuid"),
+            pytest.param(_PlainShade | Literal["auto"], " red ", id="plain-enum"),
+        ],
+    )
+    def test_every_other_scalar_arm_receives_the_untouched_value(
+        self, field_type: object, raw: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: field_type = Field(strip=True)  # type: ignore[valid-type]  # ty: ignore[invalid-type-form]
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"VALUE": raw})
+
+
 @pytest.mark.parametrize(
     "field_type",
     [
@@ -710,6 +826,20 @@ class TestStripOnLiteralAllStr:
 
         with pytest.raises(TypeCoercionError):
             Config.load_from_dict({"ENV": "  dev  "})
+
+    def test_split_str_enum_literals_strip_like_the_combined_declaration(self) -> None:
+        class Mode(StrEnum):
+            RED = "red"
+            BLUE = "blue"
+
+        class Combined(DotEnvConfig):
+            value: Literal[Mode.RED, Mode.BLUE] = Field(strip=True)
+
+        class Split(DotEnvConfig):
+            value: Literal[Mode.RED] | Literal[Mode.BLUE] = Field(strip=True)
+
+        assert Combined.load_from_dict({"VALUE": " red "}).value is Mode.RED
+        assert Split.load_from_dict({"VALUE": " red "}).value is Mode.RED
 
 
 class TestStripYieldsToDeclaredMembers:

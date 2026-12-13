@@ -2,7 +2,7 @@
 
 import functools
 import logging
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
@@ -12,6 +12,7 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    Json,
     MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
@@ -20,6 +21,7 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
+from dotenvmodel._constants import SENSITIVE_MASK
 from tests.conftest import assert_secret_absent_from_chain
 
 CURATED_MESSAGE = "API key must start with 'sk-'"
@@ -360,6 +362,100 @@ class TestFieldValidatorTypedBeforeResults:
 
         with pytest.raises(TypeCoercionError, match="non-str value of type datetime"):
             Config.load_from_dict({"RELEASED_ON": "ignored"})
+
+    def test_disjoint_union_scalar_result_loads(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field()
+
+            @field_validator("worker", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> int:
+                return int(value)
+
+        result = Config.load_from_dict({"WORKER": "4"}).worker
+
+        assert result == 4
+        assert type(result) is int
+
+    def test_disjoint_union_literal_member_result_loads(self) -> None:
+        """A non-string sentinel is adopted instead of being coerced as the scalar arm."""
+
+        class Config(DotEnvConfig):
+            retries: UUID | Literal[3] = Field()
+
+            @field_validator("retries", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> int:
+                return 3
+
+        result = Config.load_from_dict({"RETRIES": "ignored"}).retries
+
+        assert result == 3
+        assert type(result) is int
+
+    def test_disjoint_union_timedelta_result_loads(self) -> None:
+        class Config(DotEnvConfig):
+            interval: timedelta | Literal["never"] = Field()
+
+            @field_validator("interval", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> timedelta:
+                return timedelta(seconds=30)
+
+        assert Config.load_from_dict({"INTERVAL": "ignored"}).interval == timedelta(seconds=30)
+
+    def test_union_datetime_result_rejected_for_a_date_scalar_arm(self) -> None:
+        class Config(DotEnvConfig):
+            released_on: date | Literal["never"] = Field()
+
+            @field_validator("released_on", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> date:
+                return datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+
+        with pytest.raises(TypeCoercionError, match="non-str value of type datetime"):
+            Config.load_from_dict({"RELEASED_ON": "ignored"})
+
+    def test_union_optional_none_result_loads(self) -> None:
+        class Config(DotEnvConfig):
+            released_on: date | Literal["never"] | None = Field()
+
+            @field_validator("released_on", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> None:
+                return None
+
+        assert Config.load_from_dict({"RELEASED_ON": "ignored"}).released_on is None
+
+    def test_flattened_literal_union_member_result_loads(self) -> None:
+        class Config(DotEnvConfig):
+            code: Literal[1] | Literal[2] = Field()
+
+            @field_validator("code", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> int:
+                return 2
+
+        result = Config.load_from_dict({"CODE": "ignored"}).code
+
+        assert result == 2
+        assert type(result) is int
+
+    def test_flattened_literal_union_wrong_typed_result_is_rejected(self) -> None:
+        class Config(DotEnvConfig):
+            code: Literal["a"] | Literal["b"] = Field()
+
+            @field_validator("code", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> int:
+                return 1
+
+        with pytest.raises(TypeCoercionError, match="non-str value of type int"):
+            Config.load_from_dict({"CODE": "a"})
+
+    def test_union_wrong_typed_result_names_the_declared_union(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field()
+
+            @field_validator("worker", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> list[str]:
+                return [value]
+
+        with pytest.raises(TypeCoercionError, match="non-str value of type list"):
+            Config.load_from_dict({"WORKER": "auto"})
 
     def test_list_result_loads_with_elements_untouched(self) -> None:
         class Config(DotEnvConfig):
@@ -940,6 +1036,67 @@ class TestFieldValidatorSensitive:
         dsn = Config.load_from_dict({"DATABASE_URL": " postgresql://localhost/db "}).database_url
         assert isinstance(dsn, PostgresDsn)
         assert str(dsn) == "postgresql://localhost/db"
+
+    def test_union_before_hook_wrong_typed_result_is_masked(self) -> None:
+        """A rejected typed value for a sensitive union never reaches the error."""
+
+        class Config(DotEnvConfig):
+            worker: int | Literal["hunter2-secret"] = Field(sensitive=True)
+
+            @field_validator("worker", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> list[str]:
+                return [value]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({"WORKER": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.value == SENSITIVE_MASK
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-secret")
+
+    def test_union_after_hook_failure_is_masked(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["hunter2-secret"] = Field(sensitive=True)
+
+            @field_validator("worker")
+            def check(self, value: Any, ctx: ValidatorContext) -> Any:
+                raise ValueError(f"leaked {value}")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"WORKER": "hunter2-secret"})
+
+        err = exc_info.value
+        assert err.constraint == "validator=check"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "hunter2-secret", "leaked")
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(Json[Literal["hunter2-secret"]], id="json-literal"),
+            pytest.param(Json[Annotated[int, "hunter2-secret"]], id="json-metadata"),
+            pytest.param(Annotated[int, "hunter2-secret"], id="metadata"),
+        ],
+    )
+    def test_sensitive_before_hook_type_error_hides_annotation_values(
+        self, field_type: Any
+    ) -> None:
+        def parse(value: str, ctx: ValidatorContext) -> int:
+            return 5
+
+        config_cls = _config_with_hook(
+            field_type,
+            field_validator("payload", mode="before")(parse),
+            sensitive=True,
+        )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"PAYLOAD": "null"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret")
 
 
 class TestFieldValidatorCuratedSensitiveMessages:

@@ -11,6 +11,7 @@ so every one of its fields stayed at that reset-to-None class attribute.
 """
 
 import math
+import types
 from datetime import date
 from enum import Enum
 from pathlib import Path
@@ -357,6 +358,60 @@ class TestOptionalNestedConfigActivation:
 
         assert config.section is not None
         assert config.section.mode is Mode.BLANK
+
+    def test_a_disjoint_union_declared_whitespace_member_activates_the_section(self) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_UNION_"
+            value: int | Literal["   "] = Field(default=5)
+
+        class Root(DotEnvConfig):
+            section: Section | None = Field(default=None)
+
+        config = Root.load_from_dict({"APP_UNION_VALUE": "   "})
+
+        assert config.section is not None
+        assert config.section.value == "   "
+
+    @pytest.mark.parametrize("raw", ["", "   "], ids=["empty", "whitespace"])
+    def test_an_unmatched_blank_disjoint_union_leaf_does_not_activate_the_section(
+        self, raw: str
+    ) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "APP_UNION_"
+            value: int | Literal["auto"] = Field(default=5)
+
+        class Root(DotEnvConfig):
+            section: Section | None = Field(default=None)
+
+        assert Root.load_from_dict({"APP_UNION_VALUE": raw}).section is None
+
+    def test_an_invalid_deferred_union_is_not_hidden_by_an_inactive_section(self) -> None:
+        module = types.ModuleType("tests._deferred_optional_union")
+        exec(
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = int | Literal[SENTINEL]
+
+
+class Section(DotEnvConfig):
+    env_prefix = "APP_DEFERRED_"
+    worker: Worker = Field(default=7)
+
+
+class Root(DotEnvConfig):
+    section: Section | None = Field(default=None)
+
+
+SENTINEL = 1
+""",
+            module.__dict__,
+        )
+
+        with pytest.raises(TypeCoercionError, match="also a valid int value"):
+            module.Root.load_from_dict({})
 
     def test_a_whitespace_string_leaf_does_activate_the_section(self) -> None:
         config = OuterOptional.load_from_dict({"APP_NESTED_NAME": "   "})

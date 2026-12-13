@@ -92,7 +92,7 @@ class FlattenedLiteralUnion:
 
 
 class InvalidLiteralUnionError(Exception):
-    """A ``Literal``-bearing union that cannot be loaded unambiguously.
+    """A ``Literal``-bearing declaration that cannot be loaded unambiguously.
 
     Carries a diagnostic that is value-free when the declaration is sensitive.
     Callers translate it into their own error type: `TypeCoercionError` at
@@ -173,17 +173,22 @@ def resolve_literal_union(
         arm — a legacy multi-member union keeps its existing handling
 
     Raises:
-        InvalidLiteralUnionError: If a ``Literal``-bearing union declares an
-            unsupported scalar or member, a ``None`` inside a ``Literal`` arm,
-            or two arms that accept the same runtime value or external spelling.
-            Collection arguments are checked recursively, including for empty
-            collections; JSON payloads and callable signatures are skipped.
+        InvalidLiteralUnionError: If a ``Literal``-bearing declaration declares
+            an unsupported scalar or member, a ``None`` inside a ``Literal`` arm,
+            casefold-colliding members, or two arms that accept the same runtime
+            value or external spelling. Collection arguments are checked
+            recursively, including for empty collections; JSON payloads and
+            callable signatures are skipped.
         TypeAliasResolutionError: If an alias in the annotation cannot be
             expanded.
     """
     resolved = resolve_type_aliases(field_type)
     partition = _partition_union(resolved)
     if partition is None:
+        if get_origin(resolved) is Literal and not case_sensitive:
+            # A deferred alias can expose a combined Literal only at load time;
+            # apply the same collision guard as the split-union branch below.
+            _reject_casefold_collisions(get_args(resolved), sensitive=sensitive)
         _validate_collection_literal_unions(
             resolved, case_sensitive=case_sensitive, sensitive=sensitive
         )
@@ -197,6 +202,8 @@ def resolve_literal_union(
         return None
     if not scalar_arms:
         values = _flatten_unique(literal_arms)
+        if not case_sensitive:
+            _reject_casefold_collisions(values, sensitive=sensitive)
         return FlattenedLiteralUnion(values, optional) if values else None
     if len(scalar_arms) > 1:
         raise InvalidLiteralUnionError(
@@ -276,6 +283,26 @@ def _flatten_unique(literal_arms: Iterable[tuple[Any, ...]]) -> tuple[Any, ...]:
             seen.add(key)
             values.append(member)
     return tuple(values)
+
+
+def match_exact_members(allowed_values: tuple[Any, ...], value: Any) -> list[Any]:
+    """Every declared member *value* equals with its exact runtime type.
+
+    The one comparison that decides "is this value already one of the declared
+    ``Literal`` members?" for ``Literal`` matching, override adoption,
+    before-hook adoption, and runtime validation. Exact types keep ``True``
+    distinct from ``1`` and an ``IntEnum`` member distinct from the plain
+    ``int`` it compares equal to, so the answer never depends on Python's
+    cross-type equality.
+
+    Args:
+        allowed_values: The declared members, in declaration order
+        value: An already-typed value
+
+    Returns:
+        The matching members, in declaration order (empty when none match)
+    """
+    return [member for member in allowed_values if type(member) is type(value) and member == value]
 
 
 def _require_supported_scalar(scalar_type: Any, *, sensitive: bool) -> None:

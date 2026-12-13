@@ -18,9 +18,9 @@ semantics.
 
 import pickle
 import traceback
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 from uuid import UUID
 
 import pytest
@@ -912,3 +912,43 @@ class TestTypedPathCollectionDefaults:
         config: Any = config_cls.load(env_dir=tmp_path, read_dotfiles=False)
 
         assert config.value == default_value
+
+
+class TestDefaultCoercionDisjointLiteralUnion:
+    """A union's string default uses the Literal-first path; typed defaults stay verbatim."""
+
+    def test_a_string_default_matching_a_member_resolves_the_member(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto")
+
+        assert Config.load_from_dict({}).worker == "auto"
+
+    def test_a_string_default_for_the_scalar_arm_coerces(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="4")
+
+        result = Config.load_from_dict({}).worker
+
+        assert result == 4
+        assert type(result) is int
+
+    def test_a_declared_whitespace_member_is_a_string_default(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["   "] = Field(default="   ")
+
+        assert Config.load_from_dict({}).value == "   "
+
+    def test_a_typed_default_passes_verbatim_to_validation(self) -> None:
+        released = date(2025, 1, 15)
+
+        class Config(DotEnvConfig):
+            day: date | Literal["never"] = Field(default=released)
+
+        assert Config.load_from_dict({}).day is released
+
+    def test_a_string_default_matching_no_arm_fails(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="soon")
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({})
