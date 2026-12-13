@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -304,37 +304,47 @@ class TestTypedPathDefaults:
 
     def test_sensitive_existence_failure_masks_path_and_detaches_chain(self) -> None:
         secret_path = "/nonexistent/typed-default-secret/permission-denied.pem"
+        called = False
 
         class Config(DotEnvConfig):
             cert: Path = Field(default=Path(secret_path), require_exists=True, sensitive=True)
 
-        def fail_exists(_self: Path) -> bool:
+        def fail_stat(_self: Path) -> NoReturn:
+            nonlocal called
+            called = True
             raise OSError(f"permission denied for {secret_path}")
 
         try:
             raise RuntimeError(f"ambient failure containing {secret_path}")
         except RuntimeError:
             with pytest.MonkeyPatch.context() as existence_failure:
-                existence_failure.setattr(Path, "exists", fail_exists)
-                with pytest.raises(TypeCoercionError) as exc_info:
+                existence_failure.setattr(Path, "stat", fail_stat)
+                with pytest.raises(TypeCoercionError, match="could not be verified") as exc_info:
                     Config.load_from_dict({})
 
+        assert called is True
         assert_secret_absent_from_chain(exc_info.value, secret_path, "permission denied")
         assert exc_info.value.value == "**********"
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 
     def test_non_sensitive_existence_failure_propagates_unchanged(self) -> None:
+        called = False
+
         class Config(DotEnvConfig):
             cert: Path = Field(default=Path("/nonexistent/public-cert.pem"), require_exists=True)
 
-        def fail_exists(_self: Path) -> bool:
+        def fail_stat(_self: Path) -> NoReturn:
+            nonlocal called
+            called = True
             raise PermissionError("cannot stat /nonexistent/public-cert.pem")
 
         with pytest.MonkeyPatch.context() as existence_failure:
-            existence_failure.setattr(Path, "exists", fail_exists)
+            existence_failure.setattr(Path, "stat", fail_stat)
             with pytest.raises(PermissionError, match=r"cannot stat /nonexistent/public-cert\.pem"):
                 Config.load_from_dict({})
+
+        assert called is True
 
     def test_sensitive_resolution_failure_masks_warning(
         self,
@@ -546,16 +556,22 @@ class TestRequireFile:
         assert exc_info.value.__context__ is None
 
     def test_non_sensitive_kind_check_failure_propagates_unchanged(self, tmp_path: Path) -> None:
+        called = False
+
         class Config(DotEnvConfig):
             cert: Path = Field(require_file=True)
 
-        def fail_is_file(_self: Path) -> bool:
+        def fail_stat(_self: Path) -> NoReturn:
+            nonlocal called
+            called = True
             raise PermissionError(f"cannot stat {tmp_path}")
 
         with pytest.MonkeyPatch.context() as kind_failure:
-            kind_failure.setattr(Path, "is_file", fail_is_file)
+            kind_failure.setattr(Path, "stat", fail_stat)
             with pytest.raises(PermissionError, match="cannot stat"):
                 Config.load_from_dict({"CERT": str(tmp_path)})
+
+        assert called is True
 
     def test_typed_before_hook_result_is_checked(self, tmp_path: Path) -> None:
         class Config(DotEnvConfig):
@@ -661,6 +677,7 @@ class TestRequireFile:
     def test_sensitive_sibling_masks_a_path_filesystem_error(self, tmp_path: Path) -> None:
         secret_path = tmp_path / "secret-dir"
         secret_path.mkdir()
+        called = False
         config_cls = type(
             "Config",
             (DotEnvConfig,),
@@ -670,17 +687,20 @@ class TestRequireFile:
             },
         )
 
-        def fail_is_file(_self: Path) -> bool:
+        def fail_stat(_self: Path) -> NoReturn:
+            nonlocal called
+            called = True
             raise PermissionError(f"cannot stat {secret_path}")
 
         try:
             raise RuntimeError(f"ambient failure containing {secret_path}")
         except RuntimeError:
             with pytest.MonkeyPatch.context() as path_failure:
-                path_failure.setattr(Path, "is_file", fail_is_file)
-                with pytest.raises(TypeCoercionError) as exc_info:
+                path_failure.setattr(Path, "stat", fail_stat)
+                with pytest.raises(TypeCoercionError, match="could not be verified") as exc_info:
                     config_cls.load_from_dict({"PAIR": f"{secret_path},secret"})
 
+        assert called is True
         assert_secret_absent_from_chain(exc_info.value, str(secret_path), "cannot stat")
         assert exc_info.value.value == "**********"
         assert exc_info.value.__cause__ is None
@@ -821,28 +841,206 @@ class TestRequireDir:
         assert exc_info.value.__context__ is None
 
     def test_sensitive_kind_check_failure_is_masked_and_detached(self, tmp_path: Path) -> None:
-        secret_path = str(tmp_path / "unreadable-dir")
+        secret_dir = tmp_path / "unreadable-dir"
+        secret_dir.mkdir()
+        secret_path = str(secret_dir)
+        called = False
 
         class Config(DotEnvConfig):
-            data_dir: Path = Field(require_dir=True, sensitive=True)
+            data_dir: Path = Field(default=secret_dir, require_dir=True, sensitive=True)
 
-        def fail_is_dir(_self: Path) -> bool:
+        def fail_stat(_self: Path) -> NoReturn:
+            nonlocal called
+            called = True
             raise PermissionError(f"cannot stat {secret_path}")
 
         try:
             raise RuntimeError(f"ambient failure containing {secret_path}")
         except RuntimeError:
             with pytest.MonkeyPatch.context() as kind_failure:
-                kind_failure.setattr(Path, "is_dir", fail_is_dir)
+                kind_failure.setattr(Path, "stat", fail_stat)
+                with pytest.raises(TypeCoercionError, match="could not be verified") as direct_exc:
+                    coerce_value(
+                        "data_dir",
+                        secret_path,
+                        Path,
+                        "DATA_DIR",
+                        Field(require_dir=True, sensitive=True),
+                    )
+                with pytest.raises(TypeCoercionError, match="could not be verified") as default_exc:
+                    Config.load_from_dict({})
                 with pytest.raises(
                     TypeCoercionError, match="value was redacted because the field is sensitive"
-                ) as exc_info:
+                ) as load_exc:
                     Config.load_from_dict({"DATA_DIR": secret_path})
 
-        assert_secret_absent_from_chain(exc_info.value, secret_path, "cannot stat")
-        assert exc_info.value.value == "**********"
-        assert exc_info.value.__cause__ is None
-        assert exc_info.value.__context__ is None
+        assert called is True
+        for exc in (direct_exc.value, default_exc.value, load_exc.value):
+            assert_secret_absent_from_chain(exc, secret_path, "cannot stat")
+            assert exc.value == "**********"
+            assert exc.__cause__ is None
+            assert exc.__context__ is None
+
+
+class TestRealFilesystemPathProbing:
+    """Real filesystem probe semantics for single-`Path.stat()` checks."""
+
+    @pytest.mark.parametrize(
+        ("require_exists", "require_file", "require_dir"),
+        [
+            pytest.param(True, False, False, id="require_exists"),
+            pytest.param(False, True, False, id="require_file"),
+            pytest.param(False, False, True, id="require_dir"),
+        ],
+    )
+    def test_unsearchable_directory_propagates_permission_error_for_non_sensitive(
+        self,
+        tmp_path: Path,
+        require_exists: bool,
+        require_file: bool,
+        require_dir: bool,
+    ) -> None:
+        if sys.platform == "win32" or os.geteuid() == 0:
+            pytest.skip("POSIX non-root directory permissions required")
+
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        child = locked / "target"
+        child.write_text("data", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            target: Path = Field(
+                require_exists=require_exists,
+                require_file=require_file,
+                require_dir=require_dir,
+            )
+
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                coerce_value(
+                    "target",
+                    str(child),
+                    Path,
+                    "TARGET",
+                    Field(
+                        require_exists=require_exists,
+                        require_file=require_file,
+                        require_dir=require_dir,
+                    ),
+                )
+            with pytest.raises(PermissionError):
+                Config.load_from_dict({"TARGET": str(child)})
+        finally:
+            locked.chmod(0o700)
+
+    @pytest.mark.parametrize(
+        ("require_exists", "require_file", "require_dir"),
+        [
+            pytest.param(True, False, False, id="require_exists"),
+            pytest.param(False, True, False, id="require_file"),
+            pytest.param(False, False, True, id="require_dir"),
+        ],
+    )
+    def test_unsearchable_directory_masks_and_detaches_for_sensitive(
+        self,
+        tmp_path: Path,
+        require_exists: bool,
+        require_file: bool,
+        require_dir: bool,
+    ) -> None:
+        if sys.platform == "win32" or os.geteuid() == 0:
+            pytest.skip("POSIX non-root directory permissions required")
+
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        child = locked / "secret-target"
+        child.write_text("data", encoding="utf-8")
+        secret_path = str(child)
+        ambient_secret = "ambient-permission-secret"
+
+        class Config(DotEnvConfig):
+            target: Path = Field(
+                default=child,
+                sensitive=True,
+                require_exists=require_exists,
+                require_file=require_file,
+                require_dir=require_dir,
+            )
+
+        class SiblingConfig(DotEnvConfig):
+            pair: tuple[Path, SecretStr] = Field(
+                require_exists=require_exists,
+                require_file=require_file,
+                require_dir=require_dir,
+            )
+
+        locked.chmod(0o000)
+        try:
+            try:
+                raise RuntimeError(f"ambient failure containing {ambient_secret}")
+            except RuntimeError:
+                with pytest.raises(TypeCoercionError, match="could not be verified") as direct_exc:
+                    coerce_value(
+                        "target",
+                        secret_path,
+                        Path,
+                        "TARGET",
+                        Field(
+                            sensitive=True,
+                            require_exists=require_exists,
+                            require_file=require_file,
+                            require_dir=require_dir,
+                        ),
+                    )
+                with pytest.raises(TypeCoercionError, match="could not be verified") as default_exc:
+                    Config.load_from_dict({})
+                with pytest.raises(TypeCoercionError, match="could not be verified") as sibling_exc:
+                    SiblingConfig.load_from_dict({"PAIR": f"{secret_path},sibling-token"})
+                with pytest.raises(
+                    TypeCoercionError, match="value was redacted because the field is sensitive"
+                ) as env_exc:
+                    Config.load_from_dict({"TARGET": secret_path})
+        finally:
+            locked.chmod(0o700)
+
+        for exc in (direct_exc.value, default_exc.value, sibling_exc.value, env_exc.value):
+            assert "does not exist" not in str(exc)
+            assert_secret_absent_from_chain(exc, secret_path, ambient_secret, "sibling-token")
+            assert exc.value == "**********"
+            assert exc.__cause__ is None
+            assert exc.__context__ is None
+
+    def test_file_as_directory_prefix_reports_does_not_exist(self, tmp_path: Path) -> None:
+        regular = tmp_path / "regular.txt"
+        regular.write_text("content", encoding="utf-8")
+        impossible_child = regular / "child"
+
+        class Config(DotEnvConfig):
+            target: Path = Field(require_exists=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"TARGET": str(impossible_child)})
+
+    @pytest.mark.parametrize("resolve_path", [False, True], ids=["raw", "resolved"])
+    def test_symlink_loop_reports_does_not_exist(self, tmp_path: Path, resolve_path: bool) -> None:
+        link_a = tmp_path / "loop_a"
+        link_b = tmp_path / "loop_b"
+        make_symlink(link_a, link_b, directory=False)
+        make_symlink(link_b, link_a, directory=False)
+
+        class Config(DotEnvConfig):
+            target: Path = Field(require_exists=True, resolve_path=resolve_path)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"TARGET": str(link_a)})
+
+    def test_embedded_nul_reports_does_not_exist(self) -> None:
+        class Config(DotEnvConfig):
+            target: Path = Field(resolve_path=False, require_exists=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"TARGET": "bad\x00path"})
 
 
 class TestEnvDirRebasing:

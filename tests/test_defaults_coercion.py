@@ -20,7 +20,7 @@ import pickle
 import traceback
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 import pytest
@@ -531,12 +531,15 @@ class TestTypedPathCollectionDefaults:
     def test_dict_default_resolves_keys_and_values(self) -> None:
         class Config(DotEnvConfig):
             mounts: dict[Path, Path] = Field(
-                default={Path("~"): Path("~/eta"), Path("~"): Path("~/theta")}
+                default={Path("~/src"): Path("~/eta"), Path("./dst"): Path("~/theta")}
             )
 
         config = Config.load_from_dict({})
 
-        assert config.mounts == {Path.home().resolve(): (Path.home() / "theta").resolve()}
+        assert config.mounts == {
+            (Path.home() / "src").resolve(): (Path.home() / "eta").resolve(),
+            Path("./dst").resolve(): (Path.home() / "theta").resolve(),
+        }
 
     def test_last_dict_entry_wins_when_keys_resolve_to_the_same_target(self) -> None:
         first_key = Path.home() / "iota"
@@ -692,17 +695,22 @@ class TestTypedPathCollectionDefaults:
     def test_non_sensitive_kind_check_failure_propagates_unchanged(self, tmp_path: Path) -> None:
         target = tmp_path / "any.pem"
         target.write_text("pem", encoding="utf-8")
+        called = False
 
         class Config(DotEnvConfig):
             certs: list[Path] = Field(default=[target], require_file=True)
 
-        def fail_is_file(_self: Path) -> bool:
+        def fail_stat(_self: Path) -> NoReturn:
+            nonlocal called
+            called = True
             raise PermissionError(f"cannot stat {tmp_path}")
 
         with pytest.MonkeyPatch.context() as kind_failure:
-            kind_failure.setattr(Path, "is_file", fail_is_file)
+            kind_failure.setattr(Path, "stat", fail_stat)
             with pytest.raises(PermissionError, match="cannot stat"):
                 Config.load_from_dict({})
+
+        assert called is True
 
     def test_alias_default_finalizes(self) -> None:
         class Config(DotEnvConfig):

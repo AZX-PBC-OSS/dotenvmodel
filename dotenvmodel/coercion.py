@@ -1,8 +1,11 @@
 """Type coercion logic for environment variable strings."""
 
+import errno
 import inspect
 import logging
+import os
 import re
+import stat as stat_module
 import types
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -87,6 +90,24 @@ _BUILTIN_DSN_TYPES: Final[frozenset[type[Any]]] = frozenset((HttpUrl, PostgresDs
 _NON_STRING_SCALAR_TYPES: Final[frozenset[type[Any]]] = frozenset(
     (bool, int, float, Decimal, UUID, datetime, date, timedelta, Path)
 )
+
+# Errnos and Windows error codes from ``Path.stat()`` that mean the target
+# path is absent (matching CPython's ``pathlib._ignore_error``). Every other
+# ``OSError`` (notably ``PermissionError`` / ``EACCES`` / ``EPERM`` and I/O
+# errors) is a real probe failure rather than a missing path.
+_ABSENT_PATH_ERRNOS: Final[frozenset[int]] = frozenset(
+    (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
+)
+_ABSENT_PATH_WINERRORS: Final[frozenset[int]] = frozenset((21, 123, 1921))
+
+
+def _is_absent_path_error(exc: OSError) -> bool:
+    """True when *exc* from ``Path.stat()`` means the target path is absent."""
+    return (
+        isinstance(exc, (FileNotFoundError, NotADirectoryError))
+        or exc.errno in _ABSENT_PATH_ERRNOS
+        or getattr(exc, "winerror", None) in _ABSENT_PATH_WINERRORS
+    )
 
 
 def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
@@ -428,57 +449,78 @@ def _contains_path_resolved(node: Any) -> bool:
     return False
 
 
-def _enforce_path_condition(
+def _enforce_path_requirements(
     field_name: str,
     path: Path,
-    condition: Callable[[Path], bool],
     field_type: TypeForm[Any],
+    field_info: "FieldInfo",
     env_var_name: str,
     *,
     sensitive: bool,
-    failed_msg: str,
-    unverified_msg: str,
 ) -> None:
-    """Require one filesystem condition of a ``Path`` value, masking sensitive failures.
+    """Verify a ``Path`` field's existence and kind requirements with one ``stat()`` probe.
 
-    A non-sensitive filesystem error propagates unchanged so the caller sees
-    the real cause (``PermissionError`` in particular). A sensitive field has
-    no safe way to report it: the path itself may be the secret, so it raises
-    a masked, chain-detached `TypeCoercionError` instead.
+    One ``path.stat()`` call follows symlinks (matching ``exists()`` /
+    ``is_file()`` / ``is_dir()``) and keeps ``PermissionError`` and other real
+    I/O errors visible across Python 3.12-3.15 instead of letting Python
+    3.14+'s ``Path.exists()`` / ``is_file()`` / ``is_dir()`` swallow them as
+    ``False``. Absent-path errors (``ENOENT``, ``ENOTDIR``, ``EBADF``,
+    ``ELOOP``, Windows absent codes, and embedded-NUL ``ValueError``) report
+    ``"Path does not exist"``. Any other ``OSError`` or ``RuntimeError``
+    propagates unchanged when non-sensitive, or raises a masked,
+    chain-detached `TypeCoercionError` when sensitive.
 
     Args:
         field_name: Name of the field (for the diagnostic)
-        path: The value being checked
-        condition: The stdlib ``Path`` predicate to require (``exists``,
-            ``is_file``, or ``is_dir``)
+        path: The path being verified
         field_type: The field's declared type, for the error
+        field_info: Field metadata carrying the existence/kind flags
         env_var_name: Environment variable name for error messages
         sensitive: Whether the path must never appear in a diagnostic
-        failed_msg: The unmet-condition diagnostic, extended with the path
-            for a non-sensitive field
-        unverified_msg: The diagnostic for a condition that could not be
-            evaluated on a sensitive field
 
     Raises:
-        TypeCoercionError: If the condition is not met, or could not be
-            evaluated on a sensitive field.
+        TypeCoercionError: If the path is absent, has the wrong kind, or
+            could not be probed on a sensitive field.
     """
+    if not (field_info.require_exists or field_info.require_file or field_info.require_dir):
+        return
+
+    stat_result: os.stat_result | None = None
+    probe_failed = False
     try:
-        satisfied = condition(path)
-    except (OSError, RuntimeError):
-        if not sensitive:
+        stat_result = path.stat()
+    except ValueError:
+        stat_result = None
+    except (OSError, RuntimeError) as exc:
+        if isinstance(exc, OSError) and _is_absent_path_error(exc):
+            stat_result = None
+        elif not sensitive:
             raise
+        else:
+            probe_failed = True
+
+    if probe_failed:
         _raise_without_context(
             TypeCoercionError(
                 field_name=field_name,
                 value=SENSITIVE_MASK,
-                error_msg=(f"{unverified_msg}; value was redacted because the field is sensitive"),
+                error_msg=(
+                    "Path could not be verified; value was redacted because the field is sensitive"
+                ),
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
         )
-    if satisfied:
+
+    if stat_result is None:
+        failed_msg = "Path does not exist"
+    elif field_info.require_file and not stat_module.S_ISREG(stat_result.st_mode):
+        failed_msg = "Path is not a file"
+    elif field_info.require_dir and not stat_module.S_ISDIR(stat_result.st_mode):
+        failed_msg = "Path is not a directory"
+    else:
         return
+
     error = TypeCoercionError(
         field_name=field_name,
         value=SENSITIVE_MASK if sensitive else path,
@@ -652,43 +694,14 @@ def _finalize_path(
             sensitive=sensitive,
         )
         path = _best_effort_path_step(field_name, path, Path.resolve, sensitive=sensitive)
-    require_file = field_info.require_file
-    require_dir = field_info.require_dir
-    if field_info.require_exists or require_file or require_dir:
-        # The kind flags imply existence, and checking it first reports "does
-        # not exist" instead of the less specific "is not a file".
-        _enforce_path_condition(
-            field_name,
-            path,
-            Path.exists,
-            field_type,
-            env_var_name,
-            sensitive=sensitive,
-            failed_msg="Path does not exist",
-            unverified_msg="Path existence could not be verified",
-        )
-    if require_file:
-        _enforce_path_condition(
-            field_name,
-            path,
-            Path.is_file,
-            field_type,
-            env_var_name,
-            sensitive=sensitive,
-            failed_msg="Path is not a file",
-            unverified_msg="Path type could not be verified",
-        )
-    elif require_dir:
-        _enforce_path_condition(
-            field_name,
-            path,
-            Path.is_dir,
-            field_type,
-            env_var_name,
-            sensitive=sensitive,
-            failed_msg="Path is not a directory",
-            unverified_msg="Path type could not be verified",
-        )
+    _enforce_path_requirements(
+        field_name,
+        path,
+        field_type,
+        field_info,
+        env_var_name,
+        sensitive=sensitive,
+    )
     return path
 
 
@@ -1811,6 +1824,78 @@ def _coerce_generic(
     )
 
 
+def _coerce_collection_member(
+    field_name: str,
+    item: str,
+    element_type: TypeForm[Any],
+    env_var_name: str,
+    field_info: "FieldInfo | None",
+    *,
+    container_type: type[Any],
+    raw_container: str,
+    sensitive_locator: str,
+    plain_locator: str,
+    base_dir: Path | None,
+    sensitive: bool,
+) -> Any:
+    """Coerce one collection member, sanitizing errors for sensitive collections.
+
+    Value-free child errors (JSON parse failures, masked Path failures, DSN
+    construction failures) keep their safe report value and diagnostic with a
+    payload-free *sensitive_locator*, raised detached from every exception
+    chain. Any other failure inside a sensitive collection drops the child's
+    message and exception chain so neither misplaced secrets nor sensitive
+    member values can leak, while a non-sensitive collection preserves the
+    existing *plain_locator* and cause chain.
+    """
+    value_free_failure: tuple[Any, str] | None = None
+    try:
+        return coerce_value(
+            field_name,
+            item,
+            element_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+    except TypeCoercionError as e:
+        if _is_value_free_coercion_error(e):
+            value_free_failure = (e.value, e.error_msg)
+        elif not sensitive:
+            raise TypeCoercionError(
+                field_name=field_name,
+                value=raw_container,
+                error_msg=f"Failed to coerce {plain_locator}: {e.error_msg}",
+                field_type=container_type,
+                env_var_name=env_var_name,
+            ) from e
+
+    if value_free_failure is not None:
+        report_value, error_msg = value_free_failure
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=report_value,
+                error_msg=f"Failed to coerce {sensitive_locator}: {error_msg}",
+                field_type=container_type,
+                env_var_name=env_var_name,
+            )
+        )
+    _raise_without_context(
+        TypeCoercionError(
+            field_name=field_name,
+            value=_REDACTED_VALUE,
+            error_msg=(
+                f"Failed to coerce {sensitive_locator}: "
+                "value was redacted because the field is sensitive"
+            ),
+            field_type=container_type,
+            env_var_name=env_var_name,
+        )
+    )
+
+
 def _coerce_list(
     field_name: str,
     value: str,
@@ -1842,54 +1927,25 @@ def _coerce_list(
     )
     result = []
     for index, item in enumerate(items):
-        value_free_failure: tuple[Any, str] | None = None
-        try:
-            coerced = coerce_value(
-                field_name,
-                item,
-                element_type,
-                env_var_name,
-                field_info,
-                base_dir=base_dir,
-                sensitive=sensitive,
-            )
-            # Skip None values for non-optional types (empty items in non-str lists)
-            # For list[str], empty items are preserved as ""
-            # For list[int], empty items are skipped entirely
-            if coerced is None and element_type is not str and not is_optional_type(element_type):
-                continue
-            result.append(coerced)
-        except TypeCoercionError as e:
-            if _is_value_free_coercion_error(e):
-                # The child owns no plaintext input. Keep its safe report value
-                # and a payload-free index locator, detached from every chain.
-                value_free_failure = (e.value, e.error_msg)
-            else:
-                reported_item = SENSITIVE_MASK if sensitive else item
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=_REDACTED_VALUE if sensitive else value,
-                    error_msg=(
-                        f"Failed to coerce {container_type.__name__} element "
-                        f"'{reported_item}': {e.error_msg}"
-                    ),
-                    field_type=container_type,
-                    env_var_name=env_var_name,
-                ) from e
-        if value_free_failure is not None:
-            report_value, error_msg = value_free_failure
-            _raise_without_context(
-                TypeCoercionError(
-                    field_name=field_name,
-                    value=report_value,
-                    error_msg=(
-                        f"Failed to coerce {container_type.__name__} element at index "
-                        f"{index}: {error_msg}"
-                    ),
-                    field_type=container_type,
-                    env_var_name=env_var_name,
-                )
-            )
+        coerced = _coerce_collection_member(
+            field_name,
+            item,
+            element_type,
+            env_var_name,
+            field_info,
+            container_type=container_type,
+            raw_container=value,
+            sensitive_locator=f"{container_type.__name__} element at index {index}",
+            plain_locator=f"{container_type.__name__} element '{item}'",
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+        # Skip None values for non-optional types (empty items in non-str lists)
+        # For list[str], empty items are preserved as ""
+        # For list[int], empty items are skipped entirely
+        if coerced is None and element_type is not str and not is_optional_type(element_type):
+            continue
+        result.append(coerced)
 
     return result
 
@@ -1986,65 +2042,19 @@ def _coerce_tuple(
 
     result: list[Any] = []
     for index, (item, element_type) in enumerate(zip(items, args, strict=True)):
-        elem_sensitive = contains_sensitive_type(element_type)
-        value_free_failure: tuple[Any, str] | None = None
-        redacted_element_failure = False
-        coerced: Any = None
-        try:
-            coerced = coerce_value(
-                field_name,
-                item,
-                element_type,
-                env_var_name,
-                field_info,
-                base_dir=base_dir,
-                sensitive=sensitive,
-            )
-        except TypeCoercionError as e:
-            if _is_value_free_coercion_error(e):
-                value_free_failure = (e.value, e.error_msg)
-            elif sensitive and not elem_sensitive:
-                # A non-sensitive position's error message or __cause__ could
-                # quote a secret misplaced into this slot (e.g. "hunter2,5" for
-                # tuple[int, SecretStr]). Redact and detach the chain.
-                redacted_element_failure = True
-            else:
-                reported_item = SENSITIVE_MASK if sensitive else item
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=_REDACTED_VALUE if sensitive else value,
-                    error_msg=(
-                        f"Failed to coerce tuple element at index {index} "
-                        f"'{reported_item}': {e.error_msg}"
-                    ),
-                    field_type=tuple,
-                    env_var_name=env_var_name,
-                ) from e
-
-        if value_free_failure is not None:
-            report_value, error_msg = value_free_failure
-            _raise_without_context(
-                TypeCoercionError(
-                    field_name=field_name,
-                    value=report_value,
-                    error_msg=(f"Failed to coerce tuple element at index {index}: {error_msg}"),
-                    field_type=tuple,
-                    env_var_name=env_var_name,
-                )
-            )
-        if redacted_element_failure:
-            _raise_without_context(
-                TypeCoercionError(
-                    field_name=field_name,
-                    value=_REDACTED_VALUE,
-                    error_msg=(
-                        f"Failed to coerce tuple element at index {index}: "
-                        "value was redacted because the field is sensitive"
-                    ),
-                    field_type=tuple,
-                    env_var_name=env_var_name,
-                )
-            )
+        coerced = _coerce_collection_member(
+            field_name,
+            item,
+            element_type,
+            env_var_name,
+            field_info,
+            container_type=tuple,
+            raw_container=value,
+            sensitive_locator=f"tuple element at index {index}",
+            plain_locator=f"tuple element at index {index} '{item}'",
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
         if coerced is None and element_type is not str and not is_optional_type(element_type):
             blank_error = TypeCoercionError(
                 field_name=field_name,
@@ -2095,93 +2105,53 @@ def _coerce_dict(
     for entry_index, pair in enumerate(pairs):
         if "=" not in pair:
             reported_pair = SENSITIVE_MASK if sensitive else pair
-            raise TypeCoercionError(
+            format_error = TypeCoercionError(
                 field_name=field_name,
                 value=_REDACTED_VALUE if sensitive else value,
                 error_msg=f"Invalid dict format. Expected 'key=value', got: {reported_pair}",
                 field_type=dict,
                 env_var_name=env_var_name,
             )
+            if sensitive:
+                _raise_without_context(format_error)
+            raise format_error
 
         key_str, val_str = pair.split("=", 1)
         key_str = key_str.strip()
         val_str = val_str.strip()
 
-        value_free_failure: tuple[str, Any, str] | None = None
-        redacted_pair_failure = False
-        part = "key"
-        try:
-            coerced_key = coerce_value(
-                field_name,
-                key_str,
-                key_type,
-                env_var_name,
-                field_info,
-                base_dir=base_dir,
-                sensitive=sensitive,
-            )
-            part = "value"
-            coerced_val = coerce_value(
-                field_name,
-                val_str,
-                value_type,
-                env_var_name,
-                field_info,
-                base_dir=base_dir,
-                sensitive=sensitive,
-            )
+        coerced_key = _coerce_collection_member(
+            field_name,
+            key_str,
+            key_type,
+            env_var_name,
+            field_info,
+            container_type=dict,
+            raw_container=value,
+            sensitive_locator=f"dict key at entry {entry_index}",
+            plain_locator=f"dict pair '{pair}'",
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+        coerced_val = _coerce_collection_member(
+            field_name,
+            val_str,
+            value_type,
+            env_var_name,
+            field_info,
+            container_type=dict,
+            raw_container=value,
+            sensitive_locator=f"dict value at entry {entry_index}",
+            plain_locator=f"dict pair '{pair}'",
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
 
-            # Skip None keys (empty keys for non-str types) - this would be invalid
-            if coerced_key is None and key_type is not str and not is_optional_type(key_type):
-                continue  # Skip this pair
+        # Skip None keys (empty keys for non-str types) - this would be invalid
+        if coerced_key is None and key_type is not str and not is_optional_type(key_type):
+            continue  # Skip this pair
 
-            # For values, we allow None if value_type is Optional
-            result[coerced_key] = coerced_val
-        except TypeCoercionError as e:
-            if _is_value_free_coercion_error(e):
-                # Keep the child's safe report value and a payload-free entry
-                # locator (never raw key/value text), detached from every chain.
-                value_free_failure = (part, e.value, e.error_msg)
-            elif sensitive:
-                # A non-sensitive Path position can fail beside a SecretStr.
-                # Its message and cause may name the path, so keep only the
-                # entry locator, exactly as fixed-tuple coercion does.
-                redacted_pair_failure = True
-            else:
-                raise TypeCoercionError(
-                    field_name=field_name,
-                    value=value,
-                    error_msg=f"Failed to coerce dict pair '{pair}': {e.error_msg}",
-                    field_type=dict,
-                    env_var_name=env_var_name,
-                ) from e
-
-        if value_free_failure is not None:
-            failed_part, report_value, child_error_msg = value_free_failure
-            _raise_without_context(
-                TypeCoercionError(
-                    field_name=field_name,
-                    value=report_value,
-                    error_msg=(
-                        f"Failed to coerce dict {failed_part} at entry {entry_index}: "
-                        f"{child_error_msg}"
-                    ),
-                    field_type=dict,
-                    env_var_name=env_var_name,
-                )
-            )
-        if redacted_pair_failure:
-            _raise_without_context(
-                TypeCoercionError(
-                    field_name=field_name,
-                    value=_REDACTED_VALUE,
-                    error_msg=(
-                        f"Failed to coerce dict {part} at entry {entry_index}: "
-                        "value was redacted because the field is sensitive"
-                    ),
-                    field_type=dict,
-                    env_var_name=env_var_name,
-                )
-            )
+        # For values, we allow None if value_type is Optional
+        result[coerced_key] = coerced_val
 
     return result

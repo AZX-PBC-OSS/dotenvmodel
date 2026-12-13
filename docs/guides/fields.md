@@ -511,12 +511,13 @@ class Config(DotEnvConfig):
 
 A typed `Path` default inside a collection is finalized like any other value,
 with the source container rebuilt rather than mutated, so a literal or
-factory default never changes between loads:
+factory default never changes between loads. Non-`Path` leaves and mismatched
+runtime container shapes inside collection defaults pass through unchanged:
 
 ```python
 class Config(DotEnvConfig):
     log_dirs: list[Path] = Field(default=[Path("~/logs")])
-    # config.log_dirs == [Path.home() / "logs"]
+    # config.log_dirs == [(Path.home() / "logs").resolve()]
 ```
 
 The checks run on every surface, including `validate=False`. Declaring
