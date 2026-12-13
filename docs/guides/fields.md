@@ -39,6 +39,7 @@ class Config(DotEnvConfig):
 | `le` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than-or-equal (`<=`) constraint. The bound's value family must match the field type. |
 | `gt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than (`>`) constraint. The bound's value family must match the field type. |
 | `lt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than (`<`) constraint. The bound's value family must match the field type. |
+| `multiple_of` | `int \| float \| Decimal \| None` | Exact divisibility step: the value must be an integer multiple of this positive, finite number. For `int`, `float`, `Decimal`, their `Optional` forms, and disjoint `Literal \| Scalar` unions with one of those scalar arms. See [Multiple-Of Steps](validation.md#multiple-of-steps). |
 | `min_length` | `int \| None` | Minimum string length (inclusive). For `str` and `SecretStr`. |
 | `max_length` | `int \| None` | Maximum string length (inclusive). For `str` and `SecretStr`. |
 | `regex` | `str \| None` | Regular expression pattern the string must match. |
@@ -64,7 +65,7 @@ class Config(DotEnvConfig):
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
-    The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
+    The validation parameters (`ge`, `le`, `gt`, `lt`, `multiple_of`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
 
 ---
 

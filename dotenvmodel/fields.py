@@ -468,6 +468,10 @@ def smart_deepcopy(value: Any, memo: dict[int, Any] | None = None) -> Any:
 # `int` subclass but never a meaningful bound).
 type BoundValue = int | float | Decimal | timedelta | datetime | date
 
+# The numeric types a `Field(multiple_of=...)` step may hold. Declaration
+# validation excludes `bool` (an `int` subclass but never a quantity).
+type MultipleOfValue = int | float | Decimal
+
 
 def _bound_family(value: object) -> Literal["numeric", "timedelta", "datetime", "date"] | None:
     """Classify a `ge`/`le`/`gt`/`lt` bound by the value family it constrains.
@@ -512,7 +516,42 @@ def _format_bound(value: BoundValue) -> str:
         return value.isoformat()
     if isinstance(value, date):
         return value.isoformat()
+    if type(value) is int:
+        # Decimal renders the same digits without CPython's int/string limit.
+        return str(Decimal(value))
     return str(value)
+
+
+def _validate_multiple_of_step(step: object) -> MultipleOfValue:
+    """Validate a declared `Field(multiple_of=...)` step and return it.
+
+    The checks run in this order so a signaling `NaN` is reported as
+    non-finite rather than raising an obscure `decimal.InvalidOperation` from
+    the ordering comparison, and any invalid step is rejected before it can
+    reach the loader. A step is a positive, finite quantity: zero and negative
+    steps have no exact divisibility meaning, and an infinite or `NaN` step
+    could never divide a value.
+
+    Args:
+        step: The declared step.
+
+    Returns:
+        The step unchanged, typed as a supported numeric value.
+
+    Raises:
+        TypeError: If *step* is `bool` or is not an `int`, `float`, or
+            `Decimal`.
+        ValueError: If *step* is non-finite or is not greater than zero.
+    """
+    if isinstance(step, bool) or not isinstance(step, (int, float, Decimal)):
+        raise TypeError(f"multiple_of must be int, float, or Decimal, got {type(step).__name__}")
+    if isinstance(step, float) and not math.isfinite(step):
+        raise ValueError(f"multiple_of must be finite, got {step}")
+    if isinstance(step, Decimal) and not step.is_finite():
+        raise ValueError(f"multiple_of must be finite, got {step}")
+    if step <= 0:
+        raise ValueError(f"multiple_of must be greater than zero, got {step}")
+    return step
 
 
 def _bounds_conflict(lower: BoundValue, upper: BoundValue, *, inclusive: bool) -> bool:
@@ -633,6 +672,7 @@ class FieldInfo:
         le: Less-than-or-equal constraint (<=), same accepted value families.
         gt: Greater-than constraint (>), same accepted value families.
         lt: Less-than constraint (<), same accepted value families.
+        multiple_of: Positive, finite exact-divisibility step for numeric fields
         min_length: Minimum string length
         max_length: Maximum string length
         regex: Regular expression pattern to match
@@ -698,6 +738,7 @@ class FieldInfo:
     le: BoundValue | None
     gt: BoundValue | None
     lt: BoundValue | None
+    multiple_of: MultipleOfValue | None
     min_length: int | None
     max_length: int | None
     regex: str | None
@@ -744,6 +785,7 @@ class FieldInfo:
         le: BoundValue | None = None,
         gt: BoundValue | None = None,
         lt: BoundValue | None = None,
+        multiple_of: MultipleOfValue | None = None,
         # String validation
         min_length: int | None = None,
         max_length: int | None = None,
@@ -839,6 +881,11 @@ class FieldInfo:
                 "a naive and an aware datetime cannot be compared"
             )
 
+        # Validate the divisibility step now that its own numeric checks are
+        # independent of the bound-family question handled below.
+        if multiple_of is not None:
+            multiple_of = _validate_multiple_of_step(multiple_of)
+
         # Validate length/size constraint types
         for param_name, param_value in [
             ("min_length", min_length),
@@ -900,6 +947,30 @@ class FieldInfo:
                 "finite=False cannot be combined with ge, le, gt, or lt bounds; "
                 "a bounded field always requires a finite value"
             )
+
+        # A multiple_of step divides a finite quantity by definition, so the
+        # same contradiction applies to it. Checked after the step's own
+        # validity so an invalid step is reported as such.
+        if finite is False and multiple_of is not None:
+            raise ValueError(
+                "finite=False cannot be combined with multiple_of; "
+                "a value constrained to a step always requires a finite value"
+            )
+
+        # One field holds one value family, and a step only divides a number.
+        # Temporal bounds already imply a temporal field, which multiple_of
+        # could never constrain, so reject the combination at declaration.
+        if multiple_of is not None:
+            temporal_bounds = [
+                f"{param_name}={_format_bound(bound)}"
+                for param_name, bound, family in bounds
+                if family != "numeric"
+            ]
+            if temporal_bounds:
+                raise ValueError(
+                    "multiple_of requires a numeric field; it cannot be combined with "
+                    f"the temporal bound(s) {', '.join(temporal_bounds)}"
+                )
 
         # Path options: each is a strict bool so a misspelled string cannot
         # silently read as truthy, and a path cannot be required to be both a
@@ -1023,6 +1094,9 @@ class FieldInfo:
         self.le = le
         self.gt = gt
         self.lt = lt
+
+        # Exact divisibility constraint
+        self.multiple_of = multiple_of
 
         # String constraints
         self.min_length = min_length
@@ -1209,6 +1283,7 @@ class FieldInfo:
             and self.le == other.le
             and self.gt == other.gt
             and self.lt == other.lt
+            and self.multiple_of == other.multiple_of
             and self.min_length == other.min_length
             and self.max_length == other.max_length
             and self.regex == other.regex
@@ -1298,6 +1373,8 @@ class FieldInfo:
             parts.append(f"gt={self.gt}")
         if self.lt is not None:
             parts.append(f"lt={self.lt}")
+        if self.multiple_of is not None:
+            parts.append(f"multiple_of={_format_bound(self.multiple_of)}")
         if self.min_length is not None:
             parts.append(f"min_length={self.min_length}")
         if self.max_length is not None:
@@ -1364,6 +1441,7 @@ def Field(
     le: BoundValue | None = None,
     gt: BoundValue | None = None,
     lt: BoundValue | None = None,
+    multiple_of: MultipleOfValue | None = None,
     min_length: int | None = None,
     max_length: int | None = None,
     regex: str | None = None,
@@ -1472,6 +1550,15 @@ def Field(
         lt: Less than (<). For int, float, Decimal, timedelta, datetime, and
             date fields.
             Example: `lt=100` ensures value < 100
+        multiple_of: Value must be an exact integer multiple of this step. For
+            int, float, Decimal, their `Optional` forms, and disjoint
+            `Literal | Scalar` unions whose scalar arm is one of them. The step
+            must be a positive, finite `int`, `float`, or `Decimal`. Comparison
+            is exact: a float step is read as the decimal it spells, so `0.1`
+            means one tenth and `0.3` is a multiple of it, never a binary
+            approximation. A value constrained to a step must be finite, and
+            `finite=False` cannot be combined with it.
+            Example: `multiple_of=Decimal("0.01")` for whole currency cents
         min_length: Minimum string length (inclusive). For str and SecretStr fields.
             Example: `min_length=8` ensures string is at least 8 characters
         max_length: Maximum string length (inclusive). For str and SecretStr fields.
@@ -1613,7 +1700,10 @@ def Field(
             value families, or mixed naive and timezone-aware datetime
             bounds), if `min_length > max_length`, if `uuid_version`
             is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
-            or repeated name, if `finite=False` is combined with any bound,
+            or repeated name, if `finite=False` is combined with any bound or
+            with `multiple_of`, if `multiple_of` is non-finite or is not
+            greater than zero, if `multiple_of` is combined with a temporal
+            bound,
             if `case_sensitive=False` names `choices` entries that collide
             under `str.casefold()`, if `strip` is an empty string, if
             `require_file` and `require_dir` are both True, if
@@ -1623,6 +1713,10 @@ def Field(
             `example` contains a control character or a Unicode line separator
         TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
             Decimal, timedelta, datetime, or date (bool is rejected), if
+            `multiple_of` is not int, float, or Decimal (bool is rejected) or
+            is declared on a field type other than int, float, Decimal, their
+            `Optional` forms, and disjoint `Literal | Scalar` unions with an
+            int, float, or Decimal scalar arm, if
             `choices` is not a `Sequence` (a `str`, `bytes`, `bytearray`, or
             `memoryview` is rejected even though it is one), if
             `starts_with`/`ends_with` are not str,
@@ -1654,6 +1748,7 @@ def Field(
 
             # With validation
             port: int = Field(default=8000, ge=1, le=65535)
+            chunk_size: int = Field(default=1024, multiple_of=256)
 
             # Temporal bounds: the bound's value family must match the field type
             cache_ttl: timedelta = Field(default=timedelta(minutes=5), ge=timedelta(minutes=1))
@@ -1723,6 +1818,7 @@ def Field(
         le=le,
         gt=gt,
         lt=lt,
+        multiple_of=multiple_of,
         min_length=min_length,
         max_length=max_length,
         regex=regex,

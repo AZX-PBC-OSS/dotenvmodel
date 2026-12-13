@@ -1126,6 +1126,20 @@ class TestBoundedDisplay:
         assert "..." not in example
 
 
+class TestMultipleOfDisplay:
+    """An exact divisibility step reaches the `.env.example` type comment."""
+
+    def test_the_step_renders_beside_the_other_numeric_constraints(self) -> None:
+        class Config(DotEnvConfig):
+            chunk_size: int = Field(default=1024, ge=1, multiple_of=256)
+
+        example = Config.generate_env_example()
+
+        assert "# Type: int | Constraints: ge=1, multiple_of=256" in example
+        assert "# CHUNK_SIZE=1024" in example
+        assert Config.load_from_dict({"CHUNK_SIZE": "1024"}).chunk_size == 1024
+
+
 class TestSeparatorAwareExamples:
     """Generic type-based Example lines use the field's separator."""
 

@@ -28,6 +28,7 @@ from tests.conftest import assert_secret_absent_from_chain
 type ReleaseDate = date
 type RatioSetting = float
 type PortSetting = int
+type AmountSetting = Decimal
 type LevelSetting = Literal["Dev", "dev"]
 type EnvNameSetting = str
 type RequiredFilePath = Path
@@ -608,6 +609,318 @@ class TestTemporalBoundEnforcement:
 
         assert exc_info.value.constraint == "bounds"
         assert "A value of type int cannot be compared" in exc_info.value.error_msg
+
+
+class TestMultipleOfDeclaration:
+    """`Field(multiple_of=...)` validates its step at declaration time."""
+
+    @pytest.mark.parametrize(
+        "step",
+        [True, False, "5", 5j, timedelta(minutes=1), [1]],
+        ids=["true", "false", "str", "complex", "timedelta", "list"],
+    )
+    def test_a_non_numeric_step_is_rejected(self, step: Any) -> None:
+        with pytest.raises(TypeError, match="multiple_of must be int, float, or Decimal"):
+            Field(multiple_of=step)  # Deliberately invalid declaration.
+
+    @pytest.mark.parametrize(
+        "step",
+        [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            Decimal("NaN"),
+            Decimal("sNaN"),
+            Decimal("Infinity"),
+        ],
+        ids=["nan", "inf", "-inf", "decimal-nan", "decimal-snan", "decimal-infinity"],
+    )
+    def test_a_non_finite_step_is_rejected(self, step: int | float | Decimal) -> None:
+        """A signaling NaN must be reported as non-finite, not raise from a comparison."""
+        with pytest.raises(ValueError, match="multiple_of must be finite"):
+            Field(multiple_of=step)
+
+    @pytest.mark.parametrize(
+        "step",
+        [0, -1, -0.5, -0.0, Decimal("0"), Decimal("-0"), Decimal("-1.5")],
+        ids=[
+            "zero",
+            "negative-int",
+            "negative-float",
+            "negative-zero-float",
+            "zero-decimal",
+            "negative-zero-decimal",
+            "negative-decimal",
+        ],
+    )
+    def test_a_non_positive_step_is_rejected(self, step: int | float | Decimal) -> None:
+        with pytest.raises(ValueError, match="multiple_of must be greater than zero"):
+            Field(multiple_of=step)
+
+    def test_an_invalid_step_is_reported_before_a_contradictory_finiteness_flag(self) -> None:
+        """The step's own validity is decided in the required order."""
+        with pytest.raises(TypeError, match="multiple_of must be int, float, or Decimal"):
+            Field(multiple_of=True, finite=False)
+        with pytest.raises(ValueError, match="multiple_of must be greater than zero"):
+            Field(multiple_of=0, finite=False)
+        with pytest.raises(ValueError, match="multiple_of must be finite"):
+            Field(multiple_of=float("nan"), finite=False)
+
+    def test_finite_false_cannot_be_combined_with_a_step(self) -> None:
+        with pytest.raises(ValueError, match="finite=False cannot be combined with multiple_of"):
+            Field(multiple_of=5, finite=False)
+
+    def test_the_bounds_message_is_preserved_when_both_are_combined(self) -> None:
+        """An existing bounds-only declaration keeps its established error text."""
+        with pytest.raises(ValueError, match="finite=False cannot be combined with ge, le, gt"):
+            Field(multiple_of=5, finite=False, ge=1)
+
+    @pytest.mark.parametrize(
+        "bounds",
+        [
+            pytest.param({"ge": timedelta(0)}, id="timedelta"),
+            pytest.param({"lt": date(2025, 1, 1)}, id="date"),
+            pytest.param({"ge": datetime(2025, 1, 1, tzinfo=UTC)}, id="datetime"),
+        ],
+    )
+    def test_a_temporal_bound_cannot_be_combined_with_a_step(self, bounds: dict[str, Any]) -> None:
+        with pytest.raises(ValueError, match="multiple_of requires a numeric field"):
+            Field(multiple_of=5, **bounds)
+
+    def test_numeric_bounds_combine_with_a_step(self) -> None:
+        field_info = Field(ge=0, lt=100, multiple_of=10)
+
+        assert field_info.multiple_of == 10
+        assert (field_info.ge, field_info.lt) == (0, 100)
+
+    def test_field_info_repr_shows_the_step_after_the_bounds(self) -> None:
+        assert "multiple_of=100" in repr(FieldInfo(ge=0, lt=1000, multiple_of=100))
+        assert "multiple_of" not in repr(FieldInfo())
+
+    def test_field_info_equality_distinguishes_the_step(self) -> None:
+        assert FieldInfo(multiple_of=5) == FieldInfo(multiple_of=5)
+        assert FieldInfo(multiple_of=5) != FieldInfo(multiple_of=10)
+        assert FieldInfo(multiple_of=5) != FieldInfo()
+
+
+class TestMultipleOfAnnotationCompatibility:
+    """A step only applies to the exact numeric annotations the loader produces."""
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            int,
+            float,
+            Decimal,
+            int | None,
+            float | None,
+            Decimal | None,
+            typing.Optional[int],  # noqa: UP045 — the legacy spelling is what the test checks
+            PortSetting,
+            RatioSetting,
+            AmountSetting,
+        ],
+        ids=[
+            "int",
+            "float",
+            "decimal",
+            "optional-int",
+            "optional-float",
+            "optional-decimal",
+            "typing-optional-int",
+            "int-alias",
+            "float-alias",
+            "decimal-alias",
+        ],
+    )
+    def test_supported_annotations_accept_a_step(self, field_type: Any) -> None:
+        config_cls = _config_class(field_type, Field(multiple_of=2))
+
+        assert config_cls.get_fields()["value"][1].multiple_of == 2
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            bool,
+            bool | None,
+            str,
+            timedelta,
+            date,
+            datetime,
+            list[int],
+            dict[str, int],
+            Literal["auto"],
+            Json[int],
+            int | float,
+            timedelta | Literal["never"],
+            _Color,
+        ],
+        ids=[
+            "bool",
+            "optional-bool",
+            "str",
+            "timedelta",
+            "date",
+            "datetime",
+            "list",
+            "dict",
+            "standalone-literal",
+            "json",
+            "multi-numeric-union",
+            "non-numeric-union-arm",
+            "enum",
+        ],
+    )
+    def test_unsupported_annotations_reject_a_step(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+            _config_class(field_type, Field(multiple_of=2))
+
+    def test_an_int_enum_is_rejected_despite_being_an_int_subclass(self) -> None:
+        class Level(IntEnum):
+            LOW = 1
+
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+            _config_class(Level, Field(multiple_of=2))
+
+    def test_a_custom_numeric_subclass_is_rejected(self) -> None:
+        class WeirdInt(int):
+            pass
+
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+            _config_class(WeirdInt, Field(multiple_of=2))
+
+    def test_a_nested_section_is_rejected(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+            _config_class(_PathlessSection, Field(multiple_of=2))
+
+    def test_a_forward_reference_is_checked_after_resolution(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+
+            class Config(DotEnvConfig):
+                name: "str" = Field(multiple_of=2)
+
+    def test_a_step_error_never_renders_literal_members(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(
+                tuple[Literal["hunter2-secret"], int],
+                Field(multiple_of=2, sensitive=True),
+            )
+
+        assert "hunter2-secret" not in str(exc_info.value)
+
+
+class TestMultipleOfEnforcement:
+    """`multiple_of` enforces exact numeric divisibility at load time."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "step", "raw", "expected"),
+        [
+            pytest.param(int, 100, "300", 300, id="int-above"),
+            pytest.param(int, 100, "0", 0, id="int-zero"),
+            pytest.param(int, 100, "-300", -300, id="int-negative"),
+            pytest.param(float, 0.1, "0.3", 0.3, id="float-tenths"),
+            pytest.param(float, 0.25, "1.5", 1.5, id="float-quarters"),
+            pytest.param(Decimal, Decimal("0.01"), "0.35", Decimal("0.35"), id="decimal-cents"),
+            pytest.param(int, 2.5, "5", 5, id="int-with-float-step"),
+            pytest.param(float, 2, "8", 8.0, id="float-with-int-step"),
+            pytest.param(Decimal, 1, "0", Decimal("0"), id="decimal-zero"),
+        ],
+    )
+    def test_an_exact_multiple_is_accepted(
+        self, field_type: Any, step: int | float | Decimal, raw: str, expected: Any
+    ) -> None:
+        config_cls = _config_class(field_type, Field(multiple_of=step))
+
+        loaded = config_cls.load_from_dict({"VALUE": raw})
+
+        assert loaded.dict()["value"] == expected
+
+    @pytest.mark.parametrize(
+        ("field_type", "step", "raw"),
+        [
+            pytest.param(int, 100, "250", id="int"),
+            pytest.param(int, 100, "-250", id="negative-int"),
+            pytest.param(float, 0.1, "0.35", id="float"),
+            pytest.param(Decimal, Decimal("0.01"), "0.355", id="decimal"),
+            pytest.param(int, 2.5, "6", id="int-with-float-step"),
+            pytest.param(float, 2, "9", id="float-with-int-step"),
+            pytest.param(float, 0.5, "0.7", id="float-smaller-than-step"),
+        ],
+    )
+    def test_a_non_multiple_is_rejected(
+        self, field_type: Any, step: int | float | Decimal, raw: str
+    ) -> None:
+        config_cls = _config_class(field_type, Field(multiple_of=step))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == f"multiple_of={step}"
+        assert exc_info.value.error_msg == f"Value must be a multiple of {step}"
+
+    def test_none_on_an_optional_field_passes(self) -> None:
+        config_cls = _config_class(int | None, Field(default=None, multiple_of=10))
+
+        assert config_cls.load_from_dict({}).dict()["value"] is None
+
+    def test_validate_false_skips_the_step(self) -> None:
+        config_cls = _config_class(int, Field(multiple_of=10))
+
+        assert config_cls.load_from_dict({"VALUE": "15"}, validate=False).dict()["value"] == 15
+
+    @pytest.mark.parametrize(
+        ("field_type", "step", "raw"),
+        [
+            pytest.param(float, 0.5, "nan", id="float-nan"),
+            pytest.param(float, 0.5, "inf", id="float-inf"),
+            pytest.param(float, 0.5, "-inf", id="float-negative-inf"),
+            pytest.param(Decimal, Decimal("0.5"), "sNaN", id="decimal-signaling-nan"),
+            pytest.param(Decimal, Decimal("0.5"), "Infinity", id="decimal-infinity"),
+        ],
+    )
+    def test_a_non_finite_value_is_a_finiteness_violation(
+        self, field_type: Any, step: int | float | Decimal, raw: str
+    ) -> None:
+        """A step can never divide a non-finite value, whatever the class policy."""
+        config_cls = _config_class(field_type, Field(multiple_of=step))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == "finite"
+        assert (
+            exc_info.value.error_msg == "Value must be finite when a multiple_of constraint is set"
+        )
+
+    def test_a_wrong_typed_default_fails_closed(self) -> None:
+        """bool is an int subclass but never a quantity, so it must not divide."""
+
+        class Config(DotEnvConfig):
+            amount: int = Field(default=True, multiple_of=5)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.constraint == "multiple_of=5"
+        assert "A value of type bool cannot be checked" in exc_info.value.error_msg
+
+    def test_a_resolved_default_is_checked(self) -> None:
+        class Config(DotEnvConfig):
+            amount: int = Field(default=250, multiple_of=100)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.constraint == "multiple_of=100"
+
+    def test_bounds_are_checked_before_the_step(self) -> None:
+        class Config(DotEnvConfig):
+            amount: int = Field(default=0, ge=0, le=100, multiple_of=10)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"AMOUNT": "105"})
+
+        assert exc_info.value.constraint == "le=100"
 
 
 class TestFiniteDeclarationValidation:

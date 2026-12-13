@@ -9,6 +9,7 @@ defect in the typing surface, not in this file.
 
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Literal, assert_type
@@ -171,6 +172,29 @@ def load_parameters_seen_by_post_load(config: RuntimePaths) -> tuple[str, Path, 
     """`loaded_with()` returns the typed record of the load that ran the hook."""
     params: LoadParams = config.loaded_with()
     return params.env, params.env_dir, params.read_dotfiles
+
+
+class NumericStepSettings(DotEnvConfig):
+    """Exact numeric divisibility declarations a strict consumer writes."""
+
+    env_prefix = "STEP_"
+    batch_size: int = Field(default=100, multiple_of=100)
+    ratio: Decimal = Field(default=Decimal("0.25"), multiple_of=Decimal("0.01"))
+    timeout: float | None = Field(default=None, multiple_of=0.5)
+    workers: WorkerCount = Field(default="auto", multiple_of=2)
+
+
+def load_numeric_steps() -> NumericStepSettings:
+    """The `multiple_of` option is accepted by the declaration surface."""
+    return NumericStepSettings.load(read_dotfiles=False)
+
+
+def numeric_step_values(config: NumericStepSettings) -> tuple[int, Decimal, float | None]:
+    """Typed reads keep the declared numeric spelling on every field."""
+    assert_type(config.batch_size, int)
+    assert_type(config.ratio, Decimal)
+    assert_type(config.timeout, float | None)
+    return config.batch_size, config.ratio, config.timeout
 
 
 class GrpcDsn(BaseDsn):

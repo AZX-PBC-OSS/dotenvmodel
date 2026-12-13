@@ -291,6 +291,12 @@ _BOUND_FAMILY_FIELD_TYPES: Final[Mapping[str, str]] = {
     "date": "date",
 }
 
+# The exact numeric annotations `Field(multiple_of=...)` supports. Exact-type
+# membership is deliberate: `bool` is an `int` subclass, and every custom
+# numeric subclass is a different type, so neither can carry the exact
+# divisibility check the loader implements.
+_MULTIPLE_OF_SUPPORTED_SCALARS: Final[tuple[type[Any], ...]] = (int, float, Decimal)
+
 
 def _reject_invalid_literal_unions(
     class_name: str,
@@ -333,6 +339,66 @@ def _reject_invalid_literal_unions(
             raise TypeError(
                 f"{class_name}.{field_name} declares a Literal union that is not loadable: {exc}"
             ) from exc
+
+
+def _is_multiple_of_capable_type(field_type: Any) -> bool:
+    """True when an alias-resolved annotation can carry ``Field(multiple_of=...)``.
+
+    The answer is exact on purpose. Only the built-in ``int``/``float``/
+    ``Decimal`` types the loader produces can be divided exactly, so ``bool``
+    (an ``int`` subclass, but never a quantity), an ``Enum``/``IntEnum``, a
+    numeric ``Json[...]`` payload, a custom numeric subclass, and every
+    temporal, collection, or nested-section annotation are rejected even where
+    ``issubclass`` would call them numeric. A ``DisjointLiteralUnion`` follows
+    its scalar arm: its ``Literal`` members are sentinels that never reach the
+    runtime check. ``Optional[T]`` unwraps first, so it is checked as ``T``.
+    """
+    resolved = unwrap_optional(field_type)
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return union.scalar_type in _MULTIPLE_OF_SUPPORTED_SCALARS
+    return resolved in _MULTIPLE_OF_SUPPORTED_SCALARS
+
+
+def _reject_multiple_of_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``Field(multiple_of=...)`` cannot apply.
+
+    A divisibility check only means something for a numeric value, so declaring
+    a step on any other annotation would load silently while constraining
+    nothing. Runs after the union grammar guard, so the annotations inspected
+    here are known to be loadable in shape, and again when a deferred PEP 695
+    alias resolves at load time. Inherited fields were already checked against
+    the annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares ``multiple_of`` on an annotation other
+            than ``int``, ``float``, ``Decimal``, their ``Optional`` forms, or
+            a disjoint ``Literal | Scalar`` union with one of those scalar
+            arms.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or field_info.multiple_of is None:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if _is_multiple_of_capable_type(resolved_type):
+            continue
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
+        raise TypeError(
+            f"{class_name}.{field_name} declares multiple_of="
+            f"{_format_bound(field_info.multiple_of)}, but its type {rendered_type} "
+            "cannot carry an exact divisibility check; multiple_of applies only to "
+            "int, float, Decimal, their Optional forms, and disjoint Literal unions "
+            "with an int, float, or Decimal scalar arm"
+        )
 
 
 def _field_bound_family(field_type: Any) -> str | None:
@@ -874,6 +940,7 @@ _DECLARATION_GUARDS: Final[
     tuple[Callable[[str, Mapping[str, tuple[Any, FieldInfo]], set[str]], None], ...]
 ] = (
     _reject_invalid_literal_unions,
+    _reject_multiple_of_on_unsupported_types,
     _reject_mismatched_bound_families,
     _reject_finite_on_unsupported_types,
     _reject_drop_empty_on_unsupported_types,

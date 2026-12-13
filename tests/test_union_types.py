@@ -1751,3 +1751,117 @@ class TestDisjointLiteralUnionEntryPoints:
         assert error.__cause__ is None
         assert error.__context__ is None
         assert "hunter2" not in str(error)
+
+
+class TestDisjointLiteralUnionMultipleOf:
+    """A step constrains the numeric scalar arm, never the declared sentinels."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "step", "raw", "expected"),
+        [
+            pytest.param(int | Literal["auto"], 2, "4", 4, id="int"),
+            pytest.param(float | Literal["off"], 0.1, "0.5", 0.5, id="float"),
+            pytest.param(
+                Decimal | Literal["off"], Decimal("0.01"), "0.20", Decimal("0.20"), id="decimal"
+            ),
+            pytest.param(int | Literal["auto"] | None, 3, "6", 6, id="optional-int"),
+        ],
+    )
+    def test_a_numeric_scalar_arm_loads_a_multiple(
+        self, field_type: Any, step: int | float | Decimal, raw: str, expected: Any
+    ) -> None:
+        config_cls = _declaring_config(field_type, Field(default="auto", multiple_of=step))
+
+        assert config_cls.load_from_dict({"VALUE": raw}).dict()["value"] == expected
+
+    @pytest.mark.parametrize(
+        ("field_type", "step", "raw"),
+        [
+            pytest.param(int | Literal["auto"], 2, "5", id="int"),
+            pytest.param(float | Literal["off"], 0.1, "0.55", id="float"),
+            pytest.param(Decimal | Literal["off"], Decimal("0.01"), "0.201", id="decimal"),
+        ],
+    )
+    def test_a_numeric_arm_still_rejects_a_non_multiple(
+        self, field_type: Any, step: int | float | Decimal, raw: str
+    ) -> None:
+        config_cls = _declaring_config(field_type, Field(default="auto", multiple_of=step))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == f"multiple_of={step}"
+
+    @pytest.mark.parametrize(
+        ("field_type", "sentinel"),
+        [
+            pytest.param(int | Literal["auto"], "auto", id="int"),
+            pytest.param(float | Literal["off"], "off", id="float"),
+            pytest.param(Decimal | Literal["off"], "off", id="decimal"),
+        ],
+    )
+    def test_declared_sentinels_bypass_the_step(self, field_type: Any, sentinel: str) -> None:
+        """A sentinel is a declared constant, not a numeric value to divide."""
+        config_cls = _declaring_config(field_type, Field(default=sentinel, multiple_of=2))
+
+        assert config_cls.load_from_dict({"VALUE": sentinel}).dict()["value"] == sentinel
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(bool | Literal["auto"], id="bool"),
+            pytest.param(timedelta | Literal["never"], id="timedelta"),
+            pytest.param(UUID | Literal["auto"], id="uuid"),
+        ],
+    )
+    def test_a_non_numeric_scalar_arm_is_rejected(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+            _declaring_config(field_type, Field(default="auto", multiple_of=2))
+
+    def test_a_deferred_alias_is_accepted_when_its_scalar_arm_is_numeric(self) -> None:
+        module = _module_from_source(
+            "tests._deferred_multiple_of_numeric",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default="auto", multiple_of=2)
+
+
+Scalar = int
+""",
+        )
+
+        assert module.Config.load_from_dict({"WORKER": "4"}).worker == 4
+        assert module.Config.load_from_dict({"WORKER": "auto"}).worker == "auto"
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            module.Config.load_from_dict({"WORKER": "5"})
+        assert exc_info.value.constraint == "multiple_of=2"
+
+    def test_a_deferred_alias_is_rejected_when_its_scalar_arm_is_not_numeric(self) -> None:
+        module = _module_from_source(
+            "tests._deferred_multiple_of_temporal",
+            """
+from datetime import timedelta
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default="auto", multiple_of=2)
+
+
+Scalar = timedelta
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match="cannot carry an exact divisibility check"):
+            module.Config.load_from_dict({})

@@ -4,7 +4,7 @@ import math
 import operator
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 from typing_extensions import TypeForm
@@ -13,7 +13,7 @@ from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.coercion import is_disjoint_union_literal_value
 from dotenvmodel.exceptions import ConstraintViolationError
-from dotenvmodel.fields import BoundValue, FieldInfo, _format_bound
+from dotenvmodel.fields import BoundValue, FieldInfo, MultipleOfValue, _format_bound
 from dotenvmodel.types import (
     SecretStr,
     _redact_choice_value,
@@ -75,6 +75,8 @@ def validate_field(
         - Bound constraints: `ge`, `le`, `gt`, `lt` for int, float, Decimal,
           timedelta, datetime, and date fields; a bounded numeric value must
           also be finite
+        - Exact divisibility: `multiple_of` for numeric fields; a value
+          constrained to a step must be finite
         - String constraints: `min_length`, `max_length`, `regex` (for str, SecretStr)
         - Choice validation: `choices` (for any type)
         - Collection size: `min_items`, `max_items` (for list, set, tuple, dict)
@@ -166,6 +168,10 @@ def _validate_typed_constraints(
     # is also checked for finiteness, and a value whose type contradicts the
     # declared bounds fails closed instead of silently skipping them.
     _validate_bounds(field_name, value, field_info, env_var_name, report_value=report_value)
+
+    # Exact divisibility runs after the bounds so a value that is already
+    # non-finite is reported once, as the same finiteness violation.
+    _validate_multiple_of(field_name, value, field_info, env_var_name, report_value=report_value)
 
     # String validation (including SecretStr)
     if isinstance(value, str):
@@ -363,6 +369,163 @@ def _reject_mixed_datetime_awareness(
                 f"A {value_kind} datetime cannot be compared with the "
                 f"{bound_kind} {constraint_name} bound"
             ),
+            env_var_name=env_var_name,
+        )
+
+
+# Decimal digits folded per step. 10**9 fits comfortably in one CPython digit
+# limb (base 2**30), so a value's digits are never built into one enormous int:
+# the fold keeps every intermediate bounded, immune to
+# ``sys.int_max_str_digits`` and to any ambient ``decimal.localcontext()``
+# precision or traps.
+_DIGITS_PER_CHUNK: Final = 9
+_CHUNK_BASE: Final = 10**_DIGITS_PER_CHUNK
+
+
+def _as_exact_decimal(value: MultipleOfValue) -> Decimal:
+    """Return *value* as the exact decimal it denotes.
+
+    A finite ``float`` converts through ``Decimal(str(value))``: ``str`` is the
+    shortest spelling that round-trips, so ``0.3`` becomes ``Decimal("0.3")``
+    and is a multiple of ``Decimal("0.1")``. ``Decimal(float)`` would instead
+    capture the binary approximation, and ``Decimal.from_float`` the same. The
+    conversion performs no arithmetic, so the ambient decimal context cannot
+    round or signal.
+    """
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, float):
+        return Decimal(str(value))
+    return Decimal(value)
+
+
+def _significant_digits(value: Decimal) -> tuple[tuple[int, ...], int]:
+    """The digits and exponent of ``|value|`` with trailing zeros removed.
+
+    ``as_tuple()`` exposes the exact base-10 representation without arithmetic
+    or context rounding. Folding trailing zeros into the exponent gives
+    ``|value| == digits * 10**exponent`` with a nonzero last digit, so the
+    divisibility test compares only the parts that decide integrality and never
+    allocates ``10**exponent``.
+    """
+    _, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        # ``as_tuple()`` spells the exponent of NaN and infinity as a string
+        # sentinel. The loader rejects those before any divisibility check, so
+        # reaching this branch means a caller bypassed the public path.
+        raise ValueError("an exact divisibility check requires a finite value")
+    significant = len(digits)
+    while significant and digits[significant - 1] == 0:
+        significant -= 1
+    return digits[:significant], exponent + (len(digits) - significant)
+
+
+def _fold_digit_chunks(digits: tuple[int, ...], modulus: int | None = None) -> int:
+    """Fold decimal *digits* into an int, reducing modulo *modulus* if given.
+
+    Nine digits are folded per big-integer operation, never through
+    ``int(str(...))`` (bounded by ``sys.int_max_str_digits``). Without a modulus
+    this materializes the declared step. With a modulus every intermediate stays
+    below ``modulus * 10**9``, so an attacker-supplied value costs linear work in
+    the digit count without being materialized as one enormous integer.
+    """
+    total = 0
+    chunk = 0
+    chunk_length = 0
+    for digit in digits:
+        chunk = chunk * 10 + digit
+        chunk_length += 1
+        if chunk_length == _DIGITS_PER_CHUNK:
+            total = total * _CHUNK_BASE + chunk
+            if modulus is not None:
+                total %= modulus
+            chunk = 0
+            chunk_length = 0
+    if chunk_length:
+        total = total * 10**chunk_length + chunk
+        if modulus is not None:
+            total %= modulus
+    return total
+
+
+def _is_multiple_of(value: MultipleOfValue, step: MultipleOfValue) -> bool:
+    """True when *value* is an exact integer multiple of *step*.
+
+    Integrality is decided on the exact decimal representations, never on
+    ``value / step`` or ``float`` arithmetic: ``0.3`` is a multiple of ``0.1``
+    because both convert from their shortest decimal spelling, while
+    ``0.30000000000000004`` is not. ``0`` is a multiple of every positive step.
+
+    With ``|value| = m * 10**p`` and ``|step| = n * 10**q`` (m and n stripped of
+    trailing zeros), value is a multiple exactly when ``p >= q`` and ``n``
+    divides ``m * 10**(p - q)``. That shift is evaluated with modular
+    exponentiation, so an extreme exponent such as ``Decimal("1e10000000")``
+    costs no ``10**d`` allocation.
+    """
+    if isinstance(value, int) and isinstance(step, int):
+        return value % step == 0
+    if value == 0:
+        return True
+    value_digits, value_exponent = _significant_digits(_as_exact_decimal(value))
+    step_digits, step_exponent = _significant_digits(_as_exact_decimal(step))
+    shift = value_exponent - step_exponent
+    if shift < 0:
+        # The denominator retains a positive power of ten. Since m has no
+        # trailing zero, it cannot cancel that factor, so no integer multiple
+        # exists (even when |value| is larger than one step).
+        return False
+    modulus = _fold_digit_chunks(step_digits)
+    remainder = _fold_digit_chunks(value_digits, modulus)
+    return (remainder * pow(10, shift, modulus)) % modulus == 0
+
+
+def _validate_multiple_of(
+    field_name: str,
+    value: Any,
+    field_info: FieldInfo,
+    env_var_name: str,
+    report_value: object | None = None,
+) -> None:
+    """Validate the declared ``multiple_of`` step against *value*.
+
+    A value constrained to a step must be a real, finite number: ``NaN`` and
+    ``±inf`` cannot be divided, and a wrong-typed value (including ``bool``,
+    which Python classes as an ``int``) is a declaration or override defect
+    that fails closed instead of silently skipping the check. ``report_value``
+    (when given) is what appears in a raised error, so a sensitive field's
+    plaintext never enters the exception.
+    """
+    step = field_info.multiple_of
+    if step is None:
+        return
+    reported = value if report_value is None else report_value
+    formatted = _format_bound(step)
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        raise ConstraintViolationError(
+            field_name=field_name,
+            value=reported,
+            constraint=f"multiple_of={formatted}",
+            error_msg=(
+                f"A value of type {type(value).__name__} cannot be checked against "
+                f"multiple_of={formatted}; the constraint applies only to int, "
+                "float, and Decimal values"
+            ),
+            env_var_name=env_var_name,
+        )
+    if _is_non_finite(value):
+        raise ConstraintViolationError(
+            field_name=field_name,
+            value=reported,
+            constraint="finite",
+            error_msg="Value must be finite when a multiple_of constraint is set",
+            env_var_name=env_var_name,
+        )
+    if not _is_multiple_of(value, step):
+        raise ConstraintViolationError(
+            field_name=field_name,
+            value=reported,
+            constraint=f"multiple_of={formatted}",
+            error_msg=f"Value must be a multiple of {formatted}",
             env_var_name=env_var_name,
         )
 

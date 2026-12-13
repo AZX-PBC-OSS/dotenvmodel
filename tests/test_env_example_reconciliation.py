@@ -11,6 +11,7 @@ import collections.abc
 import logging
 import re
 import typing
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -1024,6 +1025,32 @@ class TestSharedVariableReconciliation:
 
         assert generated_value(output, "SHARED_TAGS") == ""
         assert "drop_empty" in output
+
+    def test_incompatible_multiple_of_fail_closed(self) -> None:
+        class Even(DotEnvConfig):
+            amount: int = Field(alias="SHARED_AMOUNT", default=10, multiple_of=2)
+
+        class Stepped(DotEnvConfig):
+            amount: int = Field(alias="SHARED_AMOUNT", default=10, multiple_of=5)
+
+        with pytest.raises(ValueError, match=r"SHARED_AMOUNT.*differ in .*constraints"):
+            generate_env_example([Even, Stepped])
+
+    def test_matching_multiple_of_declarations_reconcile(self) -> None:
+        class First(DotEnvConfig):
+            amount: Decimal = Field(
+                alias="SHARED_AMOUNT", default=Decimal("1.00"), multiple_of=Decimal("0.01")
+            )
+
+        class Second(DotEnvConfig):
+            amount: Decimal = Field(
+                alias="SHARED_AMOUNT", default=Decimal("1.00"), multiple_of=Decimal("0.01")
+            )
+
+        output = generate_env_example([First, Second])
+
+        assert generated_value(output, "SHARED_AMOUNT") == "1.00"
+        assert "multiple_of=0.01" in output
 
     def test_incompatible_fallback_aliases_fail_closed(self) -> None:
         class Older(DotEnvConfig):

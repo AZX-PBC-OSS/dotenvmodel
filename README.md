@@ -529,6 +529,7 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ```python
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 
 class Config(DotEnvConfig):
@@ -548,11 +549,17 @@ class Config(DotEnvConfig):
     port: int = Field(default=8000, ge=1, le=65535)
     pool_size: int = Field(default=10, ge=1, le=100)
 
+    # Exact divisibility step
+    chunk_size: int = Field(default=1024, multiple_of=256)
+    price: Decimal = Field(default=Decimal("1.25"), multiple_of=Decimal("0.01"))
+
     # Temporal bounds: the bound family must match the field type
     cache_ttl: timedelta = Field(ge=timedelta(minutes=5))
     released_on: date = Field(ge=date(2025, 1, 1))
     starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
 ```
+
+A `multiple_of` step requires an exact integer multiple of a positive number. Comparison is exact: an `int` value with an `int` step uses integer modulo, a finite `float` is read through its shortest decimal spelling (so `0.3` is a multiple of `0.1`), and a `Decimal` is judged on its exact digits and exponent — so an extreme exponent or a low-precision, trap-enabled `decimal` context cannot change the answer. Zero, negative, `NaN`, and infinite steps are rejected at declaration, `finite=False` cannot be combined with it, and a non-finite or wrong-typed value fails closed at load. See [Multiple-Of Steps](docs/guides/validation.md#multiple-of-steps).
 
 `float` and `Decimal` fields accept `NaN`, `+inf`, and `-inf` by default. Set `allow_non_finite = False` on the class to require finite values across a config, or override one field with the tri-state `Field(finite=...)`:
 

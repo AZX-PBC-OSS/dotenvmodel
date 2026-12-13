@@ -13,7 +13,7 @@ For the complete API reference, see [Validation API](../api-reference/validation
 
 ## Numeric and Temporal Constraints
 
-The bound constraints apply to `int`, `float`, `Decimal`, `timedelta`, `datetime`, and `date` fields. The bound's value family must match the field's declared type: numeric bounds (`int`, `float`, `Decimal`) for a numeric field, a `timedelta` bound for a `timedelta` field, a `datetime` bound for a `datetime` field, and a `date` bound for a `date` field. `bool` is rejected as a bound.
+The bound constraints (`ge`, `le`, `gt`, `lt`) apply to `int`, `float`, `Decimal`, `timedelta`, `datetime`, and `date` fields. A bound's value family must match the field's declared type: numeric bounds (`int`, `float`, `Decimal`) for a numeric field, a `timedelta` bound for a `timedelta` field, a `datetime` bound for a `datetime` field, and a `date` bound for a `date` field. `bool` is rejected as a bound. `multiple_of` is numeric-only and is covered in [Multiple-Of Steps](#multiple-of-steps).
 
 | Parameter | Operator | Description |
 |-----------|----------|-------------|
@@ -21,6 +21,7 @@ The bound constraints apply to `int`, `float`, `Decimal`, `timedelta`, `datetime
 | `le` | `<=` | Value must be less than or equal |
 | `gt` | `>` | Value must be greater than |
 | `lt` | `<` | Value must be less than |
+| `multiple_of` | exact `%` | Value must be an exact integer multiple of the step (numeric fields only) |
 
 ### Examples
 
@@ -116,6 +117,49 @@ class Config(DotEnvConfig):
 
 !!! note "Datetime values and bounds must agree on timezone awareness"
     A naive `datetime` value cannot be ordered against a timezone-aware bound (or the reverse) — the comparison itself raises `TypeError`. dotenvmodel reports that as a `ConstraintViolationError` naming both sides instead of leaking the `TypeError`. Declare the bound with the same awareness your values load with.
+
+### Multiple-Of Steps
+
+`multiple_of` requires a value to be an exact integer multiple of a positive step. It applies to `int`, `float`, `Decimal`, their `Optional` forms, and disjoint `Literal | Scalar` unions whose scalar arm is one of them (`int | Literal["auto"]`). Declaring it on any other annotation — `bool`, temporal scalars, collections, `Json[...]`, nested sections, standalone `Literal`, `Enum`/`IntEnum`, or a custom numeric subclass — raises `TypeError` at class definition.
+
+```python
+from decimal import Decimal
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+
+class Config(DotEnvConfig):
+    # Integer step
+    chunk_size: int = Field(default=1024, multiple_of=256)
+
+    # Currency cents: 1.25 is a multiple of 0.01
+    price: Decimal = Field(default=Decimal("1.25"), multiple_of=Decimal("0.01"))
+
+    # A float step is the decimal it spells, so 0.3 is a multiple of 0.1
+    ratio: float = Field(default=0.3, multiple_of=0.1)
+
+    # A declared union sentinel is never divided
+    workers: int | Literal["auto"] = Field(default="auto", multiple_of=2)
+```
+
+The comparison is exact, with no floating-point division and no rounding through the ambient `decimal` context:
+
+- An `int` value with an `int` step uses exact integer modulo.
+- A finite `float` is read through its shortest decimal spelling, so `0.3` is a multiple of `0.1` while `0.30000000000000004` is not. `Decimal(str(x))` is the conversion, never the binary approximation.
+- A `Decimal` value is judged on its exact digits and exponent, so `1e10000000` costs no allocation of `10**10000000`, and a low-precision or trap-enabled `decimal.localcontext()` cannot change the answer.
+- `0` is a multiple of every positive step; the sign of a value does not affect divisibility, so `-300` is a multiple of `100` while `-250` is not.
+
+Zero, negative, `NaN`, and infinite steps are rejected at `Field()` construction with `ValueError`/`TypeError`, and `finite=False` cannot be combined with `multiple_of`: a value constrained to a step must be finite. At load time a non-finite value raises `ConstraintViolationError` with `Constraint: finite`, and a wrong-typed value (including `bool`, which Python classes as an `int`) fails closed with `Constraint: multiple_of=<step>`. `None` on an `Optional` field and `validate=False` skip the check, and a declared union sentinel bypasses it because a sentinel is a constant, not a quantity.
+
+```python
+# Raises ConstraintViolationError:
+# Field 'chunk_size' violates constraint.
+# Constraint: multiple_of=256
+# Error: Value must be a multiple of 256
+```
+
+`describe()` and generated `.env.example` files render the step beside the other numeric constraints, for example `# Type: int | Constraints: ge=1, multiple_of=256`.
 
 ### Non-Finite Numbers
 

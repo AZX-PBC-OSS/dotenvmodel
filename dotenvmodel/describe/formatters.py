@@ -641,6 +641,8 @@ def _format_constraint_entries(
         constraints.append(f"gt={_format_bound(field_info.gt)}")
     if field_info.lt is not None:
         constraints.append(f"lt={_format_bound(field_info.lt)}")
+    if field_info.multiple_of is not None:
+        constraints.append(f"multiple_of={_format_bound(field_info.multiple_of)}")
 
     # Class policy also constrains a non-finite number produced by JSON
     # coercion. Only Json[list]/Json[dict] enforce a container root; bare and

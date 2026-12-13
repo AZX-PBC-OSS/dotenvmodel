@@ -1,12 +1,13 @@
 """Edge case tests for number formats."""
 
+import decimal
 import math
 from collections.abc import Callable
 from decimal import Decimal
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field
 from dotenvmodel.exceptions import TypeCoercionError
 
 
@@ -188,6 +189,137 @@ class TestDecimalEdgeCases:
 
         config = Config.load_from_dict({"D": "+3.14"})
         assert config.d == Decimal("3.14")
+
+
+class TestMultipleOfEdgeNumbers:
+    """Exact divisibility holds for the numeric spellings the loader produces."""
+
+    def test_float_steps_compare_the_decimal_spelling_not_the_binary_value(self) -> None:
+        class Config(DotEnvConfig):
+            tenths: float = Field(multiple_of=0.1)
+
+        assert Config.load_from_dict({"TENTHS": "0.3"}).tenths == 0.3
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TENTHS": "0.30000000000000004"})
+
+        assert exc_info.value.constraint == "multiple_of=0.1"
+
+    def test_a_tenths_decimal_step_rejects_smaller_values(self) -> None:
+        class Config(DotEnvConfig):
+            amount: Decimal = Field(multiple_of=Decimal("0.1"))
+
+        assert Config.load_from_dict({"AMOUNT": "0.3"}).amount == Decimal("0.3")
+        assert Config.load_from_dict({"AMOUNT": "1e-1"}).amount == Decimal("0.1")
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"AMOUNT": "0.05"})
+
+    def test_an_extreme_exponent_is_decided_without_allocating_ten_to_power(self) -> None:
+        """A 10-million-place value is judged by modular arithmetic, not expansion."""
+
+        class Config(DotEnvConfig):
+            huge: Decimal = Field(multiple_of=Decimal("3"))
+
+        assert Config.load_from_dict({"HUGE": "3e10000000"}).huge == Decimal("3e10000000")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"HUGE": "1e10000000"})
+
+        assert exc_info.value.constraint == "multiple_of=3"
+
+    def test_a_coefficient_longer_than_the_int_string_digit_limit_is_checked(self) -> None:
+        """Digit folding never goes through int(str), which is length-limited."""
+
+        class Config(DotEnvConfig):
+            many_nines: Decimal = Field(multiple_of=Decimal("3"))
+
+        # 5000 digits exceeds the default 4300-digit int<->str limit.
+        assert Config.load_from_dict({"MANY_NINES": "9" * 5000}).many_nines == Decimal("9" * 5000)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"MANY_NINES": "1" * 5000})
+
+        assert exc_info.value.constraint == "multiple_of=3"
+
+    def test_a_long_step_is_accepted_as_the_modulus(self) -> None:
+        """The declared step may itself exceed the int-string digit limit."""
+        step = Decimal("9" * 5000)
+
+        class Config(DotEnvConfig):
+            amount: Decimal = Field(multiple_of=step)
+
+        assert Config.load_from_dict({"AMOUNT": "9" * 5000}).amount == step
+
+    def test_ambient_decimal_context_precision_and_traps_cannot_change_the_answer(self) -> None:
+        """The check reads the exact representation, so no context rounding runs."""
+
+        class Config(DotEnvConfig):
+            amount: Decimal = Field(multiple_of=Decimal("0.01"))
+
+        with decimal.localcontext() as context:
+            context.prec = 1
+            context.traps[decimal.Inexact] = True
+            context.traps[decimal.Rounded] = True
+
+            assert Config.load_from_dict({"AMOUNT": "0.35"}).amount == Decimal("0.35")
+            with pytest.raises(ConstraintViolationError):
+                Config.load_from_dict({"AMOUNT": "0.351"})
+
+    def test_a_shifted_integer_step_is_exact(self) -> None:
+        class Config(DotEnvConfig):
+            thousands: Decimal = Field(multiple_of=Decimal("1000"))
+
+        assert Config.load_from_dict({"THOUSANDS": "3000"}).thousands == Decimal("3000")
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"THOUSANDS": "2500"})
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"THOUSANDS": "2500.5"})
+
+    @pytest.mark.parametrize(
+        ("raw", "step", "is_multiple"),
+        [
+            pytest.param("0.30", Decimal("0.030"), True, id="trailing-zeros-on-both-sides"),
+            pytest.param(
+                "0.301", Decimal("0.030"), False, id="trailing-zeros-do-not-hide-remainder"
+            ),
+            pytest.param("0.3", Decimal("0.06"), True, id="positive-shift-with-even-modulus"),
+            pytest.param("0.03", Decimal("0.06"), False, id="same-exponent-with-remainder"),
+            pytest.param("0.03", Decimal("0.3"), False, id="negative-shift"),
+            pytest.param("-0.30", Decimal("0.030"), True, id="negative-value"),
+        ],
+    )
+    def test_equivalent_decimal_spellings_preserve_exact_divisibility(
+        self, raw: str, step: Decimal, is_multiple: bool
+    ) -> None:
+        class Config(DotEnvConfig):
+            amount: Decimal = Field(multiple_of=step)
+
+        if is_multiple:
+            assert Config.load_from_dict({"AMOUNT": raw}).amount == Decimal(raw)
+        else:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_from_dict({"AMOUNT": raw})
+            assert exc_info.value.constraint == f"multiple_of={step}"
+
+    def test_an_int_step_beyond_the_int_string_digit_limit_is_checked(self) -> None:
+        """A valid integer step must not depend on CPython's decimal string limit."""
+        step = 10**5000
+        rendered_step = str(Decimal(step))
+
+        class Config(DotEnvConfig):
+            amount: int = Field(default=step * 2, multiple_of=step)
+
+        assert f"multiple_of={rendered_step}" in repr(Field(multiple_of=step))
+
+        config = Config.load_from_dict({})
+        assert config.amount == step * 2
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config.with_overrides(amount=step + 1)
+
+        assert exc_info.value.constraint == f"multiple_of={rendered_step}"
+        assert exc_info.value.error_msg == f"Value must be a multiple of {rendered_step}"
 
 
 class TestNonFiniteValues:
