@@ -39,7 +39,7 @@ import inspect
 import logging
 import os
 from collections import ChainMap
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -345,6 +345,7 @@ def _resolve_environ_input(
     dotenv_layer: DotenvLayer | None,
     override: bool,
     read_environ: bool,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[str, str | None, FieldSource]:
     """Resolve one field's aliases from the environment layers, with provenance.
 
@@ -362,6 +363,8 @@ def _resolve_environ_input(
             file layer was read.
         override: Whether the dotfile layer beats the process environment.
         read_environ: Whether the process environment is a value source.
+        environ: Mapping to read instead of ``os.environ`` (an explicit
+            single-field lookup mapping), or None for the process environment.
 
     Returns:
         The matched env var name (or primary name when unset), the raw value
@@ -373,6 +376,7 @@ def _resolve_environ_input(
         dotenv_layer=dotenv_layer,
         override=override,
         read_environ=read_environ,
+        environ=environ,
         interpolate=field_info.interpolate,
     )
     # An unset variable resolves from the field default, which is what
@@ -389,6 +393,7 @@ def _resolve_default_value(
     interpolate: Callable[[str, Mapping[str, str]], str],
     dotenv_layer: DotenvLayer | None,
     read_environ: bool,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[Any, str | None]:
     """Resolve a defaulted field's value: default / factory, interpolation, coercion.
 
@@ -402,11 +407,11 @@ def _resolve_default_value(
     A literal str default is a template: its ${VAR} / ${VAR:-default}
     references resolve at load time through *interpolate*, the same entry
     point the .env file layer uses, against the fully merged dotfile layer over
-    os.environ — every merged key visible to every reference, unlike the file
-    layer's progressive merged-key order (with an empty layer when
-    read_dotfiles=False, or os.environ alone on a dictionary load where
-    dotenv_layer is None) — independent of the override knob.
-    read_environ=False excludes os.environ from this base too: the merged
+    the environment mapping — every merged key visible to every reference,
+    unlike the file layer's progressive merged-key order (with an empty layer
+    when read_dotfiles=False, or the environment alone on a dictionary load
+    where dotenv_layer is None) — independent of the override knob.
+    read_environ=False excludes the environment from this base too: the merged
     dotfile values when a layer was read, an empty mapping when none was (so
     references resolve to "" or the :- default). String defaults, including
     factory results, are coerced below for non-str field types. Other
@@ -428,7 +433,11 @@ def _resolve_default_value(
         interpolate: The ``${VAR}`` interpolator the load resolves templates
             with (`dotenvmodel.loading.interpolate_value` in production).
         dotenv_layer: The merged dotfile layer for this load, or None
-        read_environ: Whether the process environment backs interpolation
+        read_environ: Whether the environment mapping backs interpolation
+        environ: Mapping that stands in for ``os.environ``: an explicit
+            single-field lookup mapping, or None for the process environment.
+            Read for `${VAR}` references and layered under the dotfile values
+            exactly as ``os.environ`` is.
 
     Returns:
         The resolved value, plus the unresolved template when the value came
@@ -447,13 +456,15 @@ def _resolve_default_value(
         and isinstance(value, str)
         and "${" in value
     ):
-        # ChainMap gives the layer-over-environ lookup order without copying
-        # the process environment.
+        # ChainMap gives the layer-over-environment lookup order without
+        # copying the merged dotfile values, and the process environment is
+        # already mutable. An explicit mapping may be read-only (such as
+        # `types.MappingProxyType`), so only that mapping is copied to serve
+        # as the fallback.
         if read_environ:
+            env_base: MutableMapping[str, str] = os.environ if environ is None else dict(environ)
             base: Mapping[str, str] = (
-                ChainMap(dotenv_layer.values, os.environ)
-                if dotenv_layer is not None
-                else os.environ
+                ChainMap(dotenv_layer.values, env_base) if dotenv_layer is not None else env_base
             )
         else:
             base = dotenv_layer.values if dotenv_layer is not None else {}
@@ -529,6 +540,7 @@ def _process_field(
     dotenv_layer: DotenvLayer | None = None,
     override: bool = False,
     read_environ: bool,
+    environ: Mapping[str, str] | None = None,
     section_policies: SectionPolicies,
     parent_section_chain: tuple[type[DotEnvConfig], ...],
     section_ancestors: tuple[type[DotEnvConfig], ...],
@@ -575,6 +587,11 @@ def _process_field(
         read_environ: Whether the process environment is consulted as a
             value source, forwarded to nested `DotEnvConfig` fields and
             gating the string-default interpolation base.
+        environ: Mapping that stands in for ``os.environ``: the explicit
+            mapping a single-field lookup was given, or None for the process
+            environment. Only string-default templates read it here; nested
+            sections never receive it, because a single-field lookup resolves
+            a leaf of an already-selected section.
         section_policies: The policies resolved for the class being
             loaded. Supplies this field's own `strip` default — when
             `field_info.strip` is unset — and is forwarded as the parent
@@ -759,6 +776,7 @@ def _process_field(
             env_var_name,
             dotenv_layer=dotenv_layer,
             read_environ=read_environ,
+            environ=environ,
             interpolate=interpolate,
         )
         if _is_unloaded_section_instance(value, section_cls):
@@ -803,6 +821,7 @@ def _process_field(
             env_var_name,
             dotenv_layer=dotenv_layer,
             read_environ=read_environ,
+            environ=environ,
             interpolate=interpolate,
         )
     else:
@@ -923,6 +942,7 @@ def _process_field(
                 env_var_name,
                 dotenv_layer=dotenv_layer,
                 read_environ=read_environ,
+                environ=environ,
                 interpolate=interpolate,
             )
 
@@ -1454,6 +1474,10 @@ def _apply_overrides(
     cls = type(instance)
     fields = cls._fields
     leaf_keys, nested = partition_override_mapping(cls, overrides)
+    # Leaf hooks run before nested targets. Keep the original optional-section
+    # state so a hook that replaces an active section with None cannot make the
+    # nested walk mistake that structural replacement for inactive activation.
+    original_nested_values = {key: _bound_field_value(instance, key) for key in nested}
 
     policies = resolve_section_policies(cls, parent_policies)
     sources: dict[str, FieldSource] = dict(instance._field_sources or {})
@@ -1517,10 +1541,15 @@ def _apply_overrides(
             setattr(instance, key, None)
             changed = True
             continue
-        if optional and child is None and key in vars(instance):
-            # Only an explicit None binding means inactive. If an earlier leaf
-            # hook deleted the attribute, fall through to the structural check
-            # rather than silently recreating the section it removed.
+        if (
+            optional
+            and child is None
+            and key in vars(instance)
+            and original_nested_values[key] is None
+        ):
+            # Only a section that was inactive before this walk may activate.
+            # If an earlier leaf hook deleted or replaced the attribute, fall
+            # through to the structural check rather than silently recreating it.
             # Activating an inactive optional section materialises a fresh
             # loaded instance from its inherited policies, defaults, and
             # supplied overrides, without touching the source config. Its

@@ -39,6 +39,8 @@ from dotenvmodel.loading import (
     DotenvLayer,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
+    _validate_environ,
+    _validate_environ_conflict,
     read_env_files,
     resolve_bool,
     resolve_load_params,
@@ -300,11 +302,7 @@ def inspect_env_vars(
     _validate_environ(environ)
     _validate_dotenv_layer(dotenv_layer)
     _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
-    if read_environ is False and environ is not None:
-        raise ValueError(
-            "read_environ=False contradicts environ: nothing would be read from the "
-            "mapping. Omit one of them."
-        )
+    _validate_environ_conflict(read_environ, environ)
 
     roots = _materialize_configs(configs)
     if not roots:
@@ -566,29 +564,6 @@ def _validate_ignore_entries(raw: Iterable[str], name: str) -> tuple[str, ...]:
         if not item.strip():
             raise ValueError(f"{name} entries must be non-empty strings, got {item!r}")
     return entries
-
-
-def _validate_environ(environ: object) -> None:
-    """Reject an *environ* that is not a str-keyed mapping, without echoing values.
-
-    Keys are checked because `os.environb` is a real, plausible argument that
-    would otherwise fail deep inside the scope filter with a bytes/str error
-    that never mentions *environ*.
-    """
-    if environ is None:
-        return
-    if not isinstance(environ, Mapping):
-        # No repr: the caller may have handed over a mapping of real values,
-        # and this module must never put an environment value in a message.
-        raise TypeError(
-            f"environ must be a Mapping[str, str] or None, got {type(environ).__name__}"
-        )
-    for name in environ:
-        if not isinstance(name, str):
-            raise TypeError(
-                "environ keys must be str (use os.environ rather than os.environb), "
-                f"got {type(name).__name__}"
-            )
 
 
 def _materialize_configs(configs: Iterable[type[DotEnvConfig]]) -> tuple[type[DotEnvConfig], ...]:

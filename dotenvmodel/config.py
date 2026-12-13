@@ -56,6 +56,7 @@ from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
+    _interpolate,
     interpolate_value,
     read_env_files,
     resolve_load_params,
@@ -75,7 +76,7 @@ if TYPE_CHECKING:
 FieldSource = Literal["environ", "dotenv", "dict", "override", "default"]
 
 
-def _layer_for(params: LoadParams) -> DotenvLayer:
+def _layer_for(params: LoadParams, environ: Mapping[str, str] | None = None) -> DotenvLayer:
     """Read the merged dotfile layer for *params*.
 
     Shared by ``load()``, ``reload()``, and ``load_field()``: all resolve the
@@ -83,8 +84,25 @@ def _layer_for(params: LoadParams) -> DotenvLayer:
     surrounding logging and bookkeeping. ``read_env_files()`` owns the
     ``read_dotfiles=False`` case, returning an empty layer without probing
     the filesystem.
+
+    An explicit *environ* mapping is the `${VAR}` interpolation base in place
+    of the process environment, so a hermetic single-field lookup never reads
+    an ambient value through a dotfile reference. The cascade is read with
+    interpolation off and its pre-interpolation text is resolved against the
+    mapping here, which keeps ``values`` interpolated and ``raw_values``
+    exactly as the files wrote them.
     """
-    return read_env_files(params=params)
+    if environ is None:
+        return read_env_files(params=params)
+    layer = read_env_files(params=params, interpolate=False)
+    if not layer.raw_values:
+        return layer
+    return DotenvLayer(
+        values=_interpolate(layer.raw_values, environ=environ),
+        base_dir=layer.base_dir,
+        files=layer.files,
+        raw_values=layer.raw_values,
+    )
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -336,6 +354,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer: DotenvLayer | None = None,
         override: bool = False,
         read_environ: bool,
+        environ: Mapping[str, str] | None = None,
         section_policies: SectionPolicies,
         parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
@@ -366,6 +385,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             dotenv_layer=dotenv_layer,
             override=override,
             read_environ=read_environ,
+            environ=environ,
             section_policies=section_policies,
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
@@ -993,12 +1013,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         neither a `ValidationError` nor a `MultipleValidationErrors` propagates
         immediately rather than joining the aggregate.
 
-        Structural mistakes are rejected before the copy exists: an unknown key,
-        a dotted path, an environment variable name, a non-mapping nested
-        override, or an override that targets a nested section which is
-        deleted, replaced, or never loaded raises `TypeError` or `ValueError`
-        before anything is cloned or coerced, and never appears inside
-        `MultipleValidationErrors`.
+        Structural mistakes already present at call time are rejected before
+        the copy exists: an unknown key, a dotted path, an environment variable
+        name, a non-mapping nested override, or an override that targets a
+        nested section which is deleted, replaced, or never loaded raises
+        `TypeError` or `ValueError` before anything is cloned or coerced. A
+        leaf hook that subsequently deletes or replaces a targeted section
+        fails at that target with the same structural error. Neither kind
+        appears inside `MultipleValidationErrors`.
 
         Note:
             The copy is independent for its declared fields and for every nested
@@ -1224,6 +1246,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         load_local: bool | None = None,
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
+        environ: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
     ) -> Any:
@@ -1272,11 +1295,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         fields.
 
         Validate at the boundary before the schema walk or any I/O: a
-        non-`LoadParams` *params* or non-`DotenvLayer` *dotenv_layer* raises a
-        `TypeError` naming only the value's type, and an explicit
-        `read_dotfiles=False` together with a *dotenv_layer* raises
-        `ValueError` — that pair contradicts itself, because nothing would be
-        read from the layer.
+        non-`LoadParams` *params*, non-`DotenvLayer` *dotenv_layer*, or
+        non-`Mapping` *environ* raises a `TypeError` naming only the value's
+        type, and an explicit `read_dotfiles=False` together with a
+        *dotenv_layer* (or an explicit `read_environ=False` together with an
+        *environ* mapping) raises `ValueError`: each pair contradicts itself,
+        because nothing would be read from the supplied argument.
 
         With `require_explicit=True` the lookup refuses to fall back to the
         field's own default: an unset variable, or a blank value that would
@@ -1354,6 +1378,29 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 supplied layer wins over a recorded or ambient
                 `read_dotfiles=False`, because the snapshot is already in hand;
                 only an explicit `read_dotfiles=False` conflicts with it.
+            environ: A `Mapping[str, str]` to read instead of `os.environ` for
+                this lookup: the field's own value, the `${VAR}` base for
+                dotfile values, and the `${VAR}` base for a string default.
+                Nothing is read from the process environment as a value
+                source, so a test, a CLI, or a multi-tenant caller can resolve
+                one field hermetically, including with a read-only mapping
+                such as `types.MappingProxyType`, without mutating
+                `os.environ`. The mapping is a value source in its own right:
+                it wins over a `params=LoadParams(read_environ=False, ...)`
+                record and over `DOTENV_READ_ENVIRON`, while an explicit
+                `read_environ=False` alongside it raises `ValueError` because
+                nothing would be read from it. An empty mapping is still
+                explicit: no value falls back to `os.environ`. Field lookup
+                and interpolation stay exact-case on every platform. The
+                load-control knobs (`ENV`, the class's `env_selector_var`,
+                `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
+                `DOTENV_LOAD_LOCAL`) still resolve through
+                `resolve_load_params()` from the process environment, so pass
+                explicit knobs or a resolved *params* record for a fully
+                hermetic lookup. A supplied
+                *dotenv_layer* is never re-interpolated, so with a snapshot
+                the mapping only supplies the field lookup and string-default
+                interpolation.
             validate: Whether to enforce the field's built-in constraints
                 (default True). Custom hooks run either way, because they may
                 transform the value rather than only reject it.
@@ -1385,16 +1432,19 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Raises:
             TypeError: If *params* is not a `LoadParams` instance or None,
-                *dotenv_layer* is not a `DotenvLayer` or None, or
+                *dotenv_layer* is not a `DotenvLayer` or None, *environ* is not
+                a `Mapping` (or carries a non-`str` key or value), or
                 *require_explicit* is not a `bool`. The message names only the
                 offending type, never the value, so a mistyped record, layer,
-                or flag cannot leak a secret into a diagnostic.
+                mapping, or flag cannot leak a secret into a diagnostic.
             ValueError: If `field_name` is not a leaf field path of this schema
                 (an unknown name, an environment variable name, or a nested
                 section container), if `env` contains invalid characters, if
-                the config tree contains a cyclic nested section, or if an
+                the config tree contains a cyclic nested section, if an
                 explicit `read_dotfiles=False` is combined with a
-                *dotenv_layer*. The path check runs before any dotfile is read.
+                *dotenv_layer*, or if an explicit `read_environ=False` is
+                combined with *environ*. The path and argument checks run
+                before any dotfile is read.
             MissingFieldError: If the field is required and no source supplies
                 it, or if `require_explicit=True` and the only available value
                 is the field's own default.
@@ -1429,6 +1479,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             level = AppConfig.load_field("log_level")
             port = AppConfig.load_field("db.port")
 
+            # Hermetic: this mapping is the whole environment for the lookup.
+            port = AppConfig.load_field(
+                "db.port", read_dotfiles=False, environ={"APP_DB_PORT": "6543"}
+            )
+
             # One cascade snapshot, reused across every field.
             # Pass `env_selector_var=AppConfig.env_selector_var` when omitting `env`.
             from dotenvmodel import read_env_files, resolve_load_params
@@ -1459,6 +1514,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
             params=params,
             dotenv_layer=dotenv_layer,
+            environ=environ,
             validate=validate,
             require_explicit=require_explicit,
             method_name="load_field",
@@ -1478,6 +1534,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         load_local: bool | None = None,
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
+        environ: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
     ) -> tuple[Any, FieldSource]:
@@ -1507,6 +1564,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `resolve_load_params(..., env_selector_var=cls.env_selector_var)`.
             dotenv_layer: Same as `load_field()` — pair with `params` via
                 `read_env_files(params=params)`; consumed verbatim.
+            environ: Same as `load_field()` — a value from the mapping reports
+                `"environ"`, exactly as a process-environment value does.
             validate: Same as `load_field()`.
             require_explicit: Same as `load_field()` — guarantee the value does
                 not come from the field's own default (`source != "default"`).
@@ -1516,12 +1575,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             it: `"environ"`, `"dotenv"`, or `"default"`.
 
         Raises:
-            TypeError: If *params*, *dotenv_layer*, or *require_explicit* has
-                the wrong type; the message names only the offending type.
+            TypeError: If *params*, *dotenv_layer*, *environ*, or
+                *require_explicit* has the wrong type; the message names only
+                the offending type.
             ValueError: If `field_name` is not a leaf field path, `env`
                 contains invalid characters, the config tree contains a cyclic
-                nested section, or an explicit `read_dotfiles=False` is
-                combined with *dotenv_layer*.
+                nested section, an explicit `read_dotfiles=False` is combined
+                with *dotenv_layer*, or an explicit `read_environ=False` is
+                combined with *environ*.
             MissingFieldError: If the field is required and unset, or if
                 `require_explicit=True` and only the field's own default is
                 available.
@@ -1544,6 +1605,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
             # Fail fast instead of falling back to a default.
             port, _ = AppConfig.load_field_with_source("db.port", require_explicit=True)
+
+            # Provenance from a hermetic mapping: source is "environ".
+            port, source = AppConfig.load_field_with_source(
+                "db.port", read_dotfiles=False, environ={"APP_DB_PORT": "6543"}
+            )
             ```
 
         See Also:
@@ -1562,6 +1628,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
             params=params,
             dotenv_layer=dotenv_layer,
+            environ=environ,
             validate=validate,
             require_explicit=require_explicit,
             method_name="load_field_with_source",
@@ -1580,6 +1647,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         load_local: bool | None = None,
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
+        environ: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
         method_name: str = "load_field",
@@ -1605,6 +1673,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
             params=params,
             dotenv_layer=dotenv_layer,
+            environ=environ,
             validate=validate,
             require_explicit=require_explicit,
             method_name=method_name,

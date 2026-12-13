@@ -2334,6 +2334,29 @@ class TestErrorAggregation:
 
         assert config.pool is None
 
+    def test_optional_section_replaced_by_an_earlier_override_hook_fails_structurally(
+        self,
+    ) -> None:
+        class MutatingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REPLACING_OPTIONAL_"
+            drop: bool = Field(default=False)
+            pool: OptionalPool | None = Field(default=None)
+
+            @field_validator("drop")
+            def replace_the_section(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.pool = None
+                return value
+
+        config = MutatingRoot.load_from_dict({"OVR_ERRORS_POOL_SIZE": "4"})
+        assert config.pool is not None
+
+        with pytest.raises(ValueError, match=r"nested section 'pool'.*NoneType"):
+            config.with_overrides({"drop": True, "pool": {"size": 8}})
+
+        assert config.pool is not None
+        assert config.pool.size == 4
+
     def test_section_deleted_by_an_earlier_override_hook_fails_structurally(self) -> None:
         class MutatingRoot(DotEnvConfig):
             env_prefix = "OVR_ERRORS_MUTATING_"

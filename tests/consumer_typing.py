@@ -106,6 +106,18 @@ def load_from_any_mapping(values: Mapping[str, str]) -> Settings:
     return Settings.load_from_dict(values)
 
 
+def single_field_from_mapping(values: Mapping[str, str]) -> tuple[str, FieldSource]:
+    """One hermetic single-field lookup against a caller-supplied mapping."""
+    value, source = Settings.load_field_with_source("mode", environ=values, read_dotfiles=False)
+    return str(value), source
+
+
+def single_field_from_read_only_mapping() -> str:
+    """A read-only `MappingProxyType` supplies the environment for one lookup."""
+    environ = MappingProxyType({"CONSUMER_MODE": "prod"})
+    return str(Settings.load_field("mode", environ=environ, read_dotfiles=False))
+
+
 def load_with_dotfiles_from_cwd() -> Settings:
     """The helper's directory and absent-knob arguments, as documented."""
     with isolated_env(Settings, read_dotfiles=True, load_local=None, env_dir=Path(".")):

@@ -17,7 +17,7 @@ environment, proving the surfaces agree and stay secret-safe.
 
 import dataclasses
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1204,6 +1204,28 @@ class TestInputValidation:
                 env_dir=tmp_path / "missing",
                 environ={key: "1"},  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
+
+    def test_environ_values_are_not_inspected(self, tmp_path: Path) -> None:
+        """The scan reports names only, so it must not read values at all."""
+
+        class NamesOnlyMapping(Mapping[str, object]):
+            def __iter__(self) -> Iterator[str]:
+                return iter(("APP_PORT",))
+
+            def __len__(self) -> int:
+                return 1
+
+            def __getitem__(self, key: str) -> object:
+                raise AssertionError(f"a names-only scan read {key}")
+
+        report = inspect_env_vars(
+            [_AppConfig],
+            env_dir=tmp_path / "missing",
+            read_dotfiles=False,
+            environ=NamesOnlyMapping(),  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+        )
+
+        assert report.recognized == ("APP_PORT",)
 
     def test_non_layer_dotenv_layer_is_rejected_without_echoing_values(
         self, tmp_path: Path

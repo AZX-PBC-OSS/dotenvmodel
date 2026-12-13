@@ -247,9 +247,8 @@ def _empty_layer(base_dir: Path) -> DotenvLayer:
 
     The shape both absent-dotfile paths return: `read_env_files()` with
     `read_dotfiles=False` and `read_env_file(..., missing_ok=True)` for a
-    missing file. `DotenvLayer` declares both fields as `dict[str, str]`, and
-    `config.py` hands `values` to `collections.ChainMap`, so an empty dict —
-    not an immutable mapping proxy — is the correct empty value.
+    missing file. `DotenvLayer` declares both fields as `dict[str, str]`, so an
+    empty dict — not an immutable mapping proxy — is the correct empty value.
     """
     empty: dict[str, str] = {}
     return DotenvLayer(values=empty, base_dir=base_dir, files=(), raw_values=empty)
@@ -301,6 +300,61 @@ def _validate_dotenv_layer_conflict(
         raise ValueError(
             "read_dotfiles=False contradicts dotenv_layer: nothing would be read from "
             "the layer. Omit one of them."
+        )
+
+
+def _validate_environ(environ: object, *, check_values: bool = False) -> None:
+    """Reject an *environ* that is not a str-keyed mapping, without echoing values.
+
+    Shared by `DotEnvConfig.load_field()` / `load_field_with_source()` and
+    `find_unknown_env_vars()` / `inspect_env_vars()`. Keys are always checked
+    because `os.environb` is a real, plausible argument that would otherwise
+    fail deep inside the lookup with a bytes/str error that never mentions
+    *environ*. Values are checked only when *check_values* is set: the two
+    single-field entry points read them, while a diagnostics scan reports names
+    only and must never touch a value it does not report.
+
+    Raises:
+        TypeError: If *environ* is neither a `Mapping` nor None, a key is not a
+            `str`, or (with *check_values*) a value is not a `str`. The message
+            names only the offending type: the caller may have handed over a
+            mapping of real environment values.
+    """
+    if environ is None:
+        return
+    if not isinstance(environ, Mapping):
+        # No repr: the caller may have handed over a mapping of real values,
+        # and this module must never put an environment value in a message.
+        raise TypeError(
+            f"environ must be a Mapping[str, str] or None, got {type(environ).__name__}"
+        )
+    for name in environ:
+        if not isinstance(name, str):
+            raise TypeError(
+                "environ keys must be str (use os.environ rather than os.environb), "
+                f"got {type(name).__name__}"
+            )
+        if not check_values:
+            continue
+        value = environ[name]
+        if not isinstance(value, str):
+            raise TypeError(f"environ values must be str, got {type(value).__name__}")
+
+
+def _validate_environ_conflict(
+    read_environ: bool | None, environ: Mapping[str, str] | None
+) -> None:
+    """Reject an explicit ``read_environ=False`` paired with an *environ* mapping.
+
+    Shared by `DotEnvConfig._load_field()` and `find_unknown_env_vars()`:
+    explicit ``False`` contradicts a supplied mapping because nothing would be
+    read from it, whereas a recorded or ambient ``False`` yields to the mapping
+    because an explicit mapping is a value source in its own right.
+    """
+    if read_environ is False and environ is not None:
+        raise ValueError(
+            "read_environ=False contradicts environ: nothing would be read from the "
+            "mapping. Omit one of them."
         )
 
 
