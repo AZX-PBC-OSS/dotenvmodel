@@ -11,11 +11,15 @@ that preserve concrete-subclass typing (``Self``); this module operates on
 plain ``type[DotEnvConfig]`` / ``DotEnvConfig`` and is not part of the
 package's public API.
 
-The cached instance is stored as a private class attribute
-(``_cached_instance``) on each config subclass's own ``__dict__`` rather than
-in a module-level registry.  This ties the cache lifetime to the class object:
-when nothing else references the class, both the class and its cached instance
-become collectible together.
+The cached state is stored as a single private class attribute
+(``_cached_entry``) on each config subclass's own ``__dict__`` — one frozen
+``_CacheEntry`` record holding the instance and its expiry deadline —
+rather than in a module-level registry. Keeping the whole record in one slot
+lets lock-free readers observe a consistent snapshot: no reader can see the
+instance from one cache generation and the expiry metadata from another.
+This also ties the cache lifetime to the class object: when nothing else
+references the class, the class and its cached instance become collectible
+together.
 
 Thread safety:
     A module-level ``threading.RLock`` guards the double-checked-locking
@@ -59,6 +63,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -74,9 +79,52 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(LOGGER_NAME)
 
-_CACHED_ATTR = "_cached_instance"
+_CACHED_ATTR = "_cached_entry"
 _cache_lock = threading.RLock()
 _loading_local = threading.local()
+
+
+@dataclass(frozen=True, slots=True)
+class _CacheEntry:
+    """One config class's cached state, replaced atomically as a whole.
+
+    ``instance`` is the cached singleton; ``expires_at`` is a
+    ``time.monotonic()`` deadline (``None`` = never expires). Storing both in
+    one immutable record lets lock-free readers on ``cls.__dict__`` never
+    observe torn state across a cache replacement.
+    """
+
+    instance: DotEnvConfig
+    expires_at: float | None = None
+
+
+# Internal raw-entry primitives: the storage layer that owns the
+# ``_CacheEntry`` slot. The live probes below (``get_cached`` / ``has_cached``)
+# unwrap the record for callers that only care about the instance; locked
+# save/clear/restore operations use these to preserve whole records.
+
+
+def _get_raw_entry(cls: type[DotEnvConfig]) -> _CacheEntry | None:
+    """Return *cls*'s own raw cache entry, or ``None`` when its cache is cold.
+
+    Reads ``cls.__dict__`` (not ``getattr``) so that only an entry set directly
+    on *cls* — not one inherited from a parent class via the MRO — counts.
+    """
+    return cast("_CacheEntry | None", cls.__dict__.get(_CACHED_ATTR))
+
+
+def _has_raw_entry(cls: type[DotEnvConfig]) -> bool:
+    """Return ``True`` if *cls* has its own cache entry in ``__dict__``."""
+    return _CACHED_ATTR in cls.__dict__
+
+
+def _set_raw_entry(cls: type[DotEnvConfig], entry: _CacheEntry) -> None:
+    """Store *entry* as *cls*'s own cache entry.
+
+    This is an unlocked primitive — callers are responsible for acquiring
+    ``_cache_lock`` when thread-safety is required.
+    """
+    setattr(cls, _CACHED_ATTR, entry)
 
 
 def _get_loading_set() -> set[type[DotEnvConfig]]:
@@ -99,25 +147,27 @@ def _get_loading_set() -> set[type[DotEnvConfig]]:
 def get_cached(cls: type[DotEnvConfig]) -> DotEnvConfig | None:
     """Return the cached instance stored in *cls*'s own ``__dict__``, or ``None``.
 
-    Reads ``cls.__dict__`` (not ``getattr``) so that only an entry set
-    directly on *cls* — not one inherited from a parent class via the MRO —
-    is considered a cache hit.
+    Unwraps the raw ``_CacheEntry`` record; only an entry set directly on
+    *cls* — not one inherited from a parent class via the MRO — is considered
+    a cache hit.
     """
-    return cls.__dict__.get(_CACHED_ATTR)
+    entry = _get_raw_entry(cls)
+    return entry.instance if entry is not None else None
 
 
 def has_cached(cls: type[DotEnvConfig]) -> bool:
-    """Return ``True`` if *cls* has its own ``_cached_instance`` entry in ``__dict__``."""
-    return _CACHED_ATTR in cls.__dict__
+    """Return ``True`` if *cls* has its own cache entry in ``__dict__``."""
+    return _has_raw_entry(cls)
 
 
 def set_cached(cls: type[DotEnvConfig], instance: DotEnvConfig) -> None:
     """Store *instance* as the cached singleton on *cls*.
 
-    This is an unlocked primitive — callers are responsible for acquiring
+    The entry is written with no expiry deadline (never expires). This is an
+    unlocked primitive — callers are responsible for acquiring
     ``_cache_lock`` when thread-safety is required.
     """
-    setattr(cls, _CACHED_ATTR, instance)
+    _set_raw_entry(cls, _CacheEntry(instance))
 
 
 def _reject_in_flight(cls: type[DotEnvConfig], operation: str, consequence: str) -> None:
@@ -157,7 +207,7 @@ def clear_cached(cls: type[DotEnvConfig]) -> None:
         "finishes instead.",
     )
     with _cache_lock:
-        if has_cached(cls):
+        if _has_raw_entry(cls):
             delattr(cls, _CACHED_ATTR)
 
 
@@ -345,12 +395,13 @@ def acquire_cached(
 def begin_override(
     cls: type[DotEnvConfig],
     instance: DotEnvConfig,
-) -> tuple[bool, DotEnvConfig | None]:
+) -> tuple[bool, _CacheEntry | None]:
     """Save the current cached state on *cls* and install *instance* as the override.
 
     Returns ``(had_cached, previous)`` so the caller can restore the exact
-    pre-override state via :func:`end_override`. Acquires ``_cache_lock``
-    internally.
+    pre-override state via :func:`end_override`. The saved record is the
+    whole raw ``_CacheEntry`` (or the cold-cache ``None``), not just an
+    instance. Acquires ``_cache_lock`` internally.
 
     Raises:
         RuntimeError: If called for *cls* from within that class's own
@@ -368,22 +419,23 @@ def begin_override(
         "finishes instead.",
     )
     with _cache_lock:
-        had_cached = has_cached(cls)
-        previous = get_cached(cls)
-        set_cached(cls, instance)
+        had_cached = _has_raw_entry(cls)
+        previous = _get_raw_entry(cls)
+        _set_raw_entry(cls, _CacheEntry(instance))
     return had_cached, previous
 
 
 def end_override(
     cls: type[DotEnvConfig],
     had_cached: bool,
-    previous: DotEnvConfig | None,
+    previous: _CacheEntry | None,
 ) -> None:
     """Restore the cached state saved by :func:`begin_override`.
 
-    If *had_cached* is ``True``, *previous* is restored. If *had_cached* is
-    ``False`` and *cls* now has its own entry (e.g. a concurrent ``cached()``
-    call set one), the entry is removed. Acquires ``_cache_lock`` internally.
+    If *had_cached* is ``True``, the whole raw entry *previous* is restored.
+    If *had_cached* is ``False`` and *cls* now has its own entry (e.g. a
+    concurrent ``cached()`` call set one), the entry is removed. Acquires
+    ``_cache_lock`` internally.
 
     No same-class loading guard here by design: via ``cached_override()`` this
     only runs after a successful :func:`begin_override`, which already
@@ -391,15 +443,16 @@ def end_override(
     """
     with _cache_lock:
         if had_cached:
-            set_cached(cls, cast("DotEnvConfig", previous))
-        elif has_cached(cls):
+            _set_raw_entry(cls, cast("_CacheEntry", previous))
+        elif _has_raw_entry(cls):
             delattr(cls, _CACHED_ATTR)
 
 
-# One class's pre-isolation cache: the instance it held, or ``None`` when its
-# cache was cold. Pairing the class with the entry lets :func:`end_isolation`
-# reproduce the exact earlier state, including "was cold", from one value.
-type CachedEntry = tuple[type[DotEnvConfig], DotEnvConfig | None]
+# One class's pre-isolation cache: the raw ``_CacheEntry`` it held, or
+# ``None`` when its cache was cold. Pairing the class with the entry lets
+# :func:`end_isolation` reproduce the exact earlier state, including
+# "was cold", from one value.
+type CachedEntry = tuple[type[DotEnvConfig], _CacheEntry | None]
 
 
 def begin_isolation(classes: Iterable[type[DotEnvConfig]]) -> tuple[CachedEntry, ...]:
@@ -418,7 +471,8 @@ def begin_isolation(classes: Iterable[type[DotEnvConfig]]) -> tuple[CachedEntry,
 
     Returns:
         One ``(cls, previous)`` entry per distinct class, in first-seen order.
-        ``previous`` is ``None`` when the cache was cold.
+        ``previous`` is the raw ``_CacheEntry`` that was present, or ``None``
+        when the cache was cold.
 
     Raises:
         RuntimeError: If called for any of *classes* from within that class's
@@ -437,9 +491,9 @@ def begin_isolation(classes: Iterable[type[DotEnvConfig]]) -> tuple[CachedEntry,
             "load finishes instead.",
         )
     with _cache_lock:
-        entries: tuple[CachedEntry, ...] = tuple((cls, get_cached(cls)) for cls in wanted)
+        entries: tuple[CachedEntry, ...] = tuple((cls, _get_raw_entry(cls)) for cls in wanted)
         for cls in wanted:
-            if has_cached(cls):
+            if _has_raw_entry(cls):
                 delattr(cls, _CACHED_ATTR)
     return entries
 
@@ -461,7 +515,7 @@ def end_isolation(entries: Iterable[CachedEntry]) -> None:
     with _cache_lock:
         for cls, previous in entries:
             if previous is None:
-                if has_cached(cls):
+                if _has_raw_entry(cls):
                     delattr(cls, _CACHED_ATTR)
             else:
-                set_cached(cls, previous)
+                _set_raw_entry(cls, previous)

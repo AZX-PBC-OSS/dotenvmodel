@@ -44,6 +44,11 @@ from dotenvmodel._staging import (
     _commit_staged_state,
 )
 from dotenvmodel.caching import (
+    # _CacheEntry must be importable at runtime: the inherited
+    # `_cached_entry: ClassVar["_CacheEntry | None"]` annotation is resolved
+    # by typing.get_type_hints() on DotEnvConfig and every subclass, which
+    # would raise NameError if the name lived only under TYPE_CHECKING.
+    _CacheEntry,
     acquire_cached,
     begin_override,
     clear_cached,
@@ -302,7 +307,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # class-body default (an irreversible process-wide mutation). The
     # annotation alone gives type checkers the declaration without a runtime
     # entry; per-subclass entries are set by the caching module.
-    _cached_instance: ClassVar["DotEnvConfig | None"]
+    _cached_entry: ClassVar["_CacheEntry | None"]
     # Class-level knobs: class state, never environment-backed fields. A
     # subclass overrides one with an unannotated assignment or a matching
     # `ClassVar[...]`; the metaclass's `_CLASS_SETTINGS` keeps both spellings

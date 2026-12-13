@@ -136,14 +136,14 @@ def _snapshot_and_restore_environ() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _restore_cached_state() -> Iterator[None]:
-    """Snapshot and restore ``_cached_instance`` on DotEnvConfig and every subclass.
+    """Snapshot and restore ``_cached_entry`` on DotEnvConfig and every subclass.
 
     Function-scoped (autouse) because cached state must be restored after
     every single test — a session-scoped fixture would allow one test's
     cached instance to leak into the next.
 
     At setup, walks ``DotEnvConfig`` itself and every alive subclass and
-    records which ones have their *own* ``_cached_instance`` entry in
+    records which ones have their *own* ``_cached_entry`` entry in
     ``cls.__dict__`` (not inherited) and what the value is. At teardown,
     restores the exact pre-test state: classes that had an entry get it
     restored; classes discovered after the test that have an entry but did
@@ -161,7 +161,7 @@ def _restore_cached_state() -> Iterator[None]:
 
 
 def _snapshot_and_restore_cached_state() -> Iterator[None]:
-    """Generator that snapshots/restores ``_cached_instance`` on the base class and all subclasses.
+    """Generator that snapshots/restores ``_cached_entry`` on the base class and all subclasses.
 
     This is the underlying logic for :func:`_restore_cached_state`, extracted
     as a plain (non-fixture) generator so it can also be driven manually in

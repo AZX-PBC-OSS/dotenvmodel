@@ -6,6 +6,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import typing
 from pathlib import Path
 from typing import assert_type
 
@@ -21,10 +22,10 @@ from dotenvmodel import (
     ValidationError,
     ValidatorContext,
 )
-from dotenvmodel.caching import has_cached
+from dotenvmodel.caching import _CacheEntry, has_cached
 
 # A project-wide autouse fixture in tests/conftest.py snapshots and restores
-# _cached_instance on every alive DotEnvConfig subclass after each test.
+# _cached_entry on every alive DotEnvConfig subclass after each test.
 # For THIS file, the fixture is belt-and-suspenders: every test defines its
 # own locally-scoped subclass, so when the test function returns, the class
 # object becomes unreachable and both the class and its cached instance are
@@ -720,6 +721,28 @@ class TestCached:
         # Exiting the outer override restores the pre-existing instance.
         assert Config.cached() is original
 
+    def test_nested_cached_override_restores_exact_cache_entries(self) -> None:
+        """Nested overrides restore each prior record without dropping its deadline."""
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="cached")
+
+        original_entry = _CacheEntry(instance=Config.cached(), expires_at=123.0)
+        Config._cached_entry = original_entry
+        override_a = Config.load_from_dict({"VALUE": "override_a"})
+        override_b = Config.load_from_dict({"VALUE": "override_b"})
+
+        with Config.cached_override(override_a):
+            outer_entry = Config.__dict__["_cached_entry"]
+            assert outer_entry.instance is override_a
+            assert outer_entry.expires_at is None
+            with Config.cached_override(override_b):
+                assert Config.cached() is override_b
+            assert Config.__dict__["_cached_entry"] is outer_entry
+
+        assert Config.__dict__["_cached_entry"] is original_entry
+        assert Config.cached() is original_entry.instance
+
     def test_nested_cached_override_cold_start_leaves_cache_cold(self, monkeypatch) -> None:
         """Nested overrides on a cold cache leave it cold; the next cached() loads fresh."""
 
@@ -1139,14 +1162,14 @@ class TestCachedStateFixture:
     block to run teardown even when the test body raises.
     """
 
-    def test_cached_instance_excluded_from_get_fields(self) -> None:
-        """``_cached_instance`` is not swept into ``get_fields()`` by the metaclass."""
+    def test_cached_entry_excluded_from_get_fields(self) -> None:
+        """``_cached_entry`` is not swept into ``get_fields()`` by the metaclass."""
 
         class Config(DotEnvConfig):
             value: str = Field(default="x")
 
         fields = Config.get_fields()
-        assert "_cached_instance" not in fields
+        assert "_cached_entry" not in fields
         assert "_loaded" not in fields
         assert "_load_params" not in fields
 
@@ -1161,12 +1184,12 @@ class TestCachedStateFixture:
         next(gen)  # setup — snapshot taken (Config has no cached entry)
 
         Config.cached()
-        assert "_cached_instance" in Config.__dict__
+        assert "_cached_entry" in Config.__dict__
 
         with pytest.raises(StopIteration):
             next(gen)  # teardown
 
-        assert "_cached_instance" not in Config.__dict__
+        assert "_cached_entry" not in Config.__dict__
 
     def test_fixture_restores_previous_cached_value(self) -> None:
         """The fixture restores a pre-existing cached value after the test."""
@@ -1178,16 +1201,16 @@ class TestCachedStateFixture:
         original = Config.cached()
 
         gen = _snapshot_and_restore_cached_state()
-        next(gen)  # setup — snapshot records Config._cached_instance = original
+        next(gen)  # setup — snapshot records Config's cached entry
 
         override = Config.load_from_dict({"VALUE": "override"})
-        Config._cached_instance = override
-        assert Config.__dict__["_cached_instance"] is override
+        Config._cached_entry = _CacheEntry(instance=override)
+        assert Config.__dict__["_cached_entry"].instance is override
 
         with pytest.raises(StopIteration):
             next(gen)  # teardown
 
-        assert Config.__dict__["_cached_instance"] is original
+        assert Config.__dict__["_cached_entry"].instance is original
 
     def test_fixture_restores_even_when_test_raises(self) -> None:
         """The fixture's teardown runs and restores state even when the test body raises.
@@ -1205,7 +1228,7 @@ class TestCachedStateFixture:
         next(gen)  # setup
 
         Config.cached()
-        assert "_cached_instance" in Config.__dict__
+        assert "_cached_entry" in Config.__dict__
 
         try:
             try:
@@ -1216,31 +1239,46 @@ class TestCachedStateFixture:
         except RuntimeError:
             pass  # expected — the simulated test failure
 
-        assert "_cached_instance" not in Config.__dict__
+        assert "_cached_entry" not in Config.__dict__
 
     def test_fixture_removes_base_class_entry_added_after_setup(self) -> None:
-        """The fixture removes a ``_cached_instance`` entry added to DotEnvConfig itself mid-test."""
+        """The fixture removes a ``_cached_entry`` entry added to DotEnvConfig itself mid-test."""
         from tests.conftest import _snapshot_and_restore_cached_state
 
-        assert "_cached_instance" not in DotEnvConfig.__dict__  # precondition
+        assert "_cached_entry" not in DotEnvConfig.__dict__  # precondition
 
         gen = _snapshot_and_restore_cached_state()
         next(gen)  # setup — base class has no entry in the snapshot
 
         try:
             sentinel = DotEnvConfig()
-            DotEnvConfig._cached_instance = sentinel
-            assert DotEnvConfig.__dict__["_cached_instance"] is sentinel
+            DotEnvConfig._cached_entry = _CacheEntry(instance=sentinel)
+            assert DotEnvConfig.__dict__["_cached_entry"].instance is sentinel
 
             with pytest.raises(StopIteration):
                 next(gen)  # teardown
 
-            assert "_cached_instance" not in DotEnvConfig.__dict__
+            assert "_cached_entry" not in DotEnvConfig.__dict__
         finally:
             # These tests mutate DotEnvConfig itself — never poison the base
             # class for later tests, even if this one fails.
-            if "_cached_instance" in DotEnvConfig.__dict__:
-                delattr(DotEnvConfig, "_cached_instance")
+            if "_cached_entry" in DotEnvConfig.__dict__:
+                delattr(DotEnvConfig, "_cached_entry")
+
+    def test_type_hints_resolve_on_base_and_subclasses(self) -> None:
+        """``typing.get_type_hints()`` works on DotEnvConfig and user subclasses.
+
+        The ``_cached_entry`` bare ClassVar annotation is inherited by every
+        subclass, so a name it references that is not importable at runtime
+        breaks standard introspection for every consumer config class.
+        """
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+        base_hints = typing.get_type_hints(DotEnvConfig)
+        assert "_cached_entry" in base_hints
+        assert typing.get_type_hints(Config)["value"] is str
 
     def test_fixture_restores_base_class_entry_present_before_setup(self) -> None:
         """The fixture restores a pre-existing base-class entry that was changed mid-test."""
@@ -1249,23 +1287,23 @@ class TestCachedStateFixture:
         original = DotEnvConfig()
         replacement = DotEnvConfig()
 
-        DotEnvConfig._cached_instance = original
+        DotEnvConfig._cached_entry = _CacheEntry(instance=original)
         try:
             gen = _snapshot_and_restore_cached_state()
             next(gen)  # setup — snapshot records base entry = original
 
-            DotEnvConfig._cached_instance = replacement
-            assert DotEnvConfig.__dict__["_cached_instance"] is replacement
+            DotEnvConfig._cached_entry = _CacheEntry(instance=replacement)
+            assert DotEnvConfig.__dict__["_cached_entry"].instance is replacement
 
             with pytest.raises(StopIteration):
                 next(gen)  # teardown
 
-            assert DotEnvConfig.__dict__["_cached_instance"] is original
+            assert DotEnvConfig.__dict__["_cached_entry"].instance is original
         finally:
             # The base class had no entry before this test — remove whatever
             # remains so later tests are not poisoned.
-            if "_cached_instance" in DotEnvConfig.__dict__:
-                delattr(DotEnvConfig, "_cached_instance")
+            if "_cached_entry" in DotEnvConfig.__dict__:
+                delattr(DotEnvConfig, "_cached_entry")
 
 
 # Child programs for the deadlock regression tests. Each is self-contained:
@@ -1328,7 +1366,7 @@ _CHILD_CROSS_CLASS_RESET = textwrap.dedent(
 
 
     ConfigA.cached()
-    assert not ConfigB.__dict__.get("_cached_instance")
+    assert not ConfigB.__dict__.get("_cached_entry")
     print("CHILD_OK")
     """
 )
