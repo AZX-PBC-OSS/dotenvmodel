@@ -1245,6 +1245,27 @@ class TestPathOptionDeclaration:
         with pytest.raises(TypeError, match="supported Path-containing annotation"):
             _config_class(field_type, Field(resolve_relative_to="env_dir"))
 
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(Literal["declaration-secret"], id="literal"),
+            pytest.param(Json[Literal["declaration-secret"]], id="json-literal"),
+        ],
+    )
+    def test_sensitive_unsupported_annotation_does_not_leak_values(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation") as exc_info:
+            _config_class(field_type, Field(require_file=True, sensitive=True))
+
+        assert "declaration-secret" not in str(exc_info.value)
+
+    def test_type_derived_sensitive_annotation_does_not_leak_literal_values(self) -> None:
+        field_type = tuple[Literal["declaration-secret"], SecretStr]
+
+        with pytest.raises(TypeError, match="supported Path-containing annotation") as exc_info:
+            _config_class(field_type, Field(require_file=True))
+
+        assert "declaration-secret" not in str(exc_info.value)
+
     def test_declaration_tolerates_an_alias_it_cannot_expand(self) -> None:
         """A cyclic alias is a load-time error, not a class-definition one."""
         namespace: dict[str, Any] = {}

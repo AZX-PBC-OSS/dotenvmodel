@@ -578,7 +578,14 @@ def _reject_path_options_on_non_path_types(
             ]
             + ([f"resolve_relative_to={field_info.resolve_relative_to!r}"] if anchored else [])
         )
-        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        # An annotation can carry Literal values, including through a runtime
+        # Json[...] class name. Never stringify one on a sensitive field: those
+        # values are declaration data, but they are still secrets to redact.
+        rendered_type = (
+            "<sensitive>"
+            if field_info.sensitive or contains_sensitive_type(resolved_type)
+            else (field_type.__name__ if inspect.isclass(field_type) else str(field_type))
+        )
         raise TypeError(
             f"{class_name}.{field_name} declares {declared}, but its type "
             f"{rendered_type} is not a supported Path-containing annotation; "

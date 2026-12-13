@@ -3,10 +3,11 @@
 A literal ``Field(default=[...])`` (or a bare mutable class attr wrapped by the
 metaclass) is deep-copied on every ``load()``, so instances never share default
 objects. ``default_factory`` is invoked on every load and its result is handed
-out as-is (never copied); a factory returning a shared object keeps that object
-shared. A collection whose annotation holds ``Path`` elements is the one
-exception: while an active path option applies it is rebuilt so the elements can be finalized
-without writing into the factory's object or into ``FieldInfo.default``.
+out as-is; a factory returning a shared object keeps that object shared.
+During default resolution, a scalar ``Path`` is finalized when its options
+apply, and a collection whose annotation holds ``Path`` elements is rebuilt
+while an active path option applies, without writing into the factory's object
+or into ``FieldInfo.default``.
 """
 
 import threading

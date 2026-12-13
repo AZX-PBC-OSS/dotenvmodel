@@ -1238,16 +1238,16 @@ class FieldInfo:
         holding state ``copy.deepcopy`` cannot handle (a lock, a socket)
         raises here; use ``default_factory`` for such values. Immutable
         defaults are returned as-is. ``default_factory`` is invoked on
-        every load and its result is handed out as-is, never copied: if
-        the factory returns a shared object, that object stays shared.
-
-        The one exception is a collection whose annotation holds ``Path``
-        elements while an active path option applies (``resolve_path``, ``require_exists``,
-        ``require_file``, or ``require_dir``; ``resolve_relative_to="env_dir"``
-        implies ``resolve_path``): default resolution rebuilds the
-        container so the elements can be finalized without writing to the
-        factory's object or to ``default`` itself. A value with every path
-        option turned off is still handed out as-is.
+        every load and its result is normally handed out as-is: if the
+        factory returns a shared object, that object stays shared. During
+        default resolution, a scalar ``Path`` is finalized when its options
+        apply, and a collection whose annotation holds ``Path`` elements is
+        rebuilt while an active path option applies (``resolve_path``,
+        ``require_exists``, ``require_file``, or ``require_dir``;
+        ``resolve_relative_to="env_dir"`` implies ``resolve_path``). This
+        finalizes the elements without writing to the factory's object or to
+        ``default`` itself. A value with every path option turned off is still
+        handed out as-is.
         """
         if self.default_factory is not None:
             return self.default_factory()
@@ -1389,13 +1389,14 @@ def Field(
           deep-copies them — but `default_factory` avoids that per-load
           copy cost
         - `default_factory` is invoked on every load and its result is
-          handed out as-is, never copied — construct new values inside
-          the factory; a factory returning a shared object keeps it shared.
-          The one exception is a collection whose annotation holds `Path`
-          elements while an active path option applies: default resolution rebuilds that
-          container to finalize the elements without writing to the factory's
-          object. See the `resolve_path` / `require_exists` / `require_file`
-          / `require_dir` / `resolve_relative_to` arguments.
+          normally handed out as-is. Construct new values inside the
+          factory; a factory returning a shared object keeps it shared.
+          During default resolution, a scalar `Path` is finalized when its
+          options apply, and a collection whose annotation holds `Path`
+          elements is rebuilt while an active path option applies, without
+          writing to the factory's object. See the `resolve_path` /
+          `require_exists` / `require_file` / `require_dir` /
+          `resolve_relative_to` arguments.
 
     Args:
         default: Default value if environment variable not set. Omit for
@@ -1409,8 +1410,8 @@ def Field(
         default_factory: Callable that returns a default value. Prefer this over a
             mutable `default` (e.g. a list or dict) to avoid the per-load deep-copy
             cost; the factory is invoked on every load and its result is normally
-            handed out as-is, subject to the Path-collection finalization exception
-            described above. Construct new values inside the factory.
+            handed out as-is, subject to the Path finalization described above.
+            Construct new values inside the factory.
             Example: `default_factory=list`
         alias: Alternative environment variable name(s) to read from. A `str`
             declares one alias; an ordered `Sequence[str]` (list or tuple)

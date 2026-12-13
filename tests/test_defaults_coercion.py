@@ -667,6 +667,28 @@ class TestTypedPathCollectionDefaults:
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 
+    def test_secret_sibling_masks_a_path_default_failure(self, tmp_path: Path) -> None:
+        """Type-derived sensitivity reaches a Path leaf of a typed collection default."""
+        secret_path = tmp_path / "missing-secret.pem"
+
+        class Config(DotEnvConfig):
+            pair: tuple[Path, SecretStr] = Field(
+                default=(secret_path, SecretStr("sibling-secret")),
+                require_file=True,
+            )
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(exc_info.value, str(secret_path), "sibling-secret")
+        assert "tuple element at index 0" in str(exc_info.value)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
     def test_non_sensitive_kind_check_failure_propagates_unchanged(self, tmp_path: Path) -> None:
         target = tmp_path / "any.pem"
         target.write_text("pem", encoding="utf-8")

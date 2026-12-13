@@ -171,7 +171,7 @@ There are three ways to mark a field as required. All produce identical runtime 
 
 === "`default_factory` — Mutable values, no copy cost"
 
-    Prefer `default_factory` for mutable defaults: the factory is invoked on every load and its result is normally handed out as-is, avoiding a per-load deep copy. Construct new values inside the factory: a factory that returns a shared object keeps that object shared across loads. The exception is a collection declared to hold `Path` elements while a path option is active: finalization rebuilds that container without mutating the factory's object. With every path option off, its identity is preserved. `Field()` raises a `ValueError` if you specify both `default` and `default_factory`.
+    Prefer `default_factory` for mutable defaults: the factory is invoked on every load and its result is normally handed out as-is, avoiding a per-load deep copy. Construct new values inside the factory: a factory that returns a shared object keeps that object shared across loads. During default resolution, a scalar `Path` is finalized when its options apply, and a collection declared to hold `Path` elements is rebuilt while a path option is active, without mutating the factory's object. With every path option off, the value's identity is preserved. `Field()` raises a `ValueError` if you specify both `default` and `default_factory`.
 
     ```python
     class Config(DotEnvConfig):
@@ -181,7 +181,7 @@ There are three ways to mark a field as required. All produce identical runtime 
     ```
 
 !!! note "Mutable literal defaults are copied, not shared"
-    `Field(default=[...])` hands every `load()` an independent deep copy (pydantic-style `smart_deepcopy`), so mutating one instance's value cannot leak into other instances or future loads. Immutable defaults are returned as-is at zero cost. `default_factory` remains the idiomatic choice for mutable defaults because it skips the deep copy; the `Path`-collection finalization exception above still applies.
+    `Field(default=[...])` hands every `load()` an independent deep copy (pydantic-style `smart_deepcopy`), so mutating one instance's value cannot leak into other instances or future loads. Immutable defaults are returned as-is at zero cost. `default_factory` remains the idiomatic choice for mutable defaults because it skips the deep copy; the Path finalization described above still applies.
 
 !!! note "`str` defaults are coerced and validated for non-`str` field types"
     A `str` default for a non-`str` field type is coerced to the declared type and run through validation at load — e.g. a `bool` default of `'false'` becomes `False`, a `SecretStr` default becomes a masked `SecretStr`, and a `PostgresDsn` default is validated (a bad scheme raises at load) with its password redacted in `repr`. Non-`str` defaults (e.g. `int 8000`, `default_factory=list`) and `str` defaults for `str`-typed fields are left untouched.

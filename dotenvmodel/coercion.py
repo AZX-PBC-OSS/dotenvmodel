@@ -378,11 +378,11 @@ def _declared_type_name(field_type: TypeForm[Any]) -> str:
 def contains_path_type(field_type: TypeForm[Any]) -> bool:
     """True when a declared type holds a ``Path`` at any supported nesting depth.
 
-    The single predicate shared by declaration validation and default
-    finalization, so class-definition checks and the loader agree on which
-    annotations a path option can reach. Alias arguments are expanded first.
-    Accepts an exact ``Path``, a single-member ``Optional[...]`` around one,
-    the sequence and mapping containers the loader coerces
+    The single predicate shared by declaration validation, default
+    finalization, and documentation rendering, so those consumers agree on
+    which annotations a path option can reach. Alias arguments are expanded
+    first. Accepts an exact ``Path``, a single-member ``Optional[...]`` around
+    one, the sequence and mapping containers whose typed values it finalizes
     (``list``/``set``/``frozenset``/variadic and fixed ``tuple``/``dict``),
     and any nesting of those. It deliberately rejects everything a path
     option cannot reach: bare containers, ``tuple[()]``, ``Any``, unions with
