@@ -1,9 +1,65 @@
-"""Tests for Union type support and limitations."""
+"""Tests for union type support and limitations.
+
+Covers the legacy multi-member union contract and the disjoint
+``Literal | Scalar`` unions that ``dotenvmodel/coercion.py`` resolves through
+one shared representation: coercion, ambiguous/overlapping declaration
+rejection, typed override adoption, and the shared type predicates.
+"""
+
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from enum import Enum, IntEnum, StrEnum
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
+from uuid import UUID
 
 import pytest
+from typing_extensions import TypeForm
 
 from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel.coercion import (
+    coerce_value,
+    is_date_type,
+    is_disjoint_union_literal_value,
+    is_literal_or_enum_type,
+    is_non_finite_capable_type,
+    is_non_string_scalar_type,
+    is_string_like_type,
+    matches_declared_member,
+)
 from dotenvmodel.exceptions import TypeCoercionError
+from dotenvmodel.types import HttpUrl, Json, SecretStr
+
+
+def _type_form(field_type: object) -> TypeForm[Any]:
+    """Assert a runtime annotation pyright's provisional ``TypeForm`` support rejects.
+
+    pyright reports a non-string ``Literal[...]`` expression as its members'
+    ``UnionType``; at runtime it is a valid annotation, which is exactly what
+    these tests exercise.
+    """
+    return cast("TypeForm[Any]", field_type)
+
+
+class _Mode(StrEnum):
+    RED = "red"
+    BLUE = "blue"
+
+
+class _Shade(Enum):
+    SCARLET = "red"
+
+
+class _Priority(IntEnum):
+    LOW = 1
+    HIGH = 2
+
+
+_NEVER_UUID = UUID("12345678-1234-5678-1234-567812345678")
+
+type _WorkerCount = int | Literal["auto"]
 
 
 class TestUnionTypes:
@@ -81,3 +137,683 @@ class TestUnionTypes:
         assert config.name == "Alice"
         assert config.age == 30
         assert config.active is None
+
+
+class TestDisjointLiteralUnionCoercion:
+    """Every supported scalar family coexists with Literal sentinels."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "external", "expected"),
+        [
+            pytest.param(int | Literal["auto"], "auto", "auto", id="int-literal"),
+            pytest.param(int | Literal["auto"], "42", 42, id="int-scalar"),
+            pytest.param(float | Literal["off"], "off", "off", id="float-literal"),
+            pytest.param(float | Literal["off"], "1.5", 1.5, id="float-scalar"),
+            pytest.param(Decimal | Literal["off"], "off", "off", id="decimal-literal"),
+            pytest.param(Decimal | Literal["off"], "1.5", Decimal("1.5"), id="decimal-scalar"),
+            pytest.param(bool | Literal["auto"], "auto", "auto", id="bool-literal"),
+            pytest.param(bool | Literal["auto"], "yes", True, id="bool-scalar"),
+            pytest.param(date | Literal["never"], "never", "never", id="date-literal"),
+            pytest.param(
+                date | Literal["never"],
+                "2025-01-15",
+                date(2025, 1, 15),
+                id="date-scalar",
+            ),
+            pytest.param(datetime | Literal["never"], "never", "never", id="datetime-literal"),
+            pytest.param(
+                datetime | Literal["never"],
+                "2025-01-15T10:30:00",
+                datetime.fromisoformat("2025-01-15T10:30:00"),
+                id="datetime-scalar",
+            ),
+            pytest.param(timedelta | Literal["never"], "never", "never", id="timedelta-literal"),
+            pytest.param(
+                timedelta | Literal["never"],
+                "10s",
+                timedelta(seconds=10),
+                id="timedelta-scalar",
+            ),
+            pytest.param(UUID | Literal["auto"], "auto", "auto", id="uuid-literal"),
+            pytest.param(
+                UUID | Literal["auto"],
+                str(_NEVER_UUID),
+                _NEVER_UUID,
+                id="uuid-scalar",
+            ),
+            pytest.param(_Mode | Literal["auto"], "auto", "auto", id="strenum-literal"),
+            pytest.param(_Mode | Literal["auto"], "red", _Mode.RED, id="strenum-scalar"),
+            pytest.param(_Shade | Literal["auto"], "auto", "auto", id="enum-literal"),
+            pytest.param(_Shade | Literal["auto"], "red", _Shade.SCARLET, id="enum-scalar"),
+        ],
+    )
+    def test_each_family_coerces_sentinels_and_scalar_values(
+        self, field_type: object, external: str, expected: object
+    ) -> None:
+        result = coerce_value("field", external, _type_form(field_type), "FIELD")
+
+        assert result == expected
+        assert type(result) is type(expected)
+
+    def test_arm_order_does_not_change_matching(self) -> None:
+        """The same union declared literal-first behaves identically."""
+        for field_type in (int | Literal["auto"], Literal["auto"] | int):
+            assert coerce_value("field", "auto", _type_form(field_type), "FIELD") == "auto"
+            assert coerce_value("field", "42", _type_form(field_type), "FIELD") == 42
+
+    def test_split_literal_arms_are_flattened_in_declaration_order(self) -> None:
+        """``Literal["a"] | Literal["b"]`` matches like one combined Literal arm."""
+        field_type = Literal["a"] | Literal["b"] | int
+
+        assert coerce_value("field", "a", _type_form(field_type), "FIELD") == "a"
+        assert coerce_value("field", "b", _type_form(field_type), "FIELD") == "b"
+        assert coerce_value("field", "3", _type_form(field_type), "FIELD") == 3
+
+    def test_optional_blank_value_is_none_before_literal_matching(self) -> None:
+        """An optional union's blank value is ``None`` even with a declared ``""``."""
+        field_type = int | Literal[""] | None
+
+        assert coerce_value("field", "", _type_form(field_type), "FIELD") is None
+        assert coerce_value("field", None, _type_form(field_type), "FIELD") is None
+
+    def test_required_blank_value_matches_a_declared_empty_member(self) -> None:
+        """A required ``int | Literal[""]`` keeps ``""`` rather than treating it as unset."""
+        field_type = int | Literal[""]
+
+        result = coerce_value("field", "", _type_form(field_type), "FIELD")
+
+        assert result == ""
+        assert type(result) is str
+
+    def test_required_blank_value_for_a_bool_arm_coerces_to_false(self) -> None:
+        """A non-optional blank delegates to the plain ``bool`` contract."""
+        assert coerce_value("field", "", _type_form(bool | Literal["auto"]), "FIELD") is False
+
+    def test_literal_match_wins_before_scalar_parsing(self) -> None:
+        """A sentinel returns as declared, never as the scalar's parsed value."""
+        result = coerce_value("field", "never", _type_form(timedelta | Literal["never"]), "FIELD")
+
+        assert result == "never"
+        assert type(result) is str
+
+    def test_ambiguous_literal_matches_never_fall_through_to_the_scalar_arm(self) -> None:
+        """Two distinct literal types matching one input fails closed."""
+        field_type = UUID | Literal[1, True]
+
+        with pytest.raises(TypeCoercionError, match="Ambiguous value") as exc_info:
+            coerce_value("field", "1", _type_form(field_type), "FIELD")
+
+        assert "members of type bool, int" in str(exc_info.value)
+
+    def test_alias_expands_to_the_same_union_contract(self) -> None:
+        """A PEP 695 alias behaves exactly like the annotation it stands for."""
+        assert coerce_value("field", "auto", _WorkerCount, "FIELD") == "auto"
+        assert coerce_value("field", "8", _WorkerCount, "FIELD") == 8
+
+    def test_collection_elements_use_the_union_contract(self) -> None:
+        """A disjoint union inside ``list``/``dict`` coerces element by element."""
+        list_type = list[int | Literal["auto"]]
+        dict_type = dict[str, timedelta | Literal["never"]]
+
+        assert coerce_value("field", "1,auto,3", list_type, "FIELD") == [1, "auto", 3]
+        assert coerce_value("field", "a=never,b=10s", dict_type, "FIELD") == {
+            "a": "never",
+            "b": timedelta(seconds=10),
+        }
+
+    def test_case_insensitive_matching_returns_the_declared_spelling(self) -> None:
+        """``case_sensitive=False`` folds only the plain-string sentinel."""
+        field_type = int | Literal["AUTO"]
+
+        result = coerce_value(
+            "field", "auto", _type_form(field_type), "FIELD", Field(case_sensitive=False)
+        )
+
+        assert result == "AUTO"
+        assert type(result) is str
+
+    def test_enum_literal_member_returns_the_member(self) -> None:
+        """A non-string Literal member is matched through its own spelling rules."""
+        result = coerce_value("field", "red", _type_form(timedelta | Literal[_Mode.RED]), "FIELD")
+
+        assert result is _Mode.RED
+
+    def test_bytes_member_matches_its_utf8_spelling(self) -> None:
+        """A ``bytes`` sentinel matches the UTF-8 encoding of the external value."""
+        result = coerce_value("field", "auto", _type_form(UUID | Literal[b"auto"]), "FIELD")
+
+        assert result == b"auto"
+        assert type(result) is bytes
+
+    def test_bytes_member_without_a_utf8_spelling_keeps_the_union_valid(self) -> None:
+        """A non-UTF-8 ``bytes`` sentinel simply has no external spelling to collide with."""
+        field_type = UUID | Literal[b"\xff"]
+
+        assert coerce_value("field", str(_NEVER_UUID), _type_form(field_type), "FIELD") == (
+            _NEVER_UUID
+        )
+
+    def test_duplicate_members_across_split_arms_are_deduplicated(self) -> None:
+        """A member repeated across split Literal arms cannot manufacture an ambiguity."""
+        field_type = Literal["a", 1] | Literal[1] | None
+
+        result = coerce_value("field", "1", _type_form(field_type), "FIELD")
+
+        assert result == 1
+        assert type(result) is int
+
+
+class TestDisjointLiteralUnionRejection:
+    """Unsupported or ambiguous-by-construction declarations fail at coercion."""
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(str | Literal["a"], id="str-scalar"),
+            pytest.param(Path | Literal["a"], id="path-scalar"),
+            pytest.param(SecretStr | Literal["a"], id="secret-scalar"),
+            pytest.param(HttpUrl | Literal["a"], id="dsn-scalar"),
+            pytest.param(list[int] | Literal["a"], id="list-scalar"),
+            pytest.param(dict[str, int] | Literal["a"], id="dict-scalar"),
+            pytest.param(Json[int] | Literal["a"], id="json-scalar"),
+            pytest.param(Any | Literal["a"], id="any-scalar"),
+            pytest.param(object | Literal["a"], id="object-scalar"),
+            pytest.param(Annotated[int, "note"] | Literal["a"], id="annotated-scalar"),
+            pytest.param(int | float | Literal["a"], id="two-scalars"),
+            pytest.param(Enum | Literal["a"], id="bare-enum"),
+            pytest.param(
+                int | Literal[3.14],  # ty: ignore[invalid-type-form]  # Runtime Literal accepts a float member; the checker enforces typing's documented member types.
+                id="float-literal-member",
+            ),
+            pytest.param(int | Literal[None], id="none-inside-literal"),
+        ],
+    )
+    def test_unsupported_declarations_are_rejected(self, field_type: object) -> None:
+        with pytest.raises(TypeCoercionError, match="disjoint Literal union"):
+            coerce_value("field", "a", _type_form(field_type), "FIELD")
+
+    def test_unhashable_literal_member_is_rejected_as_a_coercion_error(self) -> None:
+        field_type = _type_form(
+            int | Literal[[1]]  # ty: ignore[invalid-type-form]  # Runtime rejection is the contract under test.
+        )
+
+        with pytest.raises(TypeCoercionError, match="disjoint Literal union"):
+            coerce_value("field", "1", field_type, "FIELD")
+
+    def test_nested_config_section_is_not_a_scalar_arm(self) -> None:
+        class Section(DotEnvConfig):
+            value: str = Field(default="x")
+
+        field_type = Section | Literal["a"]
+
+        with pytest.raises(TypeCoercionError, match="disjoint Literal union"):
+            coerce_value("field", "a", _type_form(field_type), "FIELD")
+
+    def test_invalid_union_nested_in_a_collection_is_rejected(self) -> None:
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", "1", _type_form(list[int | Literal["1"]]), "FIELD")
+
+    def test_empty_collection_does_not_hide_an_invalid_element_union(self) -> None:
+        field_type = _type_form(list[int | Literal["1"]])
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", "", field_type, "FIELD")
+
+    def test_optional_collection_none_does_not_hide_an_invalid_element_union(self) -> None:
+        field_type = _type_form(list[int | Literal["1"]] | None)
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", None, field_type, "FIELD")
+
+    def test_json_payload_union_is_left_to_json_coercion(self) -> None:
+        field_type = _type_form(Json[int | Literal["1"]])
+
+        assert coerce_value("field", "1", field_type, "FIELD") == 1
+
+    def test_callable_signature_union_does_not_change_the_unsupported_type_error(self) -> None:
+        field_type = _type_form(Callable[[int | Literal["1"]], None])
+
+        with pytest.raises(TypeCoercionError, match="Unsupported generic type"):
+            coerce_value("field", "value", field_type, "FIELD")
+
+    def test_numeric_enum_member_rejects_an_integer_spelling_shared_with_the_scalar(self) -> None:
+        class Version(Enum):
+            CURRENT = 1.0
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", "1", _type_form(int | Literal[Version.CURRENT]), "FIELD")
+
+    def test_enum_string_value_rejects_a_noncanonical_integer_literal_spelling(self) -> None:
+        class Code(Enum):
+            PADDED = "01"
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", "01", _type_form(Code | Literal[1]), "FIELD")
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(int | Literal[1], id="int-int-member"),
+            pytest.param(int | Literal[True], id="int-bool-member"),
+            pytest.param(float | Literal[1], id="float-int-member"),
+            pytest.param(Decimal | Literal[True], id="decimal-bool-member"),
+            pytest.param(bool | Literal[0], id="bool-int-member"),
+            pytest.param(_Shade | Literal[_Shade.SCARLET], id="enum-own-member"),
+            pytest.param(int | Literal[_Priority.LOW], id="int-intenum-member"),
+        ],
+    )
+    def test_runtime_value_overlaps_are_rejected(self, field_type: object) -> None:
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", "1", _type_form(field_type), "FIELD")
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(int | Literal["123"], id="int-spelling"),
+            pytest.param(bool | Literal["yes"], id="bool-spelling"),
+            pytest.param(float | Literal["nan"], id="float-nan"),
+            pytest.param(Decimal | Literal["1.5"], id="decimal-spelling"),
+            pytest.param(date | Literal["2025-01-01"], id="date-spelling"),
+            pytest.param(datetime | Literal["2025-01-01T00:00:00"], id="datetime-spelling"),
+            pytest.param(timedelta | Literal["10s"], id="timedelta-spelling"),
+            pytest.param(
+                UUID | Literal["12345678-1234-5678-1234-567812345678"], id="uuid-spelling"
+            ),
+            pytest.param(_Shade | Literal["red"], id="enum-value"),
+        ],
+    )
+    def test_wire_spelling_overlaps_are_rejected(self, field_type: object) -> None:
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value("field", "1", _type_form(field_type), "FIELD")
+
+    def test_case_insensitive_enum_casefold_collision_is_rejected(self) -> None:
+        """A sentinel that only collides under casefolding still overlaps."""
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            coerce_value(
+                "field",
+                "RED",
+                _type_form(_Shade | Literal["RED"]),
+                "FIELD",
+                Field(case_sensitive=False),
+            )
+
+    def test_case_insensitive_literal_members_must_not_collide(self) -> None:
+        """Two sentinels that casefold alike cannot be told apart."""
+        with pytest.raises(TypeCoercionError, match="indistinguishable"):
+            coerce_value(
+                "field",
+                "AUTO",
+                _type_form(int | Literal["Auto", "auto"]),
+                "FIELD",
+                Field(case_sensitive=False),
+            )
+
+    def test_same_members_remain_distinct_when_matching_is_case_sensitive(self) -> None:
+        """The collision is about casefolding, not the declaration itself."""
+        result = coerce_value("field", "auto", _type_form(int | Literal["Auto", "auto"]), "FIELD")
+
+        assert result == "auto"
+
+    def test_sensitive_invalid_union_masks_values_and_detaches_the_chain(self) -> None:
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value(
+                "field",
+                "10s",
+                _type_form(timedelta | Literal["10s"]),
+                "FIELD",
+                Field(sensitive=True),
+            )
+
+        error = exc_info.value
+        assert isinstance(error.value, SecretStr)
+        assert error.value.get_secret_value() == SENSITIVE_MASK
+        assert "10s" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_sensitive_flattened_literal_union_masks_members_and_input(self) -> None:
+        field_type = _type_form(Literal["hunter2"] | Literal["token-value"])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("field", "wrong-value", field_type, "FIELD", Field(sensitive=True))
+
+        error = exc_info.value
+        assert isinstance(error.value, SecretStr)
+        assert error.value.get_secret_value() == SENSITIVE_MASK
+        assert "hunter2" not in str(error)
+        assert "token-value" not in str(error)
+        assert "wrong-value" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_sensitive_ambiguous_union_detaches_ambient_context(self) -> None:
+        field_type = _type_form(UUID | Literal[1, True])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            try:
+                raise RuntimeError("hunter2-ambient")
+            except RuntimeError:
+                coerce_value("field", "1", field_type, "FIELD", Field(sensitive=True))
+
+        error = exc_info.value
+        assert isinstance(error.value, SecretStr)
+        assert error.value.get_secret_value() == SENSITIVE_MASK
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_sensitive_tuple_blank_error_masks_literal_members(self) -> None:
+        field_type = _type_form(tuple[int | Literal["auto"], int])
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("field", ",", field_type, "FIELD", Field(sensitive=True))
+
+        assert "auto" not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_sensitive_scalar_fallback_error_is_masked_and_detached(self) -> None:
+        """A failed scalar-arm delegation never leaks the input or the arm's cause."""
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value(
+                "field",
+                "hunter2",
+                _type_form(int | Literal["auto"]),
+                "FIELD",
+                Field(sensitive=True),
+            )
+
+        error = exc_info.value
+        assert isinstance(error.value, SecretStr)
+        assert error.value.get_secret_value() == SENSITIVE_MASK
+        assert "hunter2" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_sensitive_enum_scalar_is_rejected_without_leaking_member_values(self) -> None:
+        class Credential(Enum):
+            TOKEN = SecretStr("hunter2")
+
+        with pytest.raises(TypeCoercionError, match="sensitive Enum") as exc_info:
+            coerce_value("field", "auto", _type_form(Credential | Literal["auto"]), "FIELD")
+
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_sensitive_literal_member_is_rejected_without_leaking_values(self) -> None:
+        class Credential(Enum):
+            TOKEN = SecretStr("hunter2")
+
+        with pytest.raises(TypeCoercionError, match="sensitive Enum") as exc_info:
+            coerce_value("field", "auto", _type_form(int | Literal[Credential.TOKEN]), "FIELD")
+
+        assert "hunter2" not in str(exc_info.value)
+
+
+class TestDisjointLiteralUnionOverrideAdoption:
+    """Typed overrides adopt the literal members first, then the scalar arm."""
+
+    def test_scalar_value_is_adopted_for_the_scalar_arm(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto")
+
+        config = Config.load_from_dict({})
+
+        assert config.with_overrides(worker=7).worker == 7
+        assert config.with_overrides(worker="auto").worker == "auto"
+
+    def test_bool_never_satisfies_a_numeric_arm(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto")
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="bool is not a valid override"):
+            config.with_overrides(worker=True)
+
+    def test_scalar_override_error_names_the_full_union(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto")
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config.with_overrides(worker=True)
+
+        assert "declared int | Literal" in str(exc_info.value)
+
+    def test_float_arm_widens_an_int_override(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float | Literal["off"] = Field(default=1.0)
+
+        config = Config.load_from_dict({})
+
+        result = config.with_overrides(ratio=5).ratio
+
+        assert result == 5.0
+        assert type(result) is float
+
+    def test_date_arm_rejects_a_datetime_override(self) -> None:
+        class Config(DotEnvConfig):
+            when: date | Literal["never"] = Field(default="never")
+
+        config = Config.load_from_dict({})
+
+        assert config.with_overrides(when=date(2025, 1, 15)).when == date(2025, 1, 15)
+        with pytest.raises(TypeCoercionError):
+            config.with_overrides(when=datetime.fromisoformat("2025-01-15T10:30:00"))
+
+    def test_enum_member_override_matches_by_exact_type(self) -> None:
+        class Config(DotEnvConfig):
+            interval: timedelta | Literal[_Mode.RED] | None = Field(default=None)
+
+        config = Config.load_from_dict({})
+
+        assert config.with_overrides(interval=_Mode.RED).interval is _Mode.RED
+        assert config.with_overrides(interval=timedelta(seconds=5)).interval == timedelta(seconds=5)
+        assert config.with_overrides(interval=None).interval is None
+        with pytest.raises(TypeCoercionError):
+            config.with_overrides(interval=5)
+
+    def test_optional_union_accepts_none(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] | None = Field(default="auto")
+
+        config = Config.load_from_dict({})
+
+        assert config.with_overrides(worker=None).worker is None
+
+    def test_non_optional_union_rejects_none(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto")
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="Optional"):
+            config.with_overrides(worker=None)
+
+    def test_collection_override_adopts_union_elements(self) -> None:
+        class Config(DotEnvConfig):
+            items: list[int | Literal["auto"]] = Field(default_factory=list)
+
+        config = Config.load_from_dict({})
+
+        assert config.with_overrides(items=["auto", 2]).items == ["auto", 2]
+        with pytest.raises(TypeCoercionError):
+            config.with_overrides(items=[True])
+
+    def test_pure_literal_union_override_matches_members_by_exact_type(self) -> None:
+        class Config(DotEnvConfig):
+            level: Literal[1] | Literal[2] = Field(default=1)
+
+        config = Config.load_from_dict({})
+
+        assert config.with_overrides(level=2).level == 2
+        with pytest.raises(TypeCoercionError, match="must be one of"):
+            config.with_overrides(level=3)
+
+    def test_sensitive_collection_override_error_masks_nested_literal_members(self) -> None:
+        class Config(DotEnvConfig):
+            items: list[int | Literal["auto"]] = Field(default_factory=list, sensitive=True)
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config.with_overrides(items=())
+
+        assert "auto" not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_invalid_union_is_rejected_even_for_a_none_override(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["1"] | None = Field(default=None)
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            config.with_overrides(value=None)
+
+    def test_empty_collection_override_does_not_hide_an_invalid_element_union(self) -> None:
+        class Config(DotEnvConfig):
+            items: list[int | Literal["1"]] = Field(default_factory=list)
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            config.with_overrides(items=[])
+
+    @pytest.mark.parametrize("value", [True, 1.5], ids=["bool", "float"])
+    def test_sensitive_union_override_error_is_masked(self, value: object) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto", sensitive=True)
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config.with_overrides(worker=value)
+
+        error = exc_info.value
+        assert error.value == SENSITIVE_MASK
+        assert repr(value) not in str(error)
+        assert "auto" not in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+
+class TestDisjointLiteralUnionPredicates:
+    """The shared type predicates report one contract for unions."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "expected"),
+        [
+            pytest.param(int | Literal["auto"], (False, True, False, False, False), id="int"),
+            pytest.param(float | Literal["off"], (False, True, False, True, False), id="float"),
+            pytest.param(Decimal | Literal["off"], (False, True, False, True, False), id="decimal"),
+            pytest.param(bool | Literal["auto"], (False, True, False, False, False), id="bool"),
+            pytest.param(date | Literal["never"], (False, True, True, False, False), id="date"),
+            pytest.param(
+                datetime | Literal["never"],
+                (False, True, False, False, False),
+                id="datetime",
+            ),
+            pytest.param(
+                timedelta | Literal["never"],
+                (False, True, False, False, False),
+                id="timedelta",
+            ),
+            pytest.param(UUID | Literal["auto"], (False, True, False, False, False), id="uuid"),
+            pytest.param(_Mode | Literal["auto"], (False, False, False, False, True), id="strenum"),
+            pytest.param(_Shade | Literal["auto"], (False, False, False, False, True), id="enum"),
+        ],
+    )
+    def test_predicates_report_the_scalar_arm_family(
+        self, field_type: object, expected: tuple[bool, bool, bool, bool, bool]
+    ) -> None:
+        annotated = _type_form(field_type)
+
+        assert is_string_like_type(annotated) is expected[0]
+        assert is_non_string_scalar_type(annotated) is expected[1]
+        assert is_date_type(annotated) is expected[2]
+        assert is_non_finite_capable_type(annotated) is expected[3]
+        assert is_literal_or_enum_type(annotated) is expected[4]
+
+    def test_flattened_multi_literal_union_is_string_like_and_member_aware(self) -> None:
+        field_type = _type_form(Literal["a"] | Literal["b"] | None)
+
+        assert is_string_like_type(field_type) is True
+        assert is_non_string_scalar_type(field_type) is False
+        assert is_date_type(field_type) is False
+        assert is_non_finite_capable_type(field_type) is False
+        assert is_literal_or_enum_type(field_type) is True
+        assert matches_declared_member(field_type, "b") is True
+        assert matches_declared_member(field_type, "c") is False
+
+    @pytest.mark.parametrize(
+        ("field_type", "value", "expected"),
+        [
+            pytest.param(int | Literal["auto"], "auto", True, id="literal-member"),
+            pytest.param(int | Literal["auto"], "42", False, id="scalar-spelling"),
+            pytest.param(int | Literal["auto"], "AUTO", False, id="case-differs"),
+            pytest.param(int | Literal["   "], "   ", True, id="whitespace-member"),
+            pytest.param(bool | Literal[""], "", True, id="empty-member"),
+            pytest.param(_Shade | Literal["auto"], "red", True, id="enum-value"),
+            pytest.param(_Shade | Literal["auto"], "SCARLET", True, id="enum-name"),
+            pytest.param(_Mode | Literal["auto"], "red", True, id="enum-literal-value"),
+        ],
+    )
+    def test_matches_declared_member_covers_literals_and_enum_arms(
+        self, field_type: object, value: str, expected: bool
+    ) -> None:
+        assert matches_declared_member(_type_form(field_type), value) is expected
+
+    def test_is_disjoint_union_literal_value_keeps_exact_runtime_types(self) -> None:
+        field_type = _type_form(UUID | Literal[1])
+
+        assert is_disjoint_union_literal_value(1, field_type) is True
+        assert is_disjoint_union_literal_value(True, field_type) is False
+        assert is_disjoint_union_literal_value(_NEVER_UUID, field_type) is False
+
+    def test_predicates_tolerate_an_invalid_union_without_raising(self) -> None:
+        invalid = _type_form(int | Literal["1"])
+
+        assert is_non_string_scalar_type(invalid) is False
+        assert is_literal_or_enum_type(invalid) is False
+        assert matches_declared_member(invalid, "1") is False
+
+
+class TestDisjointLiteralUnionLoading:
+    """The loading pipeline reaches the union contract end to end."""
+
+    def test_required_union_loads_members_and_scalar_values(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field()
+
+        assert Config.load_from_dict({"WORKER": "auto"}).worker == "auto"
+        assert Config.load_from_dict({"WORKER": "4"}).worker == 4
+
+    def test_optional_union_blank_value_loads_as_none(self) -> None:
+        class Config(DotEnvConfig):
+            interval: timedelta | Literal["never"] | None = Field()
+
+        assert Config.load_from_dict({"INTERVAL": "never"}).interval == "never"
+        assert Config.load_from_dict({"INTERVAL": ""}).interval is None
+        assert Config.load_from_dict({}).interval is None
+
+    def test_enum_scalar_union_loads_the_enum_member(self) -> None:
+        class Config(DotEnvConfig):
+            mode: _Mode | Literal["auto"] = Field(default="auto")
+
+        assert Config.load_from_dict({"MODE": "red"}).mode is _Mode.RED
+        assert Config.load_from_dict({}).mode == "auto"
+
+    def test_collection_field_loads_union_elements(self) -> None:
+        class Config(DotEnvConfig):
+            items: list[int | Literal["auto"]] = Field()
+
+        assert Config.load_from_dict({"ITEMS": "1,auto,3"}).items == [1, "auto", 3]
+
+    def test_invalid_union_rejects_the_load(self) -> None:
+        class Config(DotEnvConfig):
+            value: int | Literal["1"] = Field()
+
+        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
+            Config.load_from_dict({"VALUE": "1"})

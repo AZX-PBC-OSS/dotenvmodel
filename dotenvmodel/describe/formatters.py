@@ -23,6 +23,7 @@ from dotenv import dotenv_values
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._declared_members import _match_enum_member, _match_literal_members
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import FieldSpec, leaf_fields, resolve_nested_section
 from dotenvmodel._typing import (
@@ -32,8 +33,6 @@ from dotenvmodel._typing import (
     unwrap_type_alias,
 )
 from dotenvmodel.coercion import (
-    _match_enum_member,
-    _match_literal_members,
     contains_path_type,
     is_date_type,
     is_non_finite_capable_type,
