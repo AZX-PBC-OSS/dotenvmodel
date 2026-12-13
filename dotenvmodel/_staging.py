@@ -176,10 +176,15 @@ def _clone_nested_sections(
     """
     for field_name, (field_type, _field_info) in type(instance)._fields.items():
         if resolve_nested_section(field_type) is None:
-            if hasattr(instance, field_name):
-                setattr(instance, field_name, smart_deepcopy(getattr(instance, field_name)))
+            try:
+                value = object.__getattribute__(instance, field_name)
+            except AttributeError:
+                continue
+            copied = smart_deepcopy(value)
+            if copied is not value:
+                setattr(instance, field_name, copied)
             continue
-        section = getattr(instance, field_name, None)
+        section = _bound_field_value(instance, field_name)
         if not isinstance(section, config_base):
             # An inactive Optional[NestedConfig] is None (or a hook may have
             # deleted or replaced the attribute); there is no section state to

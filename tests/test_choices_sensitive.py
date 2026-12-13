@@ -21,6 +21,7 @@ from dotenvmodel.describe.formatters import format_constraints, generate_constra
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.types import contains_sensitive_type, is_sensitive_type
 from dotenvmodel.validation import validate_field
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestSecretStrChoices:
@@ -133,6 +134,7 @@ class TestDsnChoices:
         message = str(exc_info.value)
         assert "Value must be one of" in message
         assert "hunter2" not in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
 
 class TestPlainStrChoices:

@@ -1382,13 +1382,64 @@ class TestSecretStrExceptionChain:
 
 
 class TestSecretChainAssertionHelper:
-    """Positive controls proving the shared chain helper traverses both links."""
+    """Positive controls proving the shared chain helper checks values, notes, aggregates, and links."""
 
-    def test_detects_password_in_raw_dsn_string_value(self) -> None:
-        error = TypeCoercionError("database_url", PostgresDsn(DSN), "clean error")
+    def test_detects_secret_in_str_of_value_when_repr_is_masked(self) -> None:
+        class _MaskedReprLeakyStr:
+            def __repr__(self) -> str:
+                return "'**********'"
+
+            def __str__(self) -> str:
+                return SECRET
+
+        error = TypeCoercionError("api_key", _MaskedReprLeakyStr(), "clean error")
+        assert SECRET not in str(error)
+        assert SECRET not in repr(error)
+        assert SECRET not in repr(error.value)
 
         with pytest.raises(AssertionError):
             assert_secret_absent_from_chain(error, SECRET)
+
+    def test_accepts_constraint_error_holding_masked_dsn_value(self) -> None:
+        error = ConstraintViolationError(
+            "database_url",
+            PostgresDsn(DSN),
+            "choices=['https://api.example.com']",
+            "Value must be one of: ['https://api.example.com']",
+        )
+        assert SECRET not in str(error)
+        assert SECRET not in repr(error.value)
+
+        assert_secret_absent_from_chain(error, SECRET)
+
+    def test_detects_secret_in_exception_notes(self) -> None:
+        error = ValueError("clean error")
+        error.add_note(f"note leaked {SECRET}")
+        assert SECRET not in str(error)
+        assert SECRET not in repr(error)
+
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(error, SECRET)
+
+    def test_detects_secret_in_multiple_validation_errors_child_cause(self) -> None:
+        child = TypeCoercionError("api_key", "**********", "clean child error")
+        child.__cause__ = ValueError(f"child cause leaked {SECRET}")
+        aggregate = MultipleValidationErrors([child])
+        assert SECRET not in str(aggregate)
+        assert SECRET not in repr(aggregate)
+
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(aggregate, SECRET)
+
+    def test_detects_secret_in_exception_group_child_cause(self) -> None:
+        child = ValueError("clean child")
+        child.__cause__ = ValueError(f"group child cause leaked {SECRET}")
+        group = ExceptionGroup("clean group", [child])
+        assert SECRET not in str(group)
+        assert SECRET not in repr(group)
+
+        with pytest.raises(AssertionError):
+            assert_secret_absent_from_chain(group, SECRET)
 
     def test_detects_secret_in_context_when_explicit_cause_is_clean(self) -> None:
         outer = ValueError("clean outer error")

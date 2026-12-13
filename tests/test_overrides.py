@@ -880,6 +880,69 @@ class TestImmutability:
 
         assert getattr_calls == []
 
+    def test_deleted_bare_section_override_does_not_invoke_custom_getattr(self) -> None:
+        getattr_calls: list[str] = []
+
+        class DynamicBareSectionRoot(DotEnvConfig):
+            env_prefix = "OVR_DYN_BARE_SEC_"
+            section: Section
+
+            def post_load(self) -> None:
+                if "section" in self.__dict__:
+                    del self.section
+
+            def __getattr__(self, name: str) -> Any:
+                getattr_calls.append(name)
+                return Section.load_from_dict({})
+
+        config = DynamicBareSectionRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType"):
+            config.with_overrides({"section": {"port": 5433}})
+
+        assert getattr_calls == []
+
+    def test_deleted_bare_leaf_override_does_not_invoke_custom_getattr(self) -> None:
+        getattr_calls: list[str] = []
+
+        class DynamicBareLeafRoot(DotEnvConfig):
+            env_prefix = "OVR_DYN_BARE_LEAF_"
+            name: str = Field(default="base")
+            tags: list[str]
+
+            def __getattr__(self, name: str) -> Any:
+                getattr_calls.append(name)
+                return ["synthetic"]
+
+        config = DynamicBareLeafRoot.load_from_dict({"OVR_DYN_BARE_LEAF_TAGS": "a,b"})
+        del config.tags
+
+        derived = config.with_overrides(name="copy")
+
+        assert derived.name == "copy"
+        assert "tags" not in derived.__dict__
+        assert getattr_calls == []
+
+    def test_deleted_bare_leaf_stays_absent_while_optional_none_remains_none(self) -> None:
+        class BareAndOptionalRoot(DotEnvConfig):
+            env_prefix = "OVR_BARE_OPT_LEAF_"
+            name: str = Field(default="base")
+            tags: list[str]
+            optional_note: str | None = Field(default=None)
+            items: list[str] = Field(default_factory=lambda: ["keep"])
+
+        config = BareAndOptionalRoot.load_from_dict({"OVR_BARE_OPT_LEAF_TAGS": "a,b"})
+        del config.tags
+
+        derived = config.with_overrides(name="copy")
+
+        assert derived.name == "copy"
+        assert "tags" not in derived.__dict__
+        assert "optional_note" in derived.__dict__
+        assert derived.optional_note is None
+        assert derived.items == ["keep"]
+        assert derived.items is not config.items
+
 
 class TestExactStringPipeline:
     def test_overrides_do_not_read_dotfiles_or_ambient_field_values(

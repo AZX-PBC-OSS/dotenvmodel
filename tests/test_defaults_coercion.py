@@ -33,6 +33,7 @@ from dotenvmodel import (
     SecretStr,
     TypeCoercionError,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestDefaultCoercionSecretStr:
@@ -445,21 +446,7 @@ class TestEmptyExternalValueUsesDefault:
         assert "supersecret123" not in str(exc_info.value)
         assert "${SECRET_TOKEN}" in str(exc_info.value)
         assert "supersecret123" not in "".join(traceback.format_exception(exc_info.value))
-        seen: set[int] = set()
-        stack: list[BaseException] = [exc_info.value]
-        while stack:
-            current = stack.pop()
-            if id(current) in seen:
-                continue
-            seen.add(id(current))
-            assert "supersecret123" not in str(current)
-            val = getattr(current, "value", "")
-            assert "supersecret123" not in str(val)
-            assert "supersecret123" not in repr(val)
-            if current.__cause__ is not None:
-                stack.append(current.__cause__)
-            if current.__context__ is not None:
-                stack.append(current.__context__)
+        assert_secret_absent_from_chain(exc_info.value, "supersecret123")
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 

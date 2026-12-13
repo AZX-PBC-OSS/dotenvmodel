@@ -498,6 +498,7 @@ class TestCached:
 
         monkeypatch.setenv("VALUE", "threaded")
 
+        worker_count = 8
         all_cold = threading.Event()
         load_count = 0
         count_lock = threading.Lock()
@@ -515,7 +516,7 @@ class TestCached:
             if cls is Config and instance is None:
                 with cold_lock:
                     cold_threads.add(threading.get_ident())
-                    if len(cold_threads) == 8:
+                    if len(cold_threads) == worker_count:
                         all_cold.set()
             return instance
 
@@ -527,13 +528,15 @@ class TestCached:
                     # A second loader means the lock is not excluding; open
                     # the gate so the run fails fast on load_count below.
                     all_cold.set()
-            assert all_cold.wait(timeout=5), "timed out waiting for cold-cache observers"
+            assert all_cold.wait(timeout=5), (
+                "timed out waiting for dotenvmodel.caching.get_cached cold-cache observers"
+            )
             return original_load(*args, **kwargs)
 
         monkeypatch.setattr(dotenvmodel.caching, "get_cached", observing_get_cached)
         monkeypatch.setattr(Config, "load", counting_load)
 
-        barrier = threading.Barrier(8)
+        barrier = threading.Barrier(worker_count)
 
         def worker() -> None:
             try:
@@ -546,12 +549,13 @@ class TestCached:
                     errors.append(exc)
                 all_cold.set()
 
-        threads = [threading.Thread(target=worker, daemon=True) for _ in range(8)]
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(worker_count)]
         for t in threads:
             t.start()
         try:
             assert all_cold.wait(timeout=5), (
-                "not all 8 workers observed a cold cache before the load completed"
+                f"not all {worker_count} workers observed a cold cache via "
+                "dotenvmodel.caching.get_cached before the load completed"
             )
         finally:
             all_cold.set()
@@ -560,7 +564,7 @@ class TestCached:
 
         assert not errors
         assert not any(t.is_alive() for t in threads), "a worker is still running"
-        assert len(results) == 8
+        assert len(results) == worker_count
         first_instance = results[0]
         assert all(instance is first_instance for instance in results)
         assert load_count == 1

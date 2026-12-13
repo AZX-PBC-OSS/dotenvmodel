@@ -8,9 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig
+from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig, MultipleValidationErrors
 from dotenvmodel.caching import _CACHED_ATTR
 from dotenvmodel.loading import read_env_files
+from dotenvmodel.types import BaseDsn
 
 # Environment variables that steer load() behavior (explicit argument >
 # env var > default). Scrubbed at setup so an ambient value in the
@@ -213,17 +214,27 @@ def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None
             continue
         seen.add(id(current))
         value = getattr(current, "value", "")
+        notes = getattr(current, "__notes__", ())
         for needle in needles:
             assert needle not in str(current)
             assert needle not in repr(current)
             assert needle not in repr(value)
-            assert needle not in str(value)
+            # BaseDsn intentionally keeps str(dsn) raw for driver compatibility
+            # while masking repr(dsn).
+            if not isinstance(value, BaseDsn):
+                assert needle not in str(value)
             assert needle not in str(getattr(current, "error_msg", ""))
             assert needle not in str(getattr(current, "constraint", ""))
+            for note in notes:
+                assert needle not in str(note)
         if current.__cause__ is not None:
             pending.append(current.__cause__)
         if current.__context__ is not None:
             pending.append(current.__context__)
+        if isinstance(current, MultipleValidationErrors):
+            pending.extend(current.errors)
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
 
 
 # A generated value line, e.g. ``# TTL=PT30M``. Matches nothing else the dotenv

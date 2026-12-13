@@ -13,8 +13,10 @@ from dotenvmodel._extra_policy import _check_strict_policy_scope
 from dotenvmodel._field_pipeline import (
     _apply_overrides,
     _load_fields,
-    _process_field,
     _ProcessedField,
+)
+from dotenvmodel._field_pipeline import (
+    _process_field as _pipeline_process_field,
 )
 from dotenvmodel._hooks import _raise_collected
 from dotenvmodel._overrides import (
@@ -31,7 +33,7 @@ from dotenvmodel._schema import (
     leaf_fields,
 )
 from dotenvmodel._sensitive_values import iter_secret_strings
-from dotenvmodel._single_field import _load_field
+from dotenvmodel._single_field import _load_field as _single_field_load_field
 from dotenvmodel._staging import (
     _clear_detached_section_clones,
     _clear_staging_instance,
@@ -348,7 +350,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         itself never imports this module at runtime. The full contract lives in
         `_field_pipeline._process_field()`.
         """
-        return _process_field(
+        return _pipeline_process_field(
             self,
             field_name,
             field_type,
@@ -868,8 +870,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer = _layer_for(params)
 
         logger.debug(f"Reloading {len(self._fields)} field(s)")
-        staging = _clone_staging_instance(self)
         parent_policies = _resolve_parent_policies(self._parent_section_chain)
+        staging = _clone_staging_instance(self)
         try:
             # Commit the staged record before loading so post_load() sees the
             # same load state a successful reload will publish.
@@ -1560,7 +1562,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         reads while the engine itself never imports this module at runtime. The
         full contract lives in `_single_field._load_field()`.
         """
-        return _load_field(
+        return _single_field_load_field(
             cls,
             field_name,
             read_layer=_layer_for,

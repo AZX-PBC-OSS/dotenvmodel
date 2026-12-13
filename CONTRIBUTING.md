@@ -293,7 +293,7 @@ Fixes #123
 When reviewers request changes:
 
 1. Make the requested changes in your branch
-2. Run tests again: `uv run pytest`
+2. Run tests again: `make test`
 3. Push the updates: `git push origin feat/your-feature-name`
 4. Respond to reviewer comments
 

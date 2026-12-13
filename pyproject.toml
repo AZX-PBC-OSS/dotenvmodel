@@ -113,6 +113,7 @@ ignore = [
 
 [tool.pyright]
 include = ["dotenvmodel", "tests"]
+# Standard matches the internal baseline; strict consumer public-API typing is gated separately via tests/consumer_typing.py in CI.
 typeCheckingMode = "standard"
 pythonVersion = "3.12"
 # A stale `# type: ignore` hides the next real error on that line.
