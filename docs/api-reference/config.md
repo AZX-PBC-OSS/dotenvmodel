@@ -88,4 +88,11 @@ or raises `MissingFieldError`), and `params=config.loaded_with()` never replays
 recorded `load(overrides=...)` entries that `fields_set` counts on the loaded
 instance. Path errors raised by `load_field_with_source()` name that method.
 
+The `cached()` singleton's lifetime is governed by the class-level `cached_ttl`
+setting: `None` (the default) never expires, while a `timedelta` or a positive
+number of seconds bounds it, after which the next `cached()` call refreshes the
+instance. `is_cached()` and `peek_cached()` treat an expired entry as cold
+without triggering that load, and `cached_override()` never expires while its
+block is active.
+
 ::: dotenvmodel.config

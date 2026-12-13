@@ -5,6 +5,7 @@ import logging
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
@@ -348,6 +349,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # An exemption only — it never supplies prefix scope and never advertises a
     # namespace through env_prefixes()/describe().
     extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset()
+    # How long a `cached()` singleton stays usable before the next `cached()`
+    # call refreshes it: None (the default) never expires, a `timedelta` or a
+    # positive number of seconds bounds the instance's lifetime. Read from the
+    # monotonic clock, so a wall-clock jump cannot expire or rejuvenate it, and
+    # validated at class-definition time and again before each population. It
+    # is class state, not an environment-backed field.
+    cached_ttl: ClassVar[float | timedelta | None] = None
 
     def _process_field(
         self,
@@ -1743,23 +1751,31 @@ class DotEnvConfig(metaclass=ConfigMeta):
         read_environ: bool | None = None,
         load_local: bool | None = None,
     ) -> Self:
-        """Return the process-wide cached instance for this exact config class, loading it on first call.
+        """Return this class's cached instance, loading when cold or expired.
 
-        Lazy and thread-safe: concurrent first callers race on a lock; only one
-        calls `load()`, the rest block and receive the same instance. Subsequent
-        calls (from any thread) return the cached instance immediately without
-        re-reading the environment, ignoring any arguments passed after the first
-        call (a warning is logged if the caller's arguments resolve differently
-        from the `LoadParams` the cached instance holds).
+        Lazy and thread-safe: concurrent callers of a cold or expired cache race
+        on a lock; only one calls `load()`, the rest block and receive the same
+        instance. While that entry is live, calls from any thread return it
+        immediately without re-reading the environment and ignore their arguments
+        (a warning is logged if the caller's arguments resolve differently from
+        the `LoadParams` the cached instance holds).
 
         The cached instance is stored as a private class attribute on the config
         class itself (not in a module-level registry), so its lifetime is tied
         to the class object — when nothing else references the class, both the
         class and its cached instance become collectible together.
 
+        By default the cached instance never expires. Set the class-level
+        `cached_ttl` to a `timedelta` or a positive number of seconds to bound
+        its lifetime: once that much monotonic time has passed since the load
+        finished, the next call refreshes the cache (the old instance is
+        dropped and `load()` runs again). `is_cached()` and `peek_cached()`
+        report `False` / `None` for an expired entry without triggering that
+        load.
+
         Calling `.reload()` on the returned instance mutates it in place; since
-        `cached()` always returns the same object, subsequent `cached()` calls
-        see the reloaded values.
+        `cached()` returns that same object, subsequent `cached()` calls see the
+        reloaded values — for as long as the entry has not expired.
 
         This is the supported way to get a single shared instance in application
         code. Call `reset_cached()` to force the next `cached()` call to reload —
@@ -1781,54 +1797,58 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - When you need multiple instances with different parameters
             - From within a `post_load()` hook or field `validator` on the same
               class: a reentrant `cached()` call for the same class while its
-              first load is still in flight raises `RuntimeError` (see below).
+              load or expired refresh is still in flight raises `RuntimeError`
+              (see below).
               Calling `cached()` for *other* classes from those hooks is
               supported.
 
         Args:
             env: Environment name (e.g., "dev", "prod", "test"). If None, reads
                 the class's `env_selector_var` (when set) and then the `ENV`
-                environment variable, defaulting to "dev". Only used on the
-                first call; ignored once the cache is warm.
+                environment variable, defaulting to "dev". Used when populating
+                a cold or expired cache; ignored while a live instance is cached.
             override: If True, .env file values take precedence over existing
                 environment variables. If False or None (the default),
                 existing environment variables take precedence over .env
-                files. Only used on the first call; ignored once the cache
-                is warm.
+                files. Used when populating a cold or expired cache; ignored
+                while a live instance is cached.
             env_dir: Custom base directory for .env files — a `str` is
                 accepted and converted to a `Path`. If None, uses
                 the `DOTENV_DIR` environment variable or current working directory.
-                Only used on the first call; ignored once the cache is warm.
+                Used when populating a cold or expired cache; ignored while a
+                live instance is cached.
             read_dotfiles: If False, skip the .env cascade entirely (see
-                `load()`). Only used on the first call; ignored once the
-                cache is warm.
+                `load()`). Used when populating a cold or expired cache;
+                ignored while a live instance is cached.
             read_environ: If False, exclude `os.environ` as a value source
-                (see `load()`). Only used on the first call; ignored once
-                the cache is warm.
+                (see `load()`). Used when populating a cold or expired cache;
+                ignored while a live instance is cached.
             load_local: Whether to include `.local` files (see `load()`).
-                Only used on the first call; ignored once the cache is warm.
+                Used when populating a cold or expired cache; ignored while a
+                live instance is cached.
 
         Returns:
-            The cached instance of this config class. On the first call, loads
-            and caches a new instance; on subsequent calls, returns the
-            existing cached instance.
+            The cached instance of this config class. A cold or expired cache
+            loads and caches a new instance; a live cache returns its existing
+            instance.
 
         Raises:
             MissingFieldError: If a required field is not set in any source
-                (only on first call)
+                (when populating a cold or expired cache)
             TypeCoercionError: If a value cannot be coerced to the field type
-                (only on first call)
+                (when populating a cold or expired cache)
             ConstraintViolationError: If a value fails validation constraints
-                (only on first call)
+                (when populating a cold or expired cache)
             UnknownFieldError: If `extra_policy="forbid"` finds an unknown key
-                (only on first call)
+                (when populating a cold or expired cache)
             MultipleValidationErrors: If multiple validation errors are collected
-                (only on first call)
+                (when populating a cold or expired cache)
             ValueError: If the resolved `env` contains invalid characters (path
-                traversal protection), or if `extra_policy` is `warn`/`forbid`,
+                traversal protection), if `extra_policy` is `warn`/`forbid`,
                 the default `extra_policy_scope="all"` scans the process
-                environment, and no prefix scope covers every leaf (see `load()`)
-                (only on first call)
+                environment, and no prefix scope covers every leaf (see `load()`),
+                or if `cached_ttl` is not finite or not positive (when populating
+                a cold or expired cache)
             RuntimeError: If `cached()` is called reentrantly for the same
                 class from within that class's own `load()` / `post_load()` /
                 field `validator` hooks. The internal lock is reentrant, so
@@ -1841,11 +1861,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 mid-load should use `self`, or call `cls.load()` directly with
                 re-entry guarding (an unconditional `cls.load()` inside
                 `post_load()` re-runs the hooks and recurses until
-                `RecursionError`).
+                `RecursionError`). This guard also covers a reentrant call made
+                while an expired entry is being refreshed.
+            TypeError: If the class's [`cached_ttl`][dotenvmodel.config.DotEnvConfig.cached_ttl]
+                is neither `None`, a `timedelta`, nor a number of seconds.
 
         Example:
             ```python
-            # Application code — first call loads, rest reuse
+            # Application code — a cold cache loads, live entries are reused
             config = AppConfig.cached()
             config.port  # 8000
 
@@ -1886,9 +1909,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Only the exact class is inspected — a subclass of a cached class
         reports `False` until it has been cached itself. Also returns `True`
         while a `cached_override()` block is active (the override instance is
-        the cached instance for the block's duration). Both this probe and
-        `peek_cached()` are deliberately lock-free, transient point-in-time
-        observations — not for check-then-act synchronization.
+        the cached instance for the block's duration), and `False` once the
+        entry's `cached_ttl` deadline has passed even though the expired record
+        is still in place (the next `cached()` call refreshes it). Both this
+        probe and `peek_cached()` are deliberately lock-free, transient
+        point-in-time observations — not for check-then-act synchronization.
 
         When to use:
             - Pre-startup checks that need to fail closed before a config is
@@ -1921,7 +1946,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         performs no environment or file I/O, and never calls `load()`. Returns
         `None` when this exact class has not been cached. While a
         `cached_override()` block is active, the override instance is
-        returned. A subclass of a cached class gets `None` until it has been
+        returned. An entry whose `cached_ttl` deadline has passed reads as
+        `None` (without being discarded: the next `cached()` call refreshes
+        it). A subclass of a cached class gets `None` until it has been
         cached itself. Like `is_cached()`, this is a deliberately lock-free,
         transient point-in-time observation — not for check-then-act
         synchronization.
@@ -1945,8 +1972,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         See Also:
             - [`is_cached`][dotenvmodel.config.DotEnvConfig.is_cached]: Boolean
               form of the same probe.
-            - [`cached`][dotenvmodel.config.DotEnvConfig.cached]: Loads on
-              first call.
+            - [`cached`][dotenvmodel.config.DotEnvConfig.cached]: Loads on a
+              cold or expired cache.
         """
         return cast(Self | None, get_cached(cls))
 

@@ -30,6 +30,7 @@ from uuid import UUID
 from dotenvmodel._casefold import casefold_collision, plain_str_members
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
+from dotenvmodel.caching import _normalize_ttl
 from dotenvmodel.coercion import (
     DisjointLiteralUnion,
     InvalidLiteralUnionError,
@@ -238,6 +239,7 @@ _CLASS_SETTINGS = frozenset(
         "env_selector_var",
         "extra_ignored_vars",
         "extra_ignored_prefixes",
+        "cached_ttl",
         *_STRING_CLASS_SETTINGS,
         *_BOOL_CLASS_SETTINGS,
     )
@@ -1482,12 +1484,13 @@ class ConfigMeta(type):
     """
 
     # Declared here so classes using this metaclass expose these attributes to
-    # type checkers. _fields is installed per class in __new__; env_prefix and
-    # env_selector_var come from DotEnvConfig or an override.
+    # type checkers. _fields is installed per class in __new__; env_prefix,
+    # env_selector_var, and cached_ttl come from DotEnvConfig or an override.
     _fields: dict[str, tuple[Any, FieldInfo]]
     _deferred_declaration_fields: frozenset[str]
     env_prefix: ClassVar[str]
     env_selector_var: ClassVar[str | None]
+    cached_ttl: ClassVar[float | timedelta | None]
 
     def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
         fields: dict[str, tuple[Any, FieldInfo]] = {}
@@ -1615,6 +1618,13 @@ class ConfigMeta(type):
                     f"{setting} must be {_render_allowed_values(allowed)}, got "
                     f"{type(value).__name__}: {value!r}"
                 )
+
+        # The TTL may be declared on a plain mixin, so the effective value is
+        # validated rather than this class's namespace alone — the same rule
+        # every class-level setting above follows. The caching module
+        # re-validates under its lock before each population, because the
+        # setting is ordinary class state that a later assignment can change.
+        _normalize_ttl(cls.cached_ttl, name=f"{cls.__name__}.cached_ttl")
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         # Record what cannot be judged yet before the guards silently skip it,

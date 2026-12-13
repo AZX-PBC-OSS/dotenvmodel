@@ -7,6 +7,7 @@ import sys
 import textwrap
 import threading
 import typing
+from datetime import timedelta
 from pathlib import Path
 from typing import assert_type
 
@@ -32,6 +33,29 @@ from dotenvmodel.caching import _CacheEntry, has_cached
 # collectible — isolation is a structural property, not something a fixture
 # provides. The conftest fixture protects other test files that use
 # module-scoped or imported config classes and call cached().
+
+
+class _FakeMonotonicClock:
+    """A hand-driven ``time.monotonic`` double: tests advance time, never sleep."""
+
+    def __init__(self, now: float = 1_000.0) -> None:
+        self.now = now
+        self.reads = 0
+
+    def __call__(self) -> float:
+        self.reads += 1
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeMonotonicClock:
+    """Drive TTL expiry through the caching module's monotonic clock seam."""
+    fake = _FakeMonotonicClock()
+    monkeypatch.setattr(dotenvmodel.caching, "_monotonic", fake)
+    return fake
 
 
 class TestCached:
@@ -727,7 +751,9 @@ class TestCached:
         class Config(DotEnvConfig):
             value: str = Field(default="cached")
 
-        original_entry = _CacheEntry(instance=Config.cached(), expires_at=123.0)
+        original_entry = _CacheEntry(
+            instance=Config.cached(), expires_at=dotenvmodel.caching._monotonic() + 3600
+        )
         Config._cached_entry = original_entry
         override_a = Config.load_from_dict({"VALUE": "override_a"})
         override_b = Config.load_from_dict({"VALUE": "override_b"})
@@ -913,6 +939,474 @@ class TestCachedLifecycle:
             assert Config.peek_cached() is override
 
         assert Config.peek_cached() is cached
+
+
+class TestCachedTtlDeclaration:
+    """``cached_ttl`` is a validated class setting, never a field."""
+
+    def test_every_accepted_spelling_is_class_state(self, clock) -> None:
+        class SecondsConfig(DotEnvConfig):
+            cached_ttl = 30.0
+            value: str = Field(default="x")
+
+        class IntegerSecondsConfig(DotEnvConfig):
+            cached_ttl = 30
+            value: str = Field(default="x")
+
+        class DeltaConfig(DotEnvConfig):
+            cached_ttl = timedelta(minutes=2)
+            value: str = Field(default="x")
+
+        for config_cls in (SecondsConfig, IntegerSecondsConfig, DeltaConfig):
+            assert "cached_ttl" not in config_cls.get_fields()
+            config_cls.cached()
+
+        assert SecondsConfig.__dict__["_cached_entry"].expires_at == clock.now + 30.0
+        assert IntegerSecondsConfig.__dict__["_cached_entry"].expires_at == clock.now + 30.0
+        assert DeltaConfig.__dict__["_cached_entry"].expires_at == clock.now + 120.0
+
+    def test_a_user_field_named_cache_ttl_is_unaffected(self) -> None:
+        """The setting is ``cached_ttl``; a ``cache_ttl`` field keeps loading as a field."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 30.0
+            cache_ttl: timedelta = Field()
+
+        config = Config.load_from_dict({"CACHE_TTL": "1h30m"})
+
+        assert config.cache_ttl == timedelta(hours=1, minutes=30)
+        assert "cache_ttl" in Config.get_fields()
+        assert "cached_ttl" not in Config.get_fields()
+
+    @pytest.mark.parametrize(
+        "declared",
+        [True, False, "30", b"30", [30]],
+        ids=["true", "false", "str", "bytes", "list"],
+    )
+    def test_unsupported_types_rejected_at_class_definition(self, declared: object) -> None:
+        with pytest.raises(TypeError, match="cached_ttl"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                cached_ttl = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # Deliberately invalid: exercises the class-definition guard.
+
+    @pytest.mark.parametrize(
+        "declared",
+        [0, -1, 0.0, float("inf"), float("nan"), timedelta(0), timedelta(seconds=-5), 10**400],
+        ids=[
+            "zero",
+            "negative",
+            "zero-float",
+            "inf",
+            "nan",
+            "zero-delta",
+            "negative-delta",
+            "overflow",
+        ],
+    )
+    def test_non_positive_or_non_finite_values_rejected_at_class_definition(
+        self, declared: object
+    ) -> None:
+        with pytest.raises(ValueError, match="cached_ttl"):
+            # Deliberately invalid value: exercises the class-definition guard.
+            class Config(DotEnvConfig):
+                cached_ttl = declared  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # Deliberately invalid: exercises the class-definition guard.
+
+    def test_invalid_value_from_a_plain_mixin_is_rejected(self) -> None:
+        """The effective MRO value is validated, so a reused mixin cannot bypass the guard."""
+
+        class InvalidTtl:
+            cached_ttl = -1
+
+        with pytest.raises(ValueError, match="cached_ttl"):
+
+            class Config(InvalidTtl, DotEnvConfig):
+                value: str = Field(default="x")
+
+    def test_reassigned_value_is_revalidated_before_populating(self) -> None:
+        """``cached_ttl`` is ordinary class state: a later invalid assignment fails at use."""
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+        Config.cached_ttl = -5.0
+
+        with pytest.raises(ValueError, match=r"Config\.cached_ttl"):
+            Config.cached()
+
+        assert not has_cached(Config)
+
+
+class TestCachedTtlExpiration:
+    """Cached instances expire on their monotonic deadline and refresh on demand."""
+
+    def test_expires_once_the_declared_ttl_has_elapsed(self, clock, monkeypatch) -> None:
+        """At the deadline the next call loads again; before it the cache is reused."""
+
+        class SecondsConfig(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field()
+
+        class DeltaConfig(DotEnvConfig):
+            cached_ttl = timedelta(seconds=10)
+            value: str = Field()
+
+        for config_cls in (SecondsConfig, DeltaConfig):
+            monkeypatch.setenv("VALUE", f"first-{config_cls.__name__}")
+            first = config_cls.cached()
+
+            clock.advance(9.999)
+            assert config_cls.cached() is first
+
+            clock.advance(0.001)  # exactly at the deadline
+            monkeypatch.setenv("VALUE", f"second-{config_cls.__name__}")
+            refreshed = config_cls.cached()
+
+            assert refreshed is not first
+            assert refreshed.value == f"second-{config_cls.__name__}"
+            assert config_cls.cached() is refreshed
+
+    def test_a_refresh_is_visible_at_debug(self, clock, caplog) -> None:
+        """A quiet TTL refresh still leaves a trace for whoever asks why it reloaded."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="x")
+
+        Config.cached()
+        clock.advance(10.0)
+
+        with caplog.at_level("DEBUG", logger="dotenvmodel"):
+            caplog.clear()
+            Config.cached()
+
+        refresh_logs = [r for r in caplog.records if "refreshing the expired" in r.message]
+        assert len(refresh_logs) == 1
+        assert refresh_logs[0].levelname == "DEBUG"
+        assert "Config" in refresh_logs[0].getMessage()
+
+    def test_probes_report_an_expired_entry_without_discarding_it(self, clock) -> None:
+        """``is_cached()`` / ``peek_cached()`` turn cold on expiry but stay read-only."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="x")
+
+        Config.cached()
+        entry = Config.__dict__["_cached_entry"]
+        clock.advance(10.0)
+
+        assert Config.is_cached() is False
+        assert Config.peek_cached() is None
+        assert not has_cached(Config)
+        assert Config.__dict__["_cached_entry"] is entry
+
+    def test_a_class_without_a_ttl_never_reads_the_clock(self, clock) -> None:
+        """The default (no TTL) path pays nothing: no deadline, no clock reads."""
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+        cached = Config.cached()
+
+        assert Config.cached() is cached
+        assert Config.is_cached() is True
+        assert Config.peek_cached() is cached
+        assert clock.reads == 0
+
+    def test_deadline_is_measured_from_when_the_load_returns(
+        self, clock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A slow load must not eat into the instance's usable lifetime."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="x")
+
+        original_load = Config.load
+
+        def slow_load(*args, **kwargs):
+            clock.advance(100.0)
+            return original_load(*args, **kwargs)
+
+        monkeypatch.setattr(Config, "load", slow_load)
+
+        cached = Config.cached()
+
+        # The deadline is anchored after the 100s load, so the instance is
+        # still live now and for its full declared TTL afterwards.
+        assert Config.peek_cached() is cached
+        clock.advance(9.999)
+        assert Config.cached() is cached
+
+        clock.advance(0.001)
+        assert Config.cached() is not cached
+
+    def test_a_failed_refresh_refuses_the_stale_instance_and_releases_it(
+        self, clock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A refresh that raises propagates, pins nothing, and the next call can succeed."""
+        import gc
+        import weakref
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field()
+
+        monkeypatch.setenv("VALUE", "first")
+        expired = Config.cached()
+        expired_ref = weakref.ref(expired)
+        del expired
+
+        clock.advance(10.0)
+        monkeypatch.delenv("VALUE")
+        with pytest.raises(MissingFieldError):
+            Config.cached()
+
+        # The expired instance is not kept alive by a pinned cache record.
+        gc.collect()
+        assert expired_ref() is None
+
+        monkeypatch.setenv("VALUE", "recovered")
+        recovered = Config.cached()
+
+        assert recovered.value == "recovered"
+        assert Config.cached() is recovered
+
+    def test_invalid_ttl_on_refresh_evicts_before_validation(self, clock) -> None:
+        """An expired record is not pinned when a later TTL assignment is invalid."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="x")
+
+        Config.cached()
+        clock.advance(10.0)
+        Config.cached_ttl = -1.0
+
+        with pytest.raises(ValueError, match=r"Config\.cached_ttl"):
+            Config.cached()
+
+        assert "_cached_entry" not in Config.__dict__
+
+        Config.cached_ttl = 5.0
+        assert Config.cached().value == "x"
+
+    def test_refresh_uses_the_arguments_of_the_call_that_expires(
+        self, clock, tmp_path: Path
+    ) -> None:
+        """A TTL refresh is a new load, not a reuse of the expired load's arguments."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field()
+
+        (tmp_path / ".env.dev").write_text("VALUE=from-dev\n", encoding="utf-8")
+        (tmp_path / ".env.prod").write_text("VALUE=from-prod\n", encoding="utf-8")
+        first = Config.cached(env="dev", env_dir=tmp_path, read_environ=False, load_local=False)
+        assert first.value == "from-dev"
+
+        clock.advance(10.0)
+        refreshed = Config.cached(
+            env="prod", env_dir=tmp_path, read_environ=False, load_local=False
+        )
+
+        assert refreshed is not first
+        assert refreshed.value == "from-prod"
+        assert refreshed.loaded_with().env == "prod"
+
+    def test_reload_does_not_extend_the_deadline(self, clock, monkeypatch) -> None:
+        """``reload()`` refreshes values in place; the TTL clock keeps running."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field()
+
+        monkeypatch.setenv("VALUE", "first")
+        cached = Config.cached()
+
+        clock.advance(9.0)
+        monkeypatch.setenv("VALUE", "reloaded")
+        cached.reload()
+        assert cached.value == "reloaded"
+        assert Config.cached() is cached
+
+        clock.advance(1.0)  # the original deadline, unaffected by the reload
+        assert Config.peek_cached() is None
+        monkeypatch.setenv("VALUE", "after_expiry")
+        refreshed = Config.cached()
+
+        assert refreshed is not cached
+        assert refreshed.value == "after_expiry"
+
+    def test_override_never_expires_and_restores_the_expired_entry(self, clock) -> None:
+        """An override outlives any TTL while active, and exiting never rejuvenates."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="cached")
+
+        expired = Config.cached()
+        clock.advance(10.0)
+        override = Config.load_from_dict({"VALUE": "override"})
+
+        with Config.cached_override(override):
+            clock.advance(1_000.0)  # far past the class TTL
+            assert Config.cached() is override
+            assert Config.peek_cached() is override
+
+        # The pre-override record comes back untouched, deadline included, so
+        # it is still expired rather than silently revived for another TTL.
+        assert Config.peek_cached() is None
+        assert Config.cached() is not expired
+        assert Config.cached() is not override
+
+    def test_subclasses_inherit_and_override_the_ttl_independently(
+        self, clock, monkeypatch
+    ) -> None:
+        """Each exact class owns a cache slot governed by its own effective TTL."""
+
+        class Parent(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field()
+
+        class InheritingChild(Parent):
+            pass
+
+        class NeverExpiringChild(Parent):
+            cached_ttl = None
+
+        monkeypatch.setenv("VALUE", "x")
+        parent = Parent.cached()
+        inheriting = InheritingChild.cached()
+        never_expiring = NeverExpiringChild.cached()
+
+        clock.advance(10.0)
+
+        assert Parent.peek_cached() is None
+        assert InheritingChild.peek_cached() is None
+        assert NeverExpiringChild.peek_cached() is never_expiring
+        assert Parent.cached() is not parent
+        assert InheritingChild.cached() is not inheriting
+        assert NeverExpiringChild.cached() is never_expiring
+
+    def test_reentrant_cached_during_an_expired_refresh_raises(self, clock, monkeypatch) -> None:
+        """The reentrancy guard also covers the refresh path, not just the cold one."""
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="x")
+            reenter = False
+
+            def post_load(self) -> list[ValidationError] | None:
+                if Config.reenter:
+                    Config.cached()
+                return None
+
+        monkeypatch.setenv("VALUE", "x")
+        Config.cached()
+
+        Config.reenter = True
+        clock.advance(10.0)
+
+        with pytest.raises(RuntimeError, match="Reentrant cached"):
+            Config.cached()
+
+        # The failed refresh left the cache cold rather than pinning a dead entry.
+        assert not has_cached(Config)
+
+
+class TestCachedTtlConcurrency:
+    """Expiry stays single-flight under concurrent contention, without sleeps."""
+
+    def test_expired_entry_refreshes_exactly_once_under_contention(
+        self, clock, monkeypatch
+    ) -> None:
+        """Eight threads hitting an expired cache provoke exactly one load.
+
+        Deterministic rather than timing-widened: the winning refresh is held
+        open until all workers have observed the expiry through the module's
+        ``get_cached`` seam, so the double-checked lock is exercised by
+        construction. A missing second live read releases the gate immediately
+        and the run fails on the assertions rather than stalling.
+        """
+
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field()
+
+        monkeypatch.setenv("VALUE", "first")
+        first = Config.cached()
+        clock.advance(10.0)
+
+        worker_count = 8
+        all_expired = threading.Event()
+        expired_threads: set[int] = set()
+        guard = threading.Lock()
+        refresh_count = 0
+        errors: list[BaseException] = []
+        results: list[DotEnvConfig] = []
+
+        original_get_cached = dotenvmodel.caching.get_cached
+        original_load = Config.load
+
+        def observing_get_cached(cls):
+            """Record each distinct thread that sees *cls*'s cache expired/cold."""
+            instance = original_get_cached(cls)
+            if cls is Config and instance is None:
+                with guard:
+                    expired_threads.add(threading.get_ident())
+                    if len(expired_threads) == worker_count:
+                        all_expired.set()
+            return instance
+
+        def counting_load(*args, **kwargs):
+            nonlocal refresh_count
+            with guard:
+                refresh_count += 1
+                if refresh_count > 1:
+                    # A second loader means the refresh was not single-flight;
+                    # open the gate so the run fails on refresh_count below.
+                    all_expired.set()
+            assert all_expired.wait(timeout=5), (
+                "timed out waiting for every worker to observe the expired cache"
+            )
+            return original_load(*args, **kwargs)
+
+        monkeypatch.setattr(dotenvmodel.caching, "get_cached", observing_get_cached)
+        monkeypatch.setattr(Config, "load", counting_load)
+
+        barrier = threading.Barrier(worker_count)
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=5)
+                instance = Config.cached()
+                with guard:
+                    results.append(instance)
+            except BaseException as exc:  # surfaced in the assertions below
+                with guard:
+                    errors.append(exc)
+                all_expired.set()
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(worker_count)]
+        for thread in threads:
+            thread.start()
+        try:
+            assert all_expired.wait(timeout=5), (
+                f"not all {worker_count} workers observed the expired cache"
+            )
+        finally:
+            all_expired.set()
+            for thread in threads:
+                thread.join(timeout=10)
+
+        assert not errors
+        assert not any(thread.is_alive() for thread in threads), "a worker is still running"
+        assert len(results) == worker_count
+        refreshed = results[0]
+        assert all(instance is refreshed for instance in results)
+        assert refreshed is not first
+        assert refresh_count == 1
 
 
 class TestHookReentrancy:

@@ -849,7 +849,7 @@ Override values are held privately and render as field paths only (`_RecordedOve
 
 ## Caching a Singleton Instance
 
-Application code often needs a single shared config instance that is loaded once and reused everywhere. `cached()` provides this as a built-in: it loads on first call and returns the same instance on every subsequent call, with no re-reading of the environment.
+Application code often needs a single shared config instance that is loaded once and reused everywhere. `cached()` provides this as a built-in: it loads on first call and returns the same instance on every subsequent call, with no re-reading of the environment — unless the class opts into a lifetime with [`cached_ttl`](#expiring-the-cache).
 
 ```python
 class AppConfig(DotEnvConfig):
@@ -867,11 +867,11 @@ assert config is same_config
 
 ### Lazy and Thread-Safe
 
-`cached()` is lazy — the environment is only read on the very first call. It is also thread-safe: if multiple threads call `cached()` simultaneously before the first load completes, they race on a lock and only one thread calls `load()`; the rest block and receive the same instance. Once the cache is warm, all calls return immediately without acquiring the lock.
+`cached()` is lazy — the environment is read only when a cold cache is populated or a [`cached_ttl`](#expiring-the-cache) entry is refreshed. It is also thread-safe: if multiple threads call `cached()` simultaneously before such a load completes, they race on a lock and only one thread calls `load()`; the rest block and receive the same instance. While the cached entry is live, all calls return immediately without acquiring the lock.
 
-Arguments (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) are only used on the first call. Once the instance is cached, subsequent calls ignore any arguments and return the existing instance. A warning is logged when the caller's arguments *resolve* differently from the `LoadParams` the cached instance holds — so an accessor that consistently asks for what it already got (however it spells it) stays silent, while a caller asking for something the cache does not hold is told what it actually holds.
+Arguments (`env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`) are used whenever a cold cache is populated, including a refresh after a [`cached_ttl`](#expiring-the-cache) deadline. While a live instance is cached, subsequent calls ignore any arguments and return the existing instance. A warning is logged when the caller's arguments *resolve* differently from the `LoadParams` the cached instance holds — so an accessor that consistently asks for what it already got (however it spells it) stays silent, while a caller asking for something the cache does not hold is told what it actually holds.
 
-Calling `.reload()` on the cached instance mutates it in place; since `cached()` always returns the same object, subsequent `cached()` calls see the reloaded values. A reload also updates what the instance reports as its load arguments, so `reload(env="prod")` is reflected by both `loaded_with()` and the comparison above.
+Calling `.reload()` on the cached instance mutates it in place; since `cached()` returns that same object, subsequent `cached()` calls see the reloaded values (until any [`cached_ttl`](#expiring-the-cache) deadline passes). A reload also updates what the instance reports as its load arguments, so `reload(env="prod")` is reflected by both `loaded_with()` and the comparison above.
 
 !!! tip "Refreshing a `cached()` singleton on `SIGHUP`"
 
@@ -887,9 +887,28 @@ Calling `.reload()` on the cached instance mutates it in place; since `cached()`
 
     Calling `cached()` reentrantly for the same class from within that class's own `load()` / `post_load()` / field `validator` hooks raises `RuntimeError`. The internal lock is reentrant, so the nested call would not deadlock — it would see a cold cache and recurse into `load()` without bound, which is why it is rejected. If a hook needs the config instance mid-load, use `self`, or call `cls.load()` directly with re-entry guarding (an unconditional `cls.load()` inside `post_load()` re-runs the hooks and recurses until `RecursionError`).
 
-    Calling `cached()`, `reset_cached()`, or `cached_override()` for **other** classes from those hooks is supported — for example, one class's `post_load()` may call `cached()` on another config class. However, calling `reset_cached()` or entering `cached_override()` for the **same** class whose first load is still in flight raises `RuntimeError` (the load installs its instance when it completes, which would silently undo the reset or discard the override). A circular cross-class hook chain (A's hook loads B, B's hook loads A) collapses back onto the first class and likewise raises `RuntimeError`.
+    Calling `cached()`, `reset_cached()`, or `cached_override()` for **other** classes from those hooks is supported — for example, one class's `post_load()` may call `cached()` on another config class. However, calling `reset_cached()` or entering `cached_override()` for the **same** class whose load or expired refresh is still in flight raises `RuntimeError` (the load installs its instance when it completes, which would silently undo the reset or discard the override). A circular cross-class hook chain (A's hook loads B, B's hook loads A) collapses back onto the first class and likewise raises `RuntimeError`.
 
     Hooks must not block on another thread (e.g. `thread.join()`) that touches the cache: the internal lock is held for the duration of a load, so the joining thread would hold the lock while the joined thread waits for it — a deadlock the reentrant lock cannot prevent.
+
+### Expiring the Cache
+
+A long-running service may need the singleton to pick up rotated credentials or a flipped feature flag without a signal handler or a deploy. Set the class-level `cached_ttl` and the instance expires on its own:
+
+```python
+from datetime import timedelta
+
+
+class AppConfig(DotEnvConfig):
+    cached_ttl = timedelta(minutes=5)  # or a positive number of seconds
+    database_url: str = Field()
+```
+
+The deadline is measured with a monotonic clock from the moment `load()` finishes, so a slow first load does not eat into the instance's usable lifetime and a system-clock adjustment can neither expire it early nor rejuvenate it. Once the deadline passes, the next `cached()` call drops the expired instance and loads again; concurrent callers still share exactly one refresh. If that refresh raises, the error propagates and the expired instance is not kept — the next call retries the load instead of serving dead values.
+
+`cached_ttl` accepts `None` (the default: never expires), a `timedelta`, or a positive, finite number of seconds; anything else fails at class definition. Subclasses inherit it and may override it (including back to `None`), and each exact class keeps its own cache slot, so two subclasses with different TTLs expire independently.
+
+`is_cached()` and `peek_cached()` report an expired entry as cold (`False` / `None`) without discarding it or triggering a load. `reload()` is independent of the TTL: it refreshes the values in place and does not restart the clock. A `cached_override()` block never expires while it is active, and exiting it restores the previous cache record exactly — an instance that was already expired stays expired rather than being granted a fresh lifetime.
 
 ### Scoped Overrides for Tests
 

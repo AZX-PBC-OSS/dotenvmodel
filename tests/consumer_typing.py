@@ -197,6 +197,28 @@ def numeric_step_values(config: NumericStepSettings) -> tuple[int, Decimal, floa
     return config.batch_size, config.ratio, config.timeout
 
 
+class TtlSettings(DotEnvConfig):
+    """A class-level cache TTL, declared as class state rather than a field."""
+
+    env_prefix = "TTL_"
+    cached_ttl: ClassVar[timedelta | float | None] = timedelta(minutes=5)
+    mode: str = Field(default="dev")
+
+
+class ForeverCachedSettings(TtlSettings):
+    """A subclass may switch expiry off without redeclaring any field."""
+
+    cached_ttl: ClassVar[timedelta | float | None] = None
+
+
+def load_ttl_settings() -> tuple[TtlSettings, timedelta | float | None]:
+    """The TTL is readable class state and `cached()` keeps the concrete class."""
+    cached = TtlSettings.cached(read_dotfiles=False)
+    assert_type(cached, TtlSettings)
+    assert_type(TtlSettings.cached_ttl, timedelta | float | None)
+    return cached, ForeverCachedSettings.cached_ttl
+
+
 class GrpcDsn(BaseDsn):
     """A custom DSN with unannotated class knobs."""
 

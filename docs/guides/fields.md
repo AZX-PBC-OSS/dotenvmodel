@@ -558,7 +558,7 @@ A `ClassVar` declaration behaves as ordinary Python class state:
 
 ### Overriding the Built-in Class-Level Knobs
 
-`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, and `extra_ignored_prefixes` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
+`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, `extra_ignored_prefixes`, and `cached_ttl` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
 
 ```python
 from typing import ClassVar, Literal

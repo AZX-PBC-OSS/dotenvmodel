@@ -1769,7 +1769,7 @@ def reset_config_cache():
     AppConfig.reset_cached()
 ```
 
-See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
+See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`. A long-running service that must pick up rotated values on its own can set the class-level `cached_ttl` (a `timedelta` or a positive number of seconds) so an expired instance is refreshed by the next `cached()` call — see [Expiring the cache](docs/guides/loading.md#expiring-the-cache).
 
 When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins the dotfile knobs per call (`read_dotfiles`, `load_local`, and `env_dir`; passing `None` for `load_local` leaves that knob absent so `load()`'s own default applies), clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override every argument pin, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
 
