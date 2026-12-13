@@ -31,6 +31,7 @@ from dotenvmodel import (
     SecretStr,
     UnknownEnvVar,
     UnknownFieldError,
+    ValidationError,
     describe_configs,
     find_unknown_env_vars,
     generate_env_example,
@@ -60,6 +61,47 @@ class Settings(DotEnvConfig):
     base_url: HttpUrl = Field(default="https://example.test")
     feature_flags: Json[dict[str, bool]] = Field(default="{}")
     database: Database = Field(default_factory=Database)
+
+
+class RuntimePaths(DotEnvConfig):
+    """A root config whose `Path` options and load parameters a consumer reads."""
+
+    env_prefix = "RUNTIME_"
+    cache_dir: Path = Field(default=Path("cache"), resolve_relative_to="env_dir")
+    certificates: list[Path] = Field(default_factory=list, require_file=True)
+    upload_root: Path | None = Field(default=None, require_dir=True)
+    raw_path: Path = Field(default=Path("raw"), resolve_path=False)
+
+    def post_load(self) -> list[ValidationError] | None:
+        """The running load's parameters are available inside the hook."""
+        params = self.loaded_with()
+        if params.env == "prod" and self.upload_root is None:
+            return [
+                ValidationError(
+                    field_name="upload_root",
+                    value=None,
+                    error_msg="upload_root must be set in prod",
+                )
+            ]
+        return None
+
+
+def load_runtime_paths() -> RuntimePaths:
+    """Every documented `Path` option is accepted by the declaration surface."""
+    return RuntimePaths.load(read_dotfiles=False)
+
+
+def runtime_path_values(config: RuntimePaths) -> tuple[Path, list[Path], Path | None, Path]:
+    """Typed reads of the values a `Path` field with options exposes."""
+    assert_type(config.cache_dir, Path)
+    assert_type(config.upload_root, Path | None)
+    return config.cache_dir, config.certificates, config.upload_root, config.raw_path
+
+
+def load_parameters_seen_by_post_load(config: RuntimePaths) -> tuple[str, Path, bool]:
+    """`loaded_with()` returns the typed record of the load that ran the hook."""
+    params: LoadParams = config.loaded_with()
+    return params.env, params.env_dir, params.read_dotfiles
 
 
 class GrpcDsn(BaseDsn):

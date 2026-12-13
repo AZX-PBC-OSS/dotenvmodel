@@ -35,7 +35,7 @@ from dotenvmodel import (
     SecretStr,
     TypeCoercionError,
 )
-from tests.conftest import assert_secret_absent_from_chain
+from tests.conftest import assert_secret_absent_from_chain, forbid_path_filesystem_access
 
 type LogPathList = list[Path]
 type MaybeLogPathList = list[Path] | None
@@ -280,15 +280,9 @@ class TestTypedPathDefaultFinalization:
         class Config(DotEnvConfig):
             log_dir: Path = Field(default=Path("~/raw-logs"), require_exists=True)
 
-        def unexpected_path_io(_self: Path) -> None:
-            raise AssertionError("schema rendering must not access the filesystem")
-
-        # Rendering happens inside the patch context so a failure there cannot
-        # leak the stubbed Path into pytest's own traceback rendering.
-        with pytest.MonkeyPatch.context() as no_path_io:
-            no_path_io.setattr(Path, "resolve", unexpected_path_io)
-            no_path_io.setattr(Path, "exists", unexpected_path_io)
-
+        # Render while filesystem access is forbidden; assert afterwards so a
+        # failure cannot make pytest's traceback rendering call a stub.
+        with forbid_path_filesystem_access():
             output = Config.describe(truncate=False)
             example = Config.generate_env_example()
 
@@ -598,6 +592,21 @@ class TestTypedPathCollectionDefaults:
 
         assert config.log_dirs == expected
         assert resolve_calls == 2
+
+    def test_collection_defaults_render_without_path_io(self) -> None:
+        """A collection of Path defaults is rendered, never finalized, for documentation."""
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default=[Path("~/mu")], require_dir=True)
+
+        with forbid_path_filesystem_access():
+            rows = Config.describe_fields(truncate=False)
+            output = Config.describe(truncate=False)
+            example = Config.generate_env_example()
+
+        assert rows[0].constraints == "require_dir=True"
+        assert "~/mu" in output
+        assert "~/mu" in example
 
     def test_kind_check_applies_to_each_element(self, tmp_path: Path) -> None:
         target = tmp_path / "present.pem"

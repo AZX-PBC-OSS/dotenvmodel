@@ -22,6 +22,7 @@ from dotenvmodel.coercion import (
     _coerce_tuple,
     _rebase_relative_path,
     coerce_value,
+    contains_path_type,
 )
 from dotenvmodel.types import HttpUrl, Json, PostgresDsn, RedisDsn, SecretStr
 from tests.conftest import assert_secret_absent_from_chain
@@ -899,6 +900,16 @@ class TestCoercionIntegration:
 
         assert config.ports == [8000, 8001, 8002]
         assert config.settings == {"timeout": 30, "retries": 3}
+
+
+class TestContainsPathType:
+    """Path detection stays safe when describe() cannot expand an alias."""
+
+    def test_unexpandable_alias_is_not_path_containing(self) -> None:
+        namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", namespace)  # the cycle needs lazy alias source
+
+        assert contains_path_type(namespace["Loop"]) is False
 
 
 class TestPathRebasing:

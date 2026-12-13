@@ -2,7 +2,8 @@
 
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -272,3 +273,22 @@ def write_generated_env_file(
     assert lines, f"no value lines in:\n{example}"
     (tmp_path / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return read_env_files(env_dir=tmp_path, read_environ=False, load_local=False).values
+
+
+@contextmanager
+def forbid_path_filesystem_access() -> Generator[None]:
+    """Make every filesystem-reaching `Path` method fail inside the block.
+
+    Documentation rendering derives everything from the declaration, so a
+    `Path` default is rendered, never resolved, probed, or stat-ed. Only the
+    renders run inside the block; assertions stay outside it so a failure cannot
+    make pytest's own traceback resolution call a stubbed method.
+    """
+
+    def unexpected_path_io(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("schema rendering must not access the filesystem")
+
+    with pytest.MonkeyPatch.context() as no_path_io:
+        for method in ("resolve", "exists", "is_file", "is_dir", "stat"):
+            no_path_io.setattr(Path, method, unexpected_path_io)
+        yield

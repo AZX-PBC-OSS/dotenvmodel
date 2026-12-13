@@ -658,6 +658,55 @@ class TestRequireFile:
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 
+    def test_sensitive_sibling_masks_a_path_filesystem_error(self, tmp_path: Path) -> None:
+        secret_path = tmp_path / "secret-dir"
+        secret_path.mkdir()
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"pair": tuple[Path, SecretStr]},
+                "pair": Field(require_file=True),
+            },
+        )
+
+        def fail_is_file(_self: Path) -> bool:
+            raise PermissionError(f"cannot stat {secret_path}")
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.MonkeyPatch.context() as path_failure:
+                path_failure.setattr(Path, "is_file", fail_is_file)
+                with pytest.raises(TypeCoercionError) as exc_info:
+                    config_cls.load_from_dict({"PAIR": f"{secret_path},secret"})
+
+        assert_secret_absent_from_chain(exc_info.value, str(secret_path), "cannot stat")
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_sensitive_sibling_masks_a_path_resolution_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret_path = tmp_path / "secret-dir"
+
+        class Config(DotEnvConfig):
+            pair: tuple[Path, SecretStr] = Field()
+
+        def fail_resolve(_self: Path) -> Path:
+            raise OSError(f"cannot resolve {secret_path}")
+
+        caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+        with pytest.MonkeyPatch.context() as path_failure:
+            path_failure.setattr(Path, "resolve", fail_resolve)
+            config = Config.load_from_dict({"PAIR": f"{secret_path},secret"})
+
+        assert config.pair[0] == secret_path
+        assert str(secret_path) not in caplog.text
+        assert "cannot resolve" not in caplog.text
+        assert "**********" in caplog.text
+
     def test_direct_nested_sensitive_sibling_detaches_the_outer_collection_error(
         self, tmp_path: Path
     ) -> None:
@@ -1205,3 +1254,157 @@ class TestEnvDirRebasing:
         (tmp_path / ".env").write_text("EDR_CHECK_DATA_DIR=var/missing\n")
         with pytest.raises(TypeCoercionError, match="does not exist"):
             config.reload()
+
+
+class _AssembledStorage(DotEnvConfig):
+    """Nested section whose Path fields anchor to the load's `env_dir`."""
+
+    env_prefix = "ASM_STORAGE_"
+    data_dir: Path = Field(require_dir=True, resolve_relative_to="env_dir")
+    mounts: list[Path] = Field(
+        default_factory=list, require_dir=True, resolve_relative_to="env_dir"
+    )
+    certificate: Path = Field(require_file=True, resolve_relative_to="env_dir")
+    loaded_env: str = Field(default="")
+
+    def post_load(self) -> None:
+        self.loaded_env = self.loaded_with().env
+
+
+class _AssembledApp(DotEnvConfig):
+    """Root config combining Path options, `SecretStr`, and a load-aware hook."""
+
+    env_prefix = "ASM_"
+    api_token: SecretStr = Field()
+    webhook_secret: SecretStr = Field()
+    audit_log: Path = Field(require_file=True)
+    storage: _AssembledStorage = Field(default_factory=_AssembledStorage)
+    workers: int = Field(default=1)
+
+    def post_load(self) -> None:
+        self.workers = 4 if self.loaded_with().env == "prod" else 1
+
+
+def _write_assembled_tree(root: Path, *, mounts: tuple[str, ...] = ("var/a", "var/b")) -> None:
+    """Create the dotfile, directories, and files the assembled config requires."""
+    (root / "var/data").mkdir(parents=True, exist_ok=True)
+    for mount in mounts:
+        (root / mount).mkdir(parents=True, exist_ok=True)
+    (root / "certs").mkdir(exist_ok=True)
+    (root / "certs/service.pem").write_text("pem", encoding="utf-8")
+    (root / "audit").mkdir(exist_ok=True)
+    (root / "audit/audit.log").write_text("line", encoding="utf-8")
+    (root / ".env").write_text(
+        "\n".join(
+            [
+                "ASM_API_TOKEN=s3cr3t-token",
+                # A whitespace-only secret stays preserved: truthy and blank.
+                'ASM_WEBHOOK_SECRET="   "',
+                f"ASM_AUDIT_LOG={root / 'audit/audit.log'}",
+                "ASM_STORAGE_DATA_DIR=var/data",
+                f"ASM_STORAGE_MOUNTS={','.join(mounts)}",
+                "ASM_STORAGE_CERTIFICATE=certs/service.pem",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+class TestAssembledPathSecretStrPostLoad:
+    """Path options, SecretStr truthiness, and post_load() work as one system.
+
+    One config is loaded through the real entry points: a nested section whose
+    `Path` fields are anchored to the load's `env_dir` and checked for their
+    kind, a required file checked in the working directory, `SecretStr`
+    truthiness and blankness, and a `post_load()` hook that reads
+    `loaded_with()`. The loaded instance then goes through `reload()`,
+    `with_overrides()`, `describe()`, and `generate_env_example()`.
+    """
+
+    def test_a_real_load_assembles_every_feature(self, tmp_path: Path) -> None:
+        _write_assembled_tree(tmp_path)
+
+        config = _AssembledApp.load(env="prod", env_dir=tmp_path, read_environ=False)
+
+        assert config.api_token.get_secret_value() == "s3cr3t-token"
+        assert bool(config.api_token) is True
+        assert config.api_token.is_blank() is False
+        assert config.webhook_secret.get_secret_value() == "   "
+        assert bool(config.webhook_secret) is True
+        assert config.webhook_secret.is_blank() is True
+
+        assert config.audit_log == (tmp_path / "audit/audit.log").resolve()
+        assert config.storage.data_dir == (tmp_path / "var/data").resolve()
+        assert config.storage.mounts == [
+            (tmp_path / "var/a").resolve(),
+            (tmp_path / "var/b").resolve(),
+        ]
+        assert config.storage.certificate == (tmp_path / "certs/service.pem").resolve()
+
+        assert config.workers == 4
+        assert config.loaded_with().env == "prod"
+        assert config.loaded_with().env_dir == tmp_path
+        assert config.storage.loaded_env == "prod"
+        assert config.storage.loaded_with() is config.loaded_with()
+
+        constraints = {row.field_name: row.constraints for row in config.describe_fields()}
+        assert constraints["audit_log"] == "require_file=True"
+        assert constraints["storage.data_dir"] == (
+            "resolve_relative_to='env_dir', require_dir=True"
+        )
+        assert constraints["storage.mounts"] == ("resolve_relative_to='env_dir', require_dir=True")
+        assert constraints["storage.certificate"] == (
+            "resolve_relative_to='env_dir', require_file=True"
+        )
+
+        table = config.describe()
+        example = config.generate_env_example()
+        assert "resolve_relative_to='env_dir'" in table
+        assert "resolve_relative_to='env_dir'" in example
+        assert "require_file=True" in example
+        assert "s3cr3t-token" not in table
+        assert "s3cr3t-token" not in example
+
+    def test_reload_reanchors_paths_and_reruns_the_hook(self, tmp_path: Path) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        _write_assembled_tree(first)
+        _write_assembled_tree(second, mounts=("var/c",))
+
+        config = _AssembledApp.load(env="prod", env_dir=first, read_environ=False)
+        assert config.storage.mounts == [(first / "var/a").resolve(), (first / "var/b").resolve()]
+
+        config.reload(env_dir=second)
+
+        assert config.storage.data_dir == (second / "var/data").resolve()
+        assert config.storage.mounts == [(second / "var/c").resolve()]
+        assert config.storage.certificate == (second / "certs/service.pem").resolve()
+        assert config.storage.loaded_env == "prod"
+        assert config.loaded_with().env_dir == second
+
+    def test_with_overrides_reanchors_typed_paths_without_touching_the_source(
+        self, tmp_path: Path
+    ) -> None:
+        _write_assembled_tree(tmp_path)
+        (tmp_path / "var/alt").mkdir()
+        (tmp_path / "certs/alt.pem").write_text("pem", encoding="utf-8")
+
+        config = _AssembledApp.load(env="prod", env_dir=tmp_path, read_environ=False)
+        overridden = config.with_overrides(
+            {
+                "storage": {
+                    "data_dir": Path("var/alt"),
+                    "certificate": Path("certs/alt.pem"),
+                }
+            }
+        )
+
+        assert overridden.storage.data_dir == (tmp_path / "var/alt").resolve()
+        assert overridden.storage.certificate == (tmp_path / "certs/alt.pem").resolve()
+        assert config.storage.data_dir == (tmp_path / "var/data").resolve()
+        assert config.storage.certificate == (tmp_path / "certs/service.pem").resolve()
+        assert config.storage.field_env_vars["data_dir"] == "ASM_STORAGE_DATA_DIR"
+        assert overridden.storage.field_env_vars["data_dir"] is None
+        assert overridden.storage.loaded_env == "prod"
+        assert overridden.workers == 4

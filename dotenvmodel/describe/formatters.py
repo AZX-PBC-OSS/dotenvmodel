@@ -34,6 +34,7 @@ from dotenvmodel._typing import (
 from dotenvmodel.coercion import (
     _match_enum_member,
     _match_literal_members,
+    contains_path_type,
     is_date_type,
     is_non_finite_capable_type,
     is_string_like_type,
@@ -596,6 +597,8 @@ def _format_constraint_entries(
     if field_info.separator != ",":
         constraints.append(f"separator={field_info.separator!r}")
 
+    constraints.extend(_path_option_entries(field_info, field_type))
+
     # The primary name is the `env_var` column; fallbacks are documented here
     # so describe() and generated `.env.example` comments name every alias.
     if field_info.fallback_aliases:
@@ -635,6 +638,32 @@ def _format_constraint_entries(
         constraints.append(f"activates required section '{section_path}'")
 
     return constraints
+
+
+def _path_option_entries(field_info: FieldInfo, field_type: TypeForm[Any] | None) -> list[str]:
+    """Render the non-default Path options an annotation can put to use.
+
+    Only options that change what a load does are listed: the two resolution
+    choices when they differ from their defaults, and one existence or kind
+    requirement, with `require_exists` omitted when `require_file` or
+    `require_dir` already implies it. ``field_type`` may be omitted by a direct
+    `format_constraints()` caller, which has no annotation to gate on; a known
+    non-path annotation reaches none of these options, so it renders none.
+    """
+    if field_type is not None and not contains_path_type(field_type):
+        return []
+    entries: list[str] = []
+    if not field_info.resolve_path:
+        entries.append("resolve_path=False")
+    if field_info.resolve_relative_to != "cwd":
+        entries.append(f"resolve_relative_to={field_info.resolve_relative_to!r}")
+    if field_info.require_file:
+        entries.append("require_file=True")
+    elif field_info.require_dir:
+        entries.append("require_dir=True")
+    elif field_info.require_exists:
+        entries.append("require_exists=True")
+    return entries
 
 
 def _union_members(field_type: TypeForm[Any] | types.UnionType) -> list[Any]:

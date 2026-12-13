@@ -108,6 +108,9 @@ For the complete API reference, see [Types API](../api-reference/types.md).
     ```bash
     # .env
     CONFIG_PATH=/opt/myapp/config
+    LOG_DIR=logs/raw
+    CERTIFICATE=/etc/ssl/cert.pem  # an existing regular file
+    DATA_DIR=/var/lib/app  # an existing directory
     CACHE_DIR=cache/models
     ```
 
@@ -137,6 +140,11 @@ For the complete API reference, see [Types API](../api-reference/types.md).
         certificates: list[Path] = Field(default_factory=list, require_file=True)
         mounts: dict[Path, Path] = Field(default={Path("~"): Path("~/data")})
     ```
+
+    `describe()` and `generate_env_example()` name the non-default options in
+    their constraints column, so generated documentation shows which paths are
+    required and which are anchored to the load's `env_dir`. See
+    [Configuration Documentation](configuration-docs.md#shared-variables-across-configurations).
 
 ---
 

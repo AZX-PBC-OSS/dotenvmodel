@@ -1189,6 +1189,7 @@ def coerce_value(
     field_info: "FieldInfo | None" = None,
     *,
     base_dir: Path | None = None,
+    sensitive: bool = False,
 ) -> Any:
     """Coerce a string value from an environment variable to the target type.
 
@@ -1223,6 +1224,9 @@ def coerce_value(
             ``resolve_relative_to="env_dir"``. None keeps the working
             directory as the anchor for relative paths, which is what
             `load_from_dict()` and a direct call with no load context do.
+        sensitive: Whether an enclosing collection is sensitive. Recursive
+            coercion sets this so a nested Path failure stays masked; the
+            declared type and ``field_info`` can only tighten it.
 
     Returns:
         Coerced value of the target type. An empty value yields `""` for `str`,
@@ -1253,6 +1257,9 @@ def coerce_value(
             field_type=field_type,
             env_var_name=env_var_name,
         ) from exc
+    sensitive = sensitive or is_field_sensitive(
+        sensitive=bool(field_info and field_info.sensitive), field_type=field_type
+    )
     origin = get_origin(field_type)
 
     # Handle Literal types first
@@ -1311,7 +1318,13 @@ def coerce_value(
         if value is None or (value == "" and not _is_unusable_json(actual_type)):
             return None
         return coerce_value(
-            field_name, value, actual_type, env_var_name, field_info, base_dir=base_dir
+            field_name,
+            value,
+            actual_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
         )
 
     # Handle other generic types (list, dict, set, tuple)
@@ -1327,6 +1340,7 @@ def coerce_value(
             separator,
             field_info,
             base_dir=base_dir,
+            sensitive=sensitive,
         )
 
     # If value is None, return None (empty string handling depends on type)
@@ -1379,7 +1393,13 @@ def coerce_value(
 
         case type() if field_type is Path:
             return _finalize_path(
-                field_name, Path(value), field_type, field_info, env_var_name, base_dir=base_dir
+                field_name,
+                Path(value),
+                field_type,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                base_dir=base_dir,
             )
 
         case type() if field_type is UUID:
@@ -1715,8 +1735,12 @@ def _coerce_generic(
     field_info: "FieldInfo | None" = None,
     *,
     base_dir: Path | None = None,
+    sensitive: bool = False,
 ) -> Any:
     """Coerce a value to a generic type (list, dict, set, tuple)."""
+    sensitive = sensitive or is_field_sensitive(
+        sensitive=bool(field_info and field_info.sensitive), field_type=field_type
+    )
     args = get_args(field_type)
 
     if origin is tuple:
@@ -1729,6 +1753,7 @@ def _coerce_generic(
             field_info,
             field_type=field_type,
             base_dir=base_dir,
+            sensitive=sensitive,
         )
 
     if value is None or value == "":
@@ -1743,17 +1768,38 @@ def _coerce_generic(
 
     if origin is list:
         return _coerce_list(
-            field_name, value, args, env_var_name, separator, field_info, base_dir=base_dir
+            field_name,
+            value,
+            args,
+            env_var_name,
+            separator,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
         )
 
     if origin is set:
         return _coerce_set(
-            field_name, value, args, env_var_name, separator, field_info, base_dir=base_dir
+            field_name,
+            value,
+            args,
+            env_var_name,
+            separator,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
         )
 
     if origin is dict:
         return _coerce_dict(
-            field_name, value, args, env_var_name, separator, field_info, base_dir=base_dir
+            field_name,
+            value,
+            args,
+            env_var_name,
+            separator,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
         )
 
     raise TypeCoercionError(
@@ -1775,6 +1821,7 @@ def _coerce_list(
     *,
     container_type: type[Any] = list,
     base_dir: Path | None = None,
+    sensitive: bool = False,
 ) -> list[Any]:
     """Coerce a separated string to a list."""
     if not value:
@@ -1788,13 +1835,23 @@ def _coerce_list(
 
     # Coerce each item to the element type
     element_type = args[0]
-    sensitive = contains_sensitive_type(element_type)
+    sensitive = (
+        sensitive
+        or bool(field_info and field_info.sensitive)
+        or contains_sensitive_type(element_type)
+    )
     result = []
     for index, item in enumerate(items):
         value_free_failure: tuple[Any, str] | None = None
         try:
             coerced = coerce_value(
-                field_name, item, element_type, env_var_name, field_info, base_dir=base_dir
+                field_name,
+                item,
+                element_type,
+                env_var_name,
+                field_info,
+                base_dir=base_dir,
+                sensitive=sensitive,
             )
             # Skip None values for non-optional types (empty items in non-str lists)
             # For list[str], empty items are preserved as ""
@@ -1846,6 +1903,7 @@ def _coerce_set(
     field_info: "FieldInfo | None" = None,
     *,
     base_dir: Path | None = None,
+    sensitive: bool = False,
 ) -> set[Any]:
     """Coerce a separated string to a set."""
     list_result = _coerce_list(
@@ -1857,6 +1915,7 @@ def _coerce_set(
         field_info,
         container_type=set,
         base_dir=base_dir,
+        sensitive=sensitive,
     )
     return set(list_result)
 
@@ -1871,6 +1930,7 @@ def _coerce_tuple(
     *,
     field_type: TypeForm[Any] | None = None,
     base_dir: Path | None = None,
+    sensitive: bool = False,
 ) -> tuple[Any, ...]:
     """Coerce a separated string to a variadic, arbitrary, or fixed-length tuple.
 
@@ -1895,6 +1955,7 @@ def _coerce_tuple(
             field_info,
             container_type=tuple,
             base_dir=base_dir,
+            sensitive=sensitive,
         )
         return tuple(list_result)
 
@@ -1904,7 +1965,7 @@ def _coerce_tuple(
         if field_type is not None
         else cast("TypeForm[Any]", types.GenericAlias(tuple, args) if args else tuple)
     )
-    sensitive = is_field_sensitive(
+    sensitive = sensitive or is_field_sensitive(
         sensitive=bool(field_info and field_info.sensitive),
         field_type=effective_type,
     )
@@ -1931,7 +1992,13 @@ def _coerce_tuple(
         coerced: Any = None
         try:
             coerced = coerce_value(
-                field_name, item, element_type, env_var_name, field_info, base_dir=base_dir
+                field_name,
+                item,
+                element_type,
+                env_var_name,
+                field_info,
+                base_dir=base_dir,
+                sensitive=sensitive,
             )
         except TypeCoercionError as e:
             if _is_value_free_coercion_error(e):
@@ -2007,6 +2074,7 @@ def _coerce_dict(
     field_info: "FieldInfo | None" = None,
     *,
     base_dir: Path | None = None,
+    sensitive: bool = False,
 ) -> dict[Any, Any]:
     """Coerce a separated string of key=value pairs to a dict."""
     if not value:
@@ -2018,7 +2086,8 @@ def _coerce_dict(
     key_type = args[0] if len(args) >= 1 else str
     value_type = args[1] if len(args) >= 2 else str
     sensitive = (
-        contains_sensitive_type(key_type)
+        sensitive
+        or contains_sensitive_type(key_type)
         or contains_sensitive_type(value_type)
         or bool(field_info and field_info.sensitive)
     )
@@ -2043,11 +2112,23 @@ def _coerce_dict(
         part = "key"
         try:
             coerced_key = coerce_value(
-                field_name, key_str, key_type, env_var_name, field_info, base_dir=base_dir
+                field_name,
+                key_str,
+                key_type,
+                env_var_name,
+                field_info,
+                base_dir=base_dir,
+                sensitive=sensitive,
             )
             part = "value"
             coerced_val = coerce_value(
-                field_name, val_str, value_type, env_var_name, field_info, base_dir=base_dir
+                field_name,
+                val_str,
+                value_type,
+                env_var_name,
+                field_info,
+                base_dir=base_dir,
+                sensitive=sensitive,
             )
 
             # Skip None keys (empty keys for non-str types) - this would be invalid

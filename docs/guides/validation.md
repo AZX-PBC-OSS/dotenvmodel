@@ -334,7 +334,6 @@ from pathlib import Path
 class Config(DotEnvConfig):
     certificate: Path = Field(require_file=True)
     data_dir: Path = Field(require_dir=True)
-    cache_dir: Path = Field()
 ```
 
 ```python
@@ -352,6 +351,8 @@ Config.load_from_dict({"CERTIFICATE": "/var/lib/app", "DATA_DIR": "/var/lib/app"
 The checks run whenever a `Path` value is finalized, so they apply on every surface (`load()`, `load_from_dict()`, `reload()`, `with_overrides()`, `load_field()`) and even with `validate=False`. They apply per element when a collection holds `Path`, and to a typed `Path` default or `default_factory` result, not just to values read from the environment. Resolution still runs first when `resolve_path` is `True`, so the check sees the symlink's target and, for a `resolve_relative_to="env_dir"` field, the path anchored to the load's base directory.
 
 A filesystem error that is not an absent path, such as `PermissionError`, propagates unchanged on a non-sensitive field. On a sensitive field the path is masked and the exception chain is detached, because the path itself may be the secret. Declaring `require_file`, `require_dir`, or `resolve_relative_to="env_dir"` on an unsupported annotation raises `TypeError` when the class is defined. See [Path Options](fields.md#path-options) for the declaration rules.
+
+`describe()` and `generate_env_example()` name these options in the constraints column, so a required file, a required directory, or a path anchored to the load's `env_dir` is visible in generated documentation. They render only the options that change a load: `require_exists` is left out when `require_file` or `require_dir` already implies it, and a default `Path` setting adds nothing. See [Configuration Documentation](configuration-docs.md#shared-variables-across-configurations) for how two declarations of one variable reconcile their path requirements.
 
 ---
 
