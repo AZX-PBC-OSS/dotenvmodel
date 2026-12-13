@@ -19,6 +19,8 @@ carries the ownership and fallback-coupling notes a reader needs.
 from __future__ import annotations
 
 import collections.abc
+import functools
+import operator
 import re
 import types
 from collections import Counter
@@ -26,12 +28,11 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 
-from dotenvmodel._schema import FieldSpec
+from dotenvmodel._schema import FieldSpec, resolve_nested_section
 from dotenvmodel._typing import (
     _is_runtime_json,
     is_optional_type,
     resolve_type_aliases,
-    unwrap_optional,
     unwrap_type_alias,
 )
 from dotenvmodel.coercion import _is_empty_tuple_annotation
@@ -44,6 +45,7 @@ from dotenvmodel.describe.formatters import (
 )
 from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.exceptions import TypeAliasResolutionError
+from dotenvmodel.loading import get_field_env_var_names
 from dotenvmodel.validation import _matches_choice, _unwrap_secret
 
 if TYPE_CHECKING:
@@ -78,6 +80,39 @@ class _UnorderedMembers:
         )
 
 
+def _strip_none_from_union(field_type: object) -> object:
+    """Return *field_type* without a ``None`` arm, keeping every other arm.
+
+    ``unwrap_optional()`` deliberately unwraps only single-member optionals.
+    Reconciliation also has to compare and promote a multi-member union such as
+    ``int | Literal["auto"] | None``, whose ``None`` is an optionality marker
+    rather than a part of the loadable value.
+    """
+    resolved = resolve_type_aliases(field_type)
+    origin = get_origin(resolved)
+    if origin is types.UnionType or origin is Union:
+        members = tuple(arg for arg in get_args(resolved) if arg is not type(None))
+        if members:
+            return functools.reduce(operator.or_, members)
+    return resolved
+
+
+def _canonical_literal_arm(members: list[tuple[type[Any], object]]) -> tuple[object, object]:
+    """Canonicalise one coalesced ``Literal`` arm by exact ``(type, value)``."""
+    try:
+        return (_LITERAL_TAG, frozenset(members))
+    except TypeError:
+        return (_LITERAL_TAG, _UnorderedMembers(tuple(members)))
+
+
+def _canonical_union(members: tuple[object, ...]) -> tuple[object, object]:
+    """Canonicalise a union member set, tolerating unhashable metadata."""
+    try:
+        return (_UNION_TAG, frozenset(members))
+    except TypeError:
+        return (_UNION_TAG, _UnorderedMembers(members))
+
+
 def _canonical_type(field_type: object, *, expand_aliases: bool = True) -> object:
     """Return a structural canonical key for *field_type*.
 
@@ -85,7 +120,8 @@ def _canonical_type(field_type: object, *, expand_aliases: bool = True) -> objec
     ``list[T]``, ``typing.Dict[K, V]`` and ``dict[K, V]``,
     ``typing.Tuple[...]`` and ``tuple[...]``, ``typing.Set[T]`` and
     ``set[T]``, ``typing.FrozenSet[T]`` and ``frozenset[T]``,
-    ``typing.Union[A, B]`` and ``A | B``, ``Json[T]`` subclasses) while
+    ``typing.Union[A, B]`` and ``A | B``, a combined ``Literal[...]`` and its
+    split arms, ``Json[T]`` subclasses) while
     preserving genuine semantic distinctions (``Literal[1]`` vs
     ``Literal[True]``, ``tuple[()]`` vs bare ``tuple``, ``SecretStr`` vs
     ``str``, ``PostgresDsn`` vs ``RedisDsn``, ``Enum`` subclasses, and
@@ -118,14 +154,27 @@ def _canonical_type(field_type: object, *, expand_aliases: bool = True) -> objec
         return origin
 
     if origin is types.UnionType or origin is Union:
-        members = tuple(_canonical_type(arg, expand_aliases=False) for arg in args)
-        try:
-            return (_UNION_TAG, frozenset(members))
-        except TypeError:
-            return (_UNION_TAG, _UnorderedMembers(members))
+        # Coalesce every ``Literal`` arm into one canonical member so a
+        # combined declaration (``Literal["a", "b"] | int``) compares equal to
+        # its split spelling (``Literal["a"] | Literal["b"] | int``), in any
+        # arm order.
+        literal_members: list[tuple[type, object]] = []
+        non_literal_members: list[object] = []
+        for arg in args:
+            if get_origin(arg) is Literal:
+                literal_members.extend((type(value), value) for value in get_args(arg))
+            else:
+                non_literal_members.append(_canonical_type(arg, expand_aliases=False))
+        members = tuple(non_literal_members)
+        if literal_members:
+            members += (_canonical_literal_arm(literal_members),)
+        return _canonical_union(members)
 
     if origin is Literal:
-        return (_LITERAL_TAG, frozenset((type(value), value) for value in args))
+        # A single ``Literal`` is the one-arm form of the same canonical shape,
+        # so ``Literal["a", "b"]`` compares equal to
+        # ``Literal["a"] | Literal["b"]``.
+        return _canonical_union((_canonical_literal_arm([(type(value), value) for value in args]),))
 
     if origin is Annotated:
         return (
@@ -176,6 +225,40 @@ class _EnvExampleBlock:
     fields: list[_ReconciledField]
 
 
+def _explicitly_sensitive_env_vars(
+    config_classes: Sequence[type[DotEnvConfig]], *, recursive: bool
+) -> frozenset[str]:
+    """Primary variables whose explicit sensitivity must cover alias failures.
+
+    Reconciliation normally tightens presentation after extraction. An
+    unresolvable alias fails during extraction, before that tightening can
+    happen, so discover the same explicit flags while tolerating field-alias
+    expansion failures. Unresolvable section aliases simply do not lead
+    anywhere in this tolerant walk; the real schema walk still owns their
+    diagnostic.
+    """
+    sensitive: set[str] = set()
+    seen: set[type[DotEnvConfig]] = set()
+
+    def visit(config_cls: type[DotEnvConfig]) -> None:
+        if config_cls in seen:
+            return
+        seen.add(config_cls)
+        for field_name, (field_type, field_info) in config_cls._fields.items():
+            if field_info.sensitive:
+                sensitive.add(
+                    get_field_env_var_names(field_name, field_info, config_cls.env_prefix)[0]
+                )
+            if recursive:
+                section = resolve_nested_section(field_type)
+                if section is not None:
+                    visit(section[0])
+
+    for config_cls in config_classes:
+        visit(config_cls)
+    return frozenset(sensitive)
+
+
 def render_env_example(
     config_classes: Sequence[type[DotEnvConfig]],
     *,
@@ -204,12 +287,14 @@ def render_env_example(
     # One factory cache for the whole document: a default_factory reached
     # through two roots is invoked once, so its two renders agree.
     factory_cache: dict[tuple[type, str], object] = {}
+    redact_alias_env_vars = _explicitly_sensitive_env_vars(config_classes, recursive=recursive)
     blocks = [
         _describe_block(
             config_cls,
             recursive=recursive,
             include_validators=include_validators,
             factory_cache=factory_cache,
+            redact_alias_env_vars=redact_alias_env_vars,
         )
         for config_cls in dict.fromkeys(config_classes)
     ]
@@ -247,6 +332,7 @@ def _describe_block(
     recursive: bool,
     include_validators: bool,
     factory_cache: dict[tuple[type, str], object],
+    redact_alias_env_vars: collections.abc.Container[str],
 ) -> _EnvExampleBlock:
     """Extract one class's leaves exactly as `.env.example` renders them."""
     class_name, prefix, leaves = _describe_class_leaves(
@@ -256,6 +342,7 @@ def _describe_block(
         dotenv=True,
         include_validators=include_validators,
         factory_cache=factory_cache,
+        redact_alias_env_vars=redact_alias_env_vars,
     )
     return _EnvExampleBlock(
         config_cls=config_cls, class_name=class_name, prefix=prefix, leaves=leaves, fields=[]
@@ -291,8 +378,13 @@ def _reconcile(
         # A declaration that is sensitive by flag or by type makes its default
         # incomparable: the pass/fail result would be an equality oracle for a
         # value that must never be compared.
-        comparable_defaults = not effective_required and not any(
-            leaf.spec.sensitive for leaf in leaves
+        comparable_defaults = (
+            not effective_required
+            and not any(leaf.spec.sensitive for leaf in leaves)
+            # Before-hook-bearing defaults render as placeholders. A difference
+            # against a concrete sibling default is already reported by the
+            # hook-chain constraint comparison, not a second default conflict.
+            and not any(leaf.spec.field_info.before_validators for leaf in leaves)
         )
         # Only the declared flag tightens the presentation. Type-derived
         # sensitivity already applies equally to every declaration of a shared
@@ -316,7 +408,7 @@ def _reconcile(
         presentation_spec = source.spec
         if effective_required and len(leaves) > 1 and is_optional_type(source.spec.field_type):
             presentation_spec = replace(
-                source.spec, field_type=unwrap_optional(source.spec.field_type)
+                source.spec, field_type=_strip_none_from_union(source.spec.field_type)
             )
         # Setting the retained variable activates every explicitly required
         # section any declaration sits under, so the merged entry names all of
@@ -374,19 +466,20 @@ def _reject_incompatible(
 ) -> None:
     """Raise a names-only ``ValueError`` when *group* cannot share one entry.
 
-    Defaults are compared only when no declaration is required and none is
-    sensitive: a required declaration discards the siblings' defaults, and
-    comparing secret defaults would turn the pass/fail result into an equality
-    oracle for values that must never be compared.
+    Defaults are compared only when no declaration is required, none is
+    sensitive, and none has before-hooks: a required declaration discards the
+    siblings' defaults, comparing secret defaults would turn the pass/fail
+    result into an equality oracle, and a before-hook placeholder differs from
+    a concrete sibling only in the hook chain already compared as a constraint.
     """
     if len(group) <= 1:
         return
     baseline = group[0][1]
-    baseline_type = _canonical_type(unwrap_optional(baseline.spec.field_type))
+    baseline_type = _canonical_type(_strip_none_from_union(baseline.spec.field_type))
     baseline_constraints = _constraint_signature(baseline.spec)
     differences: set[str] = set()
     for _, leaf in group[1:]:
-        if baseline_type != _canonical_type(unwrap_optional(leaf.spec.field_type)):
+        if baseline_type != _canonical_type(_strip_none_from_union(leaf.spec.field_type)):
             differences.add("type")
         if baseline.spec.field_info.separator != leaf.spec.field_info.separator:
             differences.add("separator")
@@ -473,21 +566,25 @@ def _constraint_signature(spec: FieldSpec) -> tuple[object, ...]:
         spec.field_info.require_file,
         spec.field_info.require_dir,
     )
+    constraint_entries = _format_constraint_entries(
+        spec.field_info,
+        False,
+        spec.field_type,
+        spec.strip_strings,
+        required_section_activation=(),
+        include_validators=False,
+        mask_sensitive=False,
+    )
     return (
         len(spec.required_section_activation),
         *path_signature,
         tuple(spec.field_info.before_validators),
         tuple(spec.field_info.after_validators),
         strip_signature,
-        *_format_constraint_entries(
-            spec.field_info,
-            False,
-            spec.field_type,
-            spec.strip_strings,
-            required_section_activation=(),
-            include_validators=False,
-            mask_sensitive=False,
-        ),
+        # An Enum's automatic choices are derived from its annotation, which
+        # `_canonical_type()` already compares. Their display order follows
+        # Literal arm order and is not a load-relevant constraint difference.
+        *(entry for entry in constraint_entries if not entry.startswith("choices: ")),
     )
 
 

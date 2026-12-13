@@ -153,9 +153,10 @@ def unwrap_optional(field_type: TypeForm[Any]) -> Any:
     """Return the non-None member of an ``Optional[T]`` / ``T | None`` type.
 
     Aliases are expanded first, so ``Optional[MaybeInt]`` and
-    ``type MaybeInt = int | None`` both unwrap to ``int``. Any other type —
-    including non-Optional unions with multiple non-None members, which this
-    library rejects elsewhere — is returned as its expanded form.
+    ``type MaybeInt = int | None`` both unwrap to ``int``. Any other type is
+    returned as its expanded form: only the exact ``T | None`` shape unwraps, so
+    a union with no ``None`` arm — or with ``None`` next to several others —
+    keeps all of its arms for the caller to interpret.
 
     Args:
         field_type: The field's type annotation

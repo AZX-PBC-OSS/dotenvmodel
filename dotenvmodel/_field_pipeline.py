@@ -3,9 +3,10 @@
 One load resolves every declared field from up to three external value sources
 (the process environment, the merged dotfile layer, and a dictionary or
 override mapping) and then runs the same post-resolution pipeline: type-alias
-expansion, declared-type checks, optional-section activation, string stripping,
-coercion, default and ``${VAR}`` default-template resolution, built-in
-constraints, and the custom validator hooks.
+expansion, declared-type checks (including ``Literal``-union loadability),
+optional-section activation, string stripping, coercion, default and
+``${VAR}`` default-template resolution, built-in constraints, and the custom
+validator hooks.
 
 This module owns that pipeline:
 
@@ -55,6 +56,14 @@ from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
+from dotenvmodel._constants import (
+    SENSITIVE_ALIAS_RESOLUTION_ERROR as _SENSITIVE_ALIAS_RESOLUTION_ERROR,
+)
+from dotenvmodel._declared_members import (
+    InvalidLiteralUnionError,
+    declared_disjoint_union,
+    resolve_literal_union,
+)
 from dotenvmodel._extra_policy import _check_unknown_env_vars
 from dotenvmodel._hooks import (
     _raise_collected,
@@ -88,12 +97,14 @@ from dotenvmodel.coercion import (
     _is_sensitive_field,
     _is_unusable_json,
     _masked_report_value,
+    _raise_declaration_rejection,
+    _strip_external_value,
     apply_strip,
     coerce_value,
-    is_date_type,
+    is_bool_scalar_type,
     is_literal_or_enum_type,
     is_non_string_scalar_type,
-    is_string_like_type,
+    is_strip_applicable_type,
     matches_declared_member,
 )
 from dotenvmodel.exceptions import (
@@ -110,6 +121,7 @@ from dotenvmodel.loading import (
     _resolve_env_value_with_source,
     get_field_env_var_names,
 )
+from dotenvmodel.metaclass import _reject_deferred_declaration
 from dotenvmodel.types import BaseDsn, SecretStr
 
 if TYPE_CHECKING:
@@ -219,6 +231,91 @@ def _blank_value_is_unset(raw_value: str, field_type: TypeForm[Any], field_info:
     )
 
 
+def _reject_invalid_declaration(
+    cls: type[DotEnvConfig],
+    field_name: str,
+    field_type: TypeForm[Any],
+    raw_value: str | None,
+    field_info: FieldInfo,
+    env_var_name: str,
+) -> None:
+    """Fail closed on a declaration no load can honour.
+
+    Two declaration checks live here because both belong to every load rather
+    than to a value:
+
+    - The ``Literal | ...`` grammar. Class definition already rejects an
+      invalid or overlapping union, but a PEP 695 alias is evaluated lazily: an
+      alias whose body was not yet resolvable when the class was created can
+      resolve to an unloadable union by the time a load runs. A present value
+      meets the same rejection in `coerce_value`; this check owns the paths
+      that never reach coercion — a missing variable, a blank value, and a
+      typed default — so the declaration fails instead of quietly resolving
+      its default.
+    - Every other declaration guard, for a field the class could not check at
+      all because its aliases did not expand then (`cls._deferred_declaration_fields`).
+      Bounds, an explicit ``finite``, ``case_sensitive=False``, Path options and
+      the union's constraint compatibility are all judged against the live
+      annotation, and class definition is the only other place they run, so
+      without this a deferred declaration would carry silently inert
+      constraints and policies.
+
+    Called from the ordinary per-field pipeline, from typed override adoption,
+    and from optional-section activation, which otherwise never reaches either
+    check.
+
+    Args:
+        cls: The class declaring the field; supplies the deferred-declaration
+            set and the declared annotation the guards must judge.
+        field_name: Name of the field being processed.
+        field_type: The field's annotation; the union analysis expands any
+            aliases before the deferred guards inspect the declared form.
+        raw_value: The raw external value, used only for the rejection
+            diagnostic.
+        field_info: The field's metadata, with section policies resolved.
+        env_var_name: Environment variable name for the diagnostic.
+
+    Raises:
+        TypeCoercionError: If the declared union is not loadable, or a guard
+            rejects a deferred declaration; masked and detached when the field
+            is sensitive.
+    """
+    sensitive = _is_sensitive_field(field_info, field_type)
+    reported_value = _masked_report_value(raw_value, field_type) if sensitive else raw_value
+    try:
+        resolve_literal_union(
+            field_type, case_sensitive=field_info.case_sensitive, sensitive=sensitive
+        )
+    except InvalidLiteralUnionError as exc:
+        _raise_declaration_rejection(
+            field_name,
+            field_type,
+            env_var_name,
+            exc,
+            reported_value=reported_value,
+            sensitive=sensitive,
+        )
+    except TypeAliasResolutionError:
+        # Still unresolvable: the caller's alias-resolution error path owns
+        # that diagnostic (field-scoped, masked), so there is no live
+        # declaration to judge here.
+        return
+    if field_name not in cls._deferred_declaration_fields:
+        return
+    declared_type, declared_info = cls._fields[field_name]
+    try:
+        _reject_deferred_declaration(cls.__name__, field_name, declared_type, declared_info)
+    except (TypeError, ValueError) as exc:
+        _raise_declaration_rejection(
+            field_name,
+            field_type,
+            env_var_name,
+            exc,
+            reported_value=reported_value,
+            sensitive=sensitive,
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _ResolvedDictValue:
     """One dict load's per-field resolution, with the alias that matched.
@@ -300,6 +397,10 @@ def _optional_section_is_active(
         ValueError: If the section's tree contains a cyclic nested section.
         TypeAliasResolutionError: If a leaf annotation contains a type alias
             that cannot be expanded.
+        TypeCoercionError: If a leaf declares an unloadable Literal-bearing
+            annotation, or a declaration the metaclass deferred to load time
+            that the declaration guards reject, even when the section would
+            otherwise stay inactive.
     """
     for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
         if env_source is not None:
@@ -312,8 +413,22 @@ def _optional_section_is_active(
                 read_environ=read_environ,
                 interpolate=leaf.field_info.interpolate,
             ).raw_value
+        # An inactive section must not hide a declaration no value could load:
+        # its leaves would otherwise resolve defaults without reaching coercion.
+        _reject_invalid_declaration(
+            leaf.section_cls,
+            leaf.field_name,
+            leaf.field_type,
+            raw_value,
+            leaf.field_info,
+            leaf.env_var,
+        )
         if not _leaf_value_is_unset(raw_value, leaf.field_type, leaf.field_info):
             return True
+    # Leaves were already checked above, but nested section container fields
+    # inside an inactive section are not yielded by `leaf_fields()`; check them
+    # here so an inactive section cannot hide a deferred section declaration.
+    _check_deactivated_section_declarations(section_cls, parent_policies=parent_policies)
     return False
 
 
@@ -329,11 +444,15 @@ def _leaf_value_is_unset(
     non-`Optional` `Literal`/`Enum` that matches no declared member (so a
     `Literal`/`Enum` author who declared that exact whitespace string as a
     member still activates the section, and required or `Optional`
-    `Literal`/`Enum` leaves activate it so `TypeCoercionError` surfaces).
+    `Literal`/`Enum` leaves activate it so `TypeCoercionError` surfaces). The
+    same membership check preserves a declared whitespace member on a disjoint
+    union whose scalar arm would otherwise treat it as unset.
     """
     if raw_value is None or raw_value == "":
         return True
     if not isinstance(raw_value, str) or raw_value.strip():
+        return False
+    if matches_declared_member(field_type, raw_value):
         return False
     return is_non_string_scalar_type(field_type) or _blank_value_is_unset(
         raw_value, field_type, field_info
@@ -910,8 +1029,10 @@ def _process_field(
         MissingFieldError: If required field is missing
         TypeCoercionError: If the value cannot be coerced to the field type,
             if a custom validator returns None for a non-optional field,
-            or if the field's declared type contains an alias that cannot
-            be expanded
+            if the field's declared type contains an alias that cannot
+            be expanded, if it declares a ``Literal`` union no value can
+            be loaded through, or if a deferred declaration violates one
+            of the field's declaration guards
         ConstraintViolationError: If the value fails a built-in constraint
             or the custom validator hook rejects it
         ValidationError: If validation fails (umbrella; the specific
@@ -924,15 +1045,17 @@ def _process_field(
         # class declaration, reported through the same error path as any
         # other unusable field type. An unresolvable alias is treated as
         # sensitive, so the reported value never carries a secret.
-        raise TypeCoercionError(
+        sensitive = _is_sensitive_field(field_info, field_type)
+        error = TypeCoercionError(
             field_name=field_name,
-            value=_masked_report_value(raw_value, field_type)
-            if _is_sensitive_field(field_info, field_type)
-            else raw_value,
-            error_msg=str(exc),
+            value=_masked_report_value(raw_value, field_type) if sensitive else raw_value,
+            error_msg=(_SENSITIVE_ALIAS_RESOLUTION_ERROR if field_info.sensitive else str(exc)),
             field_type=field_type,
             env_var_name=env_var_name,
-        ) from exc
+        )
+        if field_info.sensitive:
+            _raise_without_context(error)
+        raise error from exc
 
     unwrapped_type = unwrap_optional(field_type)
     if _is_unusable_json(unwrapped_type):
@@ -947,6 +1070,13 @@ def _process_field(
             field_type=unwrapped_type,
             env_var_name=env_var_name,
         )
+
+    # A deferred alias can resolve to a declaration no value could load
+    # through; reject it before nested-section handling or missing-value /
+    # default paths can bypass the guards.
+    _reject_invalid_declaration(
+        type(instance), field_name, field_type, raw_value, field_info, env_var_name
+    )
 
     # A nested DotEnvConfig section (e.g. `oidc: OIDCSettings`, or an
     # optional `oidc: OIDCSettings | None`) is not a scalar to coerce — a
@@ -1145,21 +1275,32 @@ def _process_field(
             )
 
         if isinstance(raw_value, str):
-            # Strip string-like raw values before coercion. This is value
-            # processing, not validation — it runs regardless of the
-            # validate flag, so min_length etc. see the final string. A
-            # `date` joins the string-like branch explicitly: temporal
-            # scalars are not string-like, and a calendar date string is
-            # the only temporal field whose declared stripping applies.
-            if is_string_like_type(field_type) or is_date_type(field_type):
-                strip_mode = field_info.strip
-                if strip_mode is None:
-                    strip_mode = section_policies.strip_strings
-                # A value the declaration names verbatim is that member:
-                # member matching outranks normalization, so stripping
-                # never rewrites it.
-                if not matches_declared_member(field_type, raw_value):
-                    raw_value = apply_strip(raw_value, strip_mode)
+            strip_mode = field_info.strip
+            if strip_mode is None:
+                strip_mode = section_policies.strip_strings
+            union = declared_disjoint_union(field_type)
+            if union is not None:
+                # A union's two arms accept different spellings, so strip is
+                # decided per value rather than per field; see
+                # `_strip_external_value`.
+                raw_value = _strip_external_value(
+                    raw_value,
+                    union,
+                    strip_mode,
+                    case_sensitive=field_info.case_sensitive,
+                )
+            elif (
+                # Strip string-like raw values before coercion. This is value
+                # processing, not validation — it runs regardless of the
+                # validate flag, so min_length etc. see the final string.
+                # `is_strip_applicable_type` also covers a calendar `date`,
+                # which is not string-like: only that temporal field takes
+                # declared stripping. A value the declaration names verbatim is
+                # that member, so stripping never rewrites it.
+                is_strip_applicable_type(field_type)
+                and not matches_declared_member(field_type, raw_value)
+            ):
+                raw_value = apply_strip(raw_value, strip_mode)
 
             # A whitespace-only external value is "unset" for a
             # non-string scalar, exactly like "". Normalizing here
@@ -1170,14 +1311,28 @@ def _process_field(
             # Before-hooks above already saw the raw string and may have
             # replaced it. A date with stripping turned off keeps this
             # unset path: whitespace alone is not a date, it is a blank.
-            if is_non_string_scalar_type(field_type) and raw_value and not raw_value.strip():
+            # A declared whitespace member stays verbatim: it is a value the
+            # author asked for, not a blank.
+            if (
+                is_non_string_scalar_type(field_type)
+                and raw_value
+                and not raw_value.strip()
+                and not matches_declared_member(field_type, raw_value)
+            ):
                 raw_value = ""
 
             # An empty external value means "unset" (None) for a bool
             # field, but _coerce_bool maps "" to False. Take the unset path
             # here instead of changing _coerce_bool, which also serves empty
             # items inside list[bool] and direct coerce_value() callers.
-            if raw_value == "" and unwrap_optional(field_type) is bool:
+            # A union with a bool arm follows it, unless it declares "" as a
+            # member; an optional union keeps its own blank-value contract.
+            if (
+                raw_value == ""
+                and is_bool_scalar_type(field_type)
+                and not is_optional_type(field_type)
+                and not matches_declared_member(field_type, "")
+            ):
                 value = None
             else:
                 try:
@@ -1328,7 +1483,8 @@ def _process_override(
         The adopted value and the provenance it records.
 
     Raises:
-        TypeCoercionError: If a typed value does not match the declared type.
+        TypeCoercionError: If a typed value does not match the declared type, or
+            the declaration itself is not loadable (`_reject_invalid_declaration`).
         ConstraintViolationError: If a built-in constraint or hook fails.
     """
     if type(value) is str:
@@ -1348,6 +1504,13 @@ def _process_override(
             section_ancestors=(*instance._parent_section_chain, type(instance)),
             path_base_dir=path_base_dir,
         )
+    # A typed override never reaches the raw-string pipeline, so the
+    # declaration checks that own a field's load must run here too: an
+    # unloadable union grammar or a deferred declaration would otherwise be
+    # adopted without ever being judged.
+    _reject_invalid_declaration(
+        type(instance), field_name, field_type, None, field_info, env_var_name
+    )
     adopted = _adopt_override_value(
         field_name,
         value,
@@ -1360,6 +1523,51 @@ def _process_override(
         instance, field_name, adopted, field_type, field_info, env_var_name, validate=validate
     )
     return _ProcessedField(adopted, "override")
+
+
+def _check_deactivated_section_declarations(
+    section_cls: type[DotEnvConfig],
+    *,
+    parent_policies: SectionPolicies,
+    _seen: set[type[DotEnvConfig]] | None = None,
+) -> None:
+    """Check declarations hidden by an explicitly deactivated optional section.
+
+    Clearing a section needs no leaf values, but it must not hide a deferred
+    declaration that the ordinary inactive-section path rejects. Each field
+    expands its own aliases independently so one still-unresolvable annotation
+    skips only itself rather than aborting sibling or nested checks.
+    """
+    seen = {section_cls} if _seen is None else _seen
+    policies = resolve_section_policies(section_cls, parent_policies)
+    prefix = section_cls.env_prefix
+    for field_name, (field_type, field_info) in section_cls._fields.items():
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            continue
+        resolved_info = field_info.with_class_defaults(
+            url_unquote=policies.url_unquote_secrets,
+            interpolate=policies.interpolate_values,
+            allow_non_finite=policies.allow_non_finite,
+        )
+        env_var_name = get_field_env_var_names(field_name, resolved_info, prefix)[0]
+        _reject_invalid_declaration(
+            section_cls,
+            field_name,
+            resolved_type,
+            None,
+            resolved_info,
+            env_var_name,
+        )
+        section = resolve_nested_section(resolved_type)
+        if section is not None and section[0] not in seen:
+            seen.add(section[0])
+            _check_deactivated_section_declarations(
+                section[0],
+                parent_policies=policies,
+                _seen=seen,
+            )
 
 
 def _process_overridden_field(
@@ -1414,6 +1622,11 @@ def _process_overridden_field(
             # Validated ahead of I/O: None is accepted only for an optional
             # nested section and explicitly deactivates it regardless of
             # any environment or dotfile values.
+            resolved_field_type = resolve_type_aliases(field_type)
+            _reject_invalid_declaration(
+                type(instance), field_name, resolved_field_type, None, field_info, env_var_name
+            )
+            _check_deactivated_section_declarations(section[0], parent_policies=section_policies)
             return _ProcessedField(None, None)
         # The value is a mapping: load()/reload() validate the whole tree
         # before any dotfile is read (`validated_overrides()`), and a
@@ -1904,8 +2117,17 @@ def _apply_overrides(
         child_cls, optional = section
         if child_overrides is None:
             # Partitioning permits None only for an optional nested section.
-            setattr(instance, key, None)
-            changed = True
+            # This copy path does not go through `_process_overridden_field`,
+            # so run the same declaration scan before clearing the section.
+            try:
+                _check_deactivated_section_declarations(child_cls, parent_policies=policies)
+            except ValidationError as err:
+                errors.append(err)
+            except MultipleValidationErrors as err:
+                errors.extend(err.errors)
+            else:
+                setattr(instance, key, None)
+                changed = True
             continue
         section_path = f"{_path_prefix}{key}"
         loaded_child = _resolve_nested_override_target(

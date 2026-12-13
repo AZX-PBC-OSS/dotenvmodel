@@ -8,9 +8,11 @@ assert both that the secret is absent and that the runtime value is unchanged.
 
 import json
 import logging
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import pytest
@@ -27,6 +29,7 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
+from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import format_constraints, format_default
 from dotenvmodel.fields import FieldInfo
@@ -380,6 +383,157 @@ class TestSensitiveCoercionErrors:
         assert_secret_absent_from_chain(err, secret)
         assert err.__cause__ is None
         assert err.__context__ is None
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(int, id="int"),
+            pytest.param(float, id="float"),
+            pytest.param(Decimal, id="Decimal"),
+            pytest.param(bool, id="bool"),
+            pytest.param(UUID, id="UUID"),
+            pytest.param(date, id="date"),
+            pytest.param(datetime, id="datetime"),
+            pytest.param(timedelta, id="timedelta"),
+        ],
+    )
+    def test_direct_scalar_coercion_masks_value_and_detaches_ambient_context(
+        self, field_type: Any
+    ) -> None:
+        """Direct `coerce_value()` on sensitive scalars masks the input and detaches chains."""
+        secret = "hunter2-direct-scalar"
+
+        try:
+            raise RuntimeError(f"ambient {secret}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("secret", secret, field_type, "SECRET", Field(sensitive=True))
+
+        err = exc_info.value
+        assert err.value == SENSITIVE_MASK
+        assert err.error_msg == "value was redacted because the field is sensitive"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, secret)
+
+    def test_direct_plain_enum_coercion_masks_value_and_hides_members(self) -> None:
+        """Direct `coerce_value()` on a sensitive plain Enum never enumerates members."""
+
+        class PlainEnum(Enum):
+            ALPHA = "secret-alpha-member"
+            BETA = "secret-beta-member"
+
+        secret = "hunter2-enum-input"
+
+        try:
+            raise RuntimeError(f"ambient {secret}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("secret", secret, PlainEnum, "SECRET", Field(sensitive=True))
+
+        err = exc_info.value
+        assert err.value == SENSITIVE_MASK
+        assert "Value must be one of the allowed sensitive values" in err.error_msg
+        assert "secret-alpha-member" not in str(err)
+        assert "secret-beta-member" not in str(err)
+        assert "ALPHA" not in str(err)
+        assert "BETA" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, secret)
+
+    @pytest.mark.parametrize(
+        ("raw_value", "expected_value"),
+        [
+            pytest.param("", SENSITIVE_MASK, id="empty-string"),
+            pytest.param(None, None, id="none"),
+        ],
+    )
+    def test_direct_sensitive_enum_empty_or_none_detaches_ambient_context(
+        self, raw_value: str | None, expected_value: object
+    ) -> None:
+        """Blank or None sensitive Enum errors mask empty text and detach ambient exceptions."""
+
+        class PlainEnum(Enum):
+            ALPHA = "secret-alpha-member"
+
+        ambient = "hunter2-ambient-enum"
+
+        try:
+            raise RuntimeError(ambient)
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("secret", raw_value, PlainEnum, "SECRET", Field(sensitive=True))
+
+        err = exc_info.value
+        assert err.value == expected_value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, ambient)
+
+    def test_direct_mixed_sensitive_enum_coercion_hides_all_members(self) -> None:
+        """A type-derived sensitive Enum hides both SecretStr and plain members on error."""
+
+        class MixedCredEnum(Enum):
+            TOKEN = SecretStr("secret-token-member")
+            LABEL = "plain-label-member"
+
+        secret = "hunter2-mixed-enum"
+
+        try:
+            raise RuntimeError(f"ambient {secret}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("secret", secret, MixedCredEnum, "SECRET", Field())
+
+        err = exc_info.value
+        assert err.value == SENSITIVE_MASK
+        assert "Value must be one of the allowed sensitive values" in err.error_msg
+        assert "secret-token-member" not in str(err)
+        assert "plain-label-member" not in str(err)
+        assert "TOKEN" not in str(err)
+        assert "LABEL" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, secret)
+
+    @pytest.mark.parametrize(
+        ("field_type", "expected_fragment"),
+        [
+            pytest.param(str | int, "Union types with multiple non-None types", id="legacy-union"),
+            pytest.param(
+                str | int | None,
+                "Union types with multiple non-None types",
+                id="legacy-optional-union",
+            ),
+            pytest.param(frozenset[int], "Unsupported generic type", id="unsupported-generic"),
+            pytest.param(object, "Unsupported type", id="unsupported-scalar"),
+            pytest.param(
+                Annotated[object, "secret-meta"],
+                "Unsupported generic type",
+                id="unsupported-annotated",
+            ),
+        ],
+    )
+    def test_direct_legacy_union_and_unsupported_types_mask_and_detach(
+        self, field_type: Any, expected_fragment: str
+    ) -> None:
+        """Unsupported and legacy-union direct coercions mask sensitive inputs and detach chains."""
+        secret = "hunter2-unsupported"
+
+        try:
+            raise RuntimeError(f"ambient {secret}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("secret", secret, field_type, "SECRET", Field(sensitive=True))
+
+        err = exc_info.value
+        assert err.value == SENSITIVE_MASK
+        assert expected_fragment in err.error_msg
+        assert "secret-meta" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, secret)
 
 
 class TestSensitiveDsnCarveOut:

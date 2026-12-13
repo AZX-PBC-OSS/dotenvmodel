@@ -14,6 +14,7 @@ from enum import Enum
 from pathlib import Path, PurePath
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Final,
     Literal,
@@ -29,6 +30,21 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
+from dotenvmodel._constants import (
+    SENSITIVE_ALIAS_RESOLUTION_ERROR as _SENSITIVE_ALIAS_RESOLUTION_ERROR,
+)
+from dotenvmodel._declared_members import (
+    DisjointLiteralUnion,
+    FlattenedLiteralUnion,
+    InvalidLiteralUnionError,
+    _match_enum_member,
+    _match_literal_members,
+    _parse_bool_value,
+    declared_disjoint_union,
+    flatten_literal_union,
+    match_exact_members,
+    resolve_literal_union,
+)
 from dotenvmodel._redaction import redact_url_password
 
 # ``unwrap_optional`` is re-exported here for callers that imported it from
@@ -42,6 +58,7 @@ from dotenvmodel._typing import (
 from dotenvmodel.exceptions import (
     TypeAliasResolutionError,
     TypeCoercionError,
+    _format_field_type,
     _has_empty_exception_chain,
     _raise_without_context,
 )
@@ -71,12 +88,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(LOGGER_NAME)
 _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
-
-# Boolean spellings shared by plain ``bool`` coercion and ``Literal[True, False]``
-# matching. Only the empty value differs between the two: it means ``False`` for
-# a plain ``bool`` field but never selects a member inside a ``Literal``.
-_BOOL_TRUE_VALUES: Final[frozenset[str]] = frozenset(("true", "1", "yes", "on", "t", "y"))
-_BOOL_FALSE_VALUES: Final[frozenset[str]] = frozenset(("false", "0", "no", "off", "f", "n"))
 
 # Built-in DSN types raise fixed, credential-free construction messages. A
 # user-defined BaseDsn subclass is arbitrary code whose exception prose may
@@ -131,9 +142,12 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     ``str`` subclass (e.g. ``HttpUrl``, ``PostgresDsn``, ``RedisDsn``), or a
     ``Literal[...]`` whose every argument is ``str`` (e.g.
     ``Literal["dev", "prod"]``), so that strip is applied before coercion.
-    Aliases are expanded first; a type whose aliases cannot be resolved is
-    reported as non-string-like so class construction and stripping never
-    crash on it.
+    A flattened multi-``Literal`` union (``Literal["a"] | Literal["b"]``) is
+    string-like only when every member is a ``str`` (including subclasses), while a
+    ``DisjointLiteralUnion`` is never string-like: its ``Literal`` arm must be
+    stripped arm-aware by the caller instead. Aliases are expanded first; a
+    type whose aliases cannot be resolved is reported as non-string-like so
+    class construction and stripping never crash on it.
 
     Args:
         field_type: The field's type annotation
@@ -152,6 +166,9 @@ def is_string_like_type(field_type: TypeForm[Any]) -> bool:
     if origin is Literal:
         args = get_args(unwrapped)
         return bool(args) and all(isinstance(arg, str) for arg in args)
+    flattened = flatten_literal_union(resolved)
+    if flattened is not None:
+        return all(isinstance(member, str) for member in flattened.literal_values)
     return False
 
 
@@ -168,7 +185,9 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     declared shape (embedded and optional forms included). String-like types
     retain their configured stripping, while ``Enum`` / ``IntEnum`` and
     ``Literal`` retain their existing member validation without this unset
-    normalization.
+    normalization. A ``DisjointLiteralUnion`` follows its scalar arm, so
+    ``int | Literal["auto"]`` treats a blank value as unset like a plain
+    ``int``.
 
     Args:
         field_type: The field's type annotation
@@ -180,6 +199,9 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return is_non_string_scalar_type(union.scalar_type)
     unwrapped = unwrap_optional(resolved)
     if isinstance(unwrapped, type) and unwrapped in _NON_STRING_SCALAR_TYPES:
         return True
@@ -189,13 +211,44 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
     return (get_origin(inner_type) or inner_type) not in (list, dict)
 
 
+def is_bool_scalar_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether a field type's scalar arm is exactly ``bool``.
+
+    A plain ``bool`` field and a ``DisjointLiteralUnion`` whose scalar arm is
+    ``bool`` share ``bool``'s blank-value contract, which the loader implements
+    itself instead of changing ``_coerce_bool``: an empty external value means
+    "unset", so the default resolves (or a required field fails), rather than
+    the ``False`` a direct ``coerce_value(..., "", bool)`` returns for
+    ``list[bool]`` items and direct callers. ``Literal`` members stay members:
+    ``bool | Literal[""]`` declares ``""`` as a value and keeps it.
+
+    Optional forms are unwrapped and aliases expanded first; a type whose
+    aliases cannot be resolved is reported as not a bool scalar.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True for a ``bool`` field type or a union whose scalar arm is ``bool``
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return union.scalar_type is bool
+    return unwrap_optional(resolved) is bool
+
+
 def is_date_type(field_type: TypeForm[Any]) -> bool:
     """Check whether a field type is exactly ``datetime.date``.
 
     ``datetime`` is a ``date`` subclass, so the check is by exact type: a
     ``datetime`` field must keep its own coercion and must not be treated as a
-    calendar date. Optional forms are unwrapped and aliases expanded first; a
-    type whose aliases cannot be resolved is reported as not a date.
+    calendar date. A ``DisjointLiteralUnion`` is a date type when its scalar arm
+    is exactly ``date``. Optional forms are unwrapped and aliases expanded
+    first; a type whose aliases cannot be resolved is reported as not a date.
 
     Args:
         field_type: The field's type annotation
@@ -207,7 +260,43 @@ def is_date_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return union.scalar_type is date
     return unwrap_optional(resolved) is date
+
+
+def is_strip_applicable_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether the configured ``strip`` can rewrite a value of this type.
+
+    String-like fields and calendar dates strip as standalone declarations. A
+    ``DisjointLiteralUnion`` strips value by value: its plain-``str`` ``Literal``
+    members are compared after stripping, and a scalar arm of ``date`` or a
+    string-like ``Enum`` (``StrEnum`` / ``str``-mixing) receives the stripped
+    text too. Every other scalar arm (``int``, ``datetime``, ``UUID``, ...) is
+    loadable with its whitespace untouched, so stripping never applies to it.
+
+    Discovered ``.env.example`` output uses this to decide whether a ``strip``
+    entry documents a rule that can actually change a load.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True when stripping can change a value loaded from this declaration
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return (
+            bool(plain_str_members(union.literal_values))
+            or is_string_like_type(union.scalar_type)
+            or is_date_type(union.scalar_type)
+        )
+    return is_string_like_type(resolved) or is_date_type(resolved)
 
 
 def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
@@ -216,9 +305,12 @@ def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
     Only ``float`` and ``Decimal`` values can be ``NaN`` or a signed infinity;
     ``int``, ``bool``, and every non-numeric type cannot. The finiteness policy
     therefore applies to exactly these annotations, including the ``Optional``
-    forms and unions whose every non-``None`` member is one of them. Aliases are
-    expanded first; a type whose aliases cannot be resolved is reported as not
-    finiteness-capable so class definition and describe never crash on it.
+    forms and unions whose every non-``None`` member is one of them. A
+    ``DisjointLiteralUnion`` is finiteness-capable when its scalar arm is
+    ``float`` or ``Decimal``; its ``Literal`` members are sentinels, not numeric
+    values. Aliases are expanded first; a type whose aliases cannot be resolved
+    is reported as not finiteness-capable so class definition and describe never
+    crash on it.
 
     Args:
         field_type: The field's type annotation
@@ -230,6 +322,9 @@ def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return union.scalar_type in (float, Decimal)
     origin = get_origin(resolved)
     if origin is types.UnionType or origin is Union:
         members = [member for member in get_args(resolved) if member is not type(None)]
@@ -243,8 +338,12 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
 
     Both match the external string against their declared members, so a value
     they cannot match is reported as a coercion error instead of normalizing
-    onto the blank-value path. Optional forms are unwrapped, and aliases are
-    expanded first; a type whose aliases cannot be resolved is reported as neither.
+    onto the blank-value path. A flattened multi-``Literal`` union declares
+    members like any ``Literal``, and a ``DisjointLiteralUnion`` does so when its
+    scalar arm is an ``Enum``: that keeps ``Enum | Literal[...]``'s blank-value
+    semantics, while a non-``Enum`` scalar arm treats a blank like its scalar.
+    Optional forms are unwrapped, and aliases are expanded first; a type whose
+    aliases cannot be resolved is reported as neither.
 
     Args:
         field_type: The field's type annotation
@@ -256,10 +355,28 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return inspect.isclass(union.scalar_type) and issubclass(union.scalar_type, Enum)
+    flattened = flatten_literal_union(resolved)
+    if flattened is not None:
+        return True
     resolved = unwrap_optional(resolved)
     if get_origin(resolved) is Literal:
         return True
     return inspect.isclass(resolved) and issubclass(resolved, Enum)
+
+
+def _matches_disjoint_union_member(union: DisjointLiteralUnion, value: str) -> bool:
+    """Whether *value* matches a declared ``Literal`` or ``Enum`` member of *union*."""
+    if _match_literal_members(union.literal_values, value):
+        return True
+    scalar = union.scalar_type
+    return (
+        inspect.isclass(scalar)
+        and issubclass(scalar, Enum)
+        and _match_enum_member(cast("type[Enum]", scalar), value) is not None
+    )
 
 
 def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
@@ -270,9 +387,13 @@ def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
     that member, so ``strip`` must not rewrite it into a different value (or
     into no match at all). Uses coercion's own matching, so this answer and the
     value actually loaded cannot disagree about which spellings are members.
+    A ``DisjointLiteralUnion`` matches its ``Literal`` members and, when its
+    scalar arm is an ``Enum``, that enum's members too; a flattened
+    multi-``Literal`` union matches the combined member list.
 
     Only ``Literal`` and ``Enum`` fields declare members; every other type —
-    ``str``, ``SecretStr``, DSNs — has none and always normalizes.
+    ``str``, ``SecretStr``, DSNs, a scalar-only disjoint union — has none and
+    always normalizes.
 
     Args:
         field_type: The field's type annotation
@@ -285,12 +406,37 @@ def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return _matches_disjoint_union_member(union, value)
+    flattened = flatten_literal_union(resolved)
+    if flattened is not None:
+        return bool(_match_literal_members(flattened.literal_values, value))
     resolved = unwrap_optional(resolved)
     if get_origin(resolved) is Literal:
         return bool(_match_literal_members(get_args(resolved), value))
     if inspect.isclass(resolved) and issubclass(resolved, Enum):
         return _match_enum_member(resolved, value) is not None
     return False
+
+
+def is_disjoint_union_literal_value(value: Any, field_type: TypeForm[Any]) -> bool:
+    """Check whether *value* is one of a disjoint union's declared ``Literal`` members.
+
+    Exact runtime type keeps ``True`` distinct from ``1`` and an ``IntEnum``
+    member distinct from the plain ``int`` it compares equal to. A value that
+    matches the scalar arm only, or a type that is not a valid disjoint union,
+    is not a literal member.
+
+    Args:
+        value: An already-coerced value
+        field_type: The field's type annotation
+
+    Returns:
+        True when *value* is exactly one of the union's declared members
+    """
+    union = declared_disjoint_union(field_type)
+    return union is not None and bool(match_exact_members(union.literal_values, value))
 
 
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
@@ -313,6 +459,45 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     if isinstance(mode, str):
         return value.strip(mode)
     return mode.sub("", value)
+
+
+def _strip_external_value(
+    raw_value: str,
+    union: DisjointLiteralUnion,
+    strip_mode: bool | str | re.Pattern[str],
+    *,
+    case_sensitive: bool,
+) -> str:
+    """Strip one external string according to the union arm it can reach.
+
+    A disjoint union pairs sentinel members with a scalar arm, so ``strip`` is
+    decided per value rather than per field:
+
+    1. a spelling the declaration names verbatim (a ``Literal`` or ``Enum``
+       member, whitespace included) is that member and is never rewritten;
+    2. the stripped spelling is used when it selects a plain-``str`` ``Literal``
+       member, respecting the field's ``case_sensitive`` matching;
+    3. it is also used for a scalar arm that strips standalone — exact ``date``
+       and string-like scalars (``StrEnum`` / ``str``-mixing ``Enum``).
+
+    Every other scalar arm receives the caller's text untouched, exactly as it
+    would as a standalone field: stripping ``int``, ``datetime``, or ``UUID``
+    input is not this library's contract for those types.
+    """
+    if _matches_disjoint_union_member(union, raw_value):
+        return raw_value
+    stripped = apply_strip(raw_value, strip_mode)
+    if stripped == raw_value:
+        return raw_value
+    plain_members = plain_str_members(union.literal_values)
+    selects_member = (
+        stripped in plain_members
+        if case_sensitive
+        else canonical_spelling(plain_members, stripped) is not None
+    )
+    if selects_member or is_string_like_type(union.scalar_type) or is_date_type(union.scalar_type):
+        return stripped
+    return raw_value
 
 
 def _is_unusable_json(field_type: TypeForm[Any]) -> bool:
@@ -384,16 +569,28 @@ def _is_empty_tuple_annotation(field_type: Any) -> bool:
 
 
 def _declared_type_name(field_type: TypeForm[Any]) -> str:
-    """Render a declared type for a diagnostic, keeping its parameters.
+    """Render a declared type with its parameters, never its Literal values.
 
-    ``str()`` keeps parameterized names (``list[str]``) readable in the
-    message; ``GenericAlias.__name__`` degrades them to the bare origin
-    (``list``).
+    ``str()`` keeps parameterized names (``list[str]``) readable but also
+    exposes Literal members, including inside collection arguments. Recurse
+    through those arguments and delegate unions to the value-free formatter.
     """
     origin = get_origin(field_type)
-    return (
-        str(field_type) if origin is not None else getattr(field_type, "__name__", str(field_type))
-    )
+    if origin is Literal:
+        return "Literal"
+    if origin is types.UnionType or origin is Union:
+        return _format_field_type(field_type)
+    if origin is Annotated:
+        # Metadata is arbitrary authored data, not part of the declared type.
+        return f"Annotated[{_declared_type_name(get_args(field_type)[0])}]"
+    if origin is not None:
+        args = get_args(field_type)
+        if args:
+            origin_name = getattr(origin, "__name__", str(origin))
+            rendered_args = ", ".join(_declared_type_name(arg) for arg in args)
+            return f"{origin_name}[{rendered_args}]"
+        return str(field_type)
+    return _format_field_type(field_type)
 
 
 def contains_path_type(field_type: TypeForm[Any]) -> bool:
@@ -736,9 +933,14 @@ def _override_type_error(
 
 def _override_mismatch_message(value: Any, declared: TypeForm[Any]) -> str:
     """Explain a typed override the field's declared type cannot accept."""
+    declared_name = (
+        _format_field_type(declared)
+        if get_origin(declared) in (types.UnionType, Union)
+        else _declared_type_name(declared)
+    )
     return (
         f"override value of type {type(value).__name__} does not match the field "
-        f"declared {_declared_type_name(declared)}; pass the raw string to have it "
+        f"declared {declared_name}; pass the raw string to have it "
         "coerced, or a value of the declared type"
     )
 
@@ -803,7 +1005,10 @@ def _adopt_override_value(
     field, and ``Path`` values run the shared `_finalize_path()` options.
     Parameterized collections are adopted element by element into fresh
     containers, so ``list[SecretStr]`` rejects unwrapped plaintext and the
-    config never shares mutable state with the caller.
+    config never shares mutable state with the caller. A disjoint
+    ``Literal | Scalar`` union adopts a declared ``Literal`` member by exact
+    type first and otherwise applies these same strict rules to its scalar arm;
+    an invalid union is rejected before the value is considered.
 
     Exact ``str`` values reach this function only as collection elements or
     mapping keys, where they must match the declared element type (a ``str``
@@ -835,10 +1040,31 @@ def _adopt_override_value(
     try:
         field_type = resolve_type_aliases(field_type)
     except TypeAliasResolutionError as exc:
-        _override_type_error(field_name, value, field_type, field_info, env_var_name, str(exc))
+        _override_type_error(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            _SENSITIVE_ALIAS_RESOLUTION_ERROR if sensitive or field_info.sensitive else str(exc),
+        )
     declared = unwrap_optional(field_type)
     if sensitive is None:
         sensitive = _is_sensitive_field(field_info, field_type)
+    literal_union = resolve_literal_union(
+        field_type, case_sensitive=field_info.case_sensitive, sensitive=sensitive
+    )
+    if literal_union is not None:
+        return _adopt_literal_union_override(
+            field_name,
+            value,
+            literal_union,
+            field_type,
+            field_info,
+            env_var_name,
+            sensitive=sensitive,
+            base_dir=base_dir,
+        )
     if _is_unusable_json(declared):
         # Match `_process_field()`: an unusable declaration fails even when the
         # override needs no payload coercion (notably None for Optional[Json]).
@@ -942,6 +1168,58 @@ def _adopt_json_override(
     return smart_deepcopy(value)
 
 
+def _adopt_literal_union_override(
+    field_name: str,
+    value: Any,
+    union: DisjointLiteralUnion | FlattenedLiteralUnion,
+    field_type: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+    *,
+    sensitive: bool,
+    base_dir: Path | None,
+) -> Any:
+    """Adopt a typed override for a ``Literal``-bearing union.
+
+    A literal member is matched by exact runtime type first, so ``True`` stays
+    distinct from ``1`` and an ``IntEnum`` member distinct from its plain
+    ``int`` value. With no literal match, a union with a scalar arm delegates to
+    `_adopt_declared_scalar()` (keeping ``bool`` out of numeric arms, widening
+    ``int`` to ``float``/``Decimal``, and rejecting ``datetime`` for ``date``);
+    a pure ``Literal`` union rejects the value as a non-member.
+    """
+    if value is None:
+        if union.optional:
+            return None
+        _override_type_error(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            "None is only a valid override for an Optional[...] field; declare the "
+            "field Optional to clear it",
+        )
+    matches = match_exact_members(union.literal_values, value)
+    if len(matches) == 1:
+        return matches[0]
+    if isinstance(union, FlattenedLiteralUnion):
+        return _adopt_literal_members(
+            field_name, value, union.literal_values, field_type, field_info, env_var_name
+        )
+    return _adopt_declared_scalar(
+        field_name,
+        value,
+        union.scalar_type,
+        field_type,
+        field_info,
+        env_var_name,
+        sensitive=sensitive,
+        base_dir=base_dir,
+        reported_type=field_type,
+    )
+
+
 def _adopt_literal_override(
     field_name: str,
     value: Any,
@@ -956,14 +1234,27 @@ def _adopt_literal_override(
     one the declaration names. A sensitive ``Literal`` never renders its
     member values in the diagnostic.
     """
-    allowed = get_args(declared)
-    matches = [member for member in allowed if type(member) is type(value) and member == value]
+    return _adopt_literal_members(
+        field_name, value, get_args(declared), declared, field_info, env_var_name
+    )
+
+
+def _adopt_literal_members(
+    field_name: str,
+    value: Any,
+    allowed_values: tuple[Any, ...],
+    declared: TypeForm[Any],
+    field_info: "FieldInfo",
+    env_var_name: str,
+) -> Any:
+    """Adopt one exact-type member of *allowed_values*, or reject the value."""
+    matches = match_exact_members(allowed_values, value)
     if len(matches) == 1:
         return matches[0]
     if _is_sensitive_field(field_info, declared):
         error_msg = "Value must be one of the allowed sensitive values"
     else:
-        error_msg = f"Value must be one of: {', '.join(repr(member) for member in allowed)}"
+        error_msg = f"Value must be one of: {', '.join(repr(member) for member in allowed_values)}"
     _override_type_error(field_name, value, declared, field_info, env_var_name, error_msg)
 
 
@@ -1102,6 +1393,7 @@ def _adopt_declared_scalar(
     *,
     sensitive: bool,
     base_dir: Path | None,
+    reported_type: TypeForm[Any] | None = None,
 ) -> Any:
     """Adopt a non-container value that must already match its declared type.
 
@@ -1112,25 +1404,29 @@ def _adopt_declared_scalar(
     the shared `_finalize_path()` so an override honours the same path options
     a loaded value does, with the owning field's sensitivity threaded through
     so a path element of a sensitive collection is never reported.
+    ``reported_type`` lets a union caller retain the full declaration in
+    failures while *declared* selects the scalar adoption rules.
     """
+    reported_type = declared if reported_type is None else reported_type
+    reported_name = _format_field_type(reported_type)
 
     def reject(error_msg: str) -> NoReturn:
-        _override_type_error(field_name, value, declared, field_info, env_var_name, error_msg)
+        _override_type_error(field_name, value, reported_type, field_info, env_var_name, error_msg)
 
     declared_name = _declared_type_name(declared)
     if type(value) is bool and declared in (int, float, Decimal):
         reject(
-            f"a bool is not a valid override for the field declared {declared_name}; "
+            f"a bool is not a valid override for the field declared {reported_name}; "
             f"pass {declared_name}(value) to convert it explicitly"
         )
     if declared is bool:
         if type(value) is bool:
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is int:
         if type(value) is int:
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is float:
         if type(value) is float:
             return value
@@ -1139,13 +1435,13 @@ def _adopt_declared_scalar(
                 return float(value)
             except OverflowError:
                 reject("integer override cannot be represented as float")
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is Decimal:
         if type(value) is Decimal:
             return value
         if type(value) is int:
             return Decimal(value)
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is Path:
         if isinstance(value, Path):
             return _finalize_path(
@@ -1157,41 +1453,72 @@ def _adopt_declared_scalar(
                 sensitive=sensitive,
                 base_dir=base_dir,
             )
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is str:
         if isinstance(value, str):
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is SecretStr:
         if isinstance(value, SecretStr):
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is UUID:
         if isinstance(value, UUID):
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is datetime:
         if isinstance(value, datetime):
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is date:
         if isinstance(value, date) and not isinstance(value, datetime):
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if declared is timedelta:
         if isinstance(value, timedelta):
             return value
-        reject(_override_mismatch_message(value, declared))
+        reject(_override_mismatch_message(value, reported_type))
     if inspect.isclass(declared):
         if issubclass(declared, Enum):
             if isinstance(value, declared):
                 return value
-            reject(_override_mismatch_message(value, declared))
+            reject(_override_mismatch_message(value, reported_type))
         if issubclass(declared, BaseDsn):
             if isinstance(value, declared):
                 return value
-            reject(_override_mismatch_message(value, declared))
+            reject(_override_mismatch_message(value, reported_type))
     reject(f"Unsupported type: {declared_name}")
+
+
+def _raise_declaration_rejection(
+    field_name: str,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    reason: Exception,
+    *,
+    reported_value: Any,
+    sensitive: bool,
+) -> NoReturn:
+    """Reject a load whose declared annotation is not loadable.
+
+    The one place a declaration-time rejection — the grammar's
+    :class:`InvalidLiteralUnionError`, or a metaclass guard the declaration
+    deferred to load time — becomes the load-time `TypeCoercionError`, shared by
+    value coercion and the field pipeline's declaration checks so every entry
+    point reports the same diagnostic. The caller decides the reported value
+    (already masked when the field is sensitive); a sensitive rejection also
+    detaches its cause, whose analysis text can render declared member values.
+    """
+    rejection = TypeCoercionError(
+        field_name=field_name,
+        value=reported_value,
+        error_msg=str(reason),
+        field_type=field_type,
+        env_var_name=env_var_name,
+    )
+    if sensitive:
+        _raise_without_context(rejection)
+    raise rejection from reason
 
 
 def coerce_value(
@@ -1222,6 +1549,11 @@ def coerce_value(
           `Literal[MyEnum.A]`, `Literal[b"x"]`). A field declared with
           `Field(case_sensitive=False)` also matches its plain-string members
           through `str.casefold()` and returns the declared spelling.
+        - Disjoint literal unions: `int | Literal["auto"]`,
+          `timedelta | Literal["never"] | None`, and split arms such as
+          `Literal["a"] | Literal["b"]`. The `Literal` members are matched
+          first; anything else goes to the single scalar arm, and unions whose
+          arms can both accept the same value are rejected.
         - Aliases: `type Port = int` (and `typing_extensions.TypeAliasType`)
           behave exactly like the annotation they stand for, including inside
           collections, unions, and `Json[...]` payloads
@@ -1252,8 +1584,9 @@ def coerce_value(
         accepts one only when `""` is an allowed member.
 
     Raises:
-        TypeCoercionError: If coercion fails (with helpful error message)
-        TypeError: For unsupported non-optional Union types
+        TypeCoercionError: If coercion fails (with helpful error message),
+            including for an unsupported non-optional multi-member union or an
+            invalid/overlapping ``Literal | Scalar`` union.
 
     See Also:
         - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Provides separator and other options.
@@ -1263,6 +1596,16 @@ def coerce_value(
     try:
         field_type = resolve_type_aliases(field_type)
     except TypeAliasResolutionError as exc:
+        if sensitive or (field_info is not None and field_info.sensitive):
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE,
+                    error_msg=_SENSITIVE_ALIAS_RESOLUTION_ERROR,
+                    field_type=field_type,
+                    env_var_name=env_var_name,
+                )
+            )
         raise TypeCoercionError(
             field_name=field_name,
             value=_coercion_error_value(value, field_type),
@@ -1273,6 +1616,78 @@ def coerce_value(
     sensitive = sensitive or is_field_sensitive(
         sensitive=bool(field_info and field_info.sensitive), field_type=field_type
     )
+    try:
+        return _coerce_resolved_value(
+            field_name,
+            value,
+            field_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+    except TypeCoercionError as exc:
+        if not sensitive or _is_value_free_coercion_error(exc):
+            raise
+
+    _raise_without_context(
+        TypeCoercionError(
+            field_name=field_name,
+            value=None if value is None else _masked_report_value(value, field_type),
+            error_msg="value was redacted because the field is sensitive",
+            field_type=field_type,
+            env_var_name=env_var_name,
+        )
+    )
+
+
+def _coerce_resolved_value(
+    field_name: str,
+    value: str | None,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    field_info: "FieldInfo | None",
+    *,
+    base_dir: Path | None,
+    sensitive: bool,
+) -> Any:
+    """Coerce *value* against an already alias-expanded annotation."""
+    case_sensitive = field_info is None or field_info.case_sensitive
+    try:
+        literal_union = resolve_literal_union(
+            field_type, case_sensitive=case_sensitive, sensitive=sensitive
+        )
+    except InvalidLiteralUnionError as exc:
+        _raise_declaration_rejection(
+            field_name,
+            field_type,
+            env_var_name,
+            exc,
+            reported_value=_REDACTED_VALUE if sensitive else value,
+            sensitive=sensitive,
+        )
+    if isinstance(literal_union, DisjointLiteralUnion):
+        return _coerce_disjoint_literal_union(
+            field_name,
+            value,
+            literal_union,
+            field_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
+            case_sensitive=case_sensitive,
+        )
+    if literal_union is not None:
+        return _coerce_flattened_literal_union(
+            field_name,
+            value,
+            literal_union,
+            field_type,
+            env_var_name,
+            case_sensitive=case_sensitive,
+            sensitive=sensitive,
+        )
     origin = get_origin(field_type)
 
     # Handle Literal types first
@@ -1282,13 +1697,14 @@ def coerce_value(
             value,
             field_type,
             env_var_name,
-            case_sensitive=field_info is None or field_info.case_sensitive,
+            case_sensitive=case_sensitive,
+            sensitive=sensitive,
         )
 
     # Handle non-optional Enum types directly
     # Note: Optional[Enum] is handled by Union handler first, which then recursively calls this
     if inspect.isclass(field_type) and issubclass(field_type, Enum):
-        return _coerce_enum(field_name, value, field_type, env_var_name)
+        return _coerce_enum(field_name, value, field_type, env_var_name, sensitive=sensitive)
 
     # Handle Union types (including Optional[T] and str | None)
     # types.UnionType is for `str | None` syntax, typing.Union is for `Union[str, None]`
@@ -1302,28 +1718,42 @@ def coerce_value(
             type_names = ", ".join(
                 str(arg.__name__ if hasattr(arg, "__name__") else arg) for arg in args
             )
-            raise TypeCoercionError(
+            error = TypeCoercionError(
                 field_name=field_name,
-                value=_coercion_error_value(value, field_type),
+                value=(
+                    None
+                    if value is None
+                    else (_masked_report_value(value, field_type) if sensitive else value)
+                ),
                 error_msg=f"Union types with multiple non-None types are not supported. "
                 f"Use Optional[T] or T | None for nullable fields. Got: Union[{type_names}]",
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
+            if sensitive:
+                _raise_without_context(error)
+            raise error
 
         if len(non_none_types) != 1:
             # Multiple non-None types (e.g., Union[str, int, None])
             type_names = ", ".join(
                 str(arg.__name__ if hasattr(arg, "__name__") else arg) for arg in non_none_types
             )
-            raise TypeCoercionError(
+            error = TypeCoercionError(
                 field_name=field_name,
-                value=_coercion_error_value(value, field_type),
+                value=(
+                    None
+                    if value is None
+                    else (_masked_report_value(value, field_type) if sensitive else value)
+                ),
                 error_msg=f"Union types with multiple non-None types are not supported. "
                 f"Got non-None types: {type_names}",
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
+            if sensitive:
+                _raise_without_context(error)
+            raise error
 
         # This is Optional[T] or T | None. A blank value still reaches an
         # unusable Json payload so its declaration error cannot be bypassed.
@@ -1471,40 +1901,21 @@ def coerce_value(
 
         case _:
             # If we get here, the type is not supported
-            raise TypeCoercionError(
+            rendered_type = _declared_type_name(field_type) if sensitive else field_type
+            error = TypeCoercionError(
                 field_name=field_name,
-                value=_coercion_error_value(value, field_type),
-                error_msg=f"Unsupported type: {field_type}",
+                value=(
+                    None
+                    if value is None
+                    else (_masked_report_value(value, field_type) if sensitive else value)
+                ),
+                error_msg=f"Unsupported type: {rendered_type}",
                 field_type=field_type,
                 env_var_name=env_var_name,
             )
-
-
-def _match_enum_member(enum_cls: type[Enum], value: str) -> Enum | None:
-    """Return the ``enum_cls`` member matching ``value``, or ``None``.
-
-    Matching order is the numeric value (exact, including combined flags), the
-    string form of each member value, then the member name case-insensitively
-    with aliases included. Shared with ``Literal`` matching so an ``Enum``
-    member accepts exactly the spellings its own enum field accepts.
-    """
-    # Try matching by value first (exact match, including combined flags)
-    try:
-        return enum_cls(int(value))
-    except (ValueError, KeyError, TypeError):
-        pass
-
-    # Try matching by string representation of value
-    for member in enum_cls:
-        if str(member.value) == value:
-            return member
-
-    # Try matching by name (case-insensitive, including aliases)
-    value_upper = value.upper()
-    for name, member in enum_cls.__members__.items():
-        if name.upper() == value_upper:
-            return member
-    return None
+            if sensitive:
+                _raise_without_context(error)
+            raise error
 
 
 def _coerce_enum(
@@ -1512,6 +1923,8 @@ def _coerce_enum(
     value: str | None,
     field_type: type[Enum],
     env_var_name: str,
+    *,
+    sensitive: bool | None = None,
 ) -> Enum:
     """
     Coerce a string value to an Enum member.
@@ -1524,6 +1937,8 @@ def _coerce_enum(
         value: String value from environment variable
         field_type: Enum class to coerce to
         env_var_name: Environment variable name
+        sensitive: Whether the owning field or Enum type is sensitive; defaults
+            to ``contains_sensitive_type(field_type)``
 
     Returns:
         Enum member instance
@@ -1531,6 +1946,8 @@ def _coerce_enum(
     Raises:
         TypeCoercionError: If value doesn't match any enum member
     """
+    if sensitive is None:
+        sensitive = contains_sensitive_type(field_type)
     if value is not None:
         # Match members before rejecting a blank value, so an enum that
         # declares ``""`` (or a whitespace-only value) stays reachable from the
@@ -1540,25 +1957,42 @@ def _coerce_enum(
             return matched
 
     if value is None or value == "":
-        raise TypeCoercionError(
+        error = TypeCoercionError(
             field_name=field_name,
-            value=value,
+            value=(
+                None
+                if value is None
+                else (_masked_report_value(value, field_type) if sensitive else value)
+            ),
             error_msg="Value cannot be None or empty for Enum type",
             field_type=field_type,
             env_var_name=env_var_name,
         )
+        if sensitive:
+            _raise_without_context(error)
+        raise error
 
-    # No match found - provide helpful error (redacting sensitive member values)
-    has_sensitive_member = contains_sensitive_type(field_type)
-    valid_values = [
-        redact_url_password(str.__str__(m.value)) if isinstance(m.value, BaseDsn) else str(m.value)
-        for m in field_type
-    ]
+    if sensitive:
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=_masked_report_value(value, field_type),
+                error_msg=(
+                    f"Invalid {field_type.__name__} value. "
+                    "Value must be one of the allowed sensitive values"
+                ),
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
+        )
+
+    # No match found - provide helpful error
+    valid_values = [str(m.value) for m in field_type]
     valid_names = [m.name for m in field_type]
 
     raise TypeCoercionError(
         field_name=field_name,
-        value=_REDACTED_VALUE if has_sensitive_member else value,
+        value=value,
         error_msg=(
             f"Invalid {field_type.__name__} value. "
             f"Must be one of: {', '.join(valid_values)} "
@@ -1567,23 +2001,6 @@ def _coerce_enum(
         field_type=field_type,
         env_var_name=env_var_name,
     )
-
-
-def _parse_bool_value(value: str, *, allow_empty: bool) -> bool | None:
-    """Map a string to a boolean, or ``None`` when it is not a boolean spelling.
-
-    ``allow_empty`` keeps the plain ``bool`` contract (``""`` and whitespace-only
-    input are ``False``); ``Literal`` matching disables it so a blank value never
-    selects a ``False`` member.
-    """
-    normalized = value.lower().strip()
-    if normalized in _BOOL_TRUE_VALUES:
-        return True
-    if normalized in _BOOL_FALSE_VALUES:
-        return False
-    if allow_empty and not normalized:
-        return False
-    return None
 
 
 def _coerce_bool(field_name: str, value: str, env_var_name: str) -> bool:
@@ -1601,86 +2018,6 @@ def _coerce_bool(field_name: str, value: str, env_var_name: str) -> bool:
     )
 
 
-def _match_non_string_literal_members(allowed_values: tuple[Any, ...], value: str) -> list[Any]:
-    """Return every distinct non-string ``Literal`` member ``value`` matches.
-
-    Each category is compared on its own exact type, so ``1`` (``int``) and
-    ``True`` (``bool``) stay distinct matches for the same input while a
-    ``bool`` member is never selected by ``type(m) is int`` and an ``IntEnum``
-    member is never selected by the ``int`` pass. Matches are deduplicated by
-    ``(type, member)`` so repeated declarations cannot manufacture a false
-    ambiguity. Every category is collected before the caller resolves, which
-    makes the outcome independent of member declaration order.
-
-    Args:
-        allowed_values: The ``Literal`` arguments, in declaration order
-        value: The raw external string
-
-    Returns:
-        The distinct members that match, in declaration order
-    """
-    try:
-        integer_value: int | None = int(value.strip())
-    except ValueError:
-        integer_value = None
-    boolean_value = _parse_bool_value(value, allow_empty=False)
-    try:
-        encoded_value: bytes | None = value.encode("utf-8")
-    except UnicodeEncodeError:
-        # ``os.environ`` decodes undecodable bytes with ``surrogateescape``, so
-        # a lone surrogate is a real external value. It has no UTF-8 spelling
-        # to compare, and treating it as a non-match keeps the failure a
-        # TypeCoercionError instead of an encoding crash.
-        encoded_value = None
-
-    matches: dict[tuple[type[Any], Any], Any] = {}
-    for member in allowed_values:
-        if type(member) is int:
-            matched = integer_value is not None and member == integer_value
-        elif type(member) is bool:
-            matched = boolean_value is not None and member is boolean_value
-        elif isinstance(member, Enum):
-            matched = _match_enum_member(type(member), value) is member
-        elif type(member) is bytes:
-            matched = encoded_value is not None and member == encoded_value
-        else:
-            matched = False
-        if matched:
-            matches.setdefault((type(member), member), member)
-    return list(matches.values())
-
-
-def _match_literal_members(
-    allowed_values: tuple[Any, ...], value: str, *, case_sensitive: bool = True
-) -> list[Any]:
-    """Return every distinct declared ``Literal`` member ``value`` matches.
-
-    An exact plain ``str`` member wins outright, so ``Literal[1, "1"]`` with
-    ``"1"`` matches only ``"1"``. With *case_sensitive* False, a plain-string
-    member then matches through ``str.casefold()`` and is returned as its
-    canonical declared spelling; declaration-time collision rejection
-    guarantees at most one such member. Only after both plain-string passes do
-    the non-string members match by their own exact type (see
-    :func:`_match_non_string_literal_members`).
-
-    Args:
-        allowed_values: The ``Literal`` arguments, in declaration order
-        value: The raw external string
-        case_sensitive: Whether plain-string members must be spelled exactly
-
-    Returns:
-        The matching members, in declaration order
-    """
-    for member in allowed_values:
-        if type(member) is str and member == value:
-            return [member]
-    if not case_sensitive:
-        folded_match = canonical_spelling(plain_str_members(allowed_values), value)
-        if folded_match is not None:
-            return [folded_match]
-    return _match_non_string_literal_members(allowed_values, value)
-
-
 def _coerce_literal(
     field_name: str,
     value: str | None,
@@ -1688,6 +2025,7 @@ def _coerce_literal(
     env_var_name: str,
     *,
     case_sensitive: bool = True,
+    sensitive: bool | None = None,
 ) -> Any:
     """Coerce a value to a ``Literal`` type.
 
@@ -1701,41 +2039,255 @@ def _coerce_literal(
     declaration order. ``Literal[None]`` has no external spelling, so a blank
     value never becomes ``None`` here.
     """
+    if sensitive is None:
+        sensitive = contains_sensitive_type(field_type)
     if value is None:
-        raise TypeCoercionError(
+        error = TypeCoercionError(
             field_name=field_name,
             value=value,
             error_msg="Value cannot be None for Literal type",
             field_type=field_type,
             env_var_name=env_var_name,
         )
+        if sensitive:
+            _raise_without_context(error)
+        raise error
 
     allowed_values = get_args(field_type)
+    return _match_literal_or_error(
+        field_name,
+        value,
+        allowed_values,
+        field_type,
+        env_var_name,
+        case_sensitive=case_sensitive,
+        sensitive=sensitive,
+    )
+
+
+def _match_literal_or_error(
+    field_name: str,
+    value: str,
+    allowed_values: tuple[Any, ...],
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    *,
+    case_sensitive: bool,
+    sensitive: bool,
+) -> Any:
+    """Return the one distinct ``Literal`` member *value* matches, or raise.
+
+    Shared by a bare ``Literal`` and a flattened multi-``Literal`` union so both
+    report the same ambiguity and no-match diagnostics.
+    """
     matches = _match_literal_members(allowed_values, value, case_sensitive=case_sensitive)
     if len(matches) == 1:
         return matches[0]
-
-    sensitive = contains_sensitive_type(field_type)
     if matches:
-        # Type names are not secret; member values are never rendered here.
-        matched_types = ", ".join(sorted({type(member).__name__ for member in matches}))
-        error_msg = (
-            f"Ambiguous value: it matches members of type {matched_types}. "
-            "The external value must match exactly one Literal member type"
+        error = _ambiguous_literal_error(
+            field_name, value, matches, field_type, env_var_name, sensitive=sensitive
         )
     else:
-        error_msg = (
-            "Value must be one of the allowed sensitive values"
-            if sensitive
-            else f"Value must be one of: {allowed_values}"
+        error = _literal_no_match_error(
+            field_name, value, allowed_values, field_type, env_var_name, sensitive=sensitive
         )
-    raise TypeCoercionError(
+    if sensitive:
+        _raise_without_context(error)
+    raise error
+
+
+def _ambiguous_literal_error(
+    field_name: str,
+    value: str,
+    matches: list[Any],
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    *,
+    sensitive: bool,
+) -> TypeCoercionError:
+    """Build the fail-closed diagnostic for a value matching several member types."""
+    # Type names are not secret; member values are never rendered here.
+    matched_types = ", ".join(sorted({type(member).__name__ for member in matches}))
+    return TypeCoercionError(
         field_name=field_name,
         value=_REDACTED_VALUE if sensitive else value,
-        error_msg=error_msg,
+        error_msg=(
+            f"Ambiguous value: it matches members of type {matched_types}. "
+            "The external value must match exactly one Literal member type"
+        ),
         field_type=field_type,
         env_var_name=env_var_name,
     )
+
+
+def _literal_no_match_error(
+    field_name: str,
+    value: str,
+    allowed_values: tuple[Any, ...],
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    *,
+    sensitive: bool,
+) -> TypeCoercionError:
+    """Build the diagnostic for a value matching no declared member."""
+    return TypeCoercionError(
+        field_name=field_name,
+        value=_REDACTED_VALUE if sensitive else value,
+        error_msg=(
+            "Value must be one of the allowed sensitive values"
+            if sensitive
+            else f"Value must be one of: {allowed_values}"
+        ),
+        field_type=field_type,
+        env_var_name=env_var_name,
+    )
+
+
+def _coerce_flattened_literal_union(
+    field_name: str,
+    value: str | None,
+    union: FlattenedLiteralUnion,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    *,
+    case_sensitive: bool,
+    sensitive: bool,
+) -> Any:
+    """Coerce a union made only of ``Literal`` arms, plus an optional ``None``.
+
+    A blank value on an optional union is ``None`` before member matching, so
+    the field keeps the ordinary optional contract; every other value must name
+    exactly one declared member. ``Literal[None]`` has no external spelling, so
+    a blank value never becomes ``None`` on a required union.
+    """
+    if value is None:
+        if union.optional:
+            return None
+        error = TypeCoercionError(
+            field_name=field_name,
+            value=value,
+            error_msg="Value cannot be None for Literal type",
+            field_type=field_type,
+            env_var_name=env_var_name,
+        )
+        if sensitive:
+            _raise_without_context(error)
+        raise error
+    if value == "" and union.optional:
+        return None
+    return _match_literal_or_error(
+        field_name,
+        value,
+        union.literal_values,
+        field_type,
+        env_var_name,
+        case_sensitive=case_sensitive,
+        sensitive=sensitive,
+    )
+
+
+def _coerce_disjoint_literal_union(
+    field_name: str,
+    value: str | None,
+    union: DisjointLiteralUnion,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    field_info: "FieldInfo | None",
+    *,
+    base_dir: Path | None,
+    sensitive: bool,
+    case_sensitive: bool,
+) -> Any:
+    """Coerce through the ``Literal`` members first, then the scalar arm.
+
+    A ``None`` value is ``None`` only for an optional union; a blank value on an
+    optional union is likewise ``None`` before member matching, so the optional
+    contract is unchanged. A non-blank value matches the declared members first;
+    more than one distinct match is ambiguous and never falls through to the
+    scalar arm. A value matching no member is delegated to the scalar arm, so
+    ``int | Literal["auto"]`` still accepts ``"42"``; a scalar failure is
+    reported against the whole union rather than the arm.
+    """
+    if value is None:
+        if union.optional:
+            return None
+        return _coerce_disjoint_scalar(
+            field_name,
+            value,
+            union,
+            field_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+    if value == "" and union.optional:
+        return None
+    matches = _match_literal_members(union.literal_values, value, case_sensitive=case_sensitive)
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        error = _ambiguous_literal_error(
+            field_name, value, matches, field_type, env_var_name, sensitive=sensitive
+        )
+        if sensitive:
+            _raise_without_context(error)
+        raise error
+    return _coerce_disjoint_scalar(
+        field_name,
+        value,
+        union,
+        field_type,
+        env_var_name,
+        field_info,
+        base_dir=base_dir,
+        sensitive=sensitive,
+    )
+
+
+def _coerce_disjoint_scalar(
+    field_name: str,
+    value: str | None,
+    union: DisjointLiteralUnion,
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    field_info: "FieldInfo | None",
+    *,
+    base_dir: Path | None,
+    sensitive: bool,
+) -> Any:
+    """Coerce a value the literal members did not match through the scalar arm.
+
+    The scalar arm is coerced by `coerce_value()` itself, so it gets exactly the
+    parser and contract it has as a standalone field. A failure is re-reported
+    against the whole union with the arm's parser detail attached as the cause;
+    a sensitive field masks the value and detaches the arm's cause, because that
+    detail can quote the rejected input.
+    """
+    try:
+        return coerce_value(
+            field_name,
+            value,
+            union.scalar_type,
+            env_var_name,
+            field_info,
+            base_dir=base_dir,
+            sensitive=sensitive,
+        )
+    except TypeCoercionError as scalar_error:
+        error = TypeCoercionError(
+            field_name=field_name,
+            value=_REDACTED_VALUE if sensitive else value,
+            error_msg=(
+                "Value does not match a Literal member and is not a valid "
+                f"{_declared_type_name(union.scalar_type)} value for the declared union"
+            ),
+            field_type=field_type,
+            env_var_name=env_var_name,
+        )
+        if sensitive:
+            _raise_without_context(error)
+        raise error from scalar_error
 
 
 def _coerce_generic(
@@ -1815,13 +2367,20 @@ def _coerce_generic(
             sensitive=sensitive,
         )
 
-    raise TypeCoercionError(
+    error = TypeCoercionError(
         field_name=field_name,
-        value=_coercion_error_value(value, field_type),
+        value=(
+            None
+            if value is None
+            else (_masked_report_value(value, field_type) if sensitive else value)
+        ),
         error_msg=f"Unsupported generic type: {origin}",
         field_type=field_type,
         env_var_name=env_var_name,
     )
+    if sensitive:
+        _raise_without_context(error)
+    raise error
 
 
 def _coerce_collection_member(

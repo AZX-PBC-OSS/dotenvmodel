@@ -5,9 +5,10 @@ from collections import UserList
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from enum import Enum, IntEnum
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
+from uuid import UUID
 
 import pytest
 
@@ -349,6 +350,17 @@ class TestBoundAnnotationCompatibility:
 
         assert exc_info.value.constraint == "ge=1"
 
+    def test_split_integer_literals_keep_the_combined_declarations_bounds(self) -> None:
+        class Config(DotEnvConfig):
+            replicas: Literal[2] | Literal[3] = Field(ge=3)
+
+        assert Config.load_from_dict({"REPLICAS": "3"}).replicas == 3
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"REPLICAS": "2"})
+
+        assert exc_info.value.constraint == "ge=3"
+
     def test_scalar_json_field_keeps_its_numeric_bounds(self) -> None:
         """Numeric JSON values retain the bounds enforced before annotation checks."""
 
@@ -379,6 +391,82 @@ class TestBoundAnnotationCompatibility:
 
         # Enum coercion reads str(member.value), so that is the bound's wire form.
         assert exc_info.value.constraint == "gt=0:00:05"
+
+    @pytest.mark.parametrize(
+        ("field_type", "field_info", "sentinel"),
+        [
+            pytest.param(int | Literal["auto"], Field(ge=1), "auto", id="int"),
+            pytest.param(float | Literal["auto"], Field(le=1.5), "auto", id="float"),
+            pytest.param(Decimal | Literal["auto"], Field(gt=Decimal("0")), "auto", id="decimal"),
+            pytest.param(bool | Literal["auto"], Field(ge=1), "auto", id="bool"),
+            pytest.param(date | Literal["never"], Field(ge=date(2025, 1, 1)), "never", id="date"),
+            pytest.param(
+                datetime | Literal["never"],
+                Field(ge=datetime(2025, 1, 1, tzinfo=UTC)),
+                "never",
+                id="datetime",
+            ),
+            pytest.param(
+                timedelta | Literal["never"],
+                Field(lt=timedelta(hours=1)),
+                "never",
+                id="timedelta",
+            ),
+            pytest.param(int | Literal["auto"] | None, Field(ge=1), "auto", id="optional-int"),
+        ],
+    )
+    def test_a_union_carries_the_bound_of_its_scalar_arm(
+        self, field_type: Any, field_info: FieldInfo, sentinel: str
+    ) -> None:
+        """The bound belongs to the arm that loads real values, sentinels aside."""
+
+        config_cls = _config_class(field_type, field_info)
+        # The class is built dynamically, so the checkers cannot see its field.
+        loaded = cast("Any", config_cls.load_from_dict({"VALUE": sentinel}))
+
+        assert loaded.value == sentinel
+
+    @pytest.mark.parametrize(
+        ("field_type", "field_info", "family"),
+        [
+            pytest.param(
+                timedelta | Literal["never"], Field(ge=0), "numeric", id="numeric-on-timedelta"
+            ),
+            pytest.param(
+                int | Literal["auto"], Field(ge=timedelta(0)), "timedelta", id="timedelta-on-int"
+            ),
+            pytest.param(
+                date | Literal["never"],
+                Field(ge=datetime(2025, 1, 1, tzinfo=UTC)),
+                "datetime",
+                id="datetime-on-date",
+            ),
+        ],
+    )
+    def test_a_union_rejects_a_bound_from_another_value_family(
+        self, field_type: Any, field_info: FieldInfo, family: str
+    ) -> None:
+        with pytest.raises(TypeError, match=f"cannot carry {family} bounds"):
+            _config_class(field_type, field_info)
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(_Color | Literal["hunter2-secret"], id="enum-scalar"),
+            pytest.param(timedelta | Literal["hunter2-secret"], id="timedelta-scalar"),
+        ],
+    )
+    def test_a_bound_family_error_never_renders_literal_members(self, field_type: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(field_type, Field(ge=0, sensitive=True))
+
+        assert "hunter2-secret" not in str(exc_info.value)
+
+    def test_a_json_payload_union_keeps_the_bound_rejection(self) -> None:
+        """A JSON payload is opaque, so its arms cannot justify a bound."""
+
+        with pytest.raises(TypeError, match="cannot carry numeric bounds"):
+            _config_class(Json[int | Literal["auto"]], Field(ge=1))
 
 
 class TestTemporalBoundEnforcement:
@@ -669,6 +757,68 @@ class TestFiniteDeclarationValidation:
         assert "finite=True" in repr(FieldInfo(finite=True))
         assert "finite" not in repr(FieldInfo())
 
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(float | Literal["off"], id="float"),
+            pytest.param(Decimal | Literal["off"], id="decimal"),
+            pytest.param(float | Literal["off"] | None, id="optional-float"),
+        ],
+    )
+    @pytest.mark.parametrize("finite", [True, False])
+    def test_finite_is_accepted_on_a_float_or_decimal_union_arm(
+        self, field_type: Any, finite: bool
+    ) -> None:
+        config_cls = _config_class(field_type, Field(finite=finite))
+
+        assert config_cls.get_fields()["value"][1].finite is finite
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(int | Literal["auto"], id="int"),
+            pytest.param(bool | Literal["auto"], id="bool"),
+            pytest.param(timedelta | Literal["never"], id="timedelta"),
+        ],
+    )
+    def test_finite_is_rejected_on_a_non_numeric_union_arm(self, field_type: Any) -> None:
+        with pytest.raises(
+            TypeError,
+            match=r"explicit Field\(finite=\.\.\.\) applies only to float, Decimal, and their Optional forms",
+        ):
+            _config_class(field_type, Field(finite=True))
+
+    def test_a_finite_error_never_renders_literal_members(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(int | Literal["hunter2-secret"], Field(finite=True, sensitive=True))
+
+        assert "hunter2-secret" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("field_type", "field_info"),
+        [
+            pytest.param(
+                Json[Literal["hunter2-secret"]],
+                Field(finite=True, sensitive=True),
+                id="explicit-sensitive-json-payload",
+            ),
+            pytest.param(
+                tuple[Json[Literal["hunter2-secret"]], SecretStr],
+                Field(finite=True),
+                id="type-derived-sensitive-json-payload",
+            ),
+        ],
+    )
+    def test_a_sensitive_annotation_masks_the_whole_declared_type(
+        self, field_type: Any, field_info: FieldInfo
+    ) -> None:
+        """A runtime generic reaches its parameters through str(), so mask it whole."""
+
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(field_type, field_info)
+
+        assert "hunter2-secret" not in str(exc_info.value)
+
 
 class TestChoicesDeclaration:
     """`Field(choices=...)` accepts any sequence and snapshots it into a list."""
@@ -936,6 +1086,72 @@ class TestCaseSensitiveDeclaration:
 
         assert config_cls.get_fields()["value"][1].case_sensitive is False
 
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(int | Literal["auto"], id="disjoint-int"),
+            pytest.param(timedelta | Literal["never"], id="disjoint-timedelta"),
+            pytest.param(int | Literal["auto"] | None, id="optional-disjoint"),
+            pytest.param(Literal["dev"] | Literal["prod"], id="flattened-literal-union"),
+            pytest.param(Literal["dev"] | Literal["prod"] | None, id="optional-flattened"),
+        ],
+    )
+    def test_union_plain_string_members_are_casefoldable(self, field_type: Any) -> None:
+        config_cls = _config_class(field_type, Field(case_sensitive=False))
+
+        assert config_cls.get_fields()["value"][1].case_sensitive is False
+
+    def test_a_union_without_a_plain_string_member_is_rejected(self) -> None:
+        with pytest.raises(TypeError, match="nothing to match case-insensitively"):
+            _config_class(int | Literal[_Color.RED], Field(case_sensitive=False))
+
+    def test_a_casefold_induced_enum_overlap_is_rejected(self) -> None:
+        """Casefolding widens the arm's spellings until both arms accept one text."""
+
+        class Shade(Enum):
+            SCARLET = "red"
+
+        with pytest.raises(TypeError, match="cannot be loaded unambiguously"):
+            _config_class(Shade | Literal["RED"], Field(case_sensitive=False))
+
+    def test_the_same_union_loads_when_matching_stays_case_sensitive(self) -> None:
+        class Shade(Enum):
+            SCARLET = "red"
+
+        class Config(DotEnvConfig):
+            value: Shade | Literal["RED"] = Field(default="RED")
+
+        assert Config.load_from_dict({"VALUE": "RED"}).value == "RED"
+        assert Config.load_from_dict({"VALUE": "red"}).value is Shade.SCARLET
+
+    def test_union_literal_members_that_collide_under_casefold_are_rejected(self) -> None:
+        with pytest.raises(ValueError, match="same casefolded spelling"):
+            _config_class(int | Literal["Dev", "dev"], Field(case_sensitive=False))
+
+    def test_colliding_sensitive_union_members_are_redacted(self) -> None:
+        with pytest.raises(ValueError) as exc_info:
+            _config_class(
+                int | Literal["Alpha-token", "alpha-token"],
+                Field(case_sensitive=False, sensitive=True),
+            )
+
+        message = str(exc_info.value)
+        assert "Alpha-token" not in message
+        assert "alpha-token" not in message
+        assert "<secret>" in message
+
+    def test_a_casefold_induced_overlap_never_renders_a_sensitive_member(self) -> None:
+        class Token(Enum):
+            VALUE = "hunter2"
+
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(
+                Token | Literal["HUNTER2"],
+                Field(case_sensitive=False, sensitive=True),
+            )
+
+        assert "hunter2" not in str(exc_info.value).lower()
+
 
 class TestFinitenessPolicyEnforcement:
     """The class-level `allow_non_finite` policy and per-field `finite` override."""
@@ -991,6 +1207,20 @@ class TestFinitenessPolicyEnforcement:
             Config.load_from_dict({"AMOUNT": "Infinity"})
 
     @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_strict_class_policy_rejects_non_finite_on_a_literal_union_arm(self, raw: str) -> None:
+        """The union's Literal sentinels are not numeric, so the policy covers only its scalar arm."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | Literal["off"] = Field(default="off")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        assert exc_info.value.constraint == "finite"
+        assert Config.load_from_dict({"RATIO": "off"}).ratio == "off"
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
     def test_field_finite_true_opts_in_under_the_default_policy(self, raw: str) -> None:
         class Config(DotEnvConfig):
             ratio: float = Field(default=1.0, finite=True)
@@ -1008,6 +1238,19 @@ class TestFinitenessPolicyEnforcement:
 
         config = Config.load_from_dict({"RATIO": raw})
 
+        assert not math.isfinite(config.ratio)
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_field_finite_false_opts_a_literal_union_arm_out_of_a_class_policy(
+        self, raw: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | Literal["off"] = Field(default="off", finite=False)
+
+        config = Config.load_from_dict({"RATIO": raw})
+
+        assert isinstance(config.ratio, float)
         assert not math.isfinite(config.ratio)
 
     def test_field_finite_false_opts_a_decimal_out_of_a_strict_class_policy(self) -> None:
@@ -1275,3 +1518,184 @@ class TestPathOptionDeclaration:
 
         with pytest.raises(TypeCoercionError, match="cyclic type alias"):
             config_cls.load_from_dict({})
+
+
+class TestLiteralUnionConstraintDeclaration:
+    """A value-shape constraint is rejected when neither union arm carries it."""
+
+    @pytest.mark.parametrize(
+        "field_info",
+        [
+            pytest.param(Field(min_length=2), id="min-length"),
+            pytest.param(Field(max_length=8), id="max-length"),
+            pytest.param(Field(regex="^a"), id="regex"),
+            pytest.param(Field(starts_with="a"), id="starts-with"),
+            pytest.param(Field(ends_with="z"), id="ends-with"),
+        ],
+    )
+    def test_string_constraints_are_rejected_on_a_non_string_arm(
+        self, field_info: FieldInfo
+    ) -> None:
+        with pytest.raises(
+            TypeError, match="string constraints apply only to a str-like scalar arm"
+        ):
+            _config_class(int | Literal["auto"], field_info)
+
+    def test_string_constraints_are_accepted_on_a_str_mixing_enum_arm(self) -> None:
+        class Mode(StrEnum):
+            RED = "red"
+
+        class Config(DotEnvConfig):
+            value: Mode | Literal["auto"] = Field(min_length=2)
+
+        assert Config.load_from_dict({"VALUE": "auto"}).value == "auto"
+        assert Config.load_from_dict({"VALUE": "red"}).value is Mode.RED
+
+    @pytest.mark.parametrize(
+        "field_info",
+        [
+            pytest.param(Field(min_items=1), id="min-items"),
+            pytest.param(Field(max_items=2), id="max-items"),
+        ],
+    )
+    def test_collection_size_constraints_are_rejected(self, field_info: FieldInfo) -> None:
+        with pytest.raises(
+            TypeError, match="collection constraints apply only to collection fields"
+        ):
+            _config_class(int | Literal["auto"], field_info)
+
+    def test_uuid_version_is_rejected_on_a_non_uuid_arm(self) -> None:
+        with pytest.raises(TypeError, match="uuid_version applies only to a UUID scalar arm"):
+            _config_class(int | Literal["auto"], Field(uuid_version=4))
+
+    def test_uuid_version_is_accepted_on_a_uuid_arm(self) -> None:
+        class Config(DotEnvConfig):
+            value: UUID | Literal["auto"] = Field(uuid_version=4)
+
+        assert Config.load_from_dict({"VALUE": "auto"}).value == "auto"
+
+    def test_require_exists_is_rejected_on_a_union(self) -> None:
+        with pytest.raises(TypeError, match="require_exists applies only to Path fields"):
+            _config_class(int | Literal["auto"], Field(require_exists=True))
+
+    @pytest.mark.parametrize("option", ["require_file", "require_dir"])
+    def test_path_kind_options_are_rejected_on_a_union(self, option: str) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation"):
+            _config_class(int | Literal["auto"], _field_declaring(option, True))
+
+    def test_the_env_dir_anchor_is_rejected_on_a_union(self) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation"):
+            _config_class(int | Literal["auto"], Field(resolve_relative_to="env_dir"))
+
+    def test_a_sensitive_union_error_never_renders_its_members(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(int | Literal["hunter2-secret"], Field(min_length=4, sensitive=True))
+
+        assert "hunter2-secret" not in str(exc_info.value)
+
+    def test_a_declaration_tolerates_an_alias_it_cannot_expand(self) -> None:
+        """There is no live type to judge, so load owns the alias failure."""
+        namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", namespace)  # the cycle needs lazy alias source
+
+        config_cls = _config_class(namespace["Loop"], Field(min_length=2))
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            config_cls.load_from_dict({})
+
+
+class TestDisjointLiteralUnionConstraintEnforcement:
+    """Runtime constraints follow the arm the loaded value came from."""
+
+    def test_a_declared_sentinel_skips_the_scalar_arms_bounds(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto", ge=1)
+
+        assert Config.load_from_dict({}).worker == "auto"
+        assert Config.load_from_dict({"WORKER": "4"}).worker == 4
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"WORKER": "0"})
+
+        assert exc_info.value.constraint == "ge=1"
+
+    def test_a_temporal_sentinel_skips_the_temporal_bounds(self) -> None:
+        class Config(DotEnvConfig):
+            released: date | Literal["never"] = Field(default="never", ge=date(2025, 1, 1))
+
+        assert Config.load_from_dict({}).released == "never"
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RELEASED": "2024-06-01"})
+
+        assert exc_info.value.constraint == "ge=2025-01-01"
+
+    def test_a_wrong_type_default_still_fails_closed(self) -> None:
+        """A typed default that is not a declared sentinel runs the scalar path."""
+
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default=timedelta(0), ge=1)
+
+        with pytest.raises(ConstraintViolationError, match="cannot be compared"):
+            Config.load_from_dict({})
+
+    def test_the_finiteness_policy_still_applies_to_the_scalar_arm(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float | Literal["off"] = Field(default="off", finite=True)
+
+        assert Config.load_from_dict({}).ratio == "off"
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": "nan"})
+
+        assert exc_info.value.constraint == "finite"
+
+    def test_string_constraints_apply_to_the_str_mixing_arm_only(self) -> None:
+        class Mode(StrEnum):
+            RED = "red"
+            GREEN = "green"
+
+        class Config(DotEnvConfig):
+            mode: Mode | Literal["auto"] = Field(default="auto", min_length=5)
+
+        assert Config.load_from_dict({}).mode == "auto"
+        assert Config.load_from_dict({"MODE": "green"}).mode is Mode.GREEN
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"MODE": "red"})
+
+        assert exc_info.value.constraint == "min_length=5"
+
+    def test_uuid_version_applies_to_the_uuid_arm_only(self) -> None:
+        class Config(DotEnvConfig):
+            token: UUID | Literal["auto"] = Field(default="auto", uuid_version=4)
+
+        assert Config.load_from_dict({}).token == "auto"
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": "12345678-1234-5678-1234-567812345678"})
+
+        assert exc_info.value.constraint == "uuid_version=4"
+
+    def test_choices_are_enforced_on_both_arms(self) -> None:
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(choices=["auto", 1])
+
+        assert Config.load_from_dict({"WORKER": "auto"}).worker == "auto"
+        assert Config.load_from_dict({"WORKER": "1"}).worker == 1
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"WORKER": "2"})
+
+        assert exc_info.value.constraint == "choices=['auto', 1]"
+
+    def test_choices_reject_a_sentinel_outside_the_allowed_set(self) -> None:
+        """Skipping scalar-shaped checks must not skip choices on the literal arm."""
+
+        class Config(DotEnvConfig):
+            worker: int | Literal["auto"] = Field(default="auto", ge=1, choices=[1])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.constraint == "choices=[1]"

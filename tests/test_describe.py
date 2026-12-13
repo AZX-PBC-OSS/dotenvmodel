@@ -8,16 +8,19 @@ from decimal import Decimal
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, ClassVar, Literal, SupportsIndex, overload
+from typing import Any, ClassVar, Literal, SupportsIndex, cast, overload
 
 import pytest
+from typing_extensions import TypeForm
 
 import dotenvmodel
 from dotenvmodel import (
     DotEnvConfig,
     Field,
+    HttpUrl,
     Json,
     PostgresDsn,
+    RedisDsn,
     Required,
     SecretStr,
     describe_configs,
@@ -4305,3 +4308,251 @@ class TestDescribePathOptions:
         assert "~/raw-logs" in rendered
         assert "~/cache" in rendered
         assert "~/raw-logs" in example
+
+
+class TestDisjointLiteralUnionDescribe:
+    """``Literal | Scalar`` unions render every value their arms accept."""
+
+    def test_type_name_flattens_split_literal_arms(self) -> None:
+        assert format_type_name(Literal["a"] | Literal["b"] | int) == "Literal[a, b] | int"
+        assert format_type_name(Literal["a"] | Literal["b"]) == "Literal[a, b]"
+
+    def test_type_name_renders_the_none_arm_last(self) -> None:
+        from datetime import timedelta
+
+        assert format_type_name(Literal["a"] | None | Literal["b"]) == "Literal[a, b] | None"
+        assert (
+            format_type_name(timedelta | None | Literal["never"])
+            == "timedelta | Literal[never] | None"
+        )
+
+    def test_type_name_masks_literal_members_under_either_mask(self) -> None:
+        assert (
+            format_type_name(int | Literal["hunter2"], mask_plain_values=True)
+            == "int | Literal[<secret>]"
+        )
+        assert (
+            format_type_name(int | Literal["hunter2"], mask_sensitive_values=True)
+            == "int | Literal[<secret>]"
+        )
+
+    def test_enum_scalar_choices_name_the_literal_sentinels(self) -> None:
+        class Color(StrEnum):
+            RED = "red"
+            BLUE = "blue"
+
+        class Config(DotEnvConfig):
+            color: Color | Literal["auto"] = Field(default=Color.RED)
+
+        row = Config.describe_fields(truncate=False)[0]
+
+        assert row.type_name == "Color (red, blue) | Literal[auto]"
+        assert row.constraints == "choices: red, blue, auto"
+
+    def test_sensitive_enum_scalar_union_masks_members_and_choices(self) -> None:
+        from enum import Enum
+
+        class Color(Enum):
+            RED = "hunter2-red"
+
+        class Config(DotEnvConfig):
+            color: Color | Literal["hunter2-auto"] = Field(default=Color.RED, sensitive=True)
+
+        row = Config.describe_fields(truncate=False)[0]
+
+        assert "hunter2" not in row.type_name
+        assert "hunter2" not in row.constraints
+        assert row.constraints == "choices: <secret>, <secret>, sensitive"
+
+    def test_strip_renders_only_where_it_can_rewrite_a_value(self) -> None:
+        from datetime import UTC, date, datetime
+        from uuid import UUID
+
+        class Mode(StrEnum):
+            AUTO = "auto"
+
+        class Config(DotEnvConfig):
+            strip_strings = True
+            workers: int | Literal["auto"] = Field(default="auto")
+            released: date | Literal["never"] = Field(default=date(2025, 1, 1))
+            mode: Mode | Literal["manual"] = Field(default=Mode.AUTO)
+            moment: datetime | Literal[1] = Field(default=datetime(2025, 1, 1, tzinfo=UTC))
+            ident: UUID | Literal[1] = Field(default=UUID(int=1))
+
+        rows = {row.field_name: row.constraints for row in Config.describe_fields(truncate=False)}
+
+        # Plain-string Literal members (``workers``), a date scalar, and a
+        # StrEnum scalar all receive stripping; int-literal arms on a
+        # ``datetime``/``UUID`` scalar do not.
+        assert "strip" in rows["workers"]
+        assert "strip" in rows["released"]
+        assert "strip" in rows["mode"]
+        assert "strip" not in rows["moment"]
+        assert "strip" not in rows["ident"]
+
+    def test_string_affixes_render_for_a_string_like_enum_scalar(self) -> None:
+        class Mode(StrEnum):
+            AUTO = "auto"
+
+        class Config(DotEnvConfig):
+            mode: Mode | Literal["manual"] = Field(
+                default=Mode.AUTO, starts_with="a", ends_with="o"
+            )
+
+        row = Config.describe_fields(truncate=False)[0]
+
+        assert "starts_with='a'" in row.constraints
+        assert "ends_with='o'" in row.constraints
+
+    def test_string_affixes_stay_hidden_for_a_plain_enum_scalar(self) -> None:
+        from enum import Enum
+
+        class Color(Enum):
+            RED = "red"
+
+        rendered = format_constraints(
+            FieldInfo(starts_with="r"), truncate=False, field_type=Color | Literal["auto"]
+        )
+
+        assert rendered == "choices: red, auto"
+
+
+def _runtime_literal(value: object) -> Any:
+    """Build a runtime ``Literal[value]`` for non-literal values like DSN/SecretStr instances."""
+    return cast("Any", Literal)[value]
+
+
+def _type_form(field_type: object) -> TypeForm[Any]:
+    """Narrow a dynamically constructed runtime annotation for ``format_type_name``."""
+    return cast("TypeForm[Any]", field_type)
+
+
+class TestDsnLiteralMemberRedaction:
+    """DSN members inside ``Literal[...]`` never leak passwords across describe surfaces."""
+
+    @pytest.mark.parametrize(
+        ("dsn_value", "secret", "redacted_dsn"),
+        [
+            pytest.param(
+                PostgresDsn("postgresql://user:pg-s3cret@localhost:5432/db"),
+                "pg-s3cret",
+                "postgresql://user:***@localhost:5432/db",
+                id="postgres",
+            ),
+            pytest.param(
+                RedisDsn("redis://default:redis-s3cret@localhost:6379/0"),
+                "redis-s3cret",
+                "redis://default:***@localhost:6379/0",
+                id="redis",
+            ),
+            pytest.param(
+                HttpUrl("https://api:http-s3cret@example.com/v1"),
+                "http-s3cret",
+                "https://api:***@example.com/v1",
+                id="http",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("sensitive", [False, True], ids=["plain-field", "sensitive-field"])
+    def test_bare_dsn_literal_redacts_password_across_all_surfaces(
+        self,
+        dsn_value: PostgresDsn | RedisDsn | HttpUrl,
+        secret: str,
+        redacted_dsn: str,
+        sensitive: bool,
+    ) -> None:
+        field_type = _runtime_literal(dsn_value)
+        config_cls: type[DotEnvConfig] = type(
+            "DsnLiteralConfig",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"endpoint": field_type},
+                "endpoint": Field(default=dsn_value, sensitive=sensitive),
+            },
+        )
+
+        expected_type = "Literal[<secret>]" if sensitive else f"Literal[{redacted_dsn}]"
+        assert (
+            format_type_name(
+                _type_form(field_type),
+                mask_sensitive_values=sensitive,
+                mask_plain_values=sensitive,
+            )
+            == expected_type
+        )
+        assert (
+            format_type_name(_type_form(field_type), mask_plain_values=True)
+            == f"Literal[{redacted_dsn}]"
+        )
+
+        (row,) = config_cls.describe_fields(truncate=False)
+        assert row.type_name == expected_type
+        assert secret not in row.type_name
+        assert secret not in row.default
+
+        surfaces = {
+            **{
+                f"describe:{fmt}": config_cls.describe(output_format=fmt, truncate=False)
+                for fmt in ("table", "markdown", "json", "html", "dotenv")
+            },
+            "env_example": config_cls.generate_env_example(),
+        }
+        for name, rendered in surfaces.items():
+            assert secret not in rendered, name
+
+    @pytest.mark.parametrize("sensitive", [False, True], ids=["plain-field", "sensitive-field"])
+    def test_split_dsn_literal_union_redacts_password_across_all_surfaces(
+        self, sensitive: bool
+    ) -> None:
+        secret = "union-pg-s3cret"
+        dsn_value = PostgresDsn(f"postgresql://user:{secret}@localhost:5432/db")
+        redacted_dsn = "postgresql://user:***@localhost:5432/db"
+        field_type = _runtime_literal(dsn_value) | Literal["fallback"]
+
+        config_cls: type[DotEnvConfig] = type(
+            "DsnLiteralUnionConfig",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"endpoint": field_type},
+                "endpoint": Field(default=dsn_value, sensitive=sensitive),
+            },
+        )
+
+        expected_type = (
+            "Literal[<secret>, <secret>]" if sensitive else f"Literal[{redacted_dsn}, fallback]"
+        )
+        assert (
+            format_type_name(
+                _type_form(field_type),
+                mask_sensitive_values=sensitive,
+                mask_plain_values=sensitive,
+            )
+            == expected_type
+        )
+        assert (
+            format_type_name(_type_form(field_type), mask_plain_values=True)
+            == f"Literal[{redacted_dsn}, <secret>]"
+        )
+
+        (row,) = config_cls.describe_fields(truncate=False)
+        assert row.type_name == expected_type
+        assert secret not in row.type_name
+        assert secret not in row.default
+
+        surfaces = {
+            **{
+                f"describe:{fmt}": config_cls.describe(output_format=fmt, truncate=False)
+                for fmt in ("table", "markdown", "json", "html", "dotenv")
+            },
+            "env_example": config_cls.generate_env_example(),
+        }
+        for name, rendered in surfaces.items():
+            assert secret not in rendered, name
+
+    def test_secretstr_literal_member_always_masks(self) -> None:
+        secret = "secretstr-lit-s3cret"
+        field_type = _runtime_literal(SecretStr(secret))
+
+        rendered = format_type_name(_type_form(field_type))
+        assert rendered == "Literal[<secret>]"
+        assert secret not in rendered

@@ -54,7 +54,7 @@ class Config(DotEnvConfig):
 | `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
 | `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
-| `finite` | `bool \| None` | Whether this `float`/`Decimal` field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |
+| `finite` | `bool \| None` | Tri-state finiteness override for `float`/`Decimal` values, including a disjoint literal union whose scalar arm is one of them: whether the field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |
 | `resolve_path` | `bool` | Whether to resolve `Path` values (`expanduser` + `resolve`). Default: `True`. |
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
 | `require_file` | `bool` | Whether a `Path` field must point to a regular file (or a symlink to one). Implies `require_exists`. Default: `False`. |

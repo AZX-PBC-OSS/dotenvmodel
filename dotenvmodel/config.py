@@ -117,7 +117,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
     When NOT to use:
         - If you need configuration from YAML/TOML/JSON files (this library
           is specifically for environment variables and `.env` files)
-        - If you need non-optional Union types (e.g., `str | int`)
+        - If you need unions of two ordinary types (e.g., `str | int`).
+          `T | None` works, and so does one scalar type paired with `Literal`
+          sentinels (`int | Literal["auto"]`, `timedelta | Literal["never"] | None`)
 
     Class attributes:
         env_prefix: Prefix prepended to every field's environment variable
@@ -254,6 +256,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     """
 
     _fields: builtins.dict[str, tuple[Any, FieldInfo]]
+    # Names of this class's own fields whose declaration the metaclass could not
+    # validate because their type aliases did not resolve yet. The load path
+    # re-runs the declaration guards once they do; see
+    # `metaclass._reject_deferred_declaration`.
+    _deferred_declaration_fields: ClassVar[frozenset[str]] = frozenset()
     _loaded: bool = False
     # Load provenance: direct leaf field name -> the layer that supplied its
     # value. None until a load commits (bare instances and instances whose

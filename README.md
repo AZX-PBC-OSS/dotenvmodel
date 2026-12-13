@@ -8,7 +8,7 @@
 
 - **Minimal Dependencies**: Two dependency-free runtime libraries (`python-dotenv`, `typing-extensions`)
 - **Type Safety**: Full type hint support with automatic type coercion
-- **Rich Type Support**: UUID, Decimal, datetime, date, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), and PEP 695 / `typing_extensions` type aliases
+- **Rich Type Support**: UUID, Decimal, datetime, date, timedelta, SecretStr, HttpUrl, PostgresDsn, RedisDsn, custom `BaseDsn` subclasses, Json[T], `Literal` (string, int, bool, Enum, and bytes members), disjoint `Literal | Scalar` unions, and PEP 695 / `typing_extensions` type aliases
 - **Developer Experience**: Intuitive Pydantic-style API
 - **Smart .env Loading**: Automatic cascading of `.env`, `.env.local`, `.env.{env}`, `.env.{env}.local` files, plus a standalone `read_env_file(path)` for one explicit file without the cascade
 - **Configuration Reload**: Reload configuration at runtime without creating new instances
@@ -155,6 +155,20 @@ class Config(DotEnvConfig):
 ```
 
 Non-string members match by exact type: `int` members parse the value, `bool` members accept the boolean spellings, `Enum` members match by value or name, `bytes` members compare the UTF-8 encoding. A value matching members of more than one type (`Literal[1, True]` with `"1"`) raises `TypeCoercionError` instead of guessing. A blank value on a defaulted, non-`Optional` `Literal` resolves the default; a required one raises. See [Literal Types](docs/guides/types.md#literal-types).
+
+**Disjoint `Literal | Scalar` unions**
+```python
+from datetime import timedelta
+from typing import Literal
+
+
+class Config(DotEnvConfig):
+    workers: int | Literal["auto"] = Field(default="auto", ge=1)
+    timeout: timedelta | Literal["never"] | None = Field(default=None)
+    # Environment: WORKERS=auto or WORKERS=8, TIMEOUT=never or TIMEOUT=PT30S
+```
+
+A union may pair `Literal` sentinels with one `int`, `float`, `Decimal`, `bool`, `date`, `datetime`, `timedelta`, `UUID`, or non-sensitive `Enum` scalar. Declarations where both arms could accept the same value are rejected, so loading is order-independent. See [Disjoint Literal Unions](docs/guides/types.md#disjoint-literal-unions).
 
 **Path**
 ```python
@@ -1840,21 +1854,17 @@ class SelectiveNestedSection(DotEnvConfig):
 - Avoid calling `reload()` while request handlers are reading config values
 - In tests that need different configurations per test, use `cached_override()` for a scoped, self-restoring override, or `reset_cached()` in a fixture for a blanket teardown between test modules
 
-### Union Types (Non-Optional)
+### Union Types
 
-Non-optional Union types like `str | int` or `Union[str, int]` are not currently supported. Only Optional unions (types with `None`) work:
+Unions that pair `Literal` sentinels with one scalar type are supported: `int | Literal["auto"]`, `timedelta | Literal["never"] | None`, and split arms such as `Literal["a"] | Literal["b"] | int`. The scalar arm may be `int`, `float`, `Decimal`, `bool`, `date`, `datetime`, `timedelta`, `UUID`, or a non-sensitive `Enum` subclass. See [Disjoint Literal Unions](docs/guides/types.md#disjoint-literal-unions).
 
 ```python
-# ✅ Supported - Optional unions
 class Config(DotEnvConfig):
-    value: str | None = Field()  # Works
-    other: int | None = Field()  # Works
-
-
-# ❌ Not supported - Non-optional unions
-class Config(DotEnvConfig):
-    value: str | int = Field()  # Not supported
+    workers: int | Literal["auto"] = Field(default="auto", ge=1)
+    timeout: timedelta | Literal["never"] | None = Field(default=None)
 ```
+
+Other multi-scalar unions remain unsupported. Types like `str | int` or `Union[str, int]`, and unions of two non-`Literal` scalars such as `int | float`, are not currently supported. A non-optional union must contain only `Literal` arms or pair those sentinels with exactly one supported scalar.
 
 **Workaround**: Use a single type (typically `str`) and handle conversion in your application code:
 

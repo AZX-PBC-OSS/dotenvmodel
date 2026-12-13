@@ -34,6 +34,7 @@ from dotenvmodel import (
     describe_configs,
     generate_env_example,
 )
+from dotenvmodel._schema import iter_section_classes
 from dotenvmodel.coercion import (
     coerce_value,
     is_date_type,
@@ -568,6 +569,61 @@ class TestSensitiveAliases:
 
     def test_unresolvable_alias_fails_closed_as_sensitive(self) -> None:
         assert is_sensitive_type(SecretCycle) is True
+
+    @pytest.mark.parametrize(
+        "surface",
+        [
+            "describe",
+            "env-example",
+            "reconciled-env-example",
+            "nested-reconciled-env-example",
+            "section-introspection",
+            "format-type-sensitive",
+            "format-type-plain",
+        ],
+    )
+    def test_unresolvable_sensitive_literal_alias_is_redacted_in_documentation(
+        self, surface: str
+    ) -> None:
+        namespace: dict[str, Any] = {}
+        exec(
+            "from dotenvmodel import DotEnvConfig, Field\n"
+            "type Worker = \"int | Literal['hunter2-secret']\"\n"
+            "class Config(DotEnvConfig):\n"
+            "    worker: Worker = Field(default=7, sensitive=True)\n"
+            "class PlainConfig(DotEnvConfig):\n"
+            "    worker: Worker = Field(default=7)\n"
+            "class SensitiveConfig(DotEnvConfig):\n"
+            "    worker: int = Field(default=7, sensitive=True)\n"
+            "class SensitiveSection(DotEnvConfig):\n"
+            "    worker: int = Field(default=7, sensitive=True)\n"
+            "class SensitiveRoot(DotEnvConfig):\n"
+            "    section: SensitiveSection = Field(default_factory=SensitiveSection)\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeAliasResolutionError) as exc_info:
+            if surface == "describe":
+                describe_configs([namespace["Config"]])
+            elif surface == "env-example":
+                generate_env_example(namespace["Config"])
+            elif surface == "reconciled-env-example":
+                generate_env_example([namespace["PlainConfig"], namespace["SensitiveConfig"]])
+            elif surface == "nested-reconciled-env-example":
+                generate_env_example([namespace["PlainConfig"], namespace["SensitiveRoot"]])
+            elif surface == "section-introspection":
+                list(iter_section_classes(namespace["Config"]))
+            else:
+                format_type_name(
+                    namespace["Worker"],
+                    mask_sensitive_values=surface == "format-type-sensitive",
+                    mask_plain_values=surface == "format-type-plain",
+                )
+
+        assert "hunter2-secret" not in str(exc_info.value)
+        assert "details were redacted because the field is sensitive" in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
     def test_aliased_sensitive_literal_member_masks_the_value(self) -> None:
         class Config(DotEnvConfig):

@@ -38,6 +38,11 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel._declared_members import (
+    declared_disjoint_union,
+    flatten_literal_union,
+    match_exact_members,
+)
 from dotenvmodel._typing import is_optional_type, unwrap_optional
 from dotenvmodel.coercion import (
     _declared_type_name,
@@ -288,6 +293,34 @@ def _run_field_validator(
     )
 
 
+def _is_declared_literal_member(field_type: TypeForm[Any], value: Any) -> bool:
+    """Whether *value* is exactly one of the type's declared ``Literal`` members.
+
+    Covers every form that declares members: a bare ``Literal[...]``, a split
+    multi-``Literal`` union (``Literal["a"] | Literal["b"]``), and a disjoint
+    ``Scalar | Literal[...]`` union's sentinels. Exact runtime types keep
+    ``True`` distinct from ``1`` and an ``IntEnum`` member distinct from the
+    ``int`` it compares equal to.
+
+    Args:
+        field_type: The Optional-unwrapped field annotation
+        value: The value a before-hook returned
+
+    Returns:
+        True when the value is one of the declared members
+    """
+    if get_origin(field_type) is Literal:
+        members: tuple[Any, ...] = get_args(field_type)
+    else:
+        union = declared_disjoint_union(field_type)
+        if union is None:
+            flattened = flatten_literal_union(field_type)
+            members = () if flattened is None else flattened.literal_values
+        else:
+            members = union.literal_values
+    return bool(match_exact_members(members, value))
+
+
 def _typed_before_hook_result(
     field_name: str,
     value: Any,
@@ -300,15 +333,18 @@ def _typed_before_hook_result(
     ``None`` keeps its Optional meaning. A value already of the field's
     Optional-unwrapped declared type is accepted: parameterized generics
     such as ``list[str]`` match by their origin, and ``Literal`` members match
-    by exact type. The caller then applies any declared Path options. A
-    ``datetime`` is never adopted by a ``date`` field even
-    though ``datetime`` subclasses ``date``. Re-coercing a typed value would
-    at best rebuild it and at worst die on a string-only method (``bool`` has
-    no ``lower``, ``list`` no ``split``, ``UUID`` no ``replace``). ``Any``
-    names no concrete type to instance-check against, so it adopts nothing
-    either. Every other non-``str`` value is a hook-contract violation and
-    fails with the library's coercion error, never a bare ``AttributeError``
-    from inside a coercer.
+    by exact type. That applies to every form that declares ``Literal``
+    members — a bare ``Literal[...]``, a split multi-``Literal`` union, and a
+    disjoint ``Scalar | Literal[...]`` union, whose other values are checked
+    against the scalar arm. The caller then applies any declared Path options.
+    A ``datetime`` is never adopted by a ``date`` field or a union with a
+    ``date`` scalar arm, even though ``datetime`` subclasses ``date``.
+    Re-coercing a typed value would at best rebuild it and at worst die on a
+    string-only method (``bool`` has no ``lower``, ``list`` no ``split``,
+    ``UUID`` no ``replace``). ``Any`` names no concrete type to
+    instance-check against, so it adopts nothing either. Every other non-``str``
+    value is a hook-contract violation and fails with the library's coercion
+    error, never a bare ``AttributeError`` from inside a coercer.
 
     Raises:
         TypeCoercionError: If the value is neither ``None`` nor an instance
@@ -319,29 +355,32 @@ def _typed_before_hook_result(
         # runner; coercion would only map None to None again.
         return None
     declared = unwrap_optional(field_type)
-    origin = get_origin(declared)
     declared_name = _declared_type_name(declared)
-    if origin is Literal and any(
-        type(value) is type(member) and value == member for member in get_args(declared)
-    ):
-        # Literal has no runtime class for isinstance(); membership with
-        # exact types keeps True distinct from 1 and IntEnum distinct from int.
+    # Literal has no runtime class for isinstance(); membership with exact
+    # types keeps True distinct from 1 and IntEnum distinct from int.
+    if _is_declared_literal_member(declared, value):
         return value
+    union = declared_disjoint_union(declared)
+    scalar_type: Any = declared if union is None else union.scalar_type
+    if union is None and flatten_literal_union(declared) is not None:
+        # A pure Literal union has no scalar arm to instance-check.
+        scalar_type = None
+    origin = get_origin(scalar_type)
     if inspect.isclass(origin):
         # list[str] and friends are not classes; an already-shaped
         # collection is accepted by its origin, elements untouched.
-        declared = origin
+        scalar_type = origin
     # datetime subclasses date, so a non-str date value must not be adopted by
     # a `date` field: coercing a date string can only ever produce a plain
     # date, and adopting a datetime would smuggle in a value the declared type
     # cannot express.
     if (
-        inspect.isclass(declared)
-        and declared is not Any
-        and not (declared is date and isinstance(value, datetime))
+        inspect.isclass(scalar_type)
+        and scalar_type is not Any
+        and not (scalar_type is date and isinstance(value, datetime))
     ):
         try:
-            if isinstance(value, declared):
+            if isinstance(value, scalar_type):
                 return value
         except TypeError:
             # Special typing forms can pass inspect.isclass yet reject
