@@ -23,6 +23,18 @@ sibling class is recognised instead of being reported by another class's
 projection of the same scan: it takes the identical arguments and returns
 `list(report.unknown)` from one schema walk and one source read.
 
+Pass an already-resolved [`LoadParams`][dotenvmodel.loading.LoadParams]
+record as `params=`, typically `config.loaded_with()` or
+`resolve_load_params()`, to reuse the
+environment, directory, and source knobs an earlier call settled. An explicit
+non-`None` keyword still wins over the record. A supplied record settles the
+environment outright, so the scan never consults ambient `ENV`, a class's
+`env_selector_var`, or any `DOTENV_*` variable: classes with differing
+selectors do not conflict, and a malformed ambient knob cannot change the
+result or log a warning. A supplied `dotenv_layer=` or `environ=` still
+promotes the corresponding `read_dotfiles` / `read_environ` setting to `True`,
+exactly as it does without a record.
+
 The classification is the same engine `extra_policy` uses — declared field
 names (aliases included), root `env_selector_var` names, and every class's
 `extra_ignored_vars` / `extra_ignored_prefixes` — so the report and a strict
@@ -124,14 +136,17 @@ Two caveats follow from reading dotfiles via
 All argument validation happens before any dotfile is read: non-`bool`
 `include_suggestions` / `include_ignored_in_suggestions`,
 `include_ignored_in_suggestions=True` with `include_suggestions=False`, bare
-`str`/`bytes`/`bytearray` ignore iterables, blank ignore entries, a
+`str`/`bytes`/`bytearray` ignore iterables, blank ignore entries, a `params`
+that is not a `LoadParams` record (even when `configs` is empty), a
 non-`str`-keyed `environ` (`os.environb` is rejected), non-`DotEnvConfig`
 entries in `configs`, cyclic config trees, conflicting `env_selector_var`
-settings without an explicit `env` when the scan reads the dotfile cascade, and
-the `read_dotfiles=False` + `dotenv_layer` / `read_environ=False` + `environ`
-contradictions raise `TypeError` or `ValueError`. An empty `configs` iterable
-returns `EnvScanReport()` (and `[]` from `find_unknown_env_vars()`) without
-touching the filesystem.
+settings without an explicit `env` or a supplied record when the scan reads the
+dotfile cascade, and the `read_dotfiles=False` + `dotenv_layer` /
+`read_environ=False` + `environ` contradictions raise `TypeError` or
+`ValueError`. An invalid recorded `env` is rejected before the per-root scope
+checks and before any dotfile is read, while a valid explicit `env` overrides
+it. An empty `configs` iterable returns `EnvScanReport()` (and `[]` from
+`find_unknown_env_vars()`) without touching the filesystem.
 
 ## API Reference
 

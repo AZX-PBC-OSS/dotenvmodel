@@ -33,10 +33,11 @@ _FALSY = frozenset(("false", "0", "no", "off"))
 
 @dataclass(frozen=True, kw_only=True)
 class LoadParams:
-    """Resolved load settings for a load or single-field lookup.
+    """Resolved load settings for config loading and namespace diagnostics.
 
-    Shared by `load()` / `reload()` / `cached()` and the two single-field
-    entry points, `load_field()` and `load_field_with_source()`.
+    Shared by `load()` / `reload()` / `cached()`, the two single-field entry
+    points `load_field()` / `load_field_with_source()`, and the
+    `inspect_env_vars()` / `find_unknown_env_vars()` scans.
 
     Every behavior knob follows the same three-tier model: an explicit
     (non-`None`) argument wins, then the well-known environment variable,
@@ -259,10 +260,12 @@ def _validate_load_params(params: object) -> None:
 
     The one boundary check for every entry point that accepts an
     already-resolved record (`read_env_files()`, `resolve_env_value()`,
-    `resolve_env_value_by_names()`, `DotEnvConfig.load_field()`, and
-    `DotEnvConfig.load_field_with_source()`). Type name only: a mistyped record
-    may be a mapping that holds real values, so no `repr` of it can appear in the
-    message.
+    `resolve_env_value_by_names()`, `DotEnvConfig.load_field()`,
+    `DotEnvConfig.load_field_with_source()`, `inspect_env_vars()`, and
+    `find_unknown_env_vars()`). Callers run it before the schema walk, the
+    config materialisation, and any filesystem I/O. Type name only: a mistyped
+    record may be a mapping that holds real values, so no `repr` of it can
+    appear in the message.
     """
     if params is not None and not isinstance(params, LoadParams):
         raise TypeError(

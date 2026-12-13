@@ -30,6 +30,7 @@ from dotenvmodel import (
     Field,
     FieldSpec,
     HttpUrl,
+    LoadParams,
     MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
@@ -163,6 +164,29 @@ class _CyclicSection(DotEnvConfig):
 def _names(reports: Sequence[UnknownEnvVar]) -> list[str]:
     """Return just the reported variable names, for concise assertions."""
     return [report.name for report in reports]
+
+
+def _load_params(
+    env_dir: Path,
+    *,
+    env: str = "dev",
+    read_dotfiles: bool = True,
+    read_environ: bool = False,
+    load_local: bool = False,
+) -> LoadParams:
+    """Build a fully resolved record rooted at *env_dir*, hermetic by default.
+
+    The defaults read one dotfile cascade in the dev environment and ignore the
+    process environment, so a scan taking this record touches no ambient knob.
+    """
+    return LoadParams(
+        env=env,
+        override=False,
+        env_dir=env_dir,
+        read_dotfiles=read_dotfiles,
+        read_environ=read_environ,
+        load_local=load_local,
+    )
 
 
 def _scan_with_ignore_argument(name: str, value: object, tmp_path: Path) -> list[UnknownEnvVar]:
@@ -1184,6 +1208,155 @@ class TestInputValidation:
         with pytest.raises(ValueError, match=f"{name} entries must be non-empty"):
             _scan_with_ignore_argument(name, [entry], tmp_path)
 
+    @pytest.mark.parametrize(
+        "configs",
+        [[], [_CyclicConfigRoot]],
+        ids=["empty-configs", "cyclic-configs"],
+    )
+    def test_non_record_params_is_rejected_before_configs_are_materialized(
+        self, configs: list[type[DotEnvConfig]], tmp_path: Path
+    ) -> None:
+        # A cyclic tree would fail its schema walk and an empty tree returns
+        # early; the record's type must be rejected before either.
+        with pytest.raises(TypeError, match="params must be a LoadParams instance or None"):
+            inspect_env_vars(
+                configs,
+                env_dir=tmp_path / "missing",
+                params=5,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_non_record_params_does_not_consume_configs(self, tmp_path: Path) -> None:
+        consumed = False
+
+        def configs() -> Iterator[type[DotEnvConfig]]:
+            nonlocal consumed
+            consumed = True
+            yield _AppConfig
+
+        with pytest.raises(TypeError, match="params must be a LoadParams"):
+            inspect_env_vars(
+                configs(),
+                env_dir=tmp_path / "missing",
+                params=5,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+        assert consumed is False
+
+    def test_non_record_params_never_echoes_its_values(self, tmp_path: Path) -> None:
+        with pytest.raises(TypeError, match="params must be a LoadParams") as exc_info:
+            find_unknown_env_vars(
+                [_AppConfig],
+                env_dir=tmp_path / "missing",
+                params={"APP_SECRET": "hunter2"},  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+        assert "dict" in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_params_type_check_follows_boolean_flag_validation(self, tmp_path: Path) -> None:
+        with pytest.raises(TypeError, match="include_suggestions must be a bool"):
+            inspect_env_vars(
+                [],
+                env_dir=tmp_path / "missing",
+                include_suggestions=1,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                params=5,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_params_type_check_follows_ignore_entry_validation(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="extra_ignored_prefixes entries must be non-empty"):
+            inspect_env_vars(
+                [],
+                env_dir=tmp_path / "missing",
+                extra_ignored_prefixes=[""],
+                params=5,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_params_type_check_precedes_environ_validation(self, tmp_path: Path) -> None:
+        with pytest.raises(TypeError, match="params must be a LoadParams"):
+            inspect_env_vars(
+                [],
+                env_dir=tmp_path / "missing",
+                params=5,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                environ=["hunter2"],  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    def test_params_type_check_precedes_dotenv_layer_validation(self, tmp_path: Path) -> None:
+        with pytest.raises(TypeError, match="params must be a LoadParams"):
+            inspect_env_vars(
+                [],
+                env_dir=tmp_path / "missing",
+                params=5,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+                dotenv_layer={"APP_SECRET": "hunter2"},  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "error_type", "match"),
+        [
+            (
+                {"include_suggestions": 1, "include_ignored_in_suggestions": "yes"},
+                TypeError,
+                "include_suggestions must be a bool",
+            ),
+            (
+                {"include_suggestions": False, "include_ignored_in_suggestions": "yes"},
+                TypeError,
+                "include_ignored_in_suggestions must be a bool",
+            ),
+            (
+                {
+                    "include_suggestions": False,
+                    "include_ignored_in_suggestions": True,
+                    "extra_ignored_vars": [""],
+                },
+                ValueError,
+                "include_ignored_in_suggestions=True contradicts",
+            ),
+            (
+                {"extra_ignored_vars": [""], "extra_ignored_prefixes": [""]},
+                ValueError,
+                "extra_ignored_vars entries must be non-empty",
+            ),
+            (
+                {"environ": [], "dotenv_layer": {}},
+                TypeError,
+                "environ must be a Mapping",
+            ),
+            (
+                {"dotenv_layer": {}, "read_dotfiles": False},
+                TypeError,
+                "dotenv_layer must be a DotenvLayer",
+            ),
+            (
+                {
+                    "dotenv_layer": DotenvLayer(values={}, base_dir=Path(), files=()),
+                    "read_dotfiles": False,
+                    "environ": {},
+                    "read_environ": False,
+                },
+                ValueError,
+                "read_dotfiles=False contradicts dotenv_layer",
+            ),
+        ],
+        ids=[
+            "suggestion-flags",
+            "ignored-flag-before-conflict",
+            "conflict-before-ignore-entries",
+            "ignore-variables-before-prefixes",
+            "environ-before-layer",
+            "layer-before-conflict",
+            "layer-conflict-before-environ-conflict",
+        ],
+    )
+    def test_boundary_validation_uses_documented_order(
+        self,
+        kwargs: dict[str, Any],
+        error_type: type[BaseException],
+        match: str,
+        tmp_path: Path,
+    ) -> None:
+        with pytest.raises(error_type, match=match):
+            inspect_env_vars([], env_dir=tmp_path / "missing", **kwargs)
+
     def test_non_mapping_environ_is_rejected_without_echoing_values(self, tmp_path: Path) -> None:
         with pytest.raises(TypeError, match="environ must be a Mapping") as exc_info:
             # Deliberately invalid: exercises the runtime guard.
@@ -1645,6 +1818,278 @@ class TestDotfileScanning:
 
         assert _names(reports) == [name]
         assert "\\udcff" in repr(reports[0].name)
+
+
+class TestReusedLoadParams:
+    """``params=`` reuses a resolved record instead of re-reading ambient knobs."""
+
+    def test_record_supplies_every_omitted_knob(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_DEV_ONLY=1\n")
+        (tmp_path / ".env.dev.local").write_text("APP_LOCAL_ONLY=1\n")
+        (tmp_path / ".env.prod").write_text("APP_PROD_ONLY=1\n")
+
+        reports = find_unknown_env_vars(
+            [_AppConfig], params=_load_params(tmp_path, load_local=True)
+        )
+
+        assert _names(reports) == ["APP_DEV_ONLY", "APP_LOCAL_ONLY"]
+
+    def test_explicit_env_wins_over_the_record(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_DEV_ONLY=1\n")
+        (tmp_path / ".env.prod").write_text("APP_PROD_ONLY=1\n")
+
+        reports = find_unknown_env_vars(
+            [_AppConfig], params=_load_params(tmp_path, env="prod"), env="dev"
+        )
+
+        assert _names(reports) == ["APP_DEV_ONLY"]
+
+    def test_explicit_env_dir_wins_over_the_record(self, tmp_path: Path) -> None:
+        recorded_dir = tmp_path / "recorded"
+        recorded_dir.mkdir()
+        (recorded_dir / ".env.dev").write_text("APP_RECORDED=1\n")
+        (tmp_path / ".env.dev").write_text("APP_EXPLICIT=1\n")
+
+        reports = find_unknown_env_vars(
+            [_AppConfig], params=_load_params(recorded_dir), env_dir=tmp_path
+        )
+
+        assert _names(reports) == ["APP_EXPLICIT"]
+
+    def test_recorded_read_dotfiles_false_is_honoured(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_FILE=1\n")
+        params = _load_params(tmp_path, read_dotfiles=False)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params, environ={"APP_FROM_ENV": "1"})
+
+        assert _names(reports) == ["APP_FROM_ENV"]
+
+    def test_explicit_read_dotfiles_wins_over_the_record(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_FILE=1\n")
+        params = _load_params(tmp_path, read_dotfiles=False)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params, read_dotfiles=True)
+
+        assert _names(reports) == ["APP_FILE"]
+
+    def test_explicit_read_dotfiles_false_wins_over_the_record(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_FILE=1\n")
+        params = _load_params(tmp_path, read_dotfiles=True)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params, read_dotfiles=False)
+
+        assert reports == []
+
+    def test_explicit_load_local_wins_over_the_record(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_BASE=1\n")
+        (tmp_path / ".env.dev.local").write_text("APP_LOCAL_ONLY=1\n")
+        params = _load_params(tmp_path, load_local=False)
+
+        from_record = find_unknown_env_vars([_AppConfig], params=params)
+        explicit = find_unknown_env_vars([_AppConfig], params=params, load_local=True)
+
+        assert _names(from_record) == ["APP_BASE"]
+        assert _names(explicit) == ["APP_BASE", "APP_LOCAL_ONLY"]
+
+    def test_explicit_load_local_false_wins_over_the_record(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.dev").write_text("APP_BASE=1\n")
+        (tmp_path / ".env.dev.local").write_text("APP_LOCAL_ONLY=1\n")
+        params = _load_params(tmp_path, load_local=True)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params, load_local=False)
+
+        assert _names(reports) == ["APP_BASE"]
+
+    def test_explicit_read_environ_wins_over_the_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APP_AMBIENT", "1")
+        params = _load_params(tmp_path, read_dotfiles=False, read_environ=False)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params, read_environ=True)
+
+        assert _names(reports) == ["APP_AMBIENT"]
+
+    def test_explicit_read_environ_false_wins_over_the_record(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APP_AMBIENT", "1")
+        params = _load_params(tmp_path, read_dotfiles=False, read_environ=True)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params, read_environ=False)
+
+        assert reports == []
+
+    @pytest.mark.parametrize(
+        ("read_environ", "expected"),
+        [(False, []), (True, ["APP_AMBIENT"])],
+        ids=["disabled", "enabled"],
+    )
+    def test_recorded_read_environ_is_honoured(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        read_environ: bool,
+        expected: list[str],
+    ) -> None:
+        monkeypatch.setenv("APP_AMBIENT", "1")
+        params = _load_params(tmp_path, read_dotfiles=False, read_environ=read_environ)
+
+        reports = find_unknown_env_vars([_AppConfig], params=params)
+
+        assert _names(reports) == expected
+
+    def test_supplied_layer_beats_a_recorded_read_dotfiles_false(self, tmp_path: Path) -> None:
+        layer = DotenvLayer(values={"APP_FROM_LAYER": "1"}, base_dir=tmp_path, files=())
+
+        reports = find_unknown_env_vars(
+            [_AppConfig],
+            params=_load_params(tmp_path, read_dotfiles=False),
+            dotenv_layer=layer,
+        )
+
+        assert _names(reports) == ["APP_FROM_LAYER"]
+
+    def test_explicit_read_dotfiles_false_still_contradicts_a_layer(self, tmp_path: Path) -> None:
+        layer = DotenvLayer(values={"APP_FROM_LAYER": "1"}, base_dir=tmp_path, files=())
+
+        with pytest.raises(ValueError, match="read_dotfiles=False contradicts dotenv_layer"):
+            find_unknown_env_vars(
+                [_AppConfig],
+                params=_load_params(tmp_path, read_dotfiles=False),
+                read_dotfiles=False,
+                dotenv_layer=layer,
+            )
+
+    def test_supplied_mapping_beats_a_recorded_read_environ_false(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APP_AMBIENT", "1")
+
+        reports = find_unknown_env_vars(
+            [_AppConfig],
+            params=_load_params(tmp_path, read_dotfiles=False, read_environ=False),
+            environ={"APP_FROM_ENV": "1"},
+        )
+
+        assert _names(reports) == ["APP_FROM_ENV"]
+
+    def test_empty_supplied_mapping_never_falls_back_to_the_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("APP_AMBIENT", "1")
+
+        report = inspect_env_vars(
+            [_AppConfig],
+            params=_load_params(tmp_path, read_dotfiles=False, read_environ=False),
+            environ={},
+        )
+
+        assert report == EnvScanReport()
+
+    def test_explicit_read_environ_false_still_contradicts_a_mapping(self, tmp_path: Path) -> None:
+        with pytest.raises(ValueError, match="read_environ=False contradicts environ"):
+            find_unknown_env_vars(
+                [_AppConfig],
+                params=_load_params(tmp_path, read_dotfiles=False),
+                read_environ=False,
+                environ={},
+            )
+
+    def test_invalid_recorded_env_is_rejected_before_scope_checks_and_io(
+        self, tmp_path: Path
+    ) -> None:
+        # The missing directory and the unscoped root would each fail later; the
+        # recorded environment name must fail first.
+        params = _load_params(tmp_path / "missing", env="bad!", read_environ=True)
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            find_unknown_env_vars([_UnprefixedConfig], params=params)
+
+    def test_explicit_env_overrides_an_invalid_recorded_env(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.prod").write_text("APP_PROT=1\n")
+
+        reports = find_unknown_env_vars(
+            [_AppConfig], params=_load_params(tmp_path, env="bad!"), env="prod"
+        )
+
+        assert _names(reports) == ["APP_PROT"]
+
+    def test_relative_recorded_env_dir_is_made_absolute(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        (config_dir / ".env.dev").write_text("APP_FILE=1\n")
+        monkeypatch.chdir(tmp_path)
+
+        reports = find_unknown_env_vars([_AppConfig], params=_load_params(Path("config")))
+
+        assert _names(reports) == ["APP_FILE"]
+
+    def test_relative_explicit_env_dir_is_made_absolute(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        (config_dir / ".env.dev").write_text("APP_EXPLICIT=1\n")
+        monkeypatch.chdir(tmp_path)
+
+        reports = find_unknown_env_vars(
+            [_AppConfig],
+            params=_load_params(tmp_path / "missing"),
+            env_dir=Path("config"),
+        )
+
+        assert _names(reports) == ["APP_EXPLICIT"]
+
+    def test_record_settles_conflicting_class_selectors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class First(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENVIRONMENT"
+            port: int = Field(default=8000)
+
+        class Second(DotEnvConfig):
+            env_prefix = "WORKER_"
+            env_selector_var = "WORKER_ENVIRONMENT"
+            queue: str = Field(default="jobs")
+
+        (tmp_path / ".env.prod").write_text("APP_PROT=1\nWORKER_TYPO=1\n")
+        monkeypatch.setenv("APP_ENVIRONMENT", "bad!")
+        monkeypatch.setenv("WORKER_ENVIRONMENT", "bad!")
+
+        reports = find_unknown_env_vars([First, Second], params=_load_params(tmp_path, env="prod"))
+
+        assert _names(reports) == ["APP_PROT", "WORKER_TYPO"]
+
+    def test_record_never_reads_or_warns_on_malformed_ambient_knobs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        # Every ambient tier would either raise or flip the result if read: an
+        # invalid ENV name, a missing DOTENV_DIR, and unparseable DOTENV_*
+        # booleans that would each log a warning.
+        for name in (
+            "ENV",
+            "DOTENV_OVERRIDE",
+            "DOTENV_READ_DOTFILES",
+            "DOTENV_READ_ENVIRON",
+            "DOTENV_LOAD_LOCAL",
+        ):
+            monkeypatch.setenv(name, "hunter2!")
+        monkeypatch.setenv("DOTENV_DIR", str(tmp_path / "missing"))
+        (tmp_path / ".env.dev").write_text("APP_FILE=1\n")
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            reports = find_unknown_env_vars([_AppConfig], params=_load_params(tmp_path))
+
+        assert _names(reports) == ["APP_FILE"]
+        assert "Invalid boolean value" not in caplog.text
+        assert "hunter2!" not in caplog.text
 
 
 class TestValuesFreeReporting:

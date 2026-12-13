@@ -199,6 +199,21 @@ def scan_env_report(
     return report, report.recognized, report.ignored, report.unknown, unknowns
 
 
+def scan_env_report_with_record(
+    params: LoadParams,
+    values: Mapping[str, str],
+) -> tuple[EnvScanReport, list[UnknownEnvVar]]:
+    """A resolved record fills both scan surfaces, alongside explicit overrides."""
+    report = inspect_env_vars([Settings], params=params, environ=values)
+    unknowns = find_unknown_env_vars(
+        [Settings, Database],
+        params=params,
+        environ=MappingProxyType(dict(values)),
+        include_suggestions=False,
+    )
+    return report, unknowns
+
+
 def loaded_values(config: Settings) -> tuple[str, str, dict[str, bool], str]:
     """Typed reads of the values a loaded config exposes."""
     return (

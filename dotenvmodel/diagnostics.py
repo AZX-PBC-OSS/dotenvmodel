@@ -37,12 +37,16 @@ from dotenvmodel._schema import (
 from dotenvmodel.config import DotEnvConfig
 from dotenvmodel.loading import (
     DotenvLayer,
+    LoadParams,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
     _validate_environ,
     _validate_environ_conflict,
+    _validate_load_params,
     read_env_files,
     resolve_bool,
+    resolve_env_dir,
+    resolve_env_name,
     resolve_load_params,
 )
 
@@ -140,6 +144,7 @@ def inspect_env_vars(
     read_dotfiles: bool | None = None,
     read_environ: bool | None = None,
     load_local: bool | None = None,
+    params: LoadParams | None = None,
     environ: Mapping[str, str] | None = None,
     dotenv_layer: DotenvLayer | None = None,
     extra_ignored_vars: Iterable[str] = (),
@@ -174,7 +179,9 @@ def inspect_env_vars(
 
     The process environment and the merged `.env` files are both inspected,
     as *read_environ* and *read_dotfiles* select: a key that would be ignored
-    today is still a typo worth reporting. Candidate scope compares
+    today is still a typo worth reporting. Pass *params* to reuse a record an
+    earlier call settled instead of resolving the knobs from the ambient
+    environment again. Candidate scope compares
     case-insensitively, while exact and prefix exemptions stay literal. On
     Windows (`os.name == "nt"`), the real process environment is matched to
     declared spellings the way `load()` reads it, so `recognized` records the
@@ -189,11 +196,12 @@ def inspect_env_vars(
             known. Duplicates are collapsed; an empty iterable scans nothing
             and returns an empty report without touching the filesystem.
         env: Environment name for the `.env.{env}` files, or None to use the
-            config classes' `env_selector_var` and then `ENV`. When the scan
-            reads the dotfile cascade and the classes resolve to more than one
-            distinct selector (including mixing a declared `env_selector_var`
-            with a selector-less root that uses `ENV`) while *env* is None,
-            the scan cannot know which environment to read and raises.
+            config classes' `env_selector_var` and then `ENV`. When no *params*
+            record is supplied, the scan reads the dotfile cascade, and the
+            classes resolve to more than one distinct selector (including
+            mixing a declared `env_selector_var` with a selector-less root that
+            uses `ENV`) while *env* is None, the scan cannot know which
+            environment to read and raises.
         env_dir: Base directory for the `.env` cascade, or None for
             `DOTENV_DIR` and then the current working directory.
         override: Passed through to the load-parameter resolution for parity
@@ -206,6 +214,16 @@ def inspect_env_vars(
             that mapping, matching `load()`).
         load_local: Whether to include `.local` files, or None for the
             environment-aware default.
+        params: An already-resolved `LoadParams` record, typically
+            `config.loaded_with()` or `resolve_load_params()`, whose knobs
+            fill every argument left as None here. An explicit non-`None`
+            keyword still wins over the record. Supplying a record settles
+            the environment outright, so the scan never consults ambient
+            `ENV`, a class's `env_selector_var`, or any `DOTENV_*` variable;
+            classes with differing selectors therefore do not conflict. A
+            supplied *dotenv_layer* or *environ* still promotes the
+            corresponding `read_dotfiles` / `read_environ` setting to True,
+            exactly as it does without a record.
         environ: An explicit environment mapping to scan instead of
             `os.environ`. Keys must be `str` (`os.environb` is rejected). A
             mapping is caller-bounded, so a tree without a prefix scope is
@@ -245,18 +263,19 @@ def inspect_env_vars(
     Raises:
         TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
             is not a `bool`, an ignore iterable is a bare
-            `str`/`bytes`/`bytearray` or holds a non-`str` item, *environ* is
-            not a `str`-keyed mapping, or *configs* is not an iterable of
-            concrete `DotEnvConfig` subclasses.
+            `str`/`bytes`/`bytearray` or holds a non-`str` item, *params* is
+            not a `LoadParams` record, *environ* is not a `str`-keyed mapping,
+            or *configs* is not an iterable of concrete `DotEnvConfig`
+            subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
             *include_suggestions* is False, an ignore entry is blank,
             *read_dotfiles* is False while *dotenv_layer* is given,
             *read_environ* is False while *environ* is given, the config
-            classes declare conflicting selectors with *env* None when the scan
-            reads the dotfile cascade, the environment name is invalid, or a
-            tree has no usable prefix scope while the scan would read the
-            unbounded ambient environment. All of these are raised before any
-            dotfile is read.
+            classes declare conflicting selectors with *env* and *params* both
+            None when the scan reads the dotfile cascade, the environment name
+            is invalid, or a tree has no usable prefix scope while the scan
+            would read the unbounded ambient environment. All of these are
+            raised before any dotfile is read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
@@ -299,6 +318,7 @@ def inspect_env_vars(
     caller_ignored_prefixes = _validate_ignore_entries(
         extra_ignored_prefixes, "extra_ignored_prefixes"
     )
+    _validate_load_params(params)
     _validate_environ(environ)
     _validate_dotenv_layer(dotenv_layer)
     _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
@@ -312,31 +332,62 @@ def inspect_env_vars(
     schemas = [env_schema(config_cls) for config_cls in roots]
     merged = merge_env_schemas(schemas)
 
-    # Resolve read_dotfiles once so class selectors are only consulted and
-    # validated when the scan will actually read the dotfile cascade (never
-    # for a pre-read dotenv_layer or read_dotfiles=False), without
-    # double-reading DOTENV_READ_DOTFILES.
-    resolved_read_dotfiles = (
-        True
-        if dotenv_layer is not None and read_dotfiles is None
-        else resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True)
-    )
-    will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
-    selector = _resolve_selector(roots, env=env, read_cascade=will_read_cascade)
-    params = resolve_load_params(
-        env,
-        env_selector_var=selector,
-        override=override,
-        env_dir=env_dir,
-        read_dotfiles=resolved_read_dotfiles,
-        # An explicit mapping is a source in its own right, so it wins over a
-        # DOTENV_READ_ENVIRON env var that would switch that source off — the
-        # same tier rule load() applies to explicit arguments.
-        read_environ=True if environ is not None and read_environ is None else read_environ,
-        load_local=load_local,
-    )
+    if params is not None:
+        # A supplied record settles every knob itself, so the ambient `ENV` and
+        # `DOTENV_*` variables and the roots' `env_selector_var` settings are
+        # never consulted and cannot emit a malformed-knob warning. An explicit
+        # non-None keyword still wins over the recorded value.
+        effective_env = params.env if env is None else env
+        effective_env_dir = params.env_dir if env_dir is None else env_dir
+        effective_override = params.override if override is None else override
+        effective_read_dotfiles = params.read_dotfiles if read_dotfiles is None else read_dotfiles
+        effective_read_environ = params.read_environ if read_environ is None else read_environ
+        effective_load_local = params.load_local if load_local is None else load_local
+        if dotenv_layer is not None:
+            # The snapshot is the whole file layer, so a recorded
+            # `read_dotfiles=False` cannot switch it off: Tier 1 beats the
+            # record, exactly as it beats the ambient tier. Only an explicit
+            # `False`, rejected above, genuinely contradicts it.
+            effective_read_dotfiles = True
+        if environ is not None:
+            # Likewise an explicit mapping is its own source (an empty one
+            # included), so it beats a recorded `read_environ=False` and never
+            # falls back to the process environment.
+            effective_read_environ = True
+        resolved = LoadParams(
+            env=resolve_env_name(effective_env),
+            override=effective_override,
+            env_dir=resolve_env_dir(effective_env_dir),
+            read_dotfiles=effective_read_dotfiles,
+            read_environ=effective_read_environ,
+            load_local=effective_load_local,
+        )
+    else:
+        # Resolve read_dotfiles once so class selectors are only consulted and
+        # validated when the scan will actually read the dotfile cascade (never
+        # for a pre-read dotenv_layer or read_dotfiles=False), without
+        # double-reading DOTENV_READ_DOTFILES.
+        resolved_read_dotfiles = (
+            True
+            if dotenv_layer is not None and read_dotfiles is None
+            else resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True)
+        )
+        will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
+        selector = _resolve_selector(roots, env=env, read_cascade=will_read_cascade)
+        resolved = resolve_load_params(
+            env,
+            env_selector_var=selector,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=resolved_read_dotfiles,
+            # An explicit mapping is a source in its own right, so it wins over
+            # a DOTENV_READ_ENVIRON env var that would switch that source off —
+            # the same tier rule load() applies to explicit arguments.
+            read_environ=(True if environ is not None and read_environ is None else read_environ),
+            load_local=load_local,
+        )
 
-    if params.read_environ and environ is None:
+    if resolved.read_environ and environ is None:
         # The ambient process environment is shared and unbounded: each root
         # must bring its own scope before any dotfile is read, exactly as a
         # strict extra_policy load requires.
@@ -348,18 +399,18 @@ def inspect_env_vars(
             )
 
     layer = dotenv_layer
-    if layer is None and params.read_dotfiles:
+    if layer is None and resolved.read_dotfiles:
         # interpolate=False: a ${SECRET} reference in a scanned file must not
         # pull a secret value into memory for a scan that reports names only.
         # Pass the resolved LoadParams record directly so an explicit
         # read_dotfiles=True is preserved instead of falling back to an ambient
         # DOTENV_READ_DOTFILES=false env var inside read_env_files().
-        layer = read_env_files(params=params, interpolate=False)
+        layer = read_env_files(params=resolved, interpolate=False)
 
     # Only the implicit process environment gets the declared-spelling parity
     # `load()` has on Windows; a caller-supplied mapping stays case-sensitive
     # exactly as given on every platform.
-    if params.read_environ:
+    if resolved.read_environ:
         environ_keys = set(environ) if environ is not None else real_environ_keys(merged)
     else:
         environ_keys = set()
@@ -422,6 +473,7 @@ def find_unknown_env_vars(
     read_dotfiles: bool | None = None,
     read_environ: bool | None = None,
     load_local: bool | None = None,
+    params: LoadParams | None = None,
     environ: Mapping[str, str] | None = None,
     dotenv_layer: DotenvLayer | None = None,
     extra_ignored_vars: Iterable[str] = (),
@@ -442,7 +494,8 @@ def find_unknown_env_vars(
             known. Duplicates are collapsed; an empty iterable scans nothing
             and returns immediately without touching the filesystem.
         env: Environment name for the `.env.{env}` files, or None to use the
-            config classes' `env_selector_var` and then `ENV`.
+            config classes' `env_selector_var` and then `ENV` (a supplied
+            *params* record settles the environment instead).
         env_dir: Base directory for the `.env` cascade, or None for
             `DOTENV_DIR` and then the current working directory.
         override: Passed through to the load-parameter resolution for parity
@@ -453,6 +506,8 @@ def find_unknown_env_vars(
             for `DOTENV_READ_ENVIRON`.
         load_local: Whether to include `.local` files, or None for the
             environment-aware default.
+        params: An already-resolved `LoadParams` record whose knobs fill every
+            argument left as None here, exactly as on `inspect_env_vars()`.
         environ: An explicit environment mapping to scan instead of
             `os.environ`.
         dotenv_layer: An already-read dotfile layer to scan instead of reading
@@ -472,9 +527,10 @@ def find_unknown_env_vars(
     Raises:
         TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
             is not a `bool`, an ignore iterable is a bare
-            `str`/`bytes`/`bytearray` or holds a non-`str` item, *environ* is
-            not a `str`-keyed mapping, or *configs* is not an iterable of
-            concrete `DotEnvConfig` subclasses.
+            `str`/`bytes`/`bytearray` or holds a non-`str` item, *params* is
+            not a `LoadParams` record, *environ* is not a `str`-keyed mapping,
+            or *configs* is not an iterable of concrete `DotEnvConfig`
+            subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
             *include_suggestions* is False, or any other documented
             `inspect_env_vars()` argument contradiction occurs. All of these
@@ -515,6 +571,7 @@ def find_unknown_env_vars(
             read_dotfiles=read_dotfiles,
             read_environ=read_environ,
             load_local=load_local,
+            params=params,
             environ=environ,
             dotenv_layer=dotenv_layer,
             extra_ignored_vars=extra_ignored_vars,
