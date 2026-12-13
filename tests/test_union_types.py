@@ -375,17 +375,12 @@ class TestDisjointLiteralUnionCoercion:
         """Memoised analysis keeps equal-but-reordered unions in separate cache slots."""
         # ``int | Literal["alpha-order", "beta-order"]`` and
         # ``Literal["beta-order", "alpha-order"] | int`` are distinct runtime
-        # union objects that compare equal with identical hashes in CPython;
+        # union objects that may compare equal with identical hashes;
         # memoisation must still preserve each order.
         first = int | Literal["alpha-order", "beta-order"]
         second = Literal["beta-order", "alpha-order"] | int
-        assert first == second
-        assert hash(first) == hash(second)
-
         split_first = Literal["split-alpha"] | int | Literal["split-beta"]
         split_second = Literal["split-beta"] | Literal["split-alpha"] | int
-        assert split_first == split_second
-        assert hash(split_first) == hash(split_second)
 
         ab = declared_disjoint_union(_type_form(first))
         ba = declared_disjoint_union(_type_form(second))
@@ -1352,6 +1347,230 @@ class Config(DotEnvConfig):
         module.__dict__["Scalar"] = int
         with pytest.raises(TypeCoercionError, match="cannot carry it"):
             config.with_overrides({"section": None})
+
+    @pytest.mark.parametrize(
+        "order",
+        ["unresolved-first", "invalid-first"],
+        ids=["unresolved-first", "invalid-first"],
+    )
+    @pytest.mark.parametrize(
+        "surface",
+        ["load-override", "with-overrides"],
+        ids=["load-override", "with-overrides"],
+    )
+    def test_deactivating_a_section_checks_all_leaves_despite_an_unresolved_sibling(
+        self, order: str, surface: str
+    ) -> None:
+        """One still-unresolvable leaf alias must not skip sibling declaration checks."""
+        fields_body = (
+            "    broken: UnresolvedAlias = Field(default=None)\n"
+            '    worker: Worker = Field(default="auto", min_length=2)\n'
+            if order == "unresolved-first"
+            else '    worker: Worker = Field(default="auto", min_length=2)\n'
+            "    broken: UnresolvedAlias = Field(default=None)\n"
+        )
+        module = _module_from_source(
+            f"tests._deactivated_order_{order.replace('-', '_')}_{surface.replace('-', '_')}",
+            f"""
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type UnresolvedAlias = MissingType | None
+type Worker = Scalar | Literal["auto"]
+
+
+class Section(DotEnvConfig):
+{fields_body}
+
+class Config(DotEnvConfig):
+    section: Section | None = Field(default=None)
+""",
+        )
+
+        if surface == "load-override":
+            module.__dict__["Scalar"] = int
+            with pytest.raises(TypeCoercionError, match="cannot carry it"):
+                module.Config.load(
+                    read_dotfiles=False,
+                    read_environ=False,
+                    overrides={"section": None},
+                )
+        else:
+            config = module.Config.load(
+                read_dotfiles=False,
+                read_environ=False,
+                overrides={"section": None},
+            )
+            assert config.section is None
+            module.__dict__["Scalar"] = int
+            with pytest.raises(TypeCoercionError, match="cannot carry it"):
+                config.with_overrides({"section": None})
+
+    @pytest.mark.parametrize(
+        ("option_expr", "error_pattern"),
+        [
+            ("finite=True", r"finite"),
+            ("case_sensitive=False", r"case_sensitive"),
+            ("require_file=True", r"require_file"),
+            ("ge=1", r"ge"),
+        ],
+        ids=["finite", "case_sensitive", "require_file", "ge"],
+    )
+    def test_direct_and_deferred_section_fields_reject_unsupported_options_consistently(
+        self, option_expr: str, error_pattern: str
+    ) -> None:
+        """Deferred nested-section aliases enforce the same declaration guards as direct ones."""
+        with pytest.raises(TypeError, match=error_pattern):
+            _module_from_source(
+                f"tests._direct_section_guard_{option_expr.split('=')[0]}",
+                f"""
+from dotenvmodel import DotEnvConfig, Field
+
+
+class CacheSection(DotEnvConfig):
+    host: str = Field(default="localhost")
+
+
+class Config(DotEnvConfig):
+    cache: CacheSection | None = Field(default=None, {option_expr})
+""",
+            )
+
+        module = _module_from_source(
+            f"tests._deferred_section_guard_{option_expr.split('=')[0]}",
+            f"""
+from dotenvmodel import DotEnvConfig, Field
+
+type LateCache = CacheSection | None
+
+
+class Config(DotEnvConfig):
+    cache: LateCache = Field(default=None, {option_expr})
+
+
+class CacheSection(DotEnvConfig):
+    host: str = Field(default="localhost")
+""",
+        )
+
+        # Default load (inactive and active), mapping override, and explicit deactivation.
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            module.Config.load(read_dotfiles=False, read_environ=False)
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            module.Config.load_from_dict({})
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            module.Config.load_from_dict({"HOST": "redis"})
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            module.Config.load(
+                read_dotfiles=False,
+                read_environ=False,
+                overrides={"cache": {"host": "redis"}},
+            )
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            module.Config.load(
+                read_dotfiles=False,
+                read_environ=False,
+                overrides={"cache": None},
+            )
+
+    @pytest.mark.parametrize(
+        ("option_expr", "error_pattern"),
+        [
+            ("finite=True", r"finite"),
+            ("case_sensitive=False", r"case_sensitive"),
+            ("require_file=True", r"require_file"),
+            ("ge=1", r"ge"),
+        ],
+        ids=["finite", "case_sensitive", "require_file", "ge"],
+    )
+    def test_nested_deferred_section_field_is_checked_across_inactive_and_with_overrides_routes(
+        self, option_expr: str, error_pattern: str
+    ) -> None:
+        """Nested deferred section fields fail on inactive loads and with_overrides() routes."""
+        module = _module_from_source(
+            f"tests._nested_deferred_section_guard_{option_expr.split('=')[0]}",
+            f"""
+from dotenvmodel import DotEnvConfig, Field
+
+type LateCache = CacheSection | None
+
+
+class Outer(DotEnvConfig):
+    cache: LateCache = Field(default=None, {option_expr})
+
+
+class Config(DotEnvConfig):
+    outer: Outer | None = Field(default=None)
+""",
+        )
+
+        # Explicit deactivation succeeds while LateCache is still unbound.
+        config = module.Config.load(
+            read_dotfiles=False,
+            read_environ=False,
+            overrides={"outer": None},
+        )
+        assert config.outer is None
+
+        # Once CacheSection is bound, every route through Outer must reject Outer.cache.
+        class CacheSection(DotEnvConfig):
+            host: str = Field(default="localhost")
+
+        module.__dict__["CacheSection"] = CacheSection
+
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            module.Config.load_from_dict({})
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            config.with_overrides({"outer": None})
+        with pytest.raises(TypeCoercionError, match=error_pattern):
+            config.with_overrides({"outer": {"cache": {"host": "redis"}}})
+
+    def test_deactivating_a_section_recurses_into_nested_sections_past_unresolved_siblings(
+        self,
+    ) -> None:
+        """Unresolved outer leaves do not block declaration checks inside nested sections."""
+        module = _module_from_source(
+            "tests._deactivated_nested_section_walk",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type UnresolvedAlias = MissingType | None
+type Worker = Scalar | Literal["auto"]
+
+
+class Inner(DotEnvConfig):
+    worker: Worker = Field(default="auto", min_length=2)
+
+
+class Outer(DotEnvConfig):
+    broken: UnresolvedAlias = Field(default=None)
+    inner: Inner | None = Field(default=None)
+
+
+class Config(DotEnvConfig):
+    outer: Outer | None = Field(default=None)
+""",
+        )
+
+        config = module.Config.load(
+            read_dotfiles=False,
+            read_environ=False,
+            overrides={"outer": None},
+        )
+        assert config.outer is None
+
+        module.__dict__["Scalar"] = int
+        with pytest.raises(TypeCoercionError, match="cannot carry it"):
+            module.Config.load(
+                read_dotfiles=False,
+                read_environ=False,
+                overrides={"outer": None},
+            )
+        with pytest.raises(TypeCoercionError, match="cannot carry it"):
+            config.with_overrides({"outer": None})
 
     def test_unresolved_forward_alias_resolves_cleanly_once_defined(self) -> None:
         """A first-load alias failure is never cached once the target name is bound."""

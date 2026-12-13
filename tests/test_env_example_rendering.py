@@ -2771,17 +2771,16 @@ class TestDisjointLiteralUnionExampleRendering:
         for env_var in ("OPTIONAL_WORKERS", "WORKER_HISTORY"):
             assert _generated_value(example, env_var) == "<<set per environment>>"
 
-    def test_sensitive_disjoint_union_default_and_members_never_render(
-        self, tmp_path: Path
-    ) -> None:
+    def test_sensitive_disjoint_union_default_and_members_never_render(self) -> None:
         class Config(DotEnvConfig):
             count: int | Literal["hunter2-auto"] = Field(default=8, sensitive=True)
 
         example = Config.generate_env_example()
 
         assert "# COUNT=your_secret_here" in example
+        assert _generated_value(example, "COUNT") == "your_secret_here"
+        assert "COUNT=8" not in example
         assert "hunter2" not in example
-        assert "8" not in example
 
 
 class _LimitsSection(DotEnvConfig):
@@ -2928,3 +2927,64 @@ class TestPlainCollectionTupleDefaultRendering:
 
         assert _generated_value(example, "PAIR_EMPTY") == "<<set per environment>>"
         assert _generated_value(example, "EMPTY_NONEMPTY") == "<<set per environment>>"
+
+    def test_non_optional_collection_and_tuple_none_defaults_render_placeholder(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            items: list[int] = Field(default=None)
+            tags: set[int] = Field(default=None)
+            frozen_tags: frozenset[int] = Field(default=None)
+            mapping: dict[str, int] = Field(default=None)
+            variadic: tuple[int, ...] = Field(default=None)
+            empty_fixed: tuple[()] = Field(default=None)
+            pair: tuple[str, int] = Field(default=None)
+            bare_list: list = Field(default=None)
+            bare_set: set = Field(default=None)
+            bare_frozenset: frozenset = Field(default=None)
+            bare_tuple: tuple = Field(default=None)
+            bare_dict: dict = Field(default=None)
+            opt_items: list[int] | None = Field(default=None)
+            opt_mapping: dict[str, int] | None = Field(default=None)
+            opt_pair: tuple[str, int] | None = Field(default=None)
+
+        example = Config.generate_env_example()
+
+        for env_var in (
+            "ITEMS",
+            "TAGS",
+            "FROZEN_TAGS",
+            "MAPPING",
+            "VARIADIC",
+            "EMPTY_FIXED",
+            "PAIR",
+            "BARE_LIST",
+            "BARE_SET",
+            "BARE_FROZENSET",
+            "BARE_TUPLE",
+            "BARE_DICT",
+        ):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+        assert _generated_value(example, "OPT_ITEMS") == ""
+        assert _generated_value(example, "OPT_MAPPING") == ""
+        assert _generated_value(example, "OPT_PAIR") == ""
+
+        raw = _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({"<<set per environment>>"})
+        )
+        assert raw == {"OPT_ITEMS": "", "OPT_MAPPING": "", "OPT_PAIR": ""}
+
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.opt_items is None
+        assert loaded.opt_mapping is None
+        assert loaded.opt_pair is None
+        assert loaded.field_sources["opt_items"] == "dotenv"
+        assert loaded.field_sources["opt_mapping"] == "dotenv"
+        assert loaded.field_sources["opt_pair"] == "dotenv"
+        assert loaded.items is None
+        assert loaded.mapping is None
+        assert loaded.pair is None
+        assert loaded.field_sources["items"] == "default"
+        assert loaded.field_sources["mapping"] == "default"
+        assert loaded.field_sources["pair"] == "default"

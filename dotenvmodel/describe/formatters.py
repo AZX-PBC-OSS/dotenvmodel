@@ -951,6 +951,18 @@ def _render_collection_item(
     return rendered
 
 
+def _is_collection_type(field_type: TypeForm[Any]) -> bool:
+    """Whether *field_type* declares a bare or parameterized collection or tuple."""
+    members = _union_members(field_type)
+    return len(members) == 1 and (get_origin(members[0]) or members[0]) in (
+        list,
+        set,
+        frozenset,
+        tuple,
+        dict,
+    )
+
+
 def _collection_arguments(field_type: TypeForm[Any]) -> tuple[Any, ...]:
     """Return the element/key/value annotations from an optionally wrapped collection."""
     members = _union_members(field_type)
@@ -1359,8 +1371,13 @@ def _render_default_value(
 
     if value is None:
         # render_dotenv turns a None default into an empty value. A declared
-        # blank member would capture that line instead of reaching the default.
-        if dotenv and not is_optional_type(field_type) and matches_declared_member(field_type, ""):
+        # blank member would capture that line, and a non-Optional collection
+        # or tuple either reloads an empty container or fails fixed-tuple arity.
+        if (
+            dotenv
+            and not is_optional_type(field_type)
+            and (matches_declared_member(field_type, "") or _is_collection_type(field_type))
+        ):
             return SET_PER_ENVIRONMENT
         return "None"
 

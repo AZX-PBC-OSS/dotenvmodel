@@ -49,7 +49,6 @@ import logging
 import os
 from collections import ChainMap
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
@@ -426,6 +425,10 @@ def _optional_section_is_active(
         )
         if not _leaf_value_is_unset(raw_value, leaf.field_type, leaf.field_info):
             return True
+    # Leaves were already checked above, but nested section container fields
+    # inside an inactive section are not yielded by `leaf_fields()`; check them
+    # here so an inactive section cannot hide a deferred section declaration.
+    _check_deactivated_section_declarations(section_cls, parent_policies=parent_policies)
     return False
 
 
@@ -1068,6 +1071,13 @@ def _process_field(
             env_var_name=env_var_name,
         )
 
+    # A deferred alias can resolve to a declaration no value could load
+    # through; reject it before nested-section handling or missing-value /
+    # default paths can bypass the guards.
+    _reject_invalid_declaration(
+        type(instance), field_name, field_type, raw_value, field_info, env_var_name
+    )
+
     # A nested DotEnvConfig section (e.g. `oidc: OIDCSettings`, or an
     # optional `oidc: OIDCSettings | None`) is not a scalar to coerce — a
     # section resolves its own fields from the same env_source using its
@@ -1205,13 +1215,6 @@ def _process_field(
             # the section inactive overwrite them.
             return _load_section(empty=True, existing=value)
         return _ProcessedField(value, None)
-
-    # A deferred alias can resolve to a declaration no value could load
-    # through; reject it here so the missing-value and default paths cannot
-    # hide it.
-    _reject_invalid_declaration(
-        type(instance), field_name, field_type, raw_value, field_info, env_var_name
-    )
 
     # Missing-field errors always direct the caller to the primary name,
     # even when a present-but-empty fallback supplied the winning value.
@@ -1523,24 +1526,47 @@ def _process_override(
 
 
 def _check_deactivated_section_declarations(
-    section_cls: type[DotEnvConfig], *, parent_policies: SectionPolicies
+    section_cls: type[DotEnvConfig],
+    *,
+    parent_policies: SectionPolicies,
+    _seen: set[type[DotEnvConfig]] | None = None,
 ) -> None:
     """Check declarations hidden by an explicitly deactivated optional section.
 
     Clearing a section needs no leaf values, but it must not hide a deferred
-    declaration that the ordinary inactive-section path rejects. A leaf alias
-    that is still unresolvable keeps the prior behaviour: clearing the section
-    does not require that annotation.
+    declaration that the ordinary inactive-section path rejects. Each field
+    expands its own aliases independently so one still-unresolvable annotation
+    skips only itself rather than aborting sibling or nested checks.
     """
-    with suppress(TypeAliasResolutionError):
-        for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
-            _reject_invalid_declaration(
-                leaf.section_cls,
-                leaf.field_name,
-                leaf.field_type,
-                None,
-                leaf.field_info,
-                leaf.env_var,
+    seen = {section_cls} if _seen is None else _seen
+    policies = resolve_section_policies(section_cls, parent_policies)
+    prefix = section_cls.env_prefix
+    for field_name, (field_type, field_info) in section_cls._fields.items():
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            continue
+        resolved_info = field_info.with_class_defaults(
+            url_unquote=policies.url_unquote_secrets,
+            interpolate=policies.interpolate_values,
+            allow_non_finite=policies.allow_non_finite,
+        )
+        env_var_name = get_field_env_var_names(field_name, resolved_info, prefix)[0]
+        _reject_invalid_declaration(
+            section_cls,
+            field_name,
+            resolved_type,
+            None,
+            resolved_info,
+            env_var_name,
+        )
+        section = resolve_nested_section(resolved_type)
+        if section is not None and section[0] not in seen:
+            seen.add(section[0])
+            _check_deactivated_section_declarations(
+                section[0],
+                parent_policies=policies,
+                _seen=seen,
             )
 
 
@@ -1596,6 +1622,10 @@ def _process_overridden_field(
             # Validated ahead of I/O: None is accepted only for an optional
             # nested section and explicitly deactivates it regardless of
             # any environment or dotfile values.
+            resolved_field_type = resolve_type_aliases(field_type)
+            _reject_invalid_declaration(
+                type(instance), field_name, resolved_field_type, None, field_info, env_var_name
+            )
             _check_deactivated_section_declarations(section[0], parent_policies=section_policies)
             return _ProcessedField(None, None)
         # The value is a mapping: load()/reload() validate the whole tree

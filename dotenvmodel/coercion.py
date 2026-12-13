@@ -1051,14 +1051,9 @@ def _adopt_override_value(
     declared = unwrap_optional(field_type)
     if sensitive is None:
         sensitive = _is_sensitive_field(field_info, field_type)
-    try:
-        literal_union = resolve_literal_union(
-            field_type, case_sensitive=field_info.case_sensitive, sensitive=sensitive
-        )
-    except InvalidLiteralUnionError as exc:
-        # Validate the declaration before the value: an invalid union must fail
-        # even for a ``None`` override that needs no coercion.
-        _override_type_error(field_name, value, field_type, field_info, env_var_name, str(exc))
+    literal_union = resolve_literal_union(
+        field_type, case_sensitive=field_info.case_sensitive, sensitive=sensitive
+    )
     if literal_union is not None:
         return _adopt_literal_union_override(
             field_name,
