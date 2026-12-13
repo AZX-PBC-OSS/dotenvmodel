@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.9.0...v1.10.0) (2026-12-13)
+
+
+### Features
+
+* add Field(drop_empty), JSON-array warnings, Field(multiple_of), and cached_ttl ([#214](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/214)) ([77b7539](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/77b7539e6e61307ae19102576683d5dcfa12ed0c))
+* **coercion:** support disjoint Literal | Scalar union types ([#213](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/213)) ([a58801d](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/a58801d6d03bfa370c08e9ff69949716dd0f696c))
+* **config:** add include_dsn_credentials, aggregate with_overrides() errors, and support load_field() environ mapping ([#210](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/210)) ([7c60c2c](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/7c60c2c9423fb6649099d4ebaf561160aade8589))
+* **diagnostics:** accept params LoadParams, expose EnvScanReport.sources, and surface extra_policy typo suggestions ([#211](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/211)) ([93d81a7](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/93d81a76064948fa665c87bb3fae9e2f77edd937))
+* **fields:** add Path file/dir checks, env_dir resolution, SecretStr.is_blank(), and loaded_with() in post_load() ([#212](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/212)) ([b728678](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/b728678e8c018a22e53549b4d4e6c01a7571eca0))
+* **types:** percent-decode DSN username and database, harden single-host authority, expose fragment, and add PostgresDsn.allow_driver ([#209](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/209)) ([bb69d2f](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/bb69d2fdb1edee49a478425fa7f4d587a9c0dfab))
+
+
+### Code Refactoring
+
+* decompose dotenvmodel/config.py and tighten test and tooling hygiene ([#207](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/207)) ([c7fa121](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/c7fa1212ab2eac0cd6280c5bb8208d487eed988a))
+
 ## [1.9.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.8.0...v1.9.0) (2026-12-12)
 
 
