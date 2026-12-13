@@ -99,6 +99,7 @@ class TestSensitiveConstraintErrors:
             pytest.param(int, {"le": 10}, "99999", "le=10", id="le"),
             pytest.param(int, {"gt": 0}, "-5", "gt=0", id="gt"),
             pytest.param(int, {"lt": 0}, "5", "lt=0", id="lt"),
+            pytest.param(int, {"multiple_of": 10}, "98765", "multiple_of=10", id="multiple_of"),
             pytest.param(
                 str, {"min_length": 32}, "hunter2-string", "min_length=32", id="min_length"
             ),
@@ -164,6 +165,21 @@ class TestSensitiveConstraintErrors:
         assert err.__cause__ is None
         assert err.__context__ is None
         _assert_no_secret(err, raw_value)
+
+    def test_sensitive_multiple_of_finiteness_violation_masks_value(self) -> None:
+        """A non-finite value under a step is masked like any other failure."""
+        config_cls = _config_class(float, sensitive=True, multiple_of=0.5)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"SECRET": "nan"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert err.constraint == "finite"
+        assert MASK in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert "nan" not in str(err)
 
     def test_template_default_masks_resolved_value(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A ``${VAR}`` default's resolved secret never reaches the error."""
@@ -269,6 +285,25 @@ class TestSensitiveCoercionErrors:
         assert config.secret_path == Path(secret)
         assert secret not in caplog.text
         assert "**********" in caplog.text
+
+    def test_json_array_lookalike_warning_names_no_value(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The JSON-array hint stays value-free on a sensitive collection."""
+
+        class Config(DotEnvConfig):
+            secrets: list[SecretStr] = Field()
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            config = Config.load_from_dict({"SECRETS": '["hunter2-item", "other"]'})
+
+        assert [secret.get_secret_value() for secret in config.secrets] == [
+            '["hunter2-item"',
+            '"other"]',
+        ]
+        assert "Json[list]" in caplog.text
+        assert "hunter2-item" not in caplog.text
+        assert "other" not in caplog.text
 
     def test_sensitive_literal_values_never_render_in_coercion_errors(self) -> None:
         """A rejected Literal value stays out of the exception's rendered type."""

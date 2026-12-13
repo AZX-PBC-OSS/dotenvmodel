@@ -197,6 +197,14 @@ def _reset_settings_cache():
 `reset_cached()` only affects the exact class it is called on; subclasses keep
 their own caches.
 
+A class that sets `cached_ttl` (see
+[Expiring the cache](loading.md#expiring-the-cache)) refreshes its singleton
+once that deadline passes, so a test must not assume a `cached()` instance
+stays warm for its whole duration. `cached_override()` never expires while its
+block is active, which keeps the override stable for the test. A test subclass
+of the config can also declare `cached_ttl = None` so the singleton it exercises
+never rotates mid-test. Never `sleep()` to reach an expiry deadline.
+
 ## Probing the cache without loading
 
 `is_cached()` and `peek_cached()` inspect only the class's own cache entry.

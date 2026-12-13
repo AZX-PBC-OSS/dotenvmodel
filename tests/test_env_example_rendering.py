@@ -1071,6 +1071,49 @@ class TestUnrenderableDefaults:
         assert all("SECRET_IN_MESSAGE" not in r.message for r in caplog.records)
 
 
+class TestDropEmptyDefaultRendering:
+    """A `drop_empty` default whose blank items would be dropped keeps its length.
+
+    A rendered blank segment reads back as a trailing separator, which
+    `drop_empty=True` removes: the emitted line would document a default shorter
+    than the declared one. The field uses the placeholder instead, so the
+    template reloads to the real default rather than to a shortened value.
+    """
+
+    def test_blank_items_use_the_placeholder_while_kept_items_render_in_full(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "DROP_"
+            names: list[str] = Field(default=["a", ""], drop_empty=True)
+            tags: set[str] = Field(default={"a", ""}, drop_empty=True)
+            coordinates: tuple[str, ...] = Field(default=("a", ""), drop_empty=True)
+            whitespace: list[str] = Field(default=["a", "   "], drop_empty=True)
+            kept: list[str] = Field(default=["a", "b"], drop_empty=True)
+            undropped: list[str] = Field(default=["a", ""])
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "DROP_NAMES") == "<<set per environment>>"
+        assert _generated_value(example, "DROP_TAGS") == "<<set per environment>>"
+        assert _generated_value(example, "DROP_COORDINATES") == "<<set per environment>>"
+        assert _generated_value(example, "DROP_WHITESPACE") == "<<set per environment>>"
+        assert _generated_value(example, "DROP_KEPT") == "a,b"
+        assert _generated_value(example, "DROP_UNDROPPED") == "a,"
+
+        _write_generated_env_file(
+            tmp_path, example, skip_values=frozenset({"<<set per environment>>"})
+        )
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.names == ["a", ""]
+        assert loaded.tags == {"a", ""}
+        assert loaded.coordinates == ("a", "")
+        assert loaded.whitespace == ["a", "   "]
+        assert loaded.kept == ["a", "b"]
+        assert loaded.undropped == ["a", ""]
+
+
 class TestBoundedDisplay:
     """Truncated display formats bound collection defaults; .env.example stays complete."""
 
@@ -1081,6 +1124,20 @@ class TestBoundedDisplay:
         example = Config.generate_env_example()
         assert "item19" in example
         assert "..." not in example
+
+
+class TestMultipleOfDisplay:
+    """An exact divisibility step reaches the `.env.example` type comment."""
+
+    def test_the_step_renders_beside_the_other_numeric_constraints(self) -> None:
+        class Config(DotEnvConfig):
+            chunk_size: int = Field(default=1024, ge=1, multiple_of=256)
+
+        example = Config.generate_env_example()
+
+        assert "# Type: int | Constraints: ge=1, multiple_of=256" in example
+        assert "# CHUNK_SIZE=1024" in example
+        assert Config.load_from_dict({"CHUNK_SIZE": "1024"}).chunk_size == 1024
 
 
 class TestSeparatorAwareExamples:

@@ -19,7 +19,7 @@
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
 - **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables selected for the load's unknown-key scan, with `extra_ignored_vars` exempting known non-field names, `extra_ignored_prefixes` exempting whole shared namespaces, and `extra_policy_scope` limiting the check to the `.env` files while the process environment still supplies values
 - **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions; `inspect_env_vars()` returns the full names-only recognized / ignored / unknown report
-- **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
+- **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, exact numeric divisibility (`multiple_of`), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
 - **Optional Logging**: Built-in logging support to debug configuration loading
@@ -213,6 +213,11 @@ class Config(DotEnvConfig):
     tags: list[str] = Field(default_factory=list, separator=";")
     # Environment: TAGS=web;api;backend
     # Result: config.tags == ["web", "api", "backend"]
+
+    # Drop the blank items a leading, trailing, or repeated separator leaves
+    clean_hosts: list[str] = Field(default_factory=list, drop_empty=True)
+    # Environment: CLEAN_HOSTS=localhost,,example.com,
+    # Result: config.clean_hosts == ["localhost", "example.com"]
 ```
 
 **Set**
@@ -351,6 +356,8 @@ class Config(DotEnvConfig):
 config = Config.load()
 assert config.feature_flags == {"new_ui": True, "beta_api": False}
 ```
+
+A delimited collection that receives a JSON array string logs one value-free warning recommending `Json[list]`, since `list[str]` parses `ALLOWED_ROLES=["admin", "user"]` into literal bracket-and-quote items. The warning names the field, its environment variable, the container kind, and the separator — never the value — so it is safe on a sensitive field.
 
 ### Optional Types
 
@@ -522,6 +529,7 @@ Fidelity starts from `python-dotenv`'s parsed value — `.env` quotes, escape se
 
 ```python
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 
 class Config(DotEnvConfig):
@@ -541,11 +549,17 @@ class Config(DotEnvConfig):
     port: int = Field(default=8000, ge=1, le=65535)
     pool_size: int = Field(default=10, ge=1, le=100)
 
+    # Exact divisibility step
+    chunk_size: int = Field(default=1024, multiple_of=256)
+    price: Decimal = Field(default=Decimal("1.25"), multiple_of=Decimal("0.01"))
+
     # Temporal bounds: the bound family must match the field type
     cache_ttl: timedelta = Field(ge=timedelta(minutes=5))
     released_on: date = Field(ge=date(2025, 1, 1))
     starts_at: datetime = Field(gt=datetime(2025, 1, 1, tzinfo=UTC))
 ```
+
+A `multiple_of` step requires an exact integer multiple of a positive number. Comparison is exact: an `int` value with an `int` step uses integer modulo, a finite `float` is read through its shortest decimal spelling (so `0.3` is a multiple of `0.1`), and a `Decimal` is judged on its exact digits and exponent — so an extreme exponent or a low-precision, trap-enabled `decimal` context cannot change the answer. Zero, negative, `NaN`, and infinite steps are rejected at declaration, `finite=False` cannot be combined with it, and a non-finite or wrong-typed value fails closed at load. See [Multiple-Of Steps](docs/guides/validation.md#multiple-of-steps).
 
 `float` and `Decimal` fields accept `NaN`, `+inf`, and `-inf` by default. Set `allow_non_finite = False` on the class to require finite values across a config, or override one field with the tri-state `Field(finite=...)`:
 
@@ -1755,7 +1769,7 @@ def reset_config_cache():
     AppConfig.reset_cached()
 ```
 
-See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`.
+See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`. A long-running service that must pick up rotated values on its own can set the class-level `cached_ttl` (a `timedelta` or a positive number of seconds) so an expired instance is refreshed by the next `cached()` call — see [Expiring the cache](docs/guides/loading.md#expiring-the-cache).
 
 When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins the dotfile knobs per call (`read_dotfiles`, `load_local`, and `env_dir`; passing `None` for `load_local` leaves that knob absent so `load()`'s own default applies), clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override every argument pin, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
 

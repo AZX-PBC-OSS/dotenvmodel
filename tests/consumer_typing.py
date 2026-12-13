@@ -9,6 +9,7 @@ defect in the typing surface, not in this file.
 
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Literal, assert_type
@@ -136,6 +137,30 @@ def load_runtime_paths() -> RuntimePaths:
     return RuntimePaths.load(read_dotfiles=False)
 
 
+class CollectionSettings(DotEnvConfig):
+    """Delimited collection options a strict consumer declares and reads."""
+
+    env_prefix = "COLLECTION_"
+    hosts: list[str] = Field(default_factory=list, drop_empty=True)
+    ports: set[int] = Field(default_factory=set, drop_empty=True)
+    coordinates: tuple[str, ...] = Field(default=(), drop_empty=True)
+
+
+def load_collections() -> CollectionSettings:
+    """The `drop_empty` option is accepted by the declaration surface."""
+    return CollectionSettings.load(read_dotfiles=False)
+
+
+def collection_values(
+    config: CollectionSettings,
+) -> tuple[list[str], set[int], tuple[str, ...]]:
+    """Typed reads keep the declared collection spelling."""
+    assert_type(config.hosts, list[str])
+    assert_type(config.ports, set[int])
+    assert_type(config.coordinates, tuple[str, ...])
+    return config.hosts, config.ports, config.coordinates
+
+
 def runtime_path_values(config: RuntimePaths) -> tuple[Path, list[Path], Path | None, Path]:
     """Typed reads of the values a `Path` field with options exposes."""
     assert_type(config.cache_dir, Path)
@@ -147,6 +172,62 @@ def load_parameters_seen_by_post_load(config: RuntimePaths) -> tuple[str, Path, 
     """`loaded_with()` returns the typed record of the load that ran the hook."""
     params: LoadParams = config.loaded_with()
     return params.env, params.env_dir, params.read_dotfiles
+
+
+class NumericStepSettings(DotEnvConfig):
+    """Exact numeric divisibility declarations a strict consumer writes."""
+
+    env_prefix = "STEP_"
+    batch_size: int = Field(default=100, multiple_of=100)
+    ratio: Decimal = Field(default=Decimal("0.25"), multiple_of=Decimal("0.01"))
+    timeout: float | None = Field(default=None, multiple_of=0.5)
+    workers: WorkerCount = Field(default="auto", multiple_of=2)
+
+
+def load_numeric_steps() -> NumericStepSettings:
+    """The `multiple_of` option is accepted by the declaration surface."""
+    return NumericStepSettings.load(read_dotfiles=False)
+
+
+def numeric_step_values(config: NumericStepSettings) -> tuple[int, Decimal, float | None]:
+    """Typed reads keep the declared numeric spelling on every field."""
+    assert_type(config.batch_size, int)
+    assert_type(config.ratio, Decimal)
+    assert_type(config.timeout, float | None)
+    return config.batch_size, config.ratio, config.timeout
+
+
+class TtlSettings(DotEnvConfig):
+    """A class-level cache TTL, declared as class state rather than a field."""
+
+    env_prefix = "TTL_"
+    cached_ttl: ClassVar[timedelta | float | None] = timedelta(minutes=5)
+    mode: str = Field(default="dev")
+
+
+class ForeverCachedSettings(TtlSettings):
+    """A subclass may switch expiry off without redeclaring any field."""
+
+    cached_ttl: ClassVar[timedelta | float | None] = None
+
+
+class UnannotatedTtlSettings(DotEnvConfig):
+    """A config overriding `cached_ttl` without an explicit `ClassVar` annotation."""
+
+    env_prefix = "UNANNOTATED_TTL_"
+    cached_ttl = 30.0
+    mode: str = Field(default="dev")
+
+
+def load_ttl_settings() -> tuple[TtlSettings, UnannotatedTtlSettings, timedelta | float | None]:
+    """The TTL is readable class state and `cached()` keeps the concrete class."""
+    cached = TtlSettings.cached(read_dotfiles=False)
+    unannotated = UnannotatedTtlSettings.cached(read_dotfiles=False)
+    assert_type(cached, TtlSettings)
+    assert_type(unannotated, UnannotatedTtlSettings)
+    assert_type(TtlSettings.cached_ttl, timedelta | float | None)
+    assert_type(UnannotatedTtlSettings.cached_ttl, timedelta | float | None)
+    return cached, unannotated, ForeverCachedSettings.cached_ttl
 
 
 class GrpcDsn(BaseDsn):

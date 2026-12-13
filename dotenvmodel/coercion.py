@@ -2,6 +2,7 @@
 
 import errno
 import inspect
+import json
 import logging
 import os
 import re
@@ -110,6 +111,11 @@ _ABSENT_PATH_ERRNOS: Final[frozenset[int]] = frozenset(
     (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
 )
 _ABSENT_PATH_WINERRORS: Final[frozenset[int]] = frozenset((21, 123, 1921))
+
+# Longest delimited value inspected for a JSON-array lookalike. Parsing cost is
+# bounded by input length, so an oversized value is skipped rather than spending
+# load time on a diagnostic.
+_JSON_ARRAY_LOOKALIKE_MAX_LENGTH: Final[int] = 65_536
 
 
 def _is_absent_path_error(exc: OSError) -> bool:
@@ -2455,6 +2461,51 @@ def _coerce_collection_member(
     )
 
 
+def _warn_if_json_array_lookalike(
+    field_name: str,
+    value: str,
+    env_var_name: str,
+    container_type: type[Any],
+    separator: str,
+) -> None:
+    """Warn when a delimited collection received what reads as a JSON array.
+
+    A JSON array string such as ``'["a", "b"]'`` coerces to items with the
+    brackets and quotes still attached, and nothing else points the author at
+    ``Json[list]``. The check is deliberately conservative: it inspects only a
+    value of bounded length that starts with ``[`` and ends with ``]``, and
+    parses it as JSON. A successful parse of text bracketed like that is always
+    a JSON array, so the parse failing is the only way non-array bracketed text
+    — ``[::1]``, ``[INFO]``, ``[a, b]`` — is skipped. The message names the
+    field, its env var, the container kind, and the separator, and never the
+    value or the parsed items: a delimited collection may hold secrets.
+
+    Args:
+        field_name: Name of the field being coerced
+        value: The raw delimited value that was just parsed
+        env_var_name: The environment variable the value came from
+        container_type: The container the delimited value produced
+        separator: The delimiter that split the value
+    """
+    if len(value) > _JSON_ARRAY_LOOKALIKE_MAX_LENGTH:
+        return
+    stripped = value.strip()
+    if len(stripped) < 2 or stripped[0] != "[" or stripped[-1] != "]":
+        return
+    try:
+        json.loads(stripped)
+    except (ValueError, RecursionError):
+        return
+    logger.warning(
+        "Field '%s' (env var '%s') looks like a JSON array, but %s parses delimited "
+        "items (separator=%r); use Json[list] to parse JSON arrays.",
+        field_name,
+        env_var_name,
+        container_type.__name__,
+        separator,
+    )
+
+
 def _coerce_list(
     field_name: str,
     value: str,
@@ -2472,10 +2523,13 @@ def _coerce_list(
         return []
 
     items = [item.strip() for item in value.split(separator)]
+    drop_empty = field_info is not None and field_info.drop_empty
 
     # If no type argument, return list of strings
     if not args:
-        return items
+        result = [item for item in items if item] if drop_empty else items
+        _warn_if_json_array_lookalike(field_name, value, env_var_name, container_type, separator)
+        return result
 
     # Coerce each item to the element type
     element_type = args[0]
@@ -2486,6 +2540,11 @@ def _coerce_list(
     )
     result = []
     for index, item in enumerate(items):
+        # Drop the blank token before coercion so url_unquote and element
+        # parsing never see it, and so the reported index is still the
+        # token's position in the declared value.
+        if drop_empty and not item:
+            continue
         coerced = _coerce_collection_member(
             field_name,
             item,
@@ -2506,6 +2565,7 @@ def _coerce_list(
             continue
         result.append(coerced)
 
+    _warn_if_json_array_lookalike(field_name, value, env_var_name, container_type, separator)
     return result
 
 
@@ -2631,6 +2691,7 @@ def _coerce_tuple(
 
         result.append(coerced)
 
+    _warn_if_json_array_lookalike(field_name, value, env_var_name, tuple, separator)
     return tuple(result)
 
 
@@ -2713,4 +2774,5 @@ def _coerce_dict(
         # For values, we allow None if value_type is Optional
         result[coerced_key] = coerced_val
 
+    _warn_if_json_array_lookalike(field_name, value, env_var_name, dict, separator)
     return result

@@ -4200,6 +4200,48 @@ class TestCaseInsensitiveDescribe:
         }
 
 
+class TestDropEmptyDescribeConstraints:
+    """`Field(drop_empty=True)` appears in the constraints column."""
+
+    def test_the_flag_renders_after_the_separator_it_acts_on(self) -> None:
+        field_info = FieldInfo(drop_empty=True, separator=";")
+
+        assert format_constraints(field_info) == "separator=';', drop_empty"
+
+    def test_the_default_flag_renders_nothing(self) -> None:
+        assert format_constraints(FieldInfo()) == "-"
+
+    def test_describe_and_env_example_surface_the_flag(self) -> None:
+        class Config(DotEnvConfig):
+            names: list[str] = Field(default_factory=list, drop_empty=True)
+
+        (row,) = Config.describe_fields()
+
+        assert row.constraints == "drop_empty"
+        assert "drop_empty" in Config.generate_env_example()
+
+
+class TestMultipleOfDescribeConstraints:
+    """`Field(multiple_of=...)` appears in the constraints column after the bounds."""
+
+    def test_the_step_renders_after_lt(self) -> None:
+        field_info = FieldInfo(ge=0, lt=1000, multiple_of=100)
+
+        assert format_constraints(field_info) == "ge=0, lt=1000, multiple_of=100"
+
+    def test_a_decimal_step_keeps_its_declared_spelling(self) -> None:
+        assert format_constraints(FieldInfo(multiple_of=Decimal("0.01"))) == "multiple_of=0.01"
+
+    def test_describe_and_env_example_surface_the_step(self) -> None:
+        class Config(DotEnvConfig):
+            chunk_size: int = Field(default=1024, multiple_of=256)
+
+        (row,) = Config.describe_fields()
+
+        assert row.constraints == "multiple_of=256"
+        assert "multiple_of=256" in Config.generate_env_example()
+
+
 class TestDescribePathOptions:
     """Non-default Path options appear in the constraints column.
 

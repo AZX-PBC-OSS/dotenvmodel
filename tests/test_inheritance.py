@@ -1,6 +1,7 @@
 """Tests for configuration inheritance."""
 
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -255,6 +256,7 @@ _KNOB_OVERRIDES: dict[str, object] = {
     "extra_policy_scope": "dotenv",
     "extra_ignored_vars": frozenset({"APP_LEGACY_FLAG"}),
     "extra_ignored_prefixes": frozenset({"APP_OTEL_"}),
+    "cached_ttl": 30.0,
 }
 
 
@@ -281,6 +283,7 @@ def _config_with_unannotated_knobs() -> type[_KnobSampleFields]:
         extra_policy_scope = "dotenv"
         extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
         extra_ignored_prefixes = frozenset({"APP_OTEL_"})
+        cached_ttl = 30.0
 
     return UnannotatedKnobs
 
@@ -299,6 +302,7 @@ def _config_with_classvar_knobs() -> type[_KnobSampleFields]:
         extra_policy_scope: ClassVar[Literal["all", "dotenv"]] = "dotenv"
         extra_ignored_vars: ClassVar[frozenset[str]] = frozenset({"APP_LEGACY_FLAG"})
         extra_ignored_prefixes: ClassVar[frozenset[str]] = frozenset({"APP_OTEL_"})
+        cached_ttl: ClassVar[float | timedelta | None] = 30.0
 
     return ClassVarKnobs
 

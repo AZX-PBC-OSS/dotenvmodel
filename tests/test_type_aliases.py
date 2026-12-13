@@ -12,6 +12,7 @@ import collections.abc
 import sys
 import typing
 from datetime import date
+from decimal import Decimal
 from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Concatenate, Literal, TypeVar
@@ -406,6 +407,121 @@ class TestAliasOptionality:
         assert is_non_string_scalar_type(Port) is True
         assert is_non_string_scalar_type(PortChain) is True
         assert is_string_like_type(Port) is False
+
+
+type AliasNames = list[str]
+type AliasMaybeNames = list[str] | None
+type AliasNamesByLabel = dict[str, str]
+type AliasPort = int
+type AliasMaybePort = int | None
+type AliasAmount = Decimal
+
+
+class TestAliasedDropEmptyDeclaration:
+    """`Field(drop_empty=True)` follows an alias to the annotation it stands for."""
+
+    def test_a_collection_alias_loads_with_blank_tokens_dropped(self) -> None:
+        class Config(DotEnvConfig):
+            names: AliasNames = Field(default_factory=list, drop_empty=True)
+
+        assert Config.load_from_dict({"NAMES": "a,,b,"}).names == ["a", "b"]
+
+    def test_an_optional_collection_alias_loads_with_blank_tokens_dropped(self) -> None:
+        class Config(DotEnvConfig):
+            names: AliasMaybeNames = Field(default=None, drop_empty=True)
+
+        assert Config.load_from_dict({"NAMES": "a,,"}).names == ["a"]
+        assert Config.load_from_dict({"NAMES": ""}).names is None
+
+    def test_an_alias_of_an_unsupported_type_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match=r"does not parse delimited items"):
+
+            class Config(DotEnvConfig):
+                labels: AliasNamesByLabel = Field(default_factory=dict, drop_empty=True)
+
+    def test_a_deferred_alias_is_accepted_when_it_resolves_to_a_collection(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredNames = list[DeferredElement]\n"
+            "class Config(DotEnvConfig):\n"
+            "    names: DeferredNames = Field(default_factory=list, drop_empty=True)\n"
+            "DeferredElement = str\n",
+            namespace,
+        )
+
+        assert namespace["Config"].load_from_dict({"NAMES": "a,,b"}).names == ["a", "b"]
+
+    def test_a_deferred_alias_is_rejected_when_it_resolves_to_another_type(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredLabels = dict[str, DeferredElement]\n"
+            "class Config(DotEnvConfig):\n"
+            "    labels: DeferredLabels = Field(default_factory=dict, drop_empty=True)\n"
+            "DeferredElement = str\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match=r"does not parse delimited items"):
+            namespace["Config"].load_from_dict({})
+
+
+class TestAliasedMultipleOfDeclaration:
+    """`Field(multiple_of=...)` follows an alias to the annotation it stands for."""
+
+    def test_a_numeric_alias_loads_an_exact_multiple(self) -> None:
+        class Config(DotEnvConfig):
+            port: AliasPort = Field(multiple_of=2)
+
+        assert Config.load_from_dict({"PORT": "4"}).port == 4
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"PORT": "5"})
+        assert exc_info.value.constraint == "multiple_of=2"
+
+    def test_an_optional_numeric_alias_keeps_none_exempt(self) -> None:
+        class Config(DotEnvConfig):
+            port: AliasMaybePort = Field(default=None, multiple_of=5)
+
+        assert Config.load_from_dict({}).port is None
+        assert Config.load_from_dict({"PORT": "10"}).port == 10
+
+    def test_a_decimal_alias_uses_its_exact_step(self) -> None:
+        class Config(DotEnvConfig):
+            amount: AliasAmount = Field(multiple_of=Decimal("0.01"))
+
+        assert Config.load_from_dict({"AMOUNT": "1.25"}).amount == Decimal("1.25")
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({"AMOUNT": "1.255"})
+
+    def test_an_alias_of_an_unsupported_type_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match="cannot carry an exact divisibility check"):
+
+            class Config(DotEnvConfig):
+                labels: AliasNamesByLabel = Field(default_factory=dict, multiple_of=2)
+
+    def test_a_deferred_alias_is_accepted_when_it_resolves_to_a_number(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredValue = DeferredNumber\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: DeferredValue = Field(default=0, multiple_of=2)\n"
+            "DeferredNumber = int\n",
+            namespace,
+        )
+
+        assert namespace["Config"].load_from_dict({"VALUE": "4"}).value == 4
+
+    def test_a_deferred_alias_is_rejected_when_it_resolves_to_another_type(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredValue = DeferredText\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: DeferredValue = Field(default='x', multiple_of=2)\n"
+            "DeferredText = str\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match="cannot carry an exact divisibility check"):
+            namespace["Config"].load_from_dict({})
 
 
 class TestGenericAliases:

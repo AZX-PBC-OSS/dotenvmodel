@@ -250,6 +250,42 @@ Collection types are parsed from comma-separated strings by default. Use the `se
 !!! tip "Custom separators"
     If your values contain commas, use a different delimiter: `separator=";"`, `separator="|"`, etc. The separator applies to `list`, `set`, `tuple`, and `dict` types.
 
+### Dropping Empty Items
+
+A leading, trailing, or repeated separator leaves a blank item. String
+collections keep those blank items by default; set `drop_empty=True` to drop
+them before they are coerced.
+
+```python
+class Config(DotEnvConfig):
+    hosts: list[str] = Field(default_factory=list, drop_empty=True)
+    roles: set[str] = Field(default_factory=set, drop_empty=True)
+    coordinates: tuple[str, ...] = Field(default=(), drop_empty=True)
+```
+
+```bash
+# .env
+HOSTS=localhost,,example.com,
+```
+
+```python
+config = Config.load()
+assert config.hosts == ["localhost", "example.com"]
+```
+
+The option applies to `list[T]`, `set[T]`, `tuple[T, ...]`, the
+unparameterized `typing.List`/`typing.Set`/`typing.Tuple` spellings, and their
+`Optional` forms. Declaring it on any other annotation — a non-collection, a
+fixed-length `tuple[T1, T2]`, `dict`, `Json[...]`, `frozenset`, or a nested
+section — raises `TypeError` when the class is defined, or `TypeCoercionError`
+at load time when a deferred PEP 695 alias resolves to one of those. A non-`bool`
+argument (`0`, `1`, `"true"`) raises `TypeError`. Filtering runs on the stripped tokens before
+element coercion, so `min_items`/`max_items` count the items actually kept,
+`url_unquote` still decodes a value such as `%20` to a space, an element error
+keeps its original position in the value, and typed defaults and typed overrides
+are never filtered. A blank value still maps an `Optional` collection to `None`,
+while a whitespace-only value filters down to an empty collection.
+
 ---
 
 ## Advanced Types
@@ -744,6 +780,9 @@ assert config.raw_config == {"nested": {"value": 42}}
 
 !!! tip "Json vs comma-separated lists"
     Use `Json[list[str]]` when values may contain commas or need complex structure. Use `list[str]` with `separator` for simple comma-separated values — it's lighter weight.
+
+!!! warning "A JSON array in a delimited collection"
+    A delimited collection splits on its separator, so `ALLOWED_ROLES=["admin", "user"]` declared as `list[str]` loads literal `'["admin"'` and `'"user"]'` items. dotenvmodel logs one warning whenever a delimited collection's input parses as a JSON array, naming the field, its environment variable, the container kind, and the separator, and recommending `Json[list]`. The message names no part of the value, so it is safe on a sensitive field. It never fires when coercion itself fails, on an input longer than 65,536 characters, or when the bracketed text is not a JSON array (for example `[::1]` or `[INFO]`).
 
 ---
 

@@ -39,6 +39,7 @@ class Config(DotEnvConfig):
 | `le` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than-or-equal (`<=`) constraint. The bound's value family must match the field type. |
 | `gt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Greater-than (`>`) constraint. The bound's value family must match the field type. |
 | `lt` | `int \| float \| Decimal \| timedelta \| datetime \| date \| None` | Less-than (`<`) constraint. The bound's value family must match the field type. |
+| `multiple_of` | `int \| float \| Decimal \| None` | Exact divisibility step: the value must be an integer multiple of this positive, finite number. For `int`, `float`, `Decimal`, their `Optional` forms, and disjoint `Literal \| Scalar` unions with one of those scalar arms. See [Multiple-Of Steps](validation.md#multiple-of-steps). |
 | `min_length` | `int \| None` | Minimum string length (inclusive). For `str` and `SecretStr`. |
 | `max_length` | `int \| None` | Maximum string length (inclusive). For `str` and `SecretStr`. |
 | `regex` | `str \| None` | Regular expression pattern the string must match. |
@@ -52,6 +53,7 @@ class Config(DotEnvConfig):
 | `max_items` | `int \| None` | Maximum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `uuid_version` | `int \| None` | Required UUID version (`1`, `3`, `4`, or `5`). |
 | `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
+| `drop_empty` | `bool` | Drop blank items a leading, trailing, or repeated separator leaves in a delimited `list`, `set`, or variadic `tuple` (default `False`). Applies only to those annotations, the unparameterized `typing.List`/`typing.Set`/`typing.Tuple` spellings, and their `Optional` forms. See [Dropping Empty Items](types.md#dropping-empty-items). |
 | `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
 | `finite` | `bool \| None` | Tri-state finiteness override for `float`/`Decimal` values, including a disjoint literal union whose scalar arm is one of them: whether the field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |
@@ -63,7 +65,7 @@ class Config(DotEnvConfig):
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
-    The validation parameters (`ge`, `le`, `gt`, `lt`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
+    The validation parameters (`ge`, `le`, `gt`, `lt`, `multiple_of`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
 
 ---
 
@@ -556,7 +558,7 @@ A `ClassVar` declaration behaves as ordinary Python class state:
 
 ### Overriding the Built-in Class-Level Knobs
 
-`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, and `extra_ignored_prefixes` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
+`DotEnvConfig` declares its own knobs — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, `extra_ignored_prefixes`, and `cached_ttl` — as `ClassVar[...]`. Override one with an unannotated assignment or a matching `ClassVar[...]` annotation:
 
 ```python
 from typing import ClassVar, Literal
@@ -571,6 +573,8 @@ class Config(DotEnvConfig):
 ```
 
 The instance-attribute spelling (`env_prefix: str = "APP_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. Use one of the two forms above so the override stays type-checked.
+
+These built-in knob names are reserved as class settings and cannot be declared as environment-backed fields: an annotation-only declaration without `ClassVar[...]` or a `Field()`/`Required`/`...` declaration on any of them raises `TypeError` at class definition. If you need an environment variable with the same name (for example `CACHED_TTL`), declare a differently named field and map it with `Field(alias="CACHED_TTL")`.
 
 ### Forward-Reference Annotation Resolution
 

@@ -2,6 +2,7 @@
 
 import types
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Any, Literal, NoReturn, Union, get_args, get_origin
 
 from typing_extensions import TypeForm
@@ -44,6 +45,9 @@ def _value_repr(value: Any) -> str:
     """Repr a field value for error messages, redacting URL passwords."""
     if isinstance(value, str):
         return repr(redact_url_password(str.__str__(value)))
+    if type(value) is int:
+        # An int's repr is its decimal spelling; Decimal bypasses the int limit.
+        return str(Decimal(value))
     return repr(value)
 
 

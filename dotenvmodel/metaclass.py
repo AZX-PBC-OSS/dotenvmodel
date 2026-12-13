@@ -30,10 +30,12 @@ from uuid import UUID
 from dotenvmodel._casefold import casefold_collision, plain_str_members
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
+from dotenvmodel.caching import _normalize_ttl
 from dotenvmodel.coercion import (
     DisjointLiteralUnion,
     InvalidLiteralUnionError,
     _declared_type_name,
+    _is_empty_tuple_annotation,
     _is_unusable_json,
     contains_path_type,
     declared_disjoint_union,
@@ -237,6 +239,7 @@ _CLASS_SETTINGS = frozenset(
         "env_selector_var",
         "extra_ignored_vars",
         "extra_ignored_prefixes",
+        "cached_ttl",
         *_STRING_CLASS_SETTINGS,
         *_BOOL_CLASS_SETTINGS,
     )
@@ -244,6 +247,21 @@ _CLASS_SETTINGS = frozenset(
 # The class-level allowlists the unknown-key scan consults. Both are validated
 # by the same rules, so the declaration contract has one implementation.
 _EXTRA_IGNORED_SETTINGS = ("extra_ignored_vars", "extra_ignored_prefixes")
+
+
+def _is_field_declaration_value(value: object) -> bool:
+    """True when *value* is a field marker rather than a plain class-setting value."""
+    return isinstance(value, (FieldInfo, _RequiredSentinel)) or value is ...
+
+
+def _reserved_class_setting_error(class_name: str, setting_name: str) -> TypeError:
+    """Build the diagnostic for a field-shaped declaration of a reserved class setting."""
+    return TypeError(
+        f"{class_name}.{setting_name} is a reserved DotEnvConfig class setting and cannot be "
+        f"declared as an environment-backed field; rename the field and pass "
+        f"Field(alias={setting_name.upper()!r}) to read that environment variable, or assign "
+        f"{setting_name} directly without Field()/Required/... to configure the class setting"
+    )
 
 
 def _render_allowed_values(allowed: tuple[str, ...]) -> str:
@@ -290,6 +308,12 @@ _BOUND_FAMILY_FIELD_TYPES: Final[Mapping[str, str]] = {
     "date": "date",
 }
 
+# The exact numeric annotations `Field(multiple_of=...)` supports. Exact-type
+# membership is deliberate: `bool` is an `int` subclass, and every custom
+# numeric subclass is a different type, so neither can carry the exact
+# divisibility check the loader implements.
+_MULTIPLE_OF_SUPPORTED_SCALARS: Final[tuple[type[Any], ...]] = (int, float, Decimal)
+
 
 def _reject_invalid_literal_unions(
     class_name: str,
@@ -332,6 +356,66 @@ def _reject_invalid_literal_unions(
             raise TypeError(
                 f"{class_name}.{field_name} declares a Literal union that is not loadable: {exc}"
             ) from exc
+
+
+def _is_multiple_of_capable_type(field_type: Any) -> bool:
+    """True when an alias-resolved annotation can carry ``Field(multiple_of=...)``.
+
+    The answer is exact on purpose. Only the built-in ``int``/``float``/
+    ``Decimal`` types the loader produces can be divided exactly, so ``bool``
+    (an ``int`` subclass, but never a quantity), an ``Enum``/``IntEnum``, a
+    numeric ``Json[...]`` payload, a custom numeric subclass, and every
+    temporal, collection, or nested-section annotation are rejected even where
+    ``issubclass`` would call them numeric. A ``DisjointLiteralUnion`` follows
+    its scalar arm: its ``Literal`` members are sentinels that never reach the
+    runtime check. ``Optional[T]`` unwraps first, so it is checked as ``T``.
+    """
+    resolved = unwrap_optional(field_type)
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return union.scalar_type in _MULTIPLE_OF_SUPPORTED_SCALARS
+    return resolved in _MULTIPLE_OF_SUPPORTED_SCALARS
+
+
+def _reject_multiple_of_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``Field(multiple_of=...)`` cannot apply.
+
+    A divisibility check only means something for a numeric value, so declaring
+    a step on any other annotation would load silently while constraining
+    nothing. Runs after the union grammar guard, so the annotations inspected
+    here are known to be loadable in shape, and again when a deferred PEP 695
+    alias resolves at load time. Inherited fields were already checked against
+    the annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares ``multiple_of`` on an annotation other
+            than ``int``, ``float``, ``Decimal``, their ``Optional`` forms, or
+            a disjoint ``Literal | Scalar`` union with one of those scalar
+            arms.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or field_info.multiple_of is None:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if _is_multiple_of_capable_type(resolved_type):
+            continue
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
+        raise TypeError(
+            f"{class_name}.{field_name} declares multiple_of="
+            f"{_format_bound(field_info.multiple_of)}, but its type {rendered_type} "
+            "cannot carry an exact divisibility check; multiple_of applies only to "
+            "int, float, Decimal, their Optional forms, and disjoint Literal unions "
+            "with an int, float, or Decimal scalar arm"
+        )
 
 
 def _field_bound_family(field_type: Any) -> str | None:
@@ -640,6 +724,68 @@ def _reject_finite_on_unsupported_types(
         )
 
 
+def _is_delimited_collection_type(field_type: Any) -> bool:
+    """True when a delimited collection annotation can drop blank items.
+
+    The string coercion path splits a value on the separator only for ``list``
+    and ``set`` (parameterized or not) and a variadic ``tuple[T, ...]``, which
+    is exactly the set of annotations that produces blank items a repeated
+    separator can leave behind. The bare builtin container classes carry no
+    origin and never reach that path — ``typing.List`` and its siblings are the
+    unparameterized spellings that do — while a fixed-length tuple keeps every
+    declared position and ``frozenset`` is not supported for string coercion.
+    """
+    origin = get_origin(field_type)
+    if origin is list or origin is set:
+        return len(get_args(field_type)) <= 1
+    if origin is tuple:
+        args = get_args(field_type)
+        if not args:
+            return not _is_empty_tuple_annotation(field_type)
+        return len(args) == 2 and args[1] is Ellipsis
+    return False
+
+
+def _reject_drop_empty_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``Field(drop_empty=True)`` cannot apply.
+
+    Only a string-delimited collection has blank items to drop, so an explicit
+    ``drop_empty=True`` on any other annotation would load silently while
+    filtering nothing. Rejecting the declaration keeps the option's contract
+    and the values a load produces aligned, and the same guard runs again when
+    a deferred PEP 695 alias resolves at load time. Inherited fields were
+    already checked against the annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares ``drop_empty=True`` on an annotation
+            other than ``list[T]``, ``set[T]``, ``tuple[T, ...]``, the
+            unparameterized ``typing.List``/``typing.Set``/``typing.Tuple``,
+            or their ``Optional`` forms.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or not field_info.drop_empty:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if _is_delimited_collection_type(unwrap_optional(resolved_type)):
+            continue
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
+        raise TypeError(
+            f"{class_name}.{field_name} declares drop_empty=True, but its type "
+            f"{rendered_type} does not parse delimited items; drop_empty applies only "
+            "to list[T], set[T], tuple[T, ...], and unparameterized "
+            "typing.List/typing.Set/typing.Tuple (including their Optional forms)"
+        )
+
+
 def _reject_path_options_on_non_path_types(
     class_name: str,
     fields: Mapping[str, tuple[Any, FieldInfo]],
@@ -811,8 +957,10 @@ _DECLARATION_GUARDS: Final[
     tuple[Callable[[str, Mapping[str, tuple[Any, FieldInfo]], set[str]], None], ...]
 ] = (
     _reject_invalid_literal_unions,
+    _reject_multiple_of_on_unsupported_types,
     _reject_mismatched_bound_families,
     _reject_finite_on_unsupported_types,
+    _reject_drop_empty_on_unsupported_types,
     _reject_unsupported_case_insensitive_fields,
     _reject_path_options_on_non_path_types,
     _reject_incompatible_literal_union_constraints,
@@ -1351,12 +1499,13 @@ class ConfigMeta(type):
     """
 
     # Declared here so classes using this metaclass expose these attributes to
-    # type checkers. _fields is installed per class in __new__; env_prefix and
-    # env_selector_var come from DotEnvConfig or an override.
+    # type checkers. _fields is installed per class in __new__; env_prefix,
+    # env_selector_var, and cached_ttl come from DotEnvConfig or an override.
     _fields: dict[str, tuple[Any, FieldInfo]]
     _deferred_declaration_fields: frozenset[str]
     env_prefix: ClassVar[str]
     env_selector_var: ClassVar[str | None]
+    cached_ttl: ClassVar[float | timedelta | None]
 
     def __new__(mcs, name: str, bases: tuple[type, ...], namespace: dict[str, Any]) -> type:
         fields: dict[str, tuple[Any, FieldInfo]] = {}
@@ -1394,8 +1543,15 @@ class ConfigMeta(type):
                 )
             if field_name.startswith("_"):
                 continue
-            # Class-level settings, not fields
+            # Class-level settings, not fields. Reject unambiguous field-shaped
+            # declarations (annotation-only without ClassVar, or Field()/Required/...)
+            # instead of silently dropping the field or emitting a cryptic value error.
             if field_name in _CLASS_SETTINGS:
+                if field_name not in namespace:
+                    if not _is_classvar_annotation(field_type, module_globals, namespace, localns):
+                        raise _reserved_class_setting_error(name, field_name)
+                elif _is_field_declaration_value(namespace[field_name]):
+                    raise _reserved_class_setting_error(name, field_name)
                 continue
             # ClassVar declares class state, not an environment-backed field.
             # A subclass redeclaring an inherited field as ClassVar removes it.
@@ -1436,6 +1592,12 @@ class ConfigMeta(type):
             if field_name in namespace:
                 namespace[field_name] = None
 
+        # Reject unannotated field markers assigned to reserved class settings
+        # (for example ``cached_ttl = Field()`` or ``env_prefix = Required``).
+        for attr_name, attr_value in namespace.items():
+            if attr_name in _CLASS_SETTINGS and _is_field_declaration_value(attr_value):
+                raise _reserved_class_setting_error(name, attr_name)
+
         # Attach @field_validator hooks from this class body. Runs after the
         # field map is assembled so a hook may target an inherited field;
         # unknown names fail here, at class definition time.
@@ -1443,6 +1605,12 @@ class ConfigMeta(type):
 
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
+
+        # Reject field markers inherited through a plain mixin before the
+        # per-setting validators turn them into generic type errors.
+        for setting in sorted(_CLASS_SETTINGS):
+            if _is_field_declaration_value(getattr(cls, setting, None)):
+                raise _reserved_class_setting_error(cls.__name__, setting)
 
         # Validate effective class-level settings after MRO assembly. A plain
         # mixin's value is inherited without passing through ConfigMeta itself,
@@ -1484,6 +1652,13 @@ class ConfigMeta(type):
                     f"{setting} must be {_render_allowed_values(allowed)}, got "
                     f"{type(value).__name__}: {value!r}"
                 )
+
+        # The TTL may be declared on a plain mixin, so the effective value is
+        # validated rather than this class's namespace alone — the same rule
+        # every class-level setting above follows. The caching module
+        # re-validates under its lock before each population, because the
+        # setting is ordinary class state that a later assignment can change.
+        _normalize_ttl(cls.cached_ttl, name=f"{cls.__name__}.cached_ttl")
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
         # Record what cannot be judged yet before the guards silently skip it,

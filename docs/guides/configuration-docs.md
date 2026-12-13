@@ -441,9 +441,9 @@ The `.env.example` file includes:
 
 - **Type information** — Shows the expected Python type
 - **Parsing hints** — Explains how to format complex types (e.g., comma-separated values for lists)
-- **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.), including the non-default `Path` options on a field that can use them: `resolve_path=False`, `resolve_relative_to='env_dir'`, `require_exists=True`, `require_file=True`, and `require_dir=True`. A kind flag already implies existence, so `require_exists` is not repeated beside it, and a default `Path` setting adds nothing to the column.
+- **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.), including an exact `Field(multiple_of=...)` step (`multiple_of=256`), and the non-default `Path` options on a field that can use them: `resolve_path=False`, `resolve_relative_to='env_dir'`, `require_exists=True`, `require_file=True`, and `require_dir=True`. A kind flag already implies existence, so `require_exists` is not repeated beside it, and a default `Path` setting adds nothing to the column. A `Field(drop_empty=True)` collection lists `drop_empty`.
 - **Examples** — Shows an author-declared `Field(example=...)` for any field, and generic type-based examples for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
-- **Commented defaults** — Optional fields are commented out with their default values
+- **Commented defaults** — Optional fields are commented out with their default values. A `Field(drop_empty=True)` collection whose default contains a blank item renders `<<set per environment>>` instead, because a line that repeated the blank segment would reload with that item dropped.
 - **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; on a `Field(sensitive=True)` field the default, declared `Enum`/`Literal` member values, and `choices` render `<secret>`, and the field is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
 
 ### Formatting Controls
