@@ -1,6 +1,7 @@
 """Tests for Field constraint declaration and ge/le/gt/lt enforcement."""
 
 import math
+import typing
 from collections import UserList
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -818,6 +819,113 @@ class TestFiniteDeclarationValidation:
             _config_class(field_type, field_info)
 
         assert "hunter2-secret" not in str(exc_info.value)
+
+
+class TestDropEmptyDeclaration:
+    """`Field(drop_empty=True)` is validated at declaration time."""
+
+    @pytest.mark.parametrize("drop_empty", [1, 0, "true", None], ids=repr)
+    def test_non_bool_drop_empty_is_rejected(self, drop_empty: Any) -> None:
+        with pytest.raises(TypeError, match="drop_empty must be bool"):
+            Field(drop_empty=drop_empty)  # Deliberately invalid declaration.
+
+    # `typing.List` and friends are the supported unparameterized spellings;
+    # pyupgrade would otherwise rewrite the annotations under test.
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            list[str],
+            set[int],
+            tuple[str, ...],
+            typing.List,  # noqa: UP006
+            typing.Set,  # noqa: UP006
+            typing.Tuple,  # noqa: UP006
+            list[str] | None,
+            set[int] | None,
+            tuple[str, ...] | None,
+        ],
+        ids=[
+            "list",
+            "set",
+            "variadic-tuple",
+            "typing-list",
+            "typing-set",
+            "typing-tuple",
+            "optional-list",
+            "optional-set",
+            "optional-tuple",
+        ],
+    )
+    def test_delimited_collections_accept_drop_empty(self, field_type: Any) -> None:
+        config_cls = _config_class(field_type, Field(default_factory=list, drop_empty=True))
+
+        assert config_cls.get_fields()["value"][1].drop_empty is True
+
+    # Bare builtin containers and `typing.Dict` reach no delimited parsing
+    # path, so the option has nothing to filter there.
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            str,
+            int,
+            bool,
+            list[str] | str,
+            tuple[str, int],
+            tuple[()],
+            dict[str, str],
+            dict[str, str] | None,
+            typing.Dict,  # noqa: UP006
+            Json[list],
+            frozenset[str],
+            list,
+            set,
+            tuple,
+        ],
+        ids=[
+            "str",
+            "int",
+            "bool",
+            "multi-member-union",
+            "fixed-tuple",
+            "empty-tuple",
+            "dict",
+            "optional-dict",
+            "typing-dict",
+            "json-list",
+            "frozenset",
+            "bare-list",
+            "bare-set",
+            "bare-tuple",
+        ],
+    )
+    def test_annotations_without_delimited_items_reject_drop_empty(self, field_type: Any) -> None:
+        with pytest.raises(
+            TypeError, match=r"declares drop_empty=True, but its type .* does not parse"
+        ):
+            _config_class(field_type, Field(drop_empty=True))
+
+    def test_a_nested_section_is_rejected(self) -> None:
+        with pytest.raises(TypeError, match=r"does not parse delimited items"):
+            _config_class(
+                _PathlessSection, Field(default_factory=_PathlessSection, drop_empty=True)
+            )
+
+    def test_a_drop_empty_error_never_renders_literal_members(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(
+                tuple[Literal["hunter2-secret"], int],
+                Field(drop_empty=True, sensitive=True),
+            )
+
+        assert "hunter2-secret" not in str(exc_info.value)
+
+    def test_field_info_repr_shows_drop_empty_only_when_enabled(self) -> None:
+        assert "drop_empty=True" in repr(FieldInfo(drop_empty=True))
+        assert "drop_empty" not in repr(FieldInfo())
+
+    def test_field_info_equality_distinguishes_drop_empty(self) -> None:
+        assert FieldInfo(drop_empty=True) == FieldInfo(drop_empty=True)
+        assert FieldInfo(drop_empty=True) != FieldInfo()
 
 
 class TestChoicesDeclaration:

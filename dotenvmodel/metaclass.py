@@ -34,6 +34,7 @@ from dotenvmodel.coercion import (
     DisjointLiteralUnion,
     InvalidLiteralUnionError,
     _declared_type_name,
+    _is_empty_tuple_annotation,
     _is_unusable_json,
     contains_path_type,
     declared_disjoint_union,
@@ -640,6 +641,68 @@ def _reject_finite_on_unsupported_types(
         )
 
 
+def _is_delimited_collection_type(field_type: Any) -> bool:
+    """True when a delimited collection annotation can drop blank items.
+
+    The string coercion path splits a value on the separator only for ``list``
+    and ``set`` (parameterized or not) and a variadic ``tuple[T, ...]``, which
+    is exactly the set of annotations that produces blank items a repeated
+    separator can leave behind. The bare builtin container classes carry no
+    origin and never reach that path — ``typing.List`` and its siblings are the
+    unparameterized spellings that do — while a fixed-length tuple keeps every
+    declared position and ``frozenset`` is not supported for string coercion.
+    """
+    origin = get_origin(field_type)
+    if origin is list or origin is set:
+        return len(get_args(field_type)) <= 1
+    if origin is tuple:
+        args = get_args(field_type)
+        if not args:
+            return not _is_empty_tuple_annotation(field_type)
+        return len(args) == 2 and args[1] is Ellipsis
+    return False
+
+
+def _reject_drop_empty_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``Field(drop_empty=True)`` cannot apply.
+
+    Only a string-delimited collection has blank items to drop, so an explicit
+    ``drop_empty=True`` on any other annotation would load silently while
+    filtering nothing. Rejecting the declaration keeps the option's contract
+    and the values a load produces aligned, and the same guard runs again when
+    a deferred PEP 695 alias resolves at load time. Inherited fields were
+    already checked against the annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares ``drop_empty=True`` on an annotation
+            other than ``list[T]``, ``set[T]``, ``tuple[T, ...]``, the
+            unparameterized ``typing.List``/``typing.Set``/``typing.Tuple``,
+            or their ``Optional`` forms.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or not field_info.drop_empty:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if _is_delimited_collection_type(unwrap_optional(resolved_type)):
+            continue
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
+        raise TypeError(
+            f"{class_name}.{field_name} declares drop_empty=True, but its type "
+            f"{rendered_type} does not parse delimited items; drop_empty applies only "
+            "to list[T], set[T], tuple[T, ...], and unparameterized "
+            "typing.List/typing.Set/typing.Tuple (including their Optional forms)"
+        )
+
+
 def _reject_path_options_on_non_path_types(
     class_name: str,
     fields: Mapping[str, tuple[Any, FieldInfo]],
@@ -813,6 +876,7 @@ _DECLARATION_GUARDS: Final[
     _reject_invalid_literal_unions,
     _reject_mismatched_bound_families,
     _reject_finite_on_unsupported_types,
+    _reject_drop_empty_on_unsupported_types,
     _reject_unsupported_case_insensitive_fields,
     _reject_path_options_on_non_path_types,
     _reject_incompatible_literal_union_constraints,

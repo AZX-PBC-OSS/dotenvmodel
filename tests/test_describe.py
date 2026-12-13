@@ -4200,6 +4200,27 @@ class TestCaseInsensitiveDescribe:
         }
 
 
+class TestDropEmptyDescribeConstraints:
+    """`Field(drop_empty=True)` appears in the constraints column."""
+
+    def test_the_flag_renders_after_the_separator_it_acts_on(self) -> None:
+        field_info = FieldInfo(drop_empty=True, separator=";")
+
+        assert format_constraints(field_info) == "separator=';', drop_empty"
+
+    def test_the_default_flag_renders_nothing(self) -> None:
+        assert format_constraints(FieldInfo()) == "-"
+
+    def test_describe_and_env_example_surface_the_flag(self) -> None:
+        class Config(DotEnvConfig):
+            names: list[str] = Field(default_factory=list, drop_empty=True)
+
+        (row,) = Config.describe_fields()
+
+        assert row.constraints == "drop_empty"
+        assert "drop_empty" in Config.generate_env_example()
+
+
 class TestDescribePathOptions:
     """Non-default Path options appear in the constraints column.
 

@@ -1003,6 +1003,28 @@ class TestSharedVariableReconciliation:
         with pytest.raises(ValueError, match=r"SHARED_TAGS.*differ in .*separator"):
             generate_env_example([Comma, Semicolon])
 
+    def test_incompatible_drop_empty_fail_closed(self) -> None:
+        class Keeping(DotEnvConfig):
+            tags: list[str] = Field(alias="SHARED_TAGS", default_factory=list)
+
+        class Dropping(DotEnvConfig):
+            tags: list[str] = Field(alias="SHARED_TAGS", default_factory=list, drop_empty=True)
+
+        with pytest.raises(ValueError, match=r"SHARED_TAGS.*differ in .*constraints"):
+            generate_env_example([Keeping, Dropping])
+
+    def test_matching_drop_empty_declarations_reconcile(self) -> None:
+        class First(DotEnvConfig):
+            tags: list[str] = Field(alias="SHARED_TAGS", default_factory=list, drop_empty=True)
+
+        class Second(DotEnvConfig):
+            tags: list[str] = Field(alias="SHARED_TAGS", default_factory=list, drop_empty=True)
+
+        output = generate_env_example([First, Second])
+
+        assert generated_value(output, "SHARED_TAGS") == ""
+        assert "drop_empty" in output
+
     def test_incompatible_fallback_aliases_fail_closed(self) -> None:
         class Older(DotEnvConfig):
             link: str = Field(alias=["SHARED_LINK", "SHARED_LINK_OLD"], default="x")

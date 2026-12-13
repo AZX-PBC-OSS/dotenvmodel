@@ -408,6 +408,59 @@ class TestAliasOptionality:
         assert is_string_like_type(Port) is False
 
 
+type AliasNames = list[str]
+type AliasMaybeNames = list[str] | None
+type AliasNamesByLabel = dict[str, str]
+
+
+class TestAliasedDropEmptyDeclaration:
+    """`Field(drop_empty=True)` follows an alias to the annotation it stands for."""
+
+    def test_a_collection_alias_loads_with_blank_tokens_dropped(self) -> None:
+        class Config(DotEnvConfig):
+            names: AliasNames = Field(default_factory=list, drop_empty=True)
+
+        assert Config.load_from_dict({"NAMES": "a,,b,"}).names == ["a", "b"]
+
+    def test_an_optional_collection_alias_loads_with_blank_tokens_dropped(self) -> None:
+        class Config(DotEnvConfig):
+            names: AliasMaybeNames = Field(default=None, drop_empty=True)
+
+        assert Config.load_from_dict({"NAMES": "a,,"}).names == ["a"]
+        assert Config.load_from_dict({"NAMES": ""}).names is None
+
+    def test_an_alias_of_an_unsupported_type_is_rejected_at_class_definition(self) -> None:
+        with pytest.raises(TypeError, match=r"does not parse delimited items"):
+
+            class Config(DotEnvConfig):
+                labels: AliasNamesByLabel = Field(default_factory=dict, drop_empty=True)
+
+    def test_a_deferred_alias_is_accepted_when_it_resolves_to_a_collection(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredNames = list[DeferredElement]\n"
+            "class Config(DotEnvConfig):\n"
+            "    names: DeferredNames = Field(default_factory=list, drop_empty=True)\n"
+            "DeferredElement = str\n",
+            namespace,
+        )
+
+        assert namespace["Config"].load_from_dict({"NAMES": "a,,b"}).names == ["a", "b"]
+
+    def test_a_deferred_alias_is_rejected_when_it_resolves_to_another_type(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredLabels = dict[str, DeferredElement]\n"
+            "class Config(DotEnvConfig):\n"
+            "    labels: DeferredLabels = Field(default_factory=dict, drop_empty=True)\n"
+            "DeferredElement = str\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match=r"does not parse delimited items"):
+            namespace["Config"].load_from_dict({})
+
+
 class TestGenericAliases:
     """Parameterized aliases substitute their arguments by declaration order."""
 

@@ -52,6 +52,7 @@ class Config(DotEnvConfig):
 | `max_items` | `int \| None` | Maximum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `uuid_version` | `int \| None` | Required UUID version (`1`, `3`, `4`, or `5`). |
 | `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
+| `drop_empty` | `bool` | Drop blank items a leading, trailing, or repeated separator leaves in a delimited `list`, `set`, or variadic `tuple` (default `False`). Applies only to those annotations, the unparameterized `typing.List`/`typing.Set`/`typing.Tuple` spellings, and their `Optional` forms. See [Dropping Empty Items](types.md#dropping-empty-items). |
 | `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
 | `finite` | `bool \| None` | Tri-state finiteness override for `float`/`Decimal` values, including a disjoint literal union whose scalar arm is one of them: whether the field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |

@@ -710,6 +710,11 @@ def _format_constraint_entries(
     if field_info.separator != ",":
         constraints.append(f"separator={field_info.separator!r}")
 
+    # Collection parsing drops blank items before coercion, so the option
+    # belongs beside the separator it acts on.
+    if field_info.drop_empty:
+        constraints.append("drop_empty")
+
     constraints.extend(_path_option_entries(field_info, field_type))
 
     # The primary name is the `env_var` column; fallbacks are documented here
@@ -1340,6 +1345,19 @@ def _is_empty_default(value: object) -> bool:
     return isinstance(value, (list, set, frozenset, tuple, dict)) and not value
 
 
+def _drop_empty_loses_rendered_items(field_info: FieldInfo, rendered_items: list[str]) -> bool:
+    """Whether a ``drop_empty`` load would keep fewer items than the default.
+
+    A rendered blank segment (``["a", ""]`` joins to ``"a,"``) reads back as
+    a trailing separator, which ``drop_empty`` removes. Emitting that line would
+    document a default shorter than the one the class actually declares, so the
+    field uses the ``SET_PER_ENVIRONMENT`` placeholder instead. Only the
+    rendered text is judged: an item rendered with quotes is blank-free text
+    that reloads as its value.
+    """
+    return field_info.drop_empty and any(not item.strip() for item in rendered_items)
+
+
 def _render_default_value(
     value: Any,
     field_info: FieldInfo,
@@ -1544,7 +1562,7 @@ def _render_default_value(
                     item_types = fixed_types
                 elif dotenv:
                     return SET_PER_ENVIRONMENT
-        joined = field_info.separator.join(
+        rendered_items = [
             _render_collection_item(
                 item,
                 dotenv=dotenv,
@@ -1554,7 +1572,10 @@ def _render_default_value(
                 separator=field_info.separator,
             )
             for item, item_type in zip(value, item_types, strict=True)
-        )
+        ]
+        if dotenv and _drop_empty_loses_rendered_items(field_info, rendered_items):
+            return SET_PER_ENVIRONMENT
+        joined = field_info.separator.join(rendered_items)
         if dotenv and _unquoted_dotenv_value_is_lossy(joined):
             return SET_PER_ENVIRONMENT
         return _bounded(joined, truncate)
@@ -1574,6 +1595,8 @@ def _render_default_value(
             )
             for item in value
         )
+        if dotenv and _drop_empty_loses_rendered_items(field_info, items):
+            return SET_PER_ENVIRONMENT
         joined = field_info.separator.join(items)
         if dotenv and _unquoted_dotenv_value_is_lossy(joined):
             return SET_PER_ENVIRONMENT

@@ -270,6 +270,25 @@ class TestSensitiveCoercionErrors:
         assert secret not in caplog.text
         assert "**********" in caplog.text
 
+    def test_json_array_lookalike_warning_names_no_value(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The JSON-array hint stays value-free on a sensitive collection."""
+
+        class Config(DotEnvConfig):
+            secrets: list[SecretStr] = Field()
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            config = Config.load_from_dict({"SECRETS": '["hunter2-item", "other"]'})
+
+        assert [secret.get_secret_value() for secret in config.secrets] == [
+            '["hunter2-item"',
+            '"other"]',
+        ]
+        assert "Json[list]" in caplog.text
+        assert "hunter2-item" not in caplog.text
+        assert "other" not in caplog.text
+
     def test_sensitive_literal_values_never_render_in_coercion_errors(self) -> None:
         """A rejected Literal value stays out of the exception's rendered type."""
 

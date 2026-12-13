@@ -655,6 +655,9 @@ class FieldInfo:
         max_items: Maximum items in a collection
         uuid_version: Required UUID version (1, 3, 4, or 5)
         separator: Delimiter for parsing list/set/tuple/dict from string (default ",")
+        drop_empty: Whether blank items produced by a leading, trailing, or
+            repeated separator are dropped from a delimited ``list``, ``set``,
+            or variadic ``tuple`` value (default False)
         url_unquote: Whether to URL-unquote SecretStr values; `Field(url_unquote=None)`
             stores the fallback `True` and inherits the class-level
             `url_unquote_secrets` setting at load time
@@ -711,6 +714,7 @@ class FieldInfo:
     max_items: int | None
     uuid_version: int | None
     separator: str
+    drop_empty: bool
     _url_unquote: bool
     _url_unquote_inherited: bool
     _interpolate: bool
@@ -761,6 +765,7 @@ class FieldInfo:
         uuid_version: int | None = None,
         # Collection parsing
         separator: str = ",",
+        drop_empty: bool = False,
         # SecretStr options
         url_unquote: bool | None = None,
         # Value fidelity options
@@ -935,6 +940,11 @@ class FieldInfo:
         if not isinstance(case_sensitive, bool):
             raise TypeError(f"case_sensitive must be bool, got {type(case_sensitive).__name__}")
 
+        # A plain bool, so a misspelled string such as "false" cannot silently
+        # read as truthy and drop items the author meant to keep.
+        if not isinstance(drop_empty, bool):
+            raise TypeError(f"drop_empty must be bool, got {type(drop_empty).__name__}")
+
         # Validate and snapshot the declared choices before anything reads
         # them, so every later check and consumer sees the stored list.
         normalized_choices = _normalize_choices(choices)
@@ -1053,6 +1063,7 @@ class FieldInfo:
 
         # Collection parsing
         self.separator = separator
+        self.drop_empty = drop_empty
 
         # SecretStr options. `url_unquote` stays a plain bool for introspection;
         # the private flag records whether the class-level setting applies,
@@ -1213,6 +1224,7 @@ class FieldInfo:
             and self.max_items == other.max_items
             and self.uuid_version == other.uuid_version
             and self.separator == other.separator
+            and self.drop_empty == other.drop_empty
             and self._url_unquote == other._url_unquote
             and self._url_unquote_inherited == other._url_unquote_inherited
             and self._interpolate == other._interpolate
@@ -1316,6 +1328,8 @@ class FieldInfo:
             parts.append(f"uuid_version={self.uuid_version}")
         if self.separator != ",":  # Only show if non-default
             parts.append(f"separator={self.separator!r}")
+        if self.drop_empty:
+            parts.append("drop_empty=True")
         if self.url_unquote is not True:
             parts.append(f"url_unquote={self.url_unquote!r}")
         if self.interpolate is not True:
@@ -1363,6 +1377,7 @@ def Field(
     max_items: int | None = None,
     uuid_version: int | None = None,
     separator: str = ",",
+    drop_empty: bool = False,
     url_unquote: bool | None = None,
     interpolate: bool | None = None,
     finite: bool | None = None,
@@ -1524,6 +1539,16 @@ def Field(
             Example: `uuid_version=4` ensures the UUID is version 4
         separator: Delimiter for parsing list/set/tuple/dict from a string.
             Default is comma (","). Example: `separator=";"` for semicolon-delimited
+        drop_empty: Drop blank items produced by a leading, trailing, or repeated
+            separator from a delimited collection, so `"a,,b,"` loads as
+            `["a", "b"]` (default False leaves existing item handling unchanged).
+            Applies to `list[T]`, `set[T]`, `tuple[T, ...]`, the unparameterized
+            `typing.List`/`typing.Set`/`typing.Tuple` spellings, and their
+            `Optional` forms; declaring it on any other annotation raises
+            `TypeError`. Filtering
+            happens before element coercion and before `min_items`/`max_items`
+            counting, so the constraint counts the items actually kept.
+            Example: `drop_empty=True`
         url_unquote: Whether to URL-unquote `SecretStr` values. Useful when
             secrets come from URL-encoded env vars. `None` (default) inherits
             the class-level `url_unquote_secrets`; `True` / `False` pin it for
@@ -1609,7 +1634,10 @@ def Field(
             `require_file`, or `require_dir` is not a bool, if
             `resolve_relative_to` is not a str, if
             `case_sensitive` or `sensitive` is
-            not a bool, if `example` is neither a `str` nor `None`, or if
+            not a bool, if `drop_empty` is not a bool or is True on a field whose
+            annotation is not `list[T]`, `set[T]`, `tuple[T, ...]`, or an
+            unparameterized `typing.List`/`typing.Set`/`typing.Tuple` (including
+            their `Optional` forms), if `example` is neither a `str` nor `None`, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
@@ -1708,6 +1736,7 @@ def Field(
         max_items=max_items,
         uuid_version=uuid_version,
         separator=separator,
+        drop_empty=drop_empty,
         url_unquote=url_unquote,
         interpolate=interpolate,
         finite=finite,

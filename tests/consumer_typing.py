@@ -136,6 +136,30 @@ def load_runtime_paths() -> RuntimePaths:
     return RuntimePaths.load(read_dotfiles=False)
 
 
+class CollectionSettings(DotEnvConfig):
+    """Delimited collection options a strict consumer declares and reads."""
+
+    env_prefix = "COLLECTION_"
+    hosts: list[str] = Field(default_factory=list, drop_empty=True)
+    ports: set[int] = Field(default_factory=set, drop_empty=True)
+    coordinates: tuple[str, ...] = Field(default=(), drop_empty=True)
+
+
+def load_collections() -> CollectionSettings:
+    """The `drop_empty` option is accepted by the declaration surface."""
+    return CollectionSettings.load(read_dotfiles=False)
+
+
+def collection_values(
+    config: CollectionSettings,
+) -> tuple[list[str], set[int], tuple[str, ...]]:
+    """Typed reads keep the declared collection spelling."""
+    assert_type(config.hosts, list[str])
+    assert_type(config.ports, set[int])
+    assert_type(config.coordinates, tuple[str, ...])
+    return config.hosts, config.ports, config.coordinates
+
+
 def runtime_path_values(config: RuntimePaths) -> tuple[Path, list[Path], Path | None, Path]:
     """Typed reads of the values a `Path` field with options exposes."""
     assert_type(config.cache_dir, Path)

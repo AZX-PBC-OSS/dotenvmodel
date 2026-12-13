@@ -213,6 +213,11 @@ class Config(DotEnvConfig):
     tags: list[str] = Field(default_factory=list, separator=";")
     # Environment: TAGS=web;api;backend
     # Result: config.tags == ["web", "api", "backend"]
+
+    # Drop the blank items a leading, trailing, or repeated separator leaves
+    clean_hosts: list[str] = Field(default_factory=list, drop_empty=True)
+    # Environment: CLEAN_HOSTS=localhost,,example.com,
+    # Result: config.clean_hosts == ["localhost", "example.com"]
 ```
 
 **Set**
@@ -351,6 +356,8 @@ class Config(DotEnvConfig):
 config = Config.load()
 assert config.feature_flags == {"new_ui": True, "beta_api": False}
 ```
+
+A delimited collection that receives a JSON array string logs one value-free warning recommending `Json[list]`, since `list[str]` parses `ALLOWED_ROLES=["admin", "user"]` into literal bracket-and-quote items. The warning names the field, its environment variable, the container kind, and the separator — never the value — so it is safe on a sensitive field.
 
 ### Optional Types
 
