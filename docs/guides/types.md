@@ -593,7 +593,7 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     `password` distinguishes an absent password (`None`, e.g. `postgresql://user@localhost/db`) from an explicitly empty one (`""`, e.g. `postgresql://user:@localhost/db`), mirroring `urllib.parse`. An empty password is not a secret: it never appears in `iter_sensitive_values()` and `redact_url_password()` leaves `user:@host` unmasked rather than fabricating `***`.
 
-    `username`, `password`, and the `PostgresDsn.database` name are percent-decoded with `urllib.parse.unquote`: `%40` reads as `@`, `+` stays literal (it only means space in form encoding), double escapes decode once (`%2540` reads as `%40`), and malformed escapes such as `%ZZ` are kept as-is. `username` likewise distinguishes an absent username (`None`) from an explicitly empty one (`""`, e.g. `postgresql://:@localhost/db`). The wire-level forms are untouched: `.parsed.username` and `str(dsn)` keep the raw percent-encoded form, while `repr(dsn)` preserves that encoding and masks the password. `PostgresDsn.database` strips the leading `/` from the path before decoding, so `postgresql://host/%2Fslashdb` reads as `/slashdb`.
+    `username`, `password`, and the `PostgresDsn.database` name are percent-decoded with `urllib.parse.unquote`: `%40` reads as `@`, `+` stays literal (it only means space in form encoding), double escapes decode once (`%2540` reads as `%40`), malformed escapes such as `%ZZ` are kept as-is, and valid hex escapes representing invalid UTF-8 bytes such as `%FF` are replaced with `U+FFFD` under `urllib.parse.unquote`. `username` likewise distinguishes an absent username (`None`) from an explicitly empty one (`""`, e.g. `postgresql://:@localhost/db`). The wire-level forms are untouched: `.parsed.username` and `str(dsn)` keep the raw percent-encoded form, while `repr(dsn)` preserves that encoding and masks the password. `PostgresDsn.database` strips the leading `/` from the path before decoding, so `postgresql://host/%2Fslashdb` reads as `/slashdb`.
 
     `.parsed` is the raw `urllib.parse.ParseResult`. `urllib.parse` treats a `;` in the last path segment as that segment's parameters for `http`, `https`, and the other schemes in `urllib.parse.uses_params`, so for those `.parsed.params` holds the parameters while `.path` stops at the segment: `https://host/v1;a=1` has `.path == "/v1"` and `.parsed.params == "a=1"`. A trailing bare `;` leaves `.parsed.params` empty and is dropped from `.path` as well. For every other scheme, `;` stays in `.path` and `.parsed.params` is `""`. `BaseDsn` exposes no `params` property of its own; read `.parsed.params` when that view matters.
 
@@ -631,7 +631,9 @@ class Config(DotEnvConfig):
 The three knobs are class-level configuration declared as `ClassVar[...]`. A
 subclass may override them with a plain assignment or repeat the parent
 annotation; both type-check, and `default_port` stays `int | None` so a
-`default_port = None` override remains valid.
+`default_port = None` override remains valid (on `PostgresDsn` and `RedisDsn`,
+whose `port` property is typed `int`, setting `default_port = None` falls back
+at runtime to `5432` and `6379` respectively).
 
 Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
 `_validate_authority` for scheme or authority rules beyond the built-ins. A
