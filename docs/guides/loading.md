@@ -104,6 +104,7 @@ The override tree is validated **before any dotfile is read**, so an unknown key
 
 Every instance exposes read-only load state, so callers — and `post_load()` hooks — can tell what was loaded without re-deriving precedence:
 
+- `loaded_with()` reports the resolved `LoadParams` of the load in progress (inside `post_load()`) or of the most recent one, so a hook or a cache accessor reads exactly how this instance was loaded. A section loaded with its root reports the same record as the root, and a `load_from_dict()` instance has none: calling it there raises `RuntimeError`.
 - `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, a successful `reload()`, or `with_overrides()`. A loaded nested section reports its own `True`.
 - `field_sources` — a read-only `Mapping[str, FieldSource]` from each direct leaf field to the layer that supplied its value: `"environ"` (the process environment), `"dotenv"` (the merged `.env` cascade), `"dict"` (`load_from_dict()`), `"override"` (an explicit override), or `"default"` (the field's own default or `default_factory` produced the value, including a blank external value that fell back to it).
 - `field_env_vars`: a read-only `Mapping[str, str | None]` with exactly the same keys, reporting the environment variable name that supplied each field: the matched alias in the winning layer, or `None` when no environment variable name did. That covers `"default"`, `"override"`, and a `load_from_dict()` value matched by the bare Python field name rather than one of the field's aliases. A field declaring `Field(alias=("NEW_KEY", "LEGACY_KEY"))` therefore reports which of the two names won, which is what deprecation logs and migration telemetry need.
@@ -549,7 +550,7 @@ Boolean env vars parse case-insensitively (`true/1/yes/on` vs `false/0/no/off`).
 
 The environment name has one class-level tier above `ENV`: when `env` is `None` and the class sets [`env_selector_var`](#the-env_selector_var-class-setting), that variable's non-empty value is used. It is not a per-call argument, so it does not appear in the table above.
 
-The resolved values are recorded on the instance as a `LoadParams` (returned by `loaded_with()`), and they are exactly what a bare `reload()` repeats.
+The resolved values are recorded on the instance as a `LoadParams` (returned by `loaded_with()`), and they are exactly what a bare `reload()` repeats. The record is installed before `post_load()` runs, so the hook sees the parameters of the load that is running; on `reload()` it sees the new record, and the previous one stays on your instance if the reload fails.
 
 Two paths deliberately deviate from the full tier walk: `reload()` on an instance that has recorded parameters substitutes the recorded values for the env-var tier (see [Reusing Original Parameters](#reusing-original-parameters)), and a warm `cached()` ignores its arguments entirely — it only warns when they resolve differently from the recorded `LoadParams`.
 
@@ -741,6 +742,8 @@ config.reload()  # Uses env="dev", override=True (and every other recorded param
 ```
 
 An instance loaded via `load_from_dict()` has nothing recorded; its `reload()` resolves all six parameters from the tiers.
+
+A nested section records the same parameters as its root, so `config.section.loaded_with()` reports them and a direct `config.section.reload()` replays them even after the working directory or `DOTENV_DIR` changes. That direct reload records the parameters it resolves for that section; the root keeps its own. `load_from_dict()` records nothing on either the root or its sections.
 
 ### Overriding Parameters During Reload
 

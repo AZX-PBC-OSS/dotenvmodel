@@ -683,12 +683,14 @@ def _process_field(
             *, empty: bool = False, existing: DotEnvConfig | None = None
         ) -> _ProcessedField:
             nested = section_cls() if existing is None else existing
-            # Record this section's own override subtree before _load_fields()
-            # runs, so direct nested `reload()` replays it and nested
-            # `post_load()` observes the same load state as the root.
+            # Record this section's own override subtree and the enclosing
+            # load's resolved parameters before _load_fields() runs, so direct
+            # nested `reload()` replays them and nested `post_load()` observes
+            # the same load state as the root.
             nested._load_overrides = (
                 None if empty else record_overrides(section_cls, nested_overrides)
             )
+            nested._load_params = instance._load_params
             _load_fields(
                 nested,
                 {} if empty else env_source,
@@ -1578,9 +1580,12 @@ def _apply_overrides(
             # Activating an inactive optional section materialises a fresh
             # loaded instance from its inherited policies, defaults, and
             # supplied overrides, without touching the source config. Its
-            # `post_load()` already ran inside `_load_fields()`.
+            # `post_load()` runs inside `_load_fields()`, so give it the
+            # enclosing load's parameters first for the same reason a nested
+            # section gets them.
             activated = child_cls()
             activated._load_overrides = record_overrides(child_cls, child_overrides)
+            activated._load_params = instance._load_params
             try:
                 _load_fields(
                     activated,

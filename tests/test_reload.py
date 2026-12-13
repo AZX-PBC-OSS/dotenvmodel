@@ -13,6 +13,7 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    LoadParams,
     MissingFieldError,
     TypeCoercionError,
     UnknownFieldError,
@@ -787,6 +788,188 @@ class TestReloadProvenance:
         assert dict(config.section.field_env_vars) == section_env_vars_before
         assert config.fields_set == frozenset({"value"})
         assert config.section.fields_set == frozenset({"value"})
+
+
+class TestReloadLoadedWith:
+    """post_load() reads the running reload's parameters, and a failed reload keeps the old ones."""
+
+    def test_root_and_nested_hooks_see_the_reloads_new_parameters(self) -> None:
+        seen: dict[str, list[LoadParams]] = {"root": [], "section": []}
+
+        class Section(DotEnvConfig):
+            value: str = Field(default="section")
+
+            def post_load(self) -> None:
+                seen["section"].append(self.loaded_with())
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="root")
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                seen["root"].append(self.loaded_with())
+
+        config = Config.load(env="dev", read_dotfiles=False)
+        first = config.loaded_with()
+
+        config.reload(env="prod", read_environ=False)
+
+        current = config.loaded_with()
+        assert seen["root"][0] is first
+        assert seen["section"][0] is first
+        assert seen["root"][1] is current
+        assert seen["section"][1] is current
+        assert config.section.loaded_with() is current
+        assert current is not first
+        assert current.env == "prod"
+        assert current.read_environ is False
+
+    def test_dict_loaded_instance_exposes_the_new_parameters_after_reload(self) -> None:
+        seen: list[LoadParams | None] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="a")
+
+            def post_load(self) -> None:
+                try:
+                    seen.append(self.loaded_with())
+                except RuntimeError:
+                    # A dict load records nothing, so the hook is written to
+                    # work on both paths.
+                    seen.append(None)
+
+        config = Config.load_from_dict({"VALUE": "from-dict"})
+        assert seen == [None]
+
+        config.reload(env="prod", read_dotfiles=False)
+
+        assert seen[1] is config.loaded_with()
+        assert seen[1] is not None
+        assert seen[1].env == "prod"
+
+    def test_failed_field_validation_keeps_the_previous_load_parameters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "RELOAD_PARAMS_SECTION_"
+            port: int = Field(default=1, le=100)
+
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PARAMS_"
+            value: str = Field(default="x")
+            section: Section = Field(default_factory=Section)
+
+        monkeypatch.setenv("RELOAD_PARAMS_SECTION_PORT", "20")
+        config = Config.load(read_dotfiles=False)
+        params_before = config.loaded_with()
+        section_params_before = config.section.loaded_with()
+        section_before = config.section
+
+        monkeypatch.setenv("RELOAD_PARAMS_SECTION_PORT", "9999")
+        with pytest.raises(ConstraintViolationError):
+            config.reload()
+
+        assert config.loaded_with() is params_before
+        assert config.section is section_before
+        assert config.section.loaded_with() is section_params_before
+
+    def test_failed_root_hook_keeps_the_previous_load_parameters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[LoadParams] = []
+
+        class Section(DotEnvConfig):
+            value: str = Field(default="section")
+
+        class Config(DotEnvConfig):
+            fail: bool = Field(default=False)
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> list[ValidationError] | None:
+                seen.append(self.loaded_with())
+                if self.fail:
+                    return [ValidationError(field_name="fail", value=self.fail, error_msg="bad")]
+                return None
+
+        monkeypatch.delenv("FAIL", raising=False)
+        config = Config.load(read_dotfiles=False)
+        params_before = config.loaded_with()
+        section_before = config.section
+        section_params_before = config.section.loaded_with()
+
+        monkeypatch.setenv("FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload(env="prod")
+
+        # The hook saw the new record, but the live tree kept the old one.
+        assert len(seen) == 2
+        assert seen[1].env == "prod"
+        assert config.loaded_with() is params_before
+        assert config.section is section_before
+        assert config.section.loaded_with() is section_params_before
+
+    def test_failed_nested_hook_keeps_the_previous_load_parameters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "RELOAD_PARAMS_HOOK_SECTION_"
+            fail: bool = Field(default=False)
+
+            def post_load(self) -> list[ValidationError] | None:
+                if self.fail:
+                    return [ValidationError(field_name="fail", value=self.fail, error_msg="bad")]
+                return None
+
+        class Config(DotEnvConfig):
+            env_prefix = "RELOAD_PARAMS_HOOK_ROOT_"
+            section: Section = Field(default_factory=Section)
+
+        monkeypatch.delenv("RELOAD_PARAMS_HOOK_SECTION_FAIL", raising=False)
+        config = Config.load(read_dotfiles=False)
+        params_before = config.loaded_with()
+        section_params_before = config.section.loaded_with()
+
+        monkeypatch.setenv("RELOAD_PARAMS_HOOK_SECTION_FAIL", "true")
+        with pytest.raises(ValidationError, match="bad"):
+            config.reload()
+
+        assert config.loaded_with() is params_before
+        assert config.section.loaded_with() is section_params_before
+
+    def test_direct_nested_reload_replays_the_root_parameters(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Section(DotEnvConfig):
+            env_prefix = "NESTED_RELOAD_"
+            port: int = Field(default=1)
+
+        class Config(DotEnvConfig):
+            env_prefix = "NESTED_RELOAD_ROOT_"
+            section: Section = Field(default_factory=Section)
+
+        env_dir = tmp_path / "envfiles"
+        env_dir.mkdir()
+        dotfile = env_dir / ".env.prod"
+        dotfile.write_text("NESTED_RELOAD_PORT=21\n")
+        monkeypatch.delenv("NESTED_RELOAD_PORT", raising=False)
+
+        config = Config.load(env="prod", env_dir=env_dir, read_environ=False)
+        assert config.section.port == 21
+        params_before = config.loaded_with()
+        assert config.section.loaded_with() is params_before
+
+        # A changed cwd and DOTENV_DIR must not pull the nested reload back to
+        # the ambient tiers: it replays the root's resolved parameters.
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        monkeypatch.setenv("DOTENV_DIR", str(elsewhere))
+        dotfile.write_text("NESTED_RELOAD_PORT=22\n")
+
+        config.section.reload()
+
+        assert config.section.port == 22
+        assert config.section.loaded_with() == params_before
 
 
 class TestReloadAtomicity:

@@ -533,7 +533,7 @@ Semantics:
 - The hook runs **only when every field loaded cleanly** — cross-field checks always see **coerced** values; constraint validation has also been applied unless you loaded with `validate=False` (which skips constraints but still runs the hook). A nested config's hook fires when the nested instance finishes loading, before the parent's hook; its returned errors flatten into the parent's collection. A `ValidationError` or `MultipleValidationErrors` **raised** (rather than returned) by a nested hook is treated the same way — its errors join the parent's collection like nested field failures: a single collected error is re-raised as-is (a solo raised `MultipleValidationErrors` surfaces as its bare member), several aggregate into `MultipleValidationErrors`.
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
 
-Because load state is committed before `post_load()` runs, the hook can also read `self.is_loaded`, `self.fields_set`, `self.field_sources`, and `self.field_env_vars` to tell a value someone configured from one that fell back to its default, and to see which alias supplied it. Provenance records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()`. A nested section's hook sees that section's own leaf-local maps, never the parent's:
+Because load state is committed before `post_load()` runs, the hook can also read `self.is_loaded`, `self.fields_set`, `self.field_sources`, and `self.field_env_vars` to tell a value someone configured from one that fell back to its default, and to see which alias supplied it. `self.loaded_with()` is available for the same reason: it returns the resolved load parameters of the load in progress, on the root and on every nested section, and raises `RuntimeError` for an instance built by `load_from_dict()`. Provenance records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()`. A nested section's hook sees that section's own leaf-local maps, never the parent's:
 
 ```python
 import logging
@@ -554,6 +554,9 @@ class ServiceConfig(DotEnvConfig):
 ```
 
 See [Inspecting Load State and Provenance](loading.md#inspecting-load-state-and-provenance) for the full contract.
+
+!!! tip "One schema, several roles"
+    A hook that has to behave differently per deployment has three idiomatic shapes, none of which needs a context argument passed to `post_load()`: branch on `self.loaded_with().env` (or another recorded setting) inside the hook; declare role-specific settings as an `Optional[NestedConfig]` that only activates when one of its leaves is set; or subclass the config per role and override `post_load()`. A nested section's hook reports the same `LoadParams` as its root, so all three read one resolved record rather than a second source of truth.
 
 !!! warning "Keep secrets out of error messages"
     The library applies sensitive-field redaction to per-field load errors for `SecretStr`, DSN types, collection types holding either, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.

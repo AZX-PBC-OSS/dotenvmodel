@@ -1898,6 +1898,37 @@ class TestProvenanceAndPostLoad:
         assert copy.is_loaded is True
         with pytest.raises(RuntimeError, match="never loaded from the environment"):
             copy.loaded_with()
+        with pytest.raises(RuntimeError, match="never loaded from the environment"):
+            copy.section.loaded_with()
+
+    def test_env_loaded_copy_keeps_the_load_parameters_on_root_and_sections(
+        self,
+    ) -> None:
+        seen: list[LoadParams] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "OVR_PARAMS_SECTION_"
+            value: str = Field(default="default")
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        class Config(DotEnvConfig):
+            env_prefix = "OVR_PARAMS_"
+            name: str = Field(default="root")
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        config = Config.load(env="prod", read_dotfiles=False)
+
+        copy = config.with_overrides(name="copy", section={"value": "changed"})
+
+        assert copy.loaded_with() is config.loaded_with()
+        assert copy.section.loaded_with() is config.loaded_with()
+        assert len(seen) == 4
+        assert all(params is config.loaded_with() for params in seen)
 
     def test_post_load_sees_the_committed_override_provenance(self) -> None:
         class Observed(DotEnvConfig):
@@ -3352,6 +3383,31 @@ class TestOptionalNestedSectionOverrides:
         deactivated.reload(overrides={})
         assert deactivated.metrics is not None
         assert deactivated.metrics.host == "env-metrics"
+
+    def test_activated_optional_section_hook_sees_the_root_load_parameters(self) -> None:
+        seen: list[LoadParams] = []
+
+        class OptSection(DotEnvConfig):
+            env_prefix = "OVR_ACT_PARAMS_OPT_"
+            host: str = Field(default="localhost")
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_ACT_PARAMS_APP_"
+            metrics: OptSection | None = Field(default=None)
+
+        base = App.load(env="prod", read_dotfiles=False)
+        assert base.metrics is None
+
+        activated = base.with_overrides({"metrics": {"host": "otel.prod"}})
+
+        assert activated.metrics is not None
+        assert len(seen) == 1
+        assert seen[0] is base.loaded_with()
+        assert activated.loaded_with() is base.loaded_with()
+        assert activated.metrics.loaded_with() is base.loaded_with()
 
 
 class TestTypedDateTemporalFiniteAndCaseInsensitiveOverrides:
