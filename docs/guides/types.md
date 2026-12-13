@@ -930,6 +930,8 @@ assert config.timeout == timedelta(seconds=30)
 
 Field annotations may be [PEP 695 type aliases](https://docs.python.org/3/reference/compound_stmts.html#type) (`type Port = int`) or `typing_extensions.TypeAliasType` objects. An alias is transparent everywhere the underlying type would be: loading, coercion, constraints, sensitive-value redaction, `describe()`, and `.env.example` generation all see through it.
 
+If an alias cannot be resolved while the class is being defined, its declaration checks run when it resolves at load instead; those load-time declaration failures raise `TypeCoercionError` rather than the class-definition `TypeError`.
+
 ```python
 type Port = int
 type Mode = Literal["fast", "slow"]

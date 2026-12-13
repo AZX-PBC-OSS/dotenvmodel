@@ -9,6 +9,13 @@ LOGGER_NAME = "dotenvmodel"
 # reads the same, whichever kind of sensitive field produced it.
 SENSITIVE_MASK = "**********"
 
+# Diagnostic used when alias-resolution details may contain a sensitive
+# annotation's Literal members or metadata. The alias chain remains available
+# separately on TypeAliasResolutionError.
+SENSITIVE_ALIAS_RESOLUTION_ERROR: Final[str] = (
+    "type alias resolution failed; details were redacted because the field is sensitive"
+)
+
 # The process-environment variables that steer ``load()``'s behavior knobs
 # (explicit argument > env var > default). Every read site names them through
 # these constants, and ``DOTENV_KNOB_VARS`` is the one set a test-isolation

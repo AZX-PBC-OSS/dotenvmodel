@@ -1207,6 +1207,20 @@ class TestFinitenessPolicyEnforcement:
             Config.load_from_dict({"AMOUNT": "Infinity"})
 
     @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_strict_class_policy_rejects_non_finite_on_a_literal_union_arm(self, raw: str) -> None:
+        """The union's Literal sentinels are not numeric, so the policy covers only its scalar arm."""
+
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | Literal["off"] = Field(default="off")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"RATIO": raw})
+
+        assert exc_info.value.constraint == "finite"
+        assert Config.load_from_dict({"RATIO": "off"}).ratio == "off"
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
     def test_field_finite_true_opts_in_under_the_default_policy(self, raw: str) -> None:
         class Config(DotEnvConfig):
             ratio: float = Field(default=1.0, finite=True)
@@ -1224,6 +1238,19 @@ class TestFinitenessPolicyEnforcement:
 
         config = Config.load_from_dict({"RATIO": raw})
 
+        assert not math.isfinite(config.ratio)
+
+    @pytest.mark.parametrize("raw", ["nan", "inf", "-inf"])
+    def test_field_finite_false_opts_a_literal_union_arm_out_of_a_class_policy(
+        self, raw: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            allow_non_finite = False
+            ratio: float | Literal["off"] = Field(default="off", finite=False)
+
+        config = Config.load_from_dict({"RATIO": raw})
+
+        assert isinstance(config.ratio, float)
         assert not math.isfinite(config.ratio)
 
     def test_field_finite_false_opts_a_decimal_out_of_a_strict_class_policy(self) -> None:

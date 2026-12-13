@@ -30,6 +30,9 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
+from dotenvmodel._constants import (
+    SENSITIVE_ALIAS_RESOLUTION_ERROR as _SENSITIVE_ALIAS_RESOLUTION_ERROR,
+)
 from dotenvmodel._declared_members import (
     DisjointLiteralUnion,
     FlattenedLiteralUnion,
@@ -1033,7 +1036,14 @@ def _adopt_override_value(
     try:
         field_type = resolve_type_aliases(field_type)
     except TypeAliasResolutionError as exc:
-        _override_type_error(field_name, value, field_type, field_info, env_var_name, str(exc))
+        _override_type_error(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            _SENSITIVE_ALIAS_RESOLUTION_ERROR if sensitive or field_info.sensitive else str(exc),
+        )
     declared = unwrap_optional(field_type)
     if sensitive is None:
         sensitive = _is_sensitive_field(field_info, field_type)
@@ -1481,23 +1491,24 @@ def _adopt_declared_scalar(
     reject(f"Unsupported type: {declared_name}")
 
 
-def _raise_literal_union_rejection(
+def _raise_declaration_rejection(
     field_name: str,
     field_type: TypeForm[Any],
     env_var_name: str,
-    reason: InvalidLiteralUnionError,
+    reason: Exception,
     *,
     reported_value: Any,
     sensitive: bool,
 ) -> NoReturn:
-    """Reject a load whose declared ``Literal``-bearing union is not loadable.
+    """Reject a load whose declared annotation is not loadable.
 
-    The one place the grammar's :class:`InvalidLiteralUnionError` becomes the
-    load-time `TypeCoercionError`, shared by value coercion and the field
-    pipeline's declaration check so both report the same diagnostic. The caller
-    decides the reported value (already masked when the field is sensitive); a
-    sensitive rejection also detaches its cause, whose analysis text can render
-    declared member values.
+    The one place a declaration-time rejection — the grammar's
+    :class:`InvalidLiteralUnionError`, or a metaclass guard the declaration
+    deferred to load time — becomes the load-time `TypeCoercionError`, shared by
+    value coercion and the field pipeline's declaration checks so every entry
+    point reports the same diagnostic. The caller decides the reported value
+    (already masked when the field is sensitive); a sensitive rejection also
+    detaches its cause, whose analysis text can render declared member values.
     """
     rejection = TypeCoercionError(
         field_name=field_name,
@@ -1586,6 +1597,16 @@ def coerce_value(
     try:
         field_type = resolve_type_aliases(field_type)
     except TypeAliasResolutionError as exc:
+        if sensitive or (field_info is not None and field_info.sensitive):
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE,
+                    error_msg=_SENSITIVE_ALIAS_RESOLUTION_ERROR,
+                    field_type=field_type,
+                    env_var_name=env_var_name,
+                )
+            )
         raise TypeCoercionError(
             field_name=field_name,
             value=_coercion_error_value(value, field_type),
@@ -1602,7 +1623,7 @@ def coerce_value(
             field_type, case_sensitive=case_sensitive, sensitive=sensitive
         )
     except InvalidLiteralUnionError as exc:
-        _raise_literal_union_rejection(
+        _raise_declaration_rejection(
             field_name,
             field_type,
             env_var_name,

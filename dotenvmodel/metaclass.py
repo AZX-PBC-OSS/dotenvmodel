@@ -803,6 +803,89 @@ def _reject_incompatible_literal_union_constraints(
         )
 
 
+# Every declaration guard, in the order they must run: the union grammar first,
+# so the annotations the option guards see are known to be loadable in shape.
+# Class definition and the load path's deferred-declaration check run this same
+# sequence, so the two can never disagree about what a declaration may hold.
+_DECLARATION_GUARDS: Final[
+    tuple[Callable[[str, Mapping[str, tuple[Any, FieldInfo]], set[str]], None], ...]
+] = (
+    _reject_invalid_literal_unions,
+    _reject_mismatched_bound_families,
+    _reject_finite_on_unsupported_types,
+    _reject_unsupported_case_insensitive_fields,
+    _reject_path_options_on_non_path_types,
+    _reject_incompatible_literal_union_constraints,
+)
+
+
+def _deferred_declaration_fields(
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> frozenset[str]:
+    """The own fields whose declaration class definition could not check yet.
+
+    Every guard above skips an annotation whose type aliases cannot be
+    expanded. A PEP 695 alias evaluates its body on first access, so an alias
+    whose names are not bound yet at class creation is tolerated: there is no
+    live type to judge. The load path later resolves that alias for real, which
+    is why the names are recorded here — `_reject_deferred_declaration()` runs
+    the same guards then instead of loading a declaration nothing validated.
+
+    Args:
+        fields: The class's assembled field map.
+        own_fields: Names declared by this class, not inherited.
+
+    Returns:
+        The names of this class's own fields whose annotation raises
+        `TypeAliasResolutionError` now.
+    """
+    deferred: set[str] = set()
+    for field_name in own_fields:
+        try:
+            resolve_type_aliases(fields[field_name][0])
+        except TypeAliasResolutionError:
+            deferred.add(field_name)
+    return frozenset(deferred)
+
+
+def _reject_deferred_declaration(
+    class_name: str,
+    field_name: str,
+    field_type: Any,
+    field_info: FieldInfo,
+) -> None:
+    """Run every declaration guard for one field whose alias resolved late.
+
+    Class definition owns the guards, but it can only check an annotation whose
+    aliases expand at that moment. Once the load path expands a deferred alias,
+    the declaration can be judged — and must be, or a constraint, bound,
+    ``finite`` override, case-insensitive matching, or Path option that class
+    definition rejects on a direct annotation would silently never apply. The
+    call reuses the guard functions themselves, in their established order, over
+    a one-field field map, so both entry points share one definition of a valid
+    declaration.
+
+    Args:
+        class_name: The declaring class's name, for the guards' diagnostics.
+        field_name: The field being checked; it is treated as this class's own
+            field, which is what a deferred declaration is.
+        field_type: The declared annotation; each guard expands it now that the
+            load path could expand it.
+        field_info: The *declared* field metadata, not a policy-resolved
+            snapshot: an unset ``finite`` must stay `None` so the guard only
+            rejects an explicit override.
+
+    Raises:
+        TypeError: If a guard rejects the declaration.
+        ValueError: If two ``Literal`` members collide under ``casefold()``.
+    """
+    fields = {field_name: (field_type, field_info)}
+    own_fields = {field_name}
+    for guard in _DECLARATION_GUARDS:
+        guard(class_name, fields, own_fields)
+
+
 def _get_annotations_from_namespace(
     namespace: dict[str, Any],
     module_globals: dict[str, Any],
@@ -1271,6 +1354,7 @@ class ConfigMeta(type):
     # type checkers. _fields is installed per class in __new__; env_prefix and
     # env_selector_var come from DotEnvConfig or an override.
     _fields: dict[str, tuple[Any, FieldInfo]]
+    _deferred_declaration_fields: frozenset[str]
     env_prefix: ClassVar[str]
     env_selector_var: ClassVar[str | None]
 
@@ -1402,11 +1486,14 @@ class ConfigMeta(type):
                 )
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
-        _reject_invalid_literal_unions(name, fields, own_fields)
-        _reject_mismatched_bound_families(name, fields, own_fields)
-        _reject_finite_on_unsupported_types(name, fields, own_fields)
-        _reject_unsupported_case_insensitive_fields(name, fields, own_fields)
-        _reject_path_options_on_non_path_types(name, fields, own_fields)
-        _reject_incompatible_literal_union_constraints(name, fields, own_fields)
+        # Record what cannot be judged yet before the guards silently skip it,
+        # so the load path can run the same guards on the resolved annotation.
+        # Inherited names ride along: a subclass load must check a declaration
+        # its base could not.
+        cls._deferred_declaration_fields = _deferred_declaration_fields(fields, own_fields).union(
+            *(getattr(base, "_deferred_declaration_fields", frozenset()) for base in bases)
+        )
+        for guard in _DECLARATION_GUARDS:
+            guard(name, fields, own_fields)
 
         return cls

@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 
-from dotenvmodel._schema import FieldSpec
+from dotenvmodel._schema import FieldSpec, resolve_nested_section
 from dotenvmodel._typing import (
     _is_runtime_json,
     is_optional_type,
@@ -45,6 +45,7 @@ from dotenvmodel.describe.formatters import (
 )
 from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.exceptions import TypeAliasResolutionError
+from dotenvmodel.loading import get_field_env_var_names
 from dotenvmodel.validation import _matches_choice, _unwrap_secret
 
 if TYPE_CHECKING:
@@ -224,6 +225,40 @@ class _EnvExampleBlock:
     fields: list[_ReconciledField]
 
 
+def _explicitly_sensitive_env_vars(
+    config_classes: Sequence[type[DotEnvConfig]], *, recursive: bool
+) -> frozenset[str]:
+    """Primary variables whose explicit sensitivity must cover alias failures.
+
+    Reconciliation normally tightens presentation after extraction. An
+    unresolvable alias fails during extraction, before that tightening can
+    happen, so discover the same explicit flags while tolerating field-alias
+    expansion failures. Unresolvable section aliases simply do not lead
+    anywhere in this tolerant walk; the real schema walk still owns their
+    diagnostic.
+    """
+    sensitive: set[str] = set()
+    seen: set[type[DotEnvConfig]] = set()
+
+    def visit(config_cls: type[DotEnvConfig]) -> None:
+        if config_cls in seen:
+            return
+        seen.add(config_cls)
+        for field_name, (field_type, field_info) in config_cls._fields.items():
+            if field_info.sensitive:
+                sensitive.add(
+                    get_field_env_var_names(field_name, field_info, config_cls.env_prefix)[0]
+                )
+            if recursive:
+                section = resolve_nested_section(field_type)
+                if section is not None:
+                    visit(section[0])
+
+    for config_cls in config_classes:
+        visit(config_cls)
+    return frozenset(sensitive)
+
+
 def render_env_example(
     config_classes: Sequence[type[DotEnvConfig]],
     *,
@@ -252,12 +287,14 @@ def render_env_example(
     # One factory cache for the whole document: a default_factory reached
     # through two roots is invoked once, so its two renders agree.
     factory_cache: dict[tuple[type, str], object] = {}
+    redact_alias_env_vars = _explicitly_sensitive_env_vars(config_classes, recursive=recursive)
     blocks = [
         _describe_block(
             config_cls,
             recursive=recursive,
             include_validators=include_validators,
             factory_cache=factory_cache,
+            redact_alias_env_vars=redact_alias_env_vars,
         )
         for config_cls in dict.fromkeys(config_classes)
     ]
@@ -295,6 +332,7 @@ def _describe_block(
     recursive: bool,
     include_validators: bool,
     factory_cache: dict[tuple[type, str], object],
+    redact_alias_env_vars: collections.abc.Container[str],
 ) -> _EnvExampleBlock:
     """Extract one class's leaves exactly as `.env.example` renders them."""
     class_name, prefix, leaves = _describe_class_leaves(
@@ -304,6 +342,7 @@ def _describe_block(
         dotenv=True,
         include_validators=include_validators,
         factory_cache=factory_cache,
+        redact_alias_env_vars=redact_alias_env_vars,
     )
     return _EnvExampleBlock(
         config_cls=config_cls, class_name=class_name, prefix=prefix, leaves=leaves, fields=[]

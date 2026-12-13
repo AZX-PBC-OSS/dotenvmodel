@@ -236,6 +236,17 @@ class TestDisjointLiteralUnionDeclaration:
             field_type
         )
 
+    def test_numeric_enum_value_with_custom_display_rejects_shared_integer_spelling(self) -> None:
+        class DisplayInt(int):
+            def __str__(self) -> str:
+                return "one"
+
+        class Version(Enum):
+            CURRENT = DisplayInt(1)
+
+        with pytest.raises(TypeError, match="cannot be loaded unambiguously"):
+            _declaring_config(int | Literal[Version.CURRENT], Field())
+
     def test_a_sensitive_declaration_never_renders_its_member_values(self) -> None:
         with pytest.raises(TypeError) as exc_info:
             _declaring_config(int | Literal[123456], Field(sensitive=True))
@@ -1031,6 +1042,41 @@ PADDED = " 2025-01-15 "
         assert error.__context__ is None
         assert "2025-01-15" not in str(error)
 
+    @pytest.mark.parametrize("surface", ["load", "direct-coercion", "typed-override"])
+    def test_an_unresolvable_sensitive_alias_does_not_render_literal_members(
+        self, surface: str
+    ) -> None:
+        module = _module_from_source(
+            "tests._unresolvable_sensitive_union",
+            """
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = "int | Literal['hunter2-secret']"
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default=7, sensitive=True)
+""",
+        )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            if surface == "load":
+                module.Config.load_from_dict({})
+            elif surface == "direct-coercion":
+                coerce_value("worker", "7", module.Worker, "WORKER", Field(sensitive=True))
+            else:
+                module.Config.load(
+                    read_dotfiles=False,
+                    read_environ=False,
+                    overrides={"worker": 7},
+                )
+
+        error = exc_info.value
+        assert "hunter2-secret" not in str(error)
+        assert "details were redacted because the field is sensitive" in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
     @pytest.mark.parametrize(
         "declaration",
         ["Literal[FIRST, SECOND]", "Literal[FIRST] | Literal[SECOND]"],
@@ -1058,6 +1104,215 @@ SECOND = "dev"
 
         with pytest.raises(TypeCoercionError, match="indistinguishable"):
             module.Config.load_from_dict({})
+
+    @pytest.mark.parametrize(
+        ("options", "expected"),
+        [
+            ("min_length=2", "cannot carry it"),
+            ("max_length=2", "cannot carry it"),
+            ("min_items=1", "cannot carry it"),
+            ("uuid_version=4", "cannot carry it"),
+            ("require_exists=True", "cannot carry it"),
+            ("finite=True", "not supported for type"),
+            ("require_file=True", "not a supported Path-containing annotation"),
+            ('resolve_relative_to="env_dir"', "not a supported Path-containing annotation"),
+        ],
+    )
+    def test_a_deferred_declaration_is_judged_like_a_direct_one(
+        self, options: str, expected: str
+    ) -> None:
+        """A declaration class definition could not check is checked at load.
+
+        The alias body is only resolvable after the class exists, so every
+        declaration guard skipped this field; a default-only load must still
+        reject exactly what the same options on the direct annotation reject.
+        """
+        module = _module_from_source(
+            "tests._deferred_constraint_union",
+            f"""
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default="auto", {options})
+
+
+Scalar = int
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match=expected):
+            module.Config.load_from_dict({})
+
+    @pytest.mark.parametrize(
+        ("options", "source", "expected"),
+        [
+            ("case_sensitive=False", {"WORKER": "AUTO"}, "auto"),
+            ("ge=0", {"WORKER": "3"}, 3),
+        ],
+        ids=["case-insensitive", "scalar-bound"],
+    )
+    def test_a_deferred_declaration_accepts_what_the_direct_form_accepts(
+        self, options: str, source: dict[str, str], expected: object
+    ) -> None:
+        """The load-time check judges the declaration, not the resolved policy.
+
+        A case-insensitive match on a plain-string sentinel and a bound on the
+        ``int`` arm are both valid declarations, so the deferred form must load
+        them — including under the default class policies, where ``finite``
+        resolves to a real value that no explicit ``Field(finite=...)`` asked
+        for.
+        """
+        module = _module_from_source(
+            "tests._accepted_deferred_union",
+            f"""
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default="auto", {options})
+
+
+Scalar = int
+""",
+        )
+
+        assert module.Config.load_from_dict(source).worker == expected
+
+    def test_a_deferred_declaration_is_checked_on_a_typed_override(self) -> None:
+        """A typed override never reaches the raw-string pipeline's check."""
+        module = _module_from_source(
+            "tests._deferred_constraint_override",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Config(DotEnvConfig):
+    worker: Worker = Field(default="auto", min_length=2)
+
+
+Scalar = int
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match="cannot carry it"):
+            module.Config.load(read_dotfiles=False, read_environ=False, overrides={"worker": 7})
+
+    def test_an_inherited_deferred_declaration_is_checked_on_a_subclass_load(self) -> None:
+        module = _module_from_source(
+            "tests._inherited_deferred_constraint",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Base(DotEnvConfig):
+    worker: Worker = Field(default="auto", min_length=2)
+
+
+class Config(Base):
+    pass
+
+
+Scalar = int
+""",
+        )
+
+        with pytest.raises(TypeCoercionError, match="cannot carry it"):
+            module.Config.load_from_dict({})
+
+    @pytest.mark.parametrize(
+        "surface",
+        ["dict", "environment", "explicit-override"],
+        ids=["dict-inactive", "environment-inactive", "explicitly-deactivated"],
+    )
+    def test_a_deferred_declaration_is_checked_when_its_section_stays_inactive(
+        self, surface: str
+    ) -> None:
+        """An optional section that never activates would hide the defect."""
+        module = _module_from_source(
+            "tests._deferred_constraint_section",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Section(DotEnvConfig):
+    worker: Worker = Field(default="auto", min_length=2, sensitive=True)
+
+
+class Config(DotEnvConfig):
+    section: Section | None = Field(default=None)
+
+
+Scalar = int
+""",
+        )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            if surface == "dict":
+                module.Config.load_from_dict({})
+            else:
+                module.Config.load(
+                    read_dotfiles=False,
+                    read_environ=False,
+                    overrides={"section": None} if surface == "explicit-override" else None,
+                )
+
+        error = exc_info.value
+        assert error.value == SENSITIVE_MASK
+        assert "<sensitive>" in str(error)
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
+    def test_with_overrides_checks_a_deferred_declaration_when_deactivating_a_section(self) -> None:
+        """Clearing a loaded section must not bypass the declaration scan."""
+        module = _module_from_source(
+            "tests._deferred_constraint_copy_section",
+            """
+from typing import Literal
+
+from dotenvmodel import DotEnvConfig, Field
+
+type Worker = Scalar | Literal["auto"]
+
+
+class Section(DotEnvConfig):
+    worker: Worker = Field(default="auto", min_length=2)
+
+
+class Config(DotEnvConfig):
+    section: Section | None = Field(default=None)
+""",
+        )
+        config = module.Config.load(
+            read_dotfiles=False,
+            read_environ=False,
+            overrides={"section": None},
+        )
+        assert config.section is None
+
+        module.__dict__["Scalar"] = int
+        with pytest.raises(TypeCoercionError, match="cannot carry it"):
+            config.with_overrides({"section": None})
 
 
 class TestDisjointLiteralUnionBlankValues:

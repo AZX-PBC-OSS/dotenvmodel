@@ -1541,8 +1541,9 @@ def Field(
             (default) inherits the class-level `allow_non_finite` policy; `True`
             requires a finite value; `False` accepts non-finite values. Declaring
             `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises
-            `ValueError`, and an explicit `finite` on an annotation without a
-            `float`/`Decimal` scalar arm raises `TypeError` when the class is defined.
+            `ValueError`. An explicit `finite` on any other annotation is rejected
+            at class definition when the annotation is resolvable, or at load when
+            a deferred alias resolves.
         resolve_path: Whether to resolve Path values (expanduser + resolve).
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.

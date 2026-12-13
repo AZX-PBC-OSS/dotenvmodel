@@ -23,7 +23,7 @@ from uuid import UUID
 from dotenv import dotenv_values
 from typing_extensions import TypeForm
 
-from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_ALIAS_RESOLUTION_ERROR
 from dotenvmodel._declared_members import (
     _match_enum_member,
     _match_literal_members,
@@ -47,7 +47,11 @@ from dotenvmodel.coercion import (
     is_strip_applicable_type,
     matches_declared_member,
 )
-from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
+from dotenvmodel.exceptions import (
+    TypeAliasResolutionError,
+    TypeCoercionError,
+    _raise_without_context,
+)
 from dotenvmodel.fields import _MISSING, FieldInfo, _format_bound, _validator_name
 from dotenvmodel.loading import _escape_interpolation, interpolate_value
 from dotenvmodel.types import (
@@ -189,6 +193,7 @@ def format_type_name(
     *,
     mask_sensitive_values: bool = False,
     mask_plain_values: bool = False,
+    _redact_alias_errors: bool = True,
 ) -> str:
     """Format a type annotation as a readable string.
 
@@ -204,12 +209,23 @@ def format_type_name(
         str | None -> "str | None"
         LogLevel -> "LogLevel (debug, info, warning, error)"
     """
-    return _format_type_name(
-        field_type,
-        expand_aliases=True,
-        mask_sensitive_values=mask_sensitive_values,
-        mask_plain_values=mask_plain_values,
-    )
+    try:
+        return _format_type_name(
+            field_type,
+            expand_aliases=True,
+            mask_sensitive_values=mask_sensitive_values,
+            mask_plain_values=mask_plain_values,
+        )
+    except TypeAliasResolutionError as exc:
+        if not ((mask_sensitive_values or mask_plain_values) and _redact_alias_errors):
+            raise
+        _raise_without_context(
+            TypeAliasResolutionError(
+                SENSITIVE_ALIAS_RESOLUTION_ERROR,
+                alias_chain=exc.alias_chain,
+                is_cycle=exc.is_cycle,
+            )
+        )
 
 
 def _format_literal_type(
@@ -1763,6 +1779,9 @@ def _describe_leaf(
             spec.field_type,
             mask_sensitive_values=field_info.sensitive,
             mask_plain_values=effective_sensitive,
+            # Preserve the established actionable alias diagnostic when
+            # sensitivity comes only from an unresolved declared type.
+            _redact_alias_errors=field_info.sensitive,
         ),
         required=spec.required,
         default=_format_leaf_default(
@@ -1791,6 +1810,7 @@ def _describe_class_leaves(
     dotenv: bool = False,
     include_validators: bool = True,
     factory_cache: collections.abc.MutableMapping[tuple[type, str], object] | None = None,
+    redact_alias_env_vars: collections.abc.Container[str] = frozenset(),
 ) -> tuple[str, str, list[_DescribedLeaf]]:
     """Extract every rendered leaf of *config_cls* with its declaration.
 
@@ -1815,7 +1835,12 @@ def _describe_class_leaves(
                 factory_cache={} if factory_cache is None else factory_cache,
             ),
         )
-        for spec in leaf_fields(config_cls, recursive=recursive, include_nested_sections=True)
+        for spec in leaf_fields(
+            config_cls,
+            recursive=recursive,
+            include_nested_sections=True,
+            redact_alias_env_vars=redact_alias_env_vars,
+        )
     ]
     return config_cls.__name__, getattr(config_cls, "env_prefix", ""), leaves
 

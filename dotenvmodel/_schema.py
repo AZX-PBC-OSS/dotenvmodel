@@ -40,14 +40,15 @@ from __future__ import annotations
 
 import os
 import types
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, Union, get_args, get_origin
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._constants import SENSITIVE_ALIAS_RESOLUTION_ERROR
 from dotenvmodel._typing import resolve_type_aliases
-from dotenvmodel.exceptions import TypeAliasResolutionError
+from dotenvmodel.exceptions import TypeAliasResolutionError, _raise_without_context
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import get_field_env_var_names
 from dotenvmodel.types import is_field_sensitive
@@ -707,6 +708,7 @@ def leaf_fields(
     recursive: bool = True,
     include_nested_sections: bool = True,
     parent_policies: SectionPolicies | None = None,
+    redact_alias_env_vars: Container[str] = frozenset(),
 ) -> Iterator[FieldSpec]:
     """Yield the leaf fields of *config_cls* in declaration order.
 
@@ -738,6 +740,7 @@ def leaf_fields(
         recursive=recursive,
         include_nested_sections=include_nested_sections,
         parent_policies=parent_policies,
+        redact_alias_env_vars=redact_alias_env_vars,
     )
 
 
@@ -785,6 +788,27 @@ def iter_section_classes(config_cls: type[DotEnvConfig]) -> Iterator[type[DotEnv
     yield from _walk_sections(config_cls, ancestors=(config_cls,), seen=set())
 
 
+def _resolve_schema_field_type(
+    field_type: TypeForm[Any],
+    field_info: FieldInfo,
+    *,
+    reconciled_sensitive: bool = False,
+) -> Any:
+    """Expand a field annotation without exposing sensitive alias details."""
+    try:
+        return resolve_type_aliases(field_type)
+    except TypeAliasResolutionError as exc:
+        if not (field_info.sensitive or reconciled_sensitive):
+            raise
+        _raise_without_context(
+            TypeAliasResolutionError(
+                SENSITIVE_ALIAS_RESOLUTION_ERROR,
+                alias_chain=exc.alias_chain,
+                is_cycle=exc.is_cycle,
+            )
+        )
+
+
 def _walk_sections(
     config_cls: type[DotEnvConfig],
     *,
@@ -794,8 +818,8 @@ def _walk_sections(
     """Yield *config_cls* and its unseen nested sections, depth-first."""
     seen.add(config_cls)
     yield config_cls
-    for field_type, _ in config_cls._fields.values():
-        resolved_type = resolve_type_aliases(field_type)
+    for field_type, field_info in config_cls._fields.values():
+        resolved_type = _resolve_schema_field_type(field_type, field_info)
         section = resolve_nested_section(resolved_type)
         if section is None:
             continue
@@ -903,6 +927,7 @@ def _walk(
     unprefixed_field_names: set[str] | None = None,
     optional_sections: tuple[str, ...] = (),
     parent_policies: SectionPolicies | None = None,
+    redact_alias_env_vars: Container[str] = frozenset(),
 ) -> Iterator[FieldSpec]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
@@ -917,7 +942,14 @@ def _walk(
         ignored_prefixes.update(config_cls.extra_ignored_prefixes)
     policies = resolve_section_policies(config_cls, parent_policies)
     for field_name, (field_type, field_info) in config_cls._fields.items():
-        resolved_type = resolve_type_aliases(field_type)
+        reconciled_sensitive = bool(redact_alias_env_vars) and (
+            get_field_env_var_names(field_name, field_info, prefix)[0] in redact_alias_env_vars
+        )
+        resolved_type = _resolve_schema_field_type(
+            field_type,
+            field_info,
+            reconciled_sensitive=reconciled_sensitive,
+        )
         section = resolve_nested_section(resolved_type)
         if section is not None and recursive:
             section_cls, optional = section
@@ -944,6 +976,7 @@ def _walk(
                 unprefixed_field_names=unprefixed_field_names,
                 optional_sections=next_optional_sections,
                 parent_policies=policies,
+                redact_alias_env_vars=redact_alias_env_vars,
             )
             if optional and field_info.required and not optional_sections:
                 sub_leaves = list(sub_walk)

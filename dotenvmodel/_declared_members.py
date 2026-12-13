@@ -467,7 +467,7 @@ def _wire_spellings(member: Any) -> tuple[str, ...]:
             name for name, candidate in enum_type.__members__.items() if candidate is member
         )
         spellings = (str(member.value), *names)
-        if type(member.value) in (bool, int, float, Decimal):
+        if isinstance(member.value, (bool, int, float, Decimal)):
             try:
                 numeric_value = int(member.value)
                 numeric_match = member.value == numeric_value and enum_type(numeric_value) is member

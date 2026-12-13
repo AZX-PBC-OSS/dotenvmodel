@@ -150,10 +150,10 @@ class Config(DotEnvConfig):
 
 A nested config section inherits the enclosing section's `allow_non_finite` unless the nested class — or a base or mixin between it and `DotEnvConfig` — declares its own, exactly like `strip_strings`, `url_unquote_secrets`, and `interpolate_values`. A per-field `finite` still wins over both.
 
-Declarations are checked when the class is defined, before anything is loaded:
+Declarations are checked as early as their inputs allow: `Field()` validates its own arguments immediately, resolvable annotations are checked when the class is defined, and an alias that resolves only later is checked at load:
 
 - `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises `ValueError`; a bounded numeric field always requires a finite value.
-- Explicit per-field `Field(finite=True)` or `Field(finite=False)` is limited to direct `float` and `Decimal` annotations (and their `Optional`/union forms) — declaring it on `int`, `str`, collections, `Json[T]`, temporal scalars, or nested sections raises `TypeError`.
+- Explicit per-field `Field(finite=True)` or `Field(finite=False)` is limited to `float` and `Decimal` annotations — and their `Optional` forms, unions whose every non-`None` arm is one of them, and [disjoint literal unions](types.md#disjoint-literal-unions) whose scalar arm is one of them (`float | Literal["off"]`) — declaring it on `int`, `str`, collections, `Json[T]`, temporal scalars, or nested sections raises `TypeError`.
 - A non-bool `allow_non_finite` or `finite` raises `TypeError`.
 
 Class-level `allow_non_finite = False` enforces finiteness on any decoded `float` or `Decimal` **root** value — including a non-finite scalar root decoded by bare `Json` or scalar `Json[T]` (for example, `Json[float]` receiving `NaN`). It does **not** recursively walk nested JSON containers (`[NaN]` or `{"a": NaN}` remain accepted as decoded JSON arrays/objects).
