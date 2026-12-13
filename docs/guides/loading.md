@@ -482,6 +482,48 @@ config = AppConfig.load()
 
     The `env_dir` parameter takes precedence over the `DOTENV_DIR` environment variable, which takes precedence over the current working directory.
 
+### Relative `Path` Values and `env_dir`
+
+A `Path` field declares where its relative values anchor. By default they resolve
+against the process working directory, which is what `Path.resolve()` does. A
+field that opts in with `resolve_relative_to="env_dir"` resolves them against
+the load's resolved base directory instead:
+
+```python
+class StorageConfig(DotEnvConfig):
+    cache_dir: Path = Field(resolve_relative_to="env_dir")
+```
+
+```bash
+# /app/config/.env
+CACHE_DIR=cache/models
+```
+
+```python
+config = StorageConfig.load(env_dir=Path("/app/config"))
+assert config.cache_dir == Path("/app/config/cache/models").resolve()
+```
+
+The anchor follows every surface that resolves a field: `load()`, `reload()`
+(including a bare reload that reuses the recorded `env_dir`), `load_field()` /
+`load_field_with_source()`, a layered `load(overrides=...)`, and
+`with_overrides()` on a loaded instance. Each nested section keeps the anchor of
+the load it belongs to.
+
+Three cases deliberately do not follow the anchor:
+
+- Absolute values and `~/` values already name their own location.
+- `load_from_dict()` has no `env_dir` context, so relative paths fall back to the
+  working directory. An instance created that way keeps that fallback for
+  `with_overrides()` too.
+- A supplied `DotenvLayer` is read as a value snapshot, so its own `base_dir` is
+  never used as the anchor. `load_field()` anchors to the `env_dir` it resolved
+  from its arguments or the recorded `LoadParams`.
+
+A Windows value that is drive-relative (`C:folder`) or root-relative (`\folder`)
+is rejected with a `TypeCoercionError`, because where it points depends on a
+current drive that the base directory cannot supply.
+
 ## The `read_dotfiles` Parameter
 
 Set `read_dotfiles=False` to skip the `.env` cascade entirely: no files are probed, no `No .env files found` message is logged, and an unusable `env_dir` does not raise — neither `FileNotFoundError` for a missing directory nor `NotADirectoryError` for a path that isn't one. Fields resolve from the process environment and field defaults only — and `override` has nothing to promote in this mode.

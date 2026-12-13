@@ -357,6 +357,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
         nested_overrides: Mapping[str, object] | None = None,
+        path_base_dir: Path | None,
     ) -> _ProcessedField:
         """Forward to the field pipeline with this module's live interpolator.
 
@@ -388,6 +389,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
             nested_overrides=nested_overrides,
+            path_base_dir=path_base_dir,
         )
 
     @property
@@ -689,6 +691,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             is_root=True,
             root_schema=root_schema,
             overrides=overrides,
+            path_base_dir=params.env_dir,
         )
 
         logger.info(f"{cls.__name__} configuration loaded successfully")
@@ -923,6 +926,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 parent_policies=parent_policies,
                 parent_section_chain=self._parent_section_chain,
                 overrides=applied_overrides,
+                path_base_dir=params.env_dir,
             )
             # Loading, validation, and post_load() all ran against the staging
             # clone, which also carries the staged load state (`_loaded`, both
@@ -989,8 +993,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
           (never unwrapped to plaintext), a `bool` never satisfies an
           `int`/`float`/`Decimal` field, `None` is valid only for an
           `Optional[...]` field, a typed `Path` honours the field's path
-          options (`resolve_path`, `require_exists`, `require_file`,
-          `require_dir`), and parameterized
+          options (`resolve_path`, `resolve_relative_to`, `require_exists`,
+          `require_file`, `require_dir`), and parameterized
           collections (`list`, `set`, `frozenset`, `tuple`, `dict`) are adopted
           element by element into fresh containers — so `list[SecretStr]`
           rejects unwrapped plaintext and the caller cannot mutate the config
@@ -1148,6 +1152,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             expected_children: dict[tuple[int, str], DotEnvConfig] = {
                 (id(parent), field_name): child for parent, field_name, child in cloned_bindings
             }
+            # The copy inherits the source load's `env_dir` so a
+            # `resolve_relative_to="env_dir"` override keeps the anchor its
+            # loaded siblings have. A dict-loaded source recorded none, which
+            # keeps the working-directory fallback.
+            recorded_params = self._load_params
             _apply_overrides(
                 clone,
                 merged,
@@ -1157,6 +1166,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 errors=errors,
                 expected_children=expected_children,
                 is_root=True,
+                path_base_dir=None if recorded_params is None else recorded_params.env_dir,
             )
             # The single boundary for every collected failure: one error keeps
             # its exact type, several aggregate into `MultipleValidationErrors`,
@@ -1251,8 +1261,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # os.environ (see the Note in this method's docstring). No prefix-scope
         # guard here: a dict load's unknown-key candidates are exactly
         # its own keys, never `os.environ`, so strict policies stay bounded
-        # without a prefix.
-        _load_fields(instance, data, validate=validate, read_environ=True, is_root=True)
+        # without a prefix. A dict load has no `env_dir` context, so a
+        # `resolve_relative_to="env_dir"` field keeps its working-directory
+        # fallback.
+        _load_fields(
+            instance,
+            data,
+            validate=validate,
+            read_environ=True,
+            is_root=True,
+            path_base_dir=None,
+        )
         return instance
 
     @classmethod

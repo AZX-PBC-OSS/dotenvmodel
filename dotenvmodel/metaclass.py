@@ -536,24 +536,28 @@ def _reject_path_options_on_non_path_types(
     fields: Mapping[str, tuple[Any, FieldInfo]],
     own_fields: set[str],
 ) -> None:
-    """Fail class definition when a file or directory requirement cannot apply.
+    """Fail class definition when a Path-only option cannot apply.
 
-    ``require_file`` and ``require_dir`` describe a ``Path`` value, so
-    declaring either on an annotation with no reachable ``Path`` would check
-    nothing and silently load. The declaration fails at class definition
-    instead, using the same predicate the loader uses to decide which
-    annotations it finalizes. Runs after forward references resolve, so the
-    annotation checked is the live type ``load()`` uses; inherited fields were
-    already checked against the annotation they were declared with. The
-    original path options (``resolve_path``, ``require_exists``) predate this
-    rule and stay declaration-compatible on every type.
+    ``require_file``, ``require_dir``, and ``resolve_relative_to="env_dir"``
+    all describe a ``Path`` value, so declaring one on an annotation with no
+    reachable ``Path`` would check or anchor nothing and silently load. The
+    declaration fails at class definition instead, using the same predicate
+    the loader uses to decide which annotations it finalizes. Runs after
+    forward references resolve, so the annotation checked is the live type
+    ``load()`` uses; inherited fields were already checked against the
+    annotation they were declared with. The original path options
+    (``resolve_path``, ``require_exists``) predate this rule and stay
+    declaration-compatible on every type.
 
     Raises:
-        TypeError: If a field declares ``require_file`` or ``require_dir`` on
-            an annotation without a supported, reachable ``Path``.
+        TypeError: If a field declares one of those options on an annotation
+            without a supported, reachable ``Path``.
     """
     for field_name, (field_type, field_info) in fields.items():
-        if field_name not in own_fields or not (field_info.require_file or field_info.require_dir):
+        if field_name not in own_fields:
+            continue
+        anchored = field_info.resolve_relative_to != "cwd"
+        if not (field_info.require_file or field_info.require_dir or anchored):
             continue
         try:
             resolved_type = resolve_type_aliases(field_type)
@@ -564,19 +568,21 @@ def _reject_path_options_on_non_path_types(
         if contains_path_type(resolved_type):
             continue
         declared = ", ".join(
-            f"{option}={value!r}"
-            for option, value in (
-                ("require_file", field_info.require_file),
-                ("require_dir", field_info.require_dir),
-            )
-            if value
+            [
+                f"{option}={value!r}"
+                for option, value in (
+                    ("require_file", field_info.require_file),
+                    ("require_dir", field_info.require_dir),
+                )
+                if value
+            ]
+            + ([f"resolve_relative_to={field_info.resolve_relative_to!r}"] if anchored else [])
         )
         rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
         raise TypeError(
             f"{class_name}.{field_name} declares {declared}, but its type "
             f"{rendered_type} is not a supported Path-containing annotation; "
-            "require_file and require_dir apply only to Path, Optional[Path], "
-            "and collections of Path"
+            "these options apply only to Path, Optional[Path], and collections of Path"
         )
 
 

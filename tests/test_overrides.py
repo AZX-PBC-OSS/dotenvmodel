@@ -1313,6 +1313,51 @@ class TestTypedAdoption:
         with pytest.raises(TypeCoercionError, match="does not exist"):
             config.with_overrides(cert=tmp_path / "missing.pem")
 
+    def test_typed_path_override_anchors_to_the_recorded_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("OVR_ENV_DIR_PATH_LOG_DIR=var/base\n")
+
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_ENV_DIR_PATH_"
+            log_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Paths.load(env_dir=tmp_path, read_environ=False)
+
+        copy = config.with_overrides(log_dir=Path("var/override"))
+
+        assert copy.log_dir == (tmp_path / "var/override").resolve()
+
+    def test_typed_nested_collection_override_anchors_to_the_recorded_env_dir(
+        self, tmp_path: Path
+    ) -> None:
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_ENV_DIR_COLLECTION_"
+            groups: dict[str, list[Path]] = Field(
+                default_factory=dict, resolve_relative_to="env_dir"
+            )
+
+        config = Paths.load(env_dir=tmp_path, read_dotfiles=False, read_environ=False)
+        provided = {"logs": [Path("var/override")]}
+
+        copy = config.with_overrides(groups=provided)
+
+        assert copy.groups == {"logs": [(tmp_path / "var/override").resolve()]}
+        assert provided == {"logs": [Path("var/override")]}
+
+    def test_dict_derived_path_override_keeps_the_working_directory_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_DICT_PATH_"
+            log_dir: Path = Field(default=Path("var/base"), resolve_relative_to="env_dir")
+
+        config = Paths.load_from_dict({})
+
+        copy = config.with_overrides(log_dir=Path("var/override"))
+
+        assert copy.log_dir == (tmp_path / "var/override").resolve()
+
     def test_typed_path_collection_override_checks_each_element(self, tmp_path: Path) -> None:
         target = tmp_path / "present.pem"
         target.write_text("pem", encoding="utf-8")

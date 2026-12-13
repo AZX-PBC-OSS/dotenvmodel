@@ -1,4 +1,4 @@
-"""Tests for Path field options and the checks they enforce."""
+"""Tests for Path field options, the checks they enforce, and their anchor."""
 
 import logging
 import os
@@ -8,7 +8,14 @@ from typing import Any
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, SecretStr, ValidatorContext, field_validator
+from dotenvmodel import (
+    DotEnvConfig,
+    DotenvLayer,
+    Field,
+    SecretStr,
+    ValidatorContext,
+    field_validator,
+)
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.exceptions import TypeCoercionError
@@ -787,3 +794,414 @@ class TestRequireDir:
         assert exc_info.value.value == "**********"
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
+
+
+class TestEnvDirRebasing:
+    """`resolve_relative_to="env_dir"` anchors relative paths to the load's env_dir."""
+
+    def test_a_dotfile_value_anchors_to_the_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.data_dir == (tmp_path / "var/data").resolve()
+
+    def test_a_process_value_anchors_without_reading_dotfiles(self, tmp_path: Path) -> None:
+        unread_dir = tmp_path / "not-created"
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_NODOT_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("EDR_NODOT_DATA_DIR", "var/data")
+            # A dotfile-free load never probes env_dir, so it may not exist,
+            # yet it still anchors the relative value there.
+            config = Config.load(env_dir=unread_dir, read_dotfiles=False, read_environ=True)
+
+        assert config.data_dir == (unread_dir / "var/data").resolve()
+
+    def test_a_nested_section_inherits_the_anchor(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_N_SEC_DATA_DIR=var/data\n")
+
+        class Storage(DotEnvConfig):
+            env_prefix = "EDR_N_SEC_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_N_"
+            storage: Storage = Field(default_factory=Storage)
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.storage.data_dir == (tmp_path / "var/data").resolve()
+
+    def test_a_collection_anchors_every_element(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_LIST_DIRS=var/data,var/cache\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_LIST_"
+            dirs: list[Path] = Field(default_factory=list, resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.dirs == [
+            (tmp_path / "var/data").resolve(),
+            (tmp_path / "var/cache").resolve(),
+        ]
+
+    def test_a_typed_before_hook_collection_inherits_the_anchor(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_HOOK_DIRS=ignored\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_HOOK_"
+            dirs: list[Path] = Field(default_factory=list, resolve_relative_to="env_dir")
+
+            @field_validator("dirs", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> list[Path]:
+                return [Path("var/hooked")]
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.dirs == [(tmp_path / "var/hooked").resolve()]
+
+    def test_reload_reanchors_to_the_new_env_dir(self, tmp_path: Path) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        first.mkdir()
+        second.mkdir()
+        (first / ".env").write_text("EDR_RELOAD_DATA_DIR=var/data\n")
+        (second / ".env").write_text("EDR_RELOAD_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_RELOAD_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=first, read_environ=False)
+        assert config.data_dir == (first / "var/data").resolve()
+
+        config.reload(env_dir=second)
+
+        assert config.data_dir == (second / "var/data").resolve()
+
+    def test_a_typed_override_anchors_to_the_recorded_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_OVR_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_OVR_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert (
+            config.with_overrides(data_dir=Path("var/override")).data_dir
+            == (tmp_path / "var/override").resolve()
+        )
+
+    def test_a_string_override_anchors_to_the_recorded_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_SOVR_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_SOVR_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert (
+            config.with_overrides(data_dir="var/override").data_dir
+            == (tmp_path / "var/override").resolve()
+        )
+
+    def test_a_nested_override_anchors_to_the_recorded_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_NOVR_SEC_DATA_DIR=var/data\n")
+
+        class Storage(DotEnvConfig):
+            env_prefix = "EDR_NOVR_SEC_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_NOVR_"
+            storage: Storage = Field(default_factory=Storage)
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        copy = config.with_overrides({"storage": {"data_dir": Path("var/override")}})
+
+        assert copy.storage.data_dir == (tmp_path / "var/override").resolve()
+
+    def test_a_nested_section_override_called_directly_keeps_the_root_anchor(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("EDR_DIRECT_SEC_DATA_DIR=var/base\n")
+
+        class Storage(DotEnvConfig):
+            env_prefix = "EDR_DIRECT_SEC_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DIRECT_"
+            storage: Storage = Field(default_factory=Storage)
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        copy = config.storage.with_overrides(data_dir=Path("var/override"))
+
+        assert copy.data_dir == (tmp_path / "var/override").resolve()
+
+    @pytest.mark.parametrize(
+        "override_value",
+        [pytest.param(Path("var/override"), id="typed"), pytest.param("var/override", id="str")],
+    )
+    def test_a_layered_load_override_anchors_to_the_env_dir(
+        self, tmp_path: Path, override_value: object
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_LOAD_OVR_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(
+            env_dir=tmp_path,
+            read_dotfiles=False,
+            read_environ=False,
+            overrides={"data_dir": override_value},
+        )
+
+        assert config.data_dir == (tmp_path / "var/override").resolve()
+
+    def test_an_activated_optional_section_anchors_to_the_recorded_env_dir(
+        self, tmp_path: Path
+    ) -> None:
+        (tmp_path / ".env").write_text("EDR_ACT_ROOT_NAME=root\n")
+
+        class Audit(DotEnvConfig):
+            env_prefix = "EDR_ACT_AUDIT_"
+            log_dir: Path = Field(default=Path("var/audit"), resolve_relative_to="env_dir")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_ACT_ROOT_"
+            name: str = Field(default="root")
+            audit: Audit | None = Field(default=None)
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+        assert config.audit is None
+
+        copy = config.with_overrides({"audit": {}})
+
+        assert copy.audit is not None
+        assert copy.audit.log_dir == (tmp_path / "var/audit").resolve()
+
+    def test_load_field_anchors_to_the_resolved_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_FIELD_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_FIELD_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        value = Config.load_field("data_dir", env_dir=tmp_path, read_environ=False)
+        from_source, source = Config.load_field_with_source(
+            "data_dir", env_dir=tmp_path, read_environ=False
+        )
+
+        assert value == (tmp_path / "var/data").resolve()
+        assert from_source == value
+        assert source == "dotenv"
+
+    def test_load_field_ignores_a_supplied_layer_base_dir(self, tmp_path: Path) -> None:
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_LAYER_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        layer = DotenvLayer(values={"EDR_LAYER_DATA_DIR": "var/data"}, base_dir=elsewhere, files=())
+
+        value = Config.load_field(
+            "data_dir",
+            env_dir=tmp_path,
+            dotenv_layer=layer,
+            read_environ=False,
+        )
+        from_source, _source = Config.load_field_with_source(
+            "data_dir",
+            env_dir=tmp_path,
+            dotenv_layer=layer,
+            read_environ=False,
+        )
+
+        assert value == (tmp_path / "var/data").resolve()
+        assert from_source == value
+
+    def test_a_dict_load_keeps_the_working_directory_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DICT_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load_from_dict({"EDR_DICT_DATA_DIR": "var/data"})
+
+        assert config.data_dir == (tmp_path / "var/data").resolve()
+
+    def test_a_dict_derived_override_keeps_the_working_directory_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DICT_OVR_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load_from_dict({"EDR_DICT_OVR_DATA_DIR": "var/base"})
+
+        assert (
+            config.with_overrides(data_dir=Path("var/override")).data_dir
+            == (tmp_path / "var/override").resolve()
+        )
+
+    def test_a_tilde_path_ignores_the_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_TILDE_DATA_DIR=~/edr-logs\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_TILDE_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.data_dir == (Path.home() / "edr-logs").resolve()
+
+    def test_an_absolute_path_ignores_the_env_dir(self, tmp_path: Path) -> None:
+        absolute = tmp_path / "absolute/data"
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_ABS_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("EDR_ABS_DATA_DIR", str(absolute))
+            config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.data_dir == absolute.resolve()
+
+    def test_a_typed_default_anchors_to_the_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DEF_"
+            data_dir: Path = Field(default=Path("var/default"), resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.data_dir == (tmp_path / "var/default").resolve()
+
+    def test_a_string_default_anchors_to_the_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_SDEF_"
+            data_dir: Path = Field(default="var/string-default", resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.data_dir == (tmp_path / "var/string-default").resolve()
+
+    def test_a_factory_default_anchors_to_the_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_FDEF_"
+            data_dir: Path = Field(
+                default_factory=lambda: Path("var/factory-default"),
+                resolve_relative_to="env_dir",
+            )
+
+        config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.data_dir == (tmp_path / "var/factory-default").resolve()
+
+    @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+    def test_a_failed_resolution_warns_and_keeps_the_anchored_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, error_type: type[Exception]
+    ) -> None:
+        (tmp_path / ".env").write_text("EDR_FAIL_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_FAIL_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        def fail_resolve(_self: Path) -> Path:
+            raise error_type("resolution refused")
+
+        caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+
+        with pytest.MonkeyPatch.context() as path_failure:
+            path_failure.setattr(Path, "resolve", fail_resolve)
+            config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.data_dir == tmp_path / "var/data"
+        assert "resolution refused" in caplog.text
+
+    @pytest.mark.parametrize("error_type", [OSError, RuntimeError])
+    def test_a_failed_tilde_expansion_warns_and_still_anchors(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, error_type: type[Exception]
+    ) -> None:
+        (tmp_path / ".env").write_text("EDR_EXPAND_DATA_DIR=~/data\n")
+        expected = (tmp_path / "~/data").resolve()
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_EXPAND_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        def fail_expanduser(_self: Path) -> Path:
+            raise error_type("expansion refused")
+
+        caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+
+        with pytest.MonkeyPatch.context() as path_failure:
+            path_failure.setattr(Path, "expanduser", fail_expanduser)
+            config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.data_dir == expected
+        assert "expansion refused" in caplog.text
+
+    def test_a_failed_resolution_masks_a_sensitive_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        secret_dir = tmp_path / "secret-vault"
+        (tmp_path / ".env").write_text("EDR_SECRET_DATA_DIR=secret-vault/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_SECRET_"
+            data_dir: Path = Field(resolve_relative_to="env_dir", sensitive=True)
+
+        def fail_resolve(_self: Path) -> Path:
+            raise OSError(f"resolution refused for {secret_dir}")
+
+        caplog.set_level(logging.WARNING, logger=LOGGER_NAME)
+
+        with pytest.MonkeyPatch.context() as path_failure:
+            path_failure.setattr(Path, "resolve", fail_resolve)
+            config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.data_dir == tmp_path / "secret-vault/data"
+        assert str(secret_dir) not in caplog.text
+        assert str(tmp_path) not in caplog.text
+        assert "resolution refused for" not in caplog.text
+        assert "OSError" in caplog.text
+        assert "**********" in caplog.text
+
+    def test_the_anchor_decides_where_a_required_path_is_checked(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("EDR_CHECK_DATA_DIR=var/present\n")
+        (tmp_path / "var/present").mkdir(parents=True)
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_CHECK_"
+            data_dir: Path = Field(require_dir=True, resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+
+        assert config.data_dir == (tmp_path / "var/present").resolve()
+
+        (tmp_path / ".env").write_text("EDR_CHECK_DATA_DIR=var/missing\n")
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            config.reload()

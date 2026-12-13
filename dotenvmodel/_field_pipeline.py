@@ -24,6 +24,14 @@ This module owns that pipeline:
 - `_optional_section_is_active()` and its leaf helpers decide whether an
   optional nested section has any value of its own to load.
 
+The load's resolved `env_dir` travels beside the other load context as
+`path_base_dir`, so a field that opts in with `resolve_relative_to="env_dir"`
+can anchor its relative `Path` values to the directory the configuration was
+loaded from. It is threaded explicitly rather than read from
+`DotenvLayer.base_dir`: a supplied layer is a value snapshot whose base
+directory may belong to another process, while `LoadParams.env_dir` is this
+load's own resolved answer.
+
 The interpolator is an explicit argument on `_process_field()` and
 `_resolve_default_value()`: `DotEnvConfig._process_field()` passes this
 package's live `interpolate_value`, which keeps
@@ -136,6 +144,8 @@ def _coerce_field_value(
     field_type: TypeForm[Any],
     env_var_name: str,
     field_info: FieldInfo,
+    *,
+    path_base_dir: Path | None,
 ) -> Any:
     """Coerce a raw value, masking any failure for a ``sensitive=True`` field.
 
@@ -150,14 +160,27 @@ def _coerce_field_value(
     a redacted ``SecretStr``, keeps credential-free scheme/host diagnostics for
     built-in DSN types, and uses a generic ``Invalid <Type> value`` diagnostic
     for custom ``BaseDsn`` subclasses.
+
+    Args:
+        field_name: Name of the field
+        value: Raw string value to coerce
+        field_type: Field type annotation
+        env_var_name: Environment variable name for error messages
+        field_info: Field metadata carrying the field's options
+        path_base_dir: The load's resolved ``env_dir``, used by
+            ``resolve_relative_to="env_dir"``
     """
     if not field_info.sensitive or _is_dsn_field(field_type):
-        return coerce_value(field_name, value, field_type, env_var_name, field_info)
+        return coerce_value(
+            field_name, value, field_type, env_var_name, field_info, base_dir=path_base_dir
+        )
 
     result: Any = None
     failed = False
     try:
-        result = coerce_value(field_name, value, field_type, env_var_name, field_info)
+        result = coerce_value(
+            field_name, value, field_type, env_var_name, field_info, base_dir=path_base_dir
+        )
     except TypeCoercionError:
         failed = True
 
@@ -395,6 +418,7 @@ def _resolve_default_value(
     dotenv_layer: DotenvLayer | None,
     read_environ: bool,
     environ: Mapping[str, str] | None = None,
+    path_base_dir: Path | None,
 ) -> tuple[Any, str | None]:
     """Resolve a defaulted field's value: default / factory, interpolation, coercion.
 
@@ -421,6 +445,9 @@ def _resolve_default_value(
     finalize through `_finalize_path()` / `_finalize_default_paths()` so the
     field's path options apply on this path too (unconditionally, even with
     ``validate=False``, matching string coercion and typed override adoption).
+    A relative ``Path`` anchors to *path_base_dir*, the load's resolved
+    ``env_dir``, when the field declares
+    ``resolve_relative_to="env_dir"``.
     The ``"${"`` membership check keeps ordinary defaults off the interpolation
     path entirely;
     resolution re-runs on every load()/reload(), so a changed environment
@@ -440,6 +467,9 @@ def _resolve_default_value(
             single-field lookup mapping, or None for the process environment.
             Read for `${VAR}` references and layered under the dotfile values
             exactly as ``os.environ`` is.
+        path_base_dir: The load's resolved ``env_dir``, forwarded to string
+            coercion and to the typed ``Path`` finalization so a
+            ``resolve_relative_to="env_dir"`` default anchors there too.
 
     Returns:
         The resolved value, plus the unresolved template when the value came
@@ -491,7 +521,14 @@ def _resolve_default_value(
     # typed value, so constraints fire.
     if isinstance(value, str) and unwrap_optional(field_type) is not str:
         if template is None or (field_info.sensitive and not _is_dsn_field(field_type)):
-            value = _coerce_field_value(field_name, value, field_type, env_var_name, field_info)
+            value = _coerce_field_value(
+                field_name,
+                value,
+                field_type,
+                env_var_name,
+                field_info,
+                path_base_dir=path_base_dir,
+            )
         else:
             # Report the template, never the resolved value — even for
             # sensitive types (e.g. BaseDsn subclasses), because prior to
@@ -502,7 +539,14 @@ def _resolve_default_value(
             # ``__context__`` stay ``None`` even during caller error handling.
             coercion_failed = False
             try:
-                value = coerce_value(field_name, value, field_type, env_var_name, field_info)
+                value = coerce_value(
+                    field_name,
+                    value,
+                    field_type,
+                    env_var_name,
+                    field_info,
+                    base_dir=path_base_dir,
+                )
             except TypeCoercionError:
                 coercion_failed = True
             if coercion_failed:
@@ -520,7 +564,14 @@ def _resolve_default_value(
         # the same finalization to scalar Paths and Paths inside collections,
         # exactly once, rebuilding collection containers rather than mutating
         # the declared or factory-returned object.
-        value = _finalize_typed_path_value(field_name, value, field_type, field_info, env_var_name)
+        value = _finalize_typed_path_value(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            path_base_dir=path_base_dir,
+        )
     return value, template
 
 
@@ -547,6 +598,7 @@ def _finalize_default_paths(
     env_var_name: str,
     *,
     sensitive: bool,
+    base_dir: Path | None,
     locator: tuple[str, ...] = (),
 ) -> Any:
     """Finalize the typed ``Path`` leaves of a default or before-hook result.
@@ -576,6 +628,8 @@ def _finalize_default_paths(
         field_info: Field metadata carrying the path options
         env_var_name: Environment variable name for error messages
         sensitive: Whether the owning field must never report a path
+        base_dir: The load's resolved ``env_dir``, forwarded to every leaf so
+            ``resolve_relative_to="env_dir"`` anchors collection elements too
         locator: Position of *value* inside the root value, built up by recursion
 
     Returns:
@@ -594,7 +648,13 @@ def _finalize_default_paths(
             return value
         try:
             return _finalize_path(
-                field_name, value, unwrapped, field_info, env_var_name, sensitive=sensitive
+                field_name,
+                value,
+                unwrapped,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                base_dir=base_dir,
             )
         except TypeCoercionError as exc:
             location = " -> ".join(locator)
@@ -627,6 +687,7 @@ def _finalize_default_paths(
                 field_info,
                 env_var_name,
                 sensitive=sensitive,
+                base_dir=base_dir,
                 locator=(*locator, f"list element at index {index}"),
             )
             for index, item in enumerate(value)
@@ -646,6 +707,7 @@ def _finalize_default_paths(
                 field_info,
                 env_var_name,
                 sensitive=sensitive,
+                base_dir=base_dir,
                 locator=(*locator, f"{origin.__name__} element"),
             )
             for item in value
@@ -668,6 +730,7 @@ def _finalize_default_paths(
                 field_info,
                 env_var_name,
                 sensitive=sensitive,
+                base_dir=base_dir,
                 locator=(*locator, f"tuple element at index {index}"),
             )
             for index, (item, element_type) in enumerate(zip(value, element_types, strict=True))
@@ -685,6 +748,7 @@ def _finalize_default_paths(
                 field_info,
                 env_var_name,
                 sensitive=sensitive,
+                base_dir=base_dir,
                 locator=(*locator, f"dict key at entry {index}"),
             )
             finalized_default[finalized_key] = _finalize_default_paths(
@@ -694,6 +758,7 @@ def _finalize_default_paths(
                 field_info,
                 env_var_name,
                 sensitive=sensitive,
+                base_dir=base_dir,
                 locator=(*locator, f"dict value at entry {index}"),
             )
         return finalized_default
@@ -706,6 +771,8 @@ def _finalize_typed_path_value(
     field_type: TypeForm[Any],
     field_info: FieldInfo,
     env_var_name: str,
+    *,
+    path_base_dir: Path | None,
 ) -> Any:
     """Apply path options to an already-typed default or before-hook result.
 
@@ -713,9 +780,25 @@ def _finalize_typed_path_value(
     the lenient recursive walk, which leaves mismatched author/hook data alone
     and rebuilds only containers on a declared path to a ``Path`` leaf. With
     every path option off, collection identity is preserved.
+
+    Args:
+        field_name: Name of the field (for the diagnostic)
+        value: The typed value being finalized
+        field_type: The field's declared type
+        field_info: Field metadata carrying the path options
+        env_var_name: Environment variable name for error messages
+        path_base_dir: The load's resolved ``env_dir``, used by
+            ``resolve_relative_to="env_dir"``
     """
     if isinstance(value, Path) and unwrap_optional(field_type) is Path:
-        return _finalize_path(field_name, value, field_type, field_info, env_var_name)
+        return _finalize_path(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            base_dir=path_base_dir,
+        )
     if _path_options_are_active(field_info) and _contains_path_resolved(field_type):
         return _finalize_default_paths(
             field_name,
@@ -724,6 +807,7 @@ def _finalize_typed_path_value(
             field_info,
             env_var_name,
             sensitive=_is_sensitive_field(field_info, field_type),
+            base_dir=path_base_dir,
         )
     return value
 
@@ -749,6 +833,7 @@ def _process_field(
     parent_section_chain: tuple[type[DotEnvConfig], ...],
     section_ancestors: tuple[type[DotEnvConfig], ...],
     nested_overrides: Mapping[str, object] | None = None,
+    path_base_dir: Path | None,
 ) -> _ProcessedField:
     """
     Process a single field: handle missing values, coerce, and validate.
@@ -811,6 +896,11 @@ def _process_field(
             fields, forwarded to its `_load_fields()` call. Ignored for a
             leaf field, whose overrides `_load_fields()` has already
             adopted before calling this method.
+        path_base_dir: The load's resolved ``env_dir``, threaded to every
+            coercion and typed-default finalization so a
+            ``resolve_relative_to="env_dir"`` field anchors there, and
+            forwarded unchanged to nested sections. None keeps the working
+            directory as the anchor.
 
     Returns:
         The processed and validated value, plus the `FieldSource` that
@@ -909,6 +999,7 @@ def _process_field(
                 parent_section_chain=(*parent_section_chain, type(instance)),
                 section_ancestors=(*section_ancestors, type(nested)),
                 overrides=None if empty else nested_overrides,
+                path_base_dir=path_base_dir,
             )
             return _ProcessedField(nested, None)
 
@@ -984,6 +1075,7 @@ def _process_field(
             read_environ=read_environ,
             environ=environ,
             interpolate=interpolate,
+            path_base_dir=path_base_dir,
         )
         if _is_unloaded_section_instance(value, section_cls):
             # `default_factory=Section` (or any factory that merely
@@ -1029,6 +1121,7 @@ def _process_field(
             read_environ=read_environ,
             environ=environ,
             interpolate=interpolate,
+            path_base_dir=path_base_dir,
         )
     else:
         # Decorator before-hooks run on the raw external value, ahead of
@@ -1089,7 +1182,12 @@ def _process_field(
             else:
                 try:
                     value = _coerce_field_value(
-                        field_name, raw_value, field_type, env_var_name, field_info
+                        field_name,
+                        raw_value,
+                        field_type,
+                        env_var_name,
+                        field_info,
+                        path_base_dir=path_base_dir,
                     )
                 except TypeCoercionError:
                     # A blank value that matched no Literal/Enum member is
@@ -1106,7 +1204,12 @@ def _process_field(
                 field_name, raw_value, field_type, field_info, env_var_name
             )
             value = _finalize_typed_path_value(
-                field_name, value, field_type, field_info, env_var_name
+                field_name,
+                value,
+                field_type,
+                field_info,
+                env_var_name,
+                path_base_dir=path_base_dir,
             )
 
         # Check if coercion resulted in None for a required field
@@ -1153,6 +1256,7 @@ def _process_field(
                 read_environ=read_environ,
                 environ=environ,
                 interpolate=interpolate,
+                path_base_dir=path_base_dir,
             )
 
     value = _validate_and_apply_hooks(
@@ -1181,6 +1285,7 @@ def _process_override(
     override: bool,
     read_environ: bool,
     section_policies: SectionPolicies,
+    path_base_dir: Path | None,
 ) -> _ProcessedField:
     """Adopt one caller-supplied override for a leaf field.
 
@@ -1216,6 +1321,8 @@ def _process_override(
         read_environ: Whether the process environment backs that
             interpolation, inherited from the enclosing load.
         section_policies: The policies resolved for the owning section.
+        path_base_dir: The load's resolved ``env_dir``, used by
+            ``resolve_relative_to="env_dir"`` on a typed ``Path`` override.
 
     Returns:
         The adopted value and the provenance it records.
@@ -1239,8 +1346,16 @@ def _process_override(
             section_policies=section_policies,
             parent_section_chain=instance._parent_section_chain,
             section_ancestors=(*instance._parent_section_chain, type(instance)),
+            path_base_dir=path_base_dir,
         )
-    adopted = _adopt_override_value(field_name, value, field_type, field_info, env_var_name)
+    adopted = _adopt_override_value(
+        field_name,
+        value,
+        field_type,
+        field_info,
+        env_var_name,
+        base_dir=path_base_dir,
+    )
     adopted = _validate_and_apply_hooks(
         instance, field_name, adopted, field_type, field_info, env_var_name, validate=validate
     )
@@ -1263,6 +1378,7 @@ def _process_overridden_field(
     section_policies: SectionPolicies,
     parent_section_chain: tuple[type[DotEnvConfig], ...],
     section_ancestors: tuple[type[DotEnvConfig], ...],
+    path_base_dir: Path | None,
 ) -> _ProcessedField:
     """Process one field whose value a layered load override supplies.
 
@@ -1281,6 +1397,8 @@ def _process_overridden_field(
         section_policies: The policies resolved for the owning section.
         parent_section_chain: Enclosing section classes, outermost first.
         section_ancestors: Classes on the active nested-section path.
+        path_base_dir: The load's resolved ``env_dir``, used by
+            ``resolve_relative_to="env_dir"``.
 
     Returns:
         The processed value and the provenance it records.
@@ -1319,6 +1437,7 @@ def _process_overridden_field(
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
             nested_overrides=nested_overrides,
+            path_base_dir=path_base_dir,
         )
     return _process_override(
         instance,
@@ -1332,6 +1451,7 @@ def _process_overridden_field(
         override=override,
         read_environ=read_environ,
         section_policies=section_policies,
+        path_base_dir=path_base_dir,
     )
 
 
@@ -1349,6 +1469,7 @@ def _load_fields(
     parent_section_chain: tuple[type[DotEnvConfig], ...] = (),
     section_ancestors: tuple[type[DotEnvConfig], ...] | None = None,
     overrides: Mapping[str, object] | None = None,
+    path_base_dir: Path | None,
 ) -> None:
     """Process all fields from the given source, setting attributes on *instance*.
 
@@ -1403,6 +1524,10 @@ def _load_fields(
             field names; a nested section's entry is a mapping forwarded to
             that section. Already validated by `load()` / `reload()` before
             any dotfile I/O, so an invalid tree never reaches here.
+        path_base_dir: The load's resolved ``env_dir``, threaded to every
+            field so ``resolve_relative_to="env_dir"`` anchors relative
+            ``Path`` values there. None keeps the working directory as the
+            anchor, which is the documented `load_from_dict()` behaviour.
 
     Raises:
         ValidationError: If any field fails validation. Collects all errors
@@ -1462,6 +1587,7 @@ def _load_fields(
                     section_policies=policies,
                     parent_section_chain=parent_section_chain,
                     section_ancestors=section_ancestors,
+                    path_base_dir=path_base_dir,
                 )
             else:
                 raw_source: FieldSource
@@ -1500,6 +1626,7 @@ def _load_fields(
                     section_policies=policies,
                     parent_section_chain=parent_section_chain,
                     section_ancestors=section_ancestors,
+                    path_base_dir=path_base_dir,
                 )
             setattr(instance, field_name, processed.value)
         except ValidationError as e:
@@ -1658,6 +1785,7 @@ def _apply_overrides(
     errors: list[ValidationError],
     expected_children: Mapping[tuple[int, str], DotEnvConfig],
     is_root: bool = False,
+    path_base_dir: Path | None,
     _path_prefix: str = "",
 ) -> bool:
     """Apply one section's override mapping, recursively, collecting failures.
@@ -1694,6 +1822,10 @@ def _apply_overrides(
             on. The root runs `post_load()` even when no override changed
             anything, which is what `with_overrides({})` guarantees; a nested
             section runs it only when its subtree changed.
+        path_base_dir: The source load's resolved ``env_dir`` (None for a
+            dict-loaded instance), threaded to every adopted leaf, to each
+            activated optional section, and to the nested recursion so
+            ``resolve_relative_to="env_dir"`` keeps its anchor.
         _path_prefix: Dotted field path prefix leading to this section, for
             actionable errors when a nested section attribute is missing or
             replaced.
@@ -1743,6 +1875,7 @@ def _apply_overrides(
                 override=False,
                 read_environ=read_environ,
                 section_policies=policies,
+                path_base_dir=path_base_dir,
             )
         except ValidationError as err:
             errors.append(err)
@@ -1806,6 +1939,7 @@ def _apply_overrides(
                     parent_section_chain=(*instance._parent_section_chain, cls),
                     section_ancestors=(*instance._parent_section_chain, cls, child_cls),
                     overrides=child_overrides,
+                    path_base_dir=path_base_dir,
                 )
             except ValidationError as err:
                 errors.append(err)
@@ -1823,6 +1957,7 @@ def _apply_overrides(
             parent_policies=policies,
             errors=errors,
             expected_children=expected_children,
+            path_base_dir=path_base_dir,
             _path_prefix=f"{section_path}.",
         ):
             changed = True

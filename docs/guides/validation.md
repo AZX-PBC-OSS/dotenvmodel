@@ -349,9 +349,9 @@ Config.load_from_dict({"CERTIFICATE": "/var/lib/app", "DATA_DIR": "/var/lib/app"
 | `require_file` | a regular file, or a symlink to one | a directory, a missing path, a broken symlink, a FIFO or socket |
 | `require_dir` | a directory, or a symlink to one | a file, a missing path, a broken symlink |
 
-The checks run whenever a `Path` value is finalized, so they apply on every surface (`load()`, `load_from_dict()`, `reload()`, `with_overrides()`, `load_field()`) and even with `validate=False`. They apply per element when a collection holds `Path`, and to a typed `Path` default or `default_factory` result, not just to values read from the environment. Resolution still runs first when `resolve_path` is `True`, so the check sees the symlink's target.
+The checks run whenever a `Path` value is finalized, so they apply on every surface (`load()`, `load_from_dict()`, `reload()`, `with_overrides()`, `load_field()`) and even with `validate=False`. They apply per element when a collection holds `Path`, and to a typed `Path` default or `default_factory` result, not just to values read from the environment. Resolution still runs first when `resolve_path` is `True`, so the check sees the symlink's target and, for a `resolve_relative_to="env_dir"` field, the path anchored to the load's base directory.
 
-A filesystem error that is not an absent path, such as `PermissionError`, propagates unchanged on a non-sensitive field. On a sensitive field the path is masked and the exception chain is detached, because the path itself may be the secret. Declaring `require_file` or `require_dir` on an unsupported annotation raises `TypeError` when the class is defined. See [Path Options](fields.md#path-options) for the declaration rules.
+A filesystem error that is not an absent path, such as `PermissionError`, propagates unchanged on a non-sensitive field. On a sensitive field the path is masked and the exception chain is detached, because the path itself may be the secret. Declaring `require_file`, `require_dir`, or `resolve_relative_to="env_dir"` on an unsupported annotation raises `TypeError` when the class is defined. See [Path Options](fields.md#path-options) for the declaration rules.
 
 ---
 

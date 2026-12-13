@@ -1096,6 +1096,23 @@ class TestPathOptionDeclaration:
         with pytest.raises(ValueError, match="require_file and require_dir cannot both be True"):
             Field(require_file=True, require_dir=True)
 
+    @pytest.mark.parametrize("value", [1, 0, None, ["env_dir"]], ids=repr)
+    def test_non_string_relative_anchor_is_rejected(self, value: Any) -> None:
+        with pytest.raises(TypeError, match="resolve_relative_to must be str"):
+            Field(resolve_relative_to=value)
+
+    @pytest.mark.parametrize("value", ["envdir", "ENV_DIR", "", "cwd "])
+    def test_unknown_relative_anchor_is_rejected(self, value: Any) -> None:
+        with pytest.raises(ValueError, match="resolve_relative_to must be 'cwd' or 'env_dir'"):
+            Field(resolve_relative_to=value)
+
+    def test_env_dir_anchor_requires_resolution(self) -> None:
+        with pytest.raises(ValueError, match="resolve_relative_to='env_dir' requires"):
+            Field(resolve_path=False, resolve_relative_to="env_dir")
+
+    def test_working_directory_anchor_may_skip_resolution(self) -> None:
+        assert Field(resolve_path=False, resolve_relative_to="cwd").resolve_relative_to == "cwd"
+
     @pytest.mark.parametrize("option", ["require_file", "require_dir"])
     @pytest.mark.parametrize(
         "field_type",
@@ -1196,6 +1213,37 @@ class TestPathOptionDeclaration:
 
             class Config(DotEnvConfig):
                 value: "list[str]" = Field(require_file=True)
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            Path,
+            Path | None,
+            list[Path],
+            tuple[Path, Path],
+            dict[Path, str],
+            RequiredFilePath,
+        ],
+        ids=[
+            "path",
+            "optional-path",
+            "list",
+            "fixed-tuple",
+            "dict-key",
+            "alias",
+        ],
+    )
+    def test_path_holding_annotations_accept_the_env_dir_anchor(self, field_type: Any) -> None:
+        _config_class(field_type, Field(resolve_relative_to="env_dir"))
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [str, int, Any, list[str], tuple[()], Path | str, Literal["a"], _StampPath],
+        ids=["str", "int", "any", "list-str", "empty-tuple", "union", "literal", "subclass"],
+    )
+    def test_annotations_without_a_path_reject_the_env_dir_anchor(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation"):
+            _config_class(field_type, Field(resolve_relative_to="env_dir"))
 
     def test_declaration_tolerates_an_alias_it_cannot_expand(self) -> None:
         """A cyclic alias is a load-time error, not a class-definition one."""

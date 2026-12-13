@@ -59,6 +59,7 @@ class Config(DotEnvConfig):
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
 | `require_file` | `bool` | Whether a `Path` field must point to a regular file (or a symlink to one). Implies `require_exists`. Default: `False`. |
 | `require_dir` | `bool` | Whether a `Path` field must point to a directory (or a symlink to one). Implies `require_exists`; cannot be combined with `require_file`. Default: `False`. |
+| `resolve_relative_to` | `"cwd"` or `"env_dir"` | The directory a relative `Path` value anchors to: the working directory (default) or the load's resolved `env_dir`. Requires `resolve_path=True`. |
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
@@ -461,7 +462,7 @@ A non-matching `Literal` value still raises `TypeCoercionError`: `validate=False
 
 ## Path Options
 
-Four parameters control `Path` field behavior:
+Five parameters control `Path` field behavior:
 
 ```python
 from pathlib import Path
@@ -485,7 +486,18 @@ class Config(DotEnvConfig):
 
     # Require a directory: files and missing paths are rejected
     data_dir: Path = Field(require_dir=True)
+
+    # Anchor relative values to the load's env_dir instead of the cwd
+    cache_dir: Path = Field(resolve_relative_to="env_dir")
 ```
+
+`resolve_relative_to="env_dir"` is for applications that load configuration
+from another directory: `./output` then means `<env_dir>/output` rather than
+`<cwd>/output`. Absolute and `~/` values are unaffected, a load with no `env_dir`
+context such as `load_from_dict()` falls back to the working directory, and the
+option requires `resolve_path=True`. See
+[Relative `Path` Values and `env_dir`](loading.md#relative-path-values-and-env_dir)
+for the surfaces it applies to.
 
 `require_file` and `require_dir` imply `require_exists`, accept symlinks that
 point at the required kind, and cannot be combined with each other. They apply
@@ -508,11 +520,12 @@ class Config(DotEnvConfig):
 ```
 
 The checks run on every surface, including `validate=False`. Declaring
-`require_file` or `require_dir` on an unsupported annotation (for example
-`str`, a bare `list`, or a `Path | str` union) raises `TypeError` when the
-class is defined, because the option could never apply. `resolve_path` and
-`require_exists` predate that check and stay declaration-compatible on any
-type. See [Path Checks](validation.md#path-checks) for the failure rules.
+`require_file`, `require_dir`, or `resolve_relative_to="env_dir"` on an
+unsupported annotation (for example `str`, a bare `list`, or a `Path | str`
+union) raises `TypeError` when the class is defined, because the option could
+never apply. `resolve_path` and `require_exists` predate that check and stay
+declaration-compatible on any type. See
+[Path Checks](validation.md#path-checks) for the failure rules.
 
 ---
 

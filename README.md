@@ -175,6 +175,9 @@ class Config(DotEnvConfig):
     # Require a regular file or a directory:
     certificate: Path = Field(require_file=True)
     data_dir: Path = Field(require_dir=True)
+
+    # Anchor relative values to the load's env_dir rather than the cwd:
+    cache_dir: Path = Field(resolve_relative_to="env_dir")
 ```
 
 ### Collection Types

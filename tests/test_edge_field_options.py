@@ -508,6 +508,11 @@ class TestPathOptionMetadata:
         assert Field(resolve_path=False) != Field()
         assert Field(require_exists=True) != Field()
         assert Field(require_file=True) != Field(require_dir=True)
+        assert Field(resolve_relative_to="env_dir") == Field(resolve_relative_to="env_dir")
+        assert Field(resolve_relative_to="env_dir") != Field()
+
+    def test_repr_names_the_env_dir_anchor(self) -> None:
+        assert "resolve_relative_to='env_dir'" in repr(Field(resolve_relative_to="env_dir"))
 
     def test_repr_lists_every_non_default_path_option(self) -> None:
         rendered = repr(Field(resolve_path=False, require_exists=True))
@@ -528,3 +533,4 @@ class TestPathOptionMetadata:
         assert "require_exists" not in rendered
         assert "require_file" not in rendered
         assert "require_dir" not in rendered
+        assert "resolve_relative_to" not in rendered

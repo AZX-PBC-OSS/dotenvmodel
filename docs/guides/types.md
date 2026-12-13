@@ -100,17 +100,31 @@ For the complete API reference, see [Types API](../api-reference/types.md).
         # The path must exist, and must be a regular file or a directory
         certificate: Path = Field(require_file=True)
         data_dir: Path = Field(require_dir=True)
+
+        # A relative value resolves against the load's env_dir, not the cwd
+        cache_dir: Path = Field(resolve_relative_to="env_dir")
     ```
 
     ```bash
     # .env
     CONFIG_PATH=/opt/myapp/config
+    CACHE_DIR=cache/models
     ```
 
     ```python
-    config = Config.load()
+    config = Config.load(env_dir="/srv/app/config")
     assert config.config_path == Path("/opt/myapp/config").resolve()
+    assert config.cache_dir == Path("/srv/app/config/cache/models").resolve()
     ```
+
+    `resolve_relative_to="env_dir"` keeps a relative value meaningful when the
+    process runs from a different working directory than the one the
+    configuration was written for. Absolute paths and `~/` paths are unaffected,
+    because both already name their own location. A load with no `env_dir`
+    context, such as `load_from_dict()`, falls back to the working directory. On
+    Windows, a value that is drive-relative (`C:folder`) or root-relative
+    (`\folder`) is rejected, because its location depends on a current drive the
+    base directory cannot supply.
 
     `require_file` and `require_dir` imply `require_exists`, accept symlinks that
     point at the required kind, and reject missing paths, the wrong kind, and

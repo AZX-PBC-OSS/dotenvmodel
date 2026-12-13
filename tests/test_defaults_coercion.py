@@ -20,6 +20,7 @@ import pickle
 import traceback
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -717,3 +718,158 @@ class TestTypedPathCollectionDefaults:
             log_dirs: list[Path] = Field(default_factory=lambda: shared)
 
         assert Config.load_from_dict({}).log_dirs is shared
+
+    def test_collection_default_anchors_each_element_to_the_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DEF_LIST_"
+            log_dirs: list[Path] = Field(
+                default=[Path("var/logs"), Path("var/cache")],
+                resolve_relative_to="env_dir",
+            )
+
+        config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.log_dirs == [
+            (tmp_path / "var/logs").resolve(),
+            (tmp_path / "var/cache").resolve(),
+        ]
+
+    def test_string_collection_default_anchors_to_the_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DEF_STR_"
+            log_dirs: list[Path] = Field(
+                default="var/logs,var/cache", resolve_relative_to="env_dir"
+            )
+
+        config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.log_dirs == [
+            (tmp_path / "var/logs").resolve(),
+            (tmp_path / "var/cache").resolve(),
+        ]
+
+    def test_a_shared_literal_default_resolves_independently_per_env_dir(
+        self, tmp_path: Path
+    ) -> None:
+        declared = [Path("var/logs")]
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DEF_SHARED_"
+            log_dirs: list[Path] = Field(default=declared, resolve_relative_to="env_dir")
+
+        first = Config.load(env_dir=tmp_path / "one", read_dotfiles=False)
+        second = Config.load(env_dir=tmp_path / "two", read_dotfiles=False)
+
+        assert first.log_dirs == [(tmp_path / "one/var/logs").resolve()]
+        assert second.log_dirs == [(tmp_path / "two/var/logs").resolve()]
+        assert declared == [Path("var/logs")]
+
+    def test_a_shared_factory_container_resolves_independently_per_env_dir(
+        self, tmp_path: Path
+    ) -> None:
+        shared: list[Path] = [Path("var/logs")]
+
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DEF_FACTORY_"
+            log_dirs: list[Path] = Field(
+                default_factory=lambda: shared, resolve_relative_to="env_dir"
+            )
+
+        first = Config.load(env_dir=tmp_path / "one", read_dotfiles=False)
+        second = Config.load(env_dir=tmp_path / "two", read_dotfiles=False)
+
+        assert first.log_dirs == [(tmp_path / "one/var/logs").resolve()]
+        assert second.log_dirs == [(tmp_path / "two/var/logs").resolve()]
+        assert shared == [Path("var/logs")]
+
+    def test_a_nested_collection_default_anchors_to_the_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "EDR_DEF_NESTED_"
+            groups: dict[str, list[Path]] = Field(
+                default={"logs": [Path("var/logs")]}, resolve_relative_to="env_dir"
+            )
+
+        config = Config.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.groups == {"logs": [(tmp_path / "var/logs").resolve()]}
+
+    @pytest.mark.parametrize(
+        ("field_type", "default_value", "shape"),
+        [
+            pytest.param(set[Path], {Path("var/logs")}, "set", id="set"),
+            pytest.param(
+                frozenset[Path], frozenset({Path("var/logs")}), "frozenset", id="frozenset"
+            ),
+            pytest.param(tuple[Path, ...], (Path("var/logs"),), "tuple", id="variadic-tuple"),
+            pytest.param(
+                tuple[Path, str], (Path("var/logs"), "raw"), "fixed-tuple", id="fixed-tuple"
+            ),
+            pytest.param(dict[Path, str], {Path("var/logs"): "value"}, "dict-key", id="dict-key"),
+        ],
+    )
+    def test_each_collection_default_shape_anchors_to_the_env_dir(
+        self, tmp_path: Path, field_type: Any, default_value: Any, shape: str
+    ) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "env_prefix": "EDR_DEF_SHAPES_",
+                "__annotations__": {"value": field_type},
+                "value": Field(default=default_value, resolve_relative_to="env_dir"),
+            },
+        )
+        anchored = (tmp_path / "var/logs").resolve()
+
+        config: Any = config_cls.load(env_dir=tmp_path, read_dotfiles=False, read_environ=False)
+
+        assert (
+            config.value
+            == {
+                "set": {anchored},
+                "frozenset": frozenset({anchored}),
+                "tuple": (anchored,),
+                "fixed-tuple": (anchored, "raw"),
+                "dict-key": {anchored: "value"},
+            }[shape]
+        )
+        assert (
+            default_value
+            == {
+                "set": {Path("var/logs")},
+                "frozenset": frozenset({Path("var/logs")}),
+                "tuple": (Path("var/logs"),),
+                "fixed-tuple": (Path("var/logs"), "raw"),
+                "dict-key": {Path("var/logs"): "value"},
+            }[shape]
+        )
+
+    @pytest.mark.parametrize(
+        ("field_type", "default_value"),
+        [
+            pytest.param(set[Path], [Path("var/a")], id="list-for-set"),
+            pytest.param(frozenset[Path], {Path("var/a")}, id="set-for-frozenset"),
+            pytest.param(tuple[Path, ...], [Path("var/a")], id="list-for-tuple"),
+            pytest.param(tuple[Path, Path], (Path("var/a"),), id="short-fixed-tuple"),
+            pytest.param(dict[str, Path], [("a", Path("var/a"))], id="list-for-dict"),
+        ],
+    )
+    def test_a_default_with_a_mismatched_container_shape_passes_through(
+        self, tmp_path: Path, field_type: Any, default_value: Any
+    ) -> None:
+        """Author-supplied data is lenient: a shape the annotation cannot hold loads as is."""
+        # The annotation is a test parameter, so the class is built from it
+        # directly instead of writing a type expression pyright cannot read.
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "env_prefix": "EDR_DEF_SHAPE_",
+                "__annotations__": {"value": field_type},
+                "value": Field(default=default_value, resolve_relative_to="env_dir"),
+            },
+        )
+
+        config: Any = config_cls.load(env_dir=tmp_path, read_dotfiles=False)
+
+        assert config.value == default_value
