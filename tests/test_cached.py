@@ -11,6 +11,7 @@ from typing import assert_type
 
 import pytest
 
+import dotenvmodel.caching
 from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
@@ -482,46 +483,90 @@ class TestCached:
         assert len(disagreeing) == 1
 
     def test_thread_safety_concurrent_first_access(self, monkeypatch) -> None:
-        """Concurrent first callers all receive the same single instance."""
-        import time
+        """Concurrent first callers all receive the same single instance.
+
+        Deterministic rather than sleep-widened: the winning load is held open
+        until all 8 workers have observed a cold cache, so the exclusion the
+        module lock provides is exercised by construction, not by timing. A
+        missing lock (two loaders) or a missing inner double-check releases the
+        gate immediately so the test fails on the assertions below instead of
+        stalling to a timeout.
+        """
 
         class Config(DotEnvConfig):
             value: str = Field()
 
         monkeypatch.setenv("VALUE", "threaded")
 
+        worker_count = 8
+        all_cold = threading.Event()
         load_count = 0
         count_lock = threading.Lock()
+        cold_threads: set[int] = set()
+        cold_lock = threading.Lock()
+        errors: list[BaseException] = []
+        results: list[DotEnvConfig] = []
+
+        original_get_cached = dotenvmodel.caching.get_cached
         original_load = Config.load
 
-        def slow_load(*args, **kwargs):
+        def observing_get_cached(cls):
+            """Record each distinct thread that sees *cls*'s cache still cold."""
+            instance = original_get_cached(cls)
+            if cls is Config and instance is None:
+                with cold_lock:
+                    cold_threads.add(threading.get_ident())
+                    if len(cold_threads) == worker_count:
+                        all_cold.set()
+            return instance
+
+        def counting_load(*args, **kwargs):
             nonlocal load_count
-            time.sleep(0.05)  # Make the race window wide.
             with count_lock:
                 load_count += 1
+                if load_count > 1:
+                    # A second loader means the lock is not excluding; open
+                    # the gate so the run fails fast on load_count below.
+                    all_cold.set()
+            assert all_cold.wait(timeout=5), (
+                "timed out waiting for dotenvmodel.caching.get_cached cold-cache observers"
+            )
             return original_load(*args, **kwargs)
 
-        monkeypatch.setattr(Config, "load", slow_load)
+        monkeypatch.setattr(dotenvmodel.caching, "get_cached", observing_get_cached)
+        monkeypatch.setattr(Config, "load", counting_load)
 
-        results: list[DotEnvConfig] = []
-        results_lock = threading.Lock()
-        barrier = threading.Barrier(8)
+        barrier = threading.Barrier(worker_count)
 
-        def worker():
-            barrier.wait()  # Line up all threads.
-            instance = Config.cached()
-            with results_lock:
-                results.append(instance)
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=5)
+                instance = Config.cached()
+                with cold_lock:
+                    results.append(instance)
+            except BaseException as exc:  # surfaced in the assertions below
+                with cold_lock:
+                    errors.append(exc)
+                all_cold.set()
 
-        threads = [threading.Thread(target=worker) for _ in range(8)]
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(worker_count)]
         for t in threads:
             t.start()
-        for t in threads:
-            t.join()
+        try:
+            assert all_cold.wait(timeout=5), (
+                f"not all {worker_count} workers observed a cold cache via "
+                "dotenvmodel.caching.get_cached before the load completed"
+            )
+        finally:
+            all_cold.set()
+            for t in threads:
+                t.join(timeout=10)
 
-        assert len(results) == 8
+        assert not errors
+        assert not any(t.is_alive() for t in threads), "a worker is still running"
+        assert len(results) == worker_count
         first_instance = results[0]
-        assert all(r is first_instance for r in results)
+        assert all(instance is first_instance for instance in results)
         assert load_count == 1
 
     def test_failed_first_load_unwinds_and_retry_succeeds(self, monkeypatch) -> None:
@@ -1056,8 +1101,8 @@ class TestHookReentrancy:
     def test_nested_config_field_hook_reentrancy_raises(self, monkeypatch) -> None:
         """A nested config field's own post_load() calling its own cached() raises RuntimeError.
 
-        Nested DotEnvConfig fields load via _process_field -> nested
-        ._load_fields(), which does NOT mark the nested class in the loading
+        Nested DotEnvConfig fields load via _process_field() ->
+        _field_pipeline._load_fields(), which does NOT mark the nested class in the loading
         set, so the first B.cached() call from B's post_load() starts a fresh
         full load of B; that recursive load's hook calls B.cached() again and
         collapses onto the now-marked B, raising. The RuntimeError propagates

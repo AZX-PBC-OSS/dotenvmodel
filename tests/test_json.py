@@ -156,6 +156,18 @@ class TestJsonType:
 
         assert "Expected JSON array (list)" in str(exc_info.value)
 
+    def test_json_parameterized_containers_only_validate_root_shape(self) -> None:
+        """Parameterized Json containers leave their element values unchecked."""
+
+        class Config(DotEnvConfig):
+            settings: Json[dict[str, int]] = Field()
+            roles: Json[list[str]] = Field()
+
+        config = Config.load_from_dict({"SETTINGS": '{"timeout": "thirty"}', "ROLES": "[1, true]"})
+
+        assert config.settings == {"timeout": "thirty"}
+        assert config.roles == [1, True]
+
     def test_json_with_default(self) -> None:
         """Test JSON field with default value."""
 

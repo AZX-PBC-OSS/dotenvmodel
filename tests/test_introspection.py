@@ -535,7 +535,7 @@ class TestDescribeFields:
             value: str = Field(
                 default="x",
                 # Loose hook signature: only its name reaches the constraints row.
-                validator=my_check,  # type: ignore[arg-type]
+                validator=my_check,
             )
 
         (with_validators,) = Config.describe_fields()

@@ -1,9 +1,11 @@
 """Basic tests for dotenvmodel."""
 
 import math
+import subprocess
 import sys
 import typing
 from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, ClassVar, Final, ForwardRef, Literal
 
@@ -929,6 +931,44 @@ class TestFieldTypeAnnotationFidelity:
 
         assert typing.get_args(field_type) == ("fast", "slow")
         assert Config.load_from_dict({"MODE": "slow"}).mode == "slow"
+
+
+class TestInternalModuleImports:
+    @pytest.mark.parametrize(
+        "module_name",
+        [
+            "dotenvmodel._hooks",
+            "dotenvmodel._extra_policy",
+            "dotenvmodel._staging",
+            "dotenvmodel._field_pipeline",
+            "dotenvmodel._single_field",
+        ],
+        ids=["hooks", "extra-policy", "staging", "field-pipeline", "single-field"],
+    )
+    def test_import_does_not_load_config_at_runtime(self, module_name: str) -> None:
+        """Each extracted module imports independently of the config facade."""
+        package_dir = Path(__file__).resolve().parents[1] / "dotenvmodel"
+        script = """
+import importlib
+import sys
+import types
+
+package = types.ModuleType("dotenvmodel")
+package.__path__ = [sys.argv[2]]
+sys.modules["dotenvmodel"] = package
+importlib.import_module(sys.argv[1])
+assert "dotenvmodel.config" not in sys.modules
+"""
+
+        result = subprocess.run(
+            [sys.executable, "-c", script, module_name, str(package_dir)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr or result.stdout
 
 
 if sys.version_info >= (3, 13):

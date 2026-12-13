@@ -306,6 +306,28 @@ class TestCascadeParity:
             "INFO"
         )
 
+    def test_single_field_reads_the_live_config_dotfile_reader(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import dotenvmodel.config as config_module
+
+        monkeypatch.delenv("LF_LOG_LEVEL", raising=False)
+
+        def first_reader(*, params: LoadParams) -> DotenvLayer:
+            return DotenvLayer(values={"LF_LOG_LEVEL": "first"}, base_dir=params.env_dir, files=())
+
+        def second_reader(*, params: LoadParams) -> DotenvLayer:
+            return DotenvLayer(values={"LF_LOG_LEVEL": "second"}, base_dir=params.env_dir, files=())
+
+        monkeypatch.setattr(config_module, "read_env_files", first_reader)
+        assert App.load_field("log_level", env_dir=tmp_path, read_environ=False) == "first"
+
+        monkeypatch.setattr(config_module, "read_env_files", second_reader)
+        assert App.load_field_with_source("log_level", env_dir=tmp_path, read_environ=False) == (
+            "second",
+            "dotenv",
+        )
+
 
 class TestIsolationFromWholeConfigLoading:
     """Loading one field never drags in the rest of the config's work."""

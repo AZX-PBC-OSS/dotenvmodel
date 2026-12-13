@@ -142,6 +142,22 @@ def resolve_section_policies(
     )
 
 
+def _resolve_parent_policies(
+    chain: tuple[type[DotEnvConfig], ...],
+) -> SectionPolicies | None:
+    """Fold section policies across an ancestor class chain, outermost first.
+
+    Returns ``None`` when *chain* is empty (a root or standalone instance).
+    Re-folding on ``reload()`` rather than replaying a cached snapshot ensures
+    direct nested reloads observe class-level policy changes on any ancestor,
+    matching a root reload.
+    """
+    policies: SectionPolicies | None = None
+    for ancestor in chain:
+        policies = resolve_section_policies(ancestor, policies)
+    return policies
+
+
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class FieldSpec:
     """One env-var-bearing field, flattened out of a configuration schema.

@@ -2150,7 +2150,7 @@ class TestEnvExampleFormattingControls:
             return value
 
         class Config(DotEnvConfig):
-            port: int = Field(default=8000, ge=1, validator=positive)  # type: ignore[arg-type]
+            port: int = Field(default=8000, ge=1, validator=positive)
 
         documented = Config.generate_env_example(line_ending="\n")
         hidden = Config.generate_env_example(line_ending="\n", include_validators=False)

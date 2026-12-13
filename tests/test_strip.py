@@ -703,7 +703,7 @@ class TestStripOnLiteralAllStr:
 
         class Config(DotEnvConfig):
             strip_strings = True
-            env: Literal["dev", 1] = Field(default="dev")  # type: ignore[valid-type]
+            env: Literal["dev", 1] = Field(default="dev")
 
         # Strip should NOT be applied; '  dev  ' fails Literal coercion
         from dotenvmodel import TypeCoercionError
