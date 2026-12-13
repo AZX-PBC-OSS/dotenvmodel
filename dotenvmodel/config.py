@@ -794,8 +794,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `load()`/`reload()` returns instead. The clone is shallow, so in-place
         mutation of a *shared* object made while a hook runs is not rolled
         back — that covers a shared custom attribute, a shared slot value, and
-        a `default_factory` that deliberately returns a shared object (its
-        identity is preserved). External side effects (I/O, registries, caches
+        a `default_factory` that deliberately returns a shared object (apart
+        from a Path-containing collection rebuilt during default finalization).
+        External side effects (I/O, registries, caches
         outside the config) are never rolled back either. And `reload()` is
         not thread-safe: other threads reading the instance concurrently are
         not synchronized with the state replacement.
@@ -987,8 +988,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
           strictly rather than re-parsed: a `SecretStr`/`BaseDsn` stays wrapped
           (never unwrapped to plaintext), a `bool` never satisfies an
           `int`/`float`/`Decimal` field, `None` is valid only for an
-          `Optional[...]` field, a typed `Path` honours the field's
-          `resolve_path`/`require_exists` options, and parameterized
+          `Optional[...]` field, a typed `Path` honours the field's path
+          options (`resolve_path`, `require_exists`, `require_file`,
+          `require_dir`), and parameterized
           collections (`list`, `set`, `frozenset`, `tuple`, `dict`) are adopted
           element by element into fresh containers — so `list[SecretStr]`
           rejects unwrapped plaintext and the caller cannot mutate the config

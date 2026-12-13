@@ -323,6 +323,38 @@ The normalization happens before validation, so `load_from_dict(..., validate=Fa
 
 ---
 
+## Path Checks
+
+Three `Path` options check the filesystem: `require_exists`, `require_file`, and `require_dir`. `require_file` and `require_dir` imply `require_exists`, accept a symlink that points at the required kind, and cannot be combined.
+
+```python
+from pathlib import Path
+
+
+class Config(DotEnvConfig):
+    certificate: Path = Field(require_file=True)
+    data_dir: Path = Field(require_dir=True)
+    cache_dir: Path = Field()
+```
+
+```python
+Config.load_from_dict({"CERTIFICATE": "/etc/ssl/cert.pem", "DATA_DIR": "/var/lib/app"})
+Config.load_from_dict({"CERTIFICATE": "/var/lib/app", "DATA_DIR": "/var/lib/app"})
+# TypeCoercionError: ... Path is not a file: /var/lib/app
+```
+
+| Option | Accepts | Rejects |
+|--------|---------|---------|
+| `require_exists` | any existing path, file or directory | a missing path, a broken symlink |
+| `require_file` | a regular file, or a symlink to one | a directory, a missing path, a broken symlink, a FIFO or socket |
+| `require_dir` | a directory, or a symlink to one | a file, a missing path, a broken symlink |
+
+The checks run whenever a `Path` value is finalized, so they apply on every surface (`load()`, `load_from_dict()`, `reload()`, `with_overrides()`, `load_field()`) and even with `validate=False`. They apply per element when a collection holds `Path`, and to a typed `Path` default or `default_factory` result, not just to values read from the environment. Resolution still runs first when `resolve_path` is `True`, so the check sees the symlink's target.
+
+A filesystem error that is not an absent path, such as `PermissionError`, propagates unchanged on a non-sensitive field. On a sensitive field the path is masked and the exception chain is detached, because the path itself may be the secret. Declaring `require_file` or `require_dir` on an unsupported annotation raises `TypeError` when the class is defined. See [Path Options](fields.md#path-options) for the declaration rules.
+
+---
+
 ## Custom Validators
 
 For logic the built-in constraints can't express, attach a `validator` hook. It receives the **coerced, built-in-constraint-validated** value plus a `ValidatorContext` (field name and resolved env var name), and its return value becomes the final field value — so a hook can also transform.

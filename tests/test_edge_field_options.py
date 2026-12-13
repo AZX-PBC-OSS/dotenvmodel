@@ -495,3 +495,36 @@ class TestFieldExampleOption:
         assert "example='placeholder'" in repr(Field(example="placeholder"))
         assert "example=''" in repr(Field(example=""))
         assert "example" not in repr(Field())
+
+
+class TestPathOptionMetadata:
+    """`FieldInfo` equality and `repr()` cover the Path options."""
+
+    def test_equality_distinguishes_the_path_options(self) -> None:
+        assert Field(require_file=True) == Field(require_file=True)
+        assert Field(require_file=True) != Field()
+        assert Field(require_dir=True) == Field(require_dir=True)
+        assert Field(require_dir=True) != Field()
+        assert Field(resolve_path=False) != Field()
+        assert Field(require_exists=True) != Field()
+        assert Field(require_file=True) != Field(require_dir=True)
+
+    def test_repr_lists_every_non_default_path_option(self) -> None:
+        rendered = repr(Field(resolve_path=False, require_exists=True))
+
+        assert "resolve_path=False" in rendered
+        assert "require_exists=True" in rendered
+        assert "require_file" not in rendered
+        assert "require_dir" not in rendered
+
+    def test_repr_lists_a_kind_requirement(self) -> None:
+        assert "require_file=True" in repr(Field(require_file=True))
+        assert "require_dir=True" in repr(Field(require_dir=True))
+
+    def test_repr_omits_default_path_options(self) -> None:
+        rendered = repr(Field())
+
+        assert "resolve_path" not in rendered
+        assert "require_exists" not in rendered
+        assert "require_file" not in rendered
+        assert "require_dir" not in rendered

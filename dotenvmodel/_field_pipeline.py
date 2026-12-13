@@ -42,7 +42,7 @@ from collections import ChainMap
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
@@ -75,6 +75,7 @@ from dotenvmodel._typing import (
 )
 from dotenvmodel.coercion import (
     _adopt_override_value,
+    _contains_path_resolved,
     _finalize_path,
     _is_sensitive_field,
     _is_unusable_json,
@@ -415,12 +416,13 @@ def _resolve_default_value(
     dotfile values when a layer was read, an empty mapping when none was (so
     references resolve to "" or the :- default). String defaults, including
     factory results, are coerced below for non-str field types. Other
-    default_factory results stay verbatim, except a scalar ``Path`` one:
-    like a ``Path`` default value it finalizes through `_finalize_path()` so
-    the field's `resolve_path` / `require_exists` options apply on this path
-    too (unconditionally, even with ``validate=False``, matching string
-    coercion and typed override adoption). The "${" membership
-    check keeps ordinary defaults off the interpolation path entirely;
+    default_factory results stay verbatim, except a scalar ``Path`` one and a
+    collection holding ``Path`` elements: like a ``Path`` default value they
+    finalize through `_finalize_path()` / `_finalize_default_paths()` so the
+    field's path options apply on this path too (unconditionally, even with
+    ``validate=False``, matching string coercion and typed override adoption).
+    The ``"${"`` membership check keeps ordinary defaults off the interpolation
+    path entirely;
     resolution re-runs on every load()/reload(), so a changed environment
     re-resolves the template. When ``field_info.interpolate`` is False, literal
     string defaults stay verbatim.
@@ -513,15 +515,217 @@ def _resolve_default_value(
                         error_msg="resolved template value was redacted because coercion failed",
                     )
                 )
-    elif isinstance(value, Path) and unwrap_optional(field_type) is Path:
-        # A typed Path default never reaches the coercion branch above, so
-        # without this it skipped the resolve_path/require_exists options every
-        # other Path surface (string coercion, typed overrides) applies. The
-        # shared helper keeps masking and diagnostics identical; this branch
-        # only sees Path-instance defaults because a str default for a Path
-        # field was already coerced and finalized there, exactly once.
-        value = _finalize_path(field_name, value, field_type, field_info, env_var_name)
+    else:
+        # Typed defaults never reach the string-coercion branch above. Apply
+        # the same finalization to scalar Paths and Paths inside collections,
+        # exactly once, rebuilding collection containers rather than mutating
+        # the declared or factory-returned object.
+        value = _finalize_typed_path_value(field_name, value, field_type, field_info, env_var_name)
     return value, template
+
+
+def _path_options_are_active(field_info: FieldInfo) -> bool:
+    """True when a path option would finalize a value for this field.
+
+    With every path option off (``resolve_path=False`` and none of the
+    existence or kind checks set) a typed default needs no finalization at
+    all, so its container is handed out untouched.
+    """
+    return (
+        field_info.resolve_path
+        or field_info.require_exists
+        or field_info.require_file
+        or field_info.require_dir
+    )
+
+
+def _finalize_default_paths(
+    field_name: str,
+    value: Any,
+    field_type: TypeForm[Any],
+    field_info: FieldInfo,
+    env_var_name: str,
+    *,
+    sensitive: bool,
+    locator: tuple[str, ...] = (),
+) -> Any:
+    """Finalize the typed ``Path`` leaves of a default or before-hook result.
+
+    A literal, factory default, or typed hook result is author-supplied data,
+    so the walk is lenient where coercion of external input is strict: a
+    non-``Path`` leaf, a ``None``, or a value whose runtime shape does not
+    match the declared container is passed through untouched instead of
+    raising. Whenever an active path option applies to a ``Path``-containing
+    annotation, every container on the way to a ``Path`` leaf is rebuilt, so
+    finalizing an element never writes into ``FieldInfo.default`` or into an object a shared
+    ``default_factory`` handed out. ``set`` and ``frozenset`` deduplicate the
+    finalized targets, and ``dict`` entries finalize key then value, so a
+    later entry replaces an earlier one whose key resolves to the same target.
+
+    A leaf failure is re-reported with a value-free position locator
+    (``list element at index 2 -> dict value at entry 0``) so the caller can
+    find the offending value. A sensitive field masks the path and detaches
+    the exception chain; a non-sensitive field keeps the underlying cause
+    attached, and a non-sensitive filesystem error (``PermissionError`` in
+    particular) propagates unchanged.
+
+    Args:
+        field_name: Name of the field (for the diagnostic)
+        value: The typed value being finalized
+        field_type: The field's declared type, aliases already expanded
+        field_info: Field metadata carrying the path options
+        env_var_name: Environment variable name for error messages
+        sensitive: Whether the owning field must never report a path
+        locator: Position of *value* inside the root value, built up by recursion
+
+    Returns:
+        The finalized value. Containers on declared Path-bearing branches are
+        rebuilt; non-Path subtrees and lenient mismatches may be shared.
+
+    Raises:
+        TypeCoercionError: If a ``Path`` leaf fails a path check.
+        OSError: If a non-sensitive filesystem check cannot be evaluated.
+    """
+    if value is None or not _contains_path_resolved(field_type):
+        return value
+    unwrapped = unwrap_optional(field_type)
+    if unwrapped is Path:
+        if not isinstance(value, Path):
+            return value
+        try:
+            return _finalize_path(
+                field_name, value, unwrapped, field_info, env_var_name, sensitive=sensitive
+            )
+        except TypeCoercionError as exc:
+            location = " -> ".join(locator)
+            located = TypeCoercionError(
+                field_name=field_name,
+                value=SENSITIVE_MASK if sensitive else value,
+                error_msg=(
+                    f"Failed to finalize Path value at {location}: {exc.error_msg}"
+                    if location
+                    else exc.error_msg
+                ),
+                field_type=unwrapped,
+                env_var_name=env_var_name,
+            )
+            if sensitive:
+                _raise_without_context(located)
+            raise located from exc
+
+    origin = get_origin(unwrapped)
+    args = get_args(unwrapped)
+    if origin is list:
+        if not isinstance(value, list):
+            return value
+        element_type = args[0]
+        return [
+            _finalize_default_paths(
+                field_name,
+                item,
+                element_type,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                locator=(*locator, f"list element at index {index}"),
+            )
+            for index, item in enumerate(value)
+        ]
+    if origin is set or origin is frozenset:
+        if not isinstance(value, origin):
+            return value
+        element_type = args[0]
+        # Set iteration order is hash order, so the locator names the slot's
+        # kind instead of an index nobody could act on. The set itself also
+        # deduplicates two elements that finalize to the same target.
+        finalized = {
+            _finalize_default_paths(
+                field_name,
+                item,
+                element_type,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                locator=(*locator, f"{origin.__name__} element"),
+            )
+            for item in value
+        }
+        return finalized if origin is set else frozenset(finalized)
+    if origin is tuple:
+        if not isinstance(value, tuple):
+            return value
+        if args and args[-1] is Ellipsis:
+            element_types: tuple[Any, ...] = (args[0],) * len(value)
+        elif len(args) == len(value):
+            element_types = args
+        else:
+            return value
+        return tuple(
+            _finalize_default_paths(
+                field_name,
+                item,
+                element_type,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                locator=(*locator, f"tuple element at index {index}"),
+            )
+            for index, (item, element_type) in enumerate(zip(value, element_types, strict=True))
+        )
+    if origin is dict:
+        if not isinstance(value, dict) or len(args) != 2:
+            return value
+        key_type, value_type = args
+        finalized_default: dict[Any, Any] = {}
+        for index, (key, item) in enumerate(value.items()):
+            finalized_key = _finalize_default_paths(
+                field_name,
+                key,
+                key_type,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                locator=(*locator, f"dict key at entry {index}"),
+            )
+            finalized_default[finalized_key] = _finalize_default_paths(
+                field_name,
+                item,
+                value_type,
+                field_info,
+                env_var_name,
+                sensitive=sensitive,
+                locator=(*locator, f"dict value at entry {index}"),
+            )
+        return finalized_default
+    return value
+
+
+def _finalize_typed_path_value(
+    field_name: str,
+    value: Any,
+    field_type: TypeForm[Any],
+    field_info: FieldInfo,
+    env_var_name: str,
+) -> Any:
+    """Apply path options to an already-typed default or before-hook result.
+
+    Scalar ``Path`` values use the shared finalizer directly. Collections use
+    the lenient recursive walk, which leaves mismatched author/hook data alone
+    and rebuilds only containers on a declared path to a ``Path`` leaf. With
+    every path option off, collection identity is preserved.
+    """
+    if isinstance(value, Path) and unwrap_optional(field_type) is Path:
+        return _finalize_path(field_name, value, field_type, field_info, env_var_name)
+    if _path_options_are_active(field_info) and _contains_path_resolved(field_type):
+        return _finalize_default_paths(
+            field_name,
+            value,
+            field_type,
+            field_info,
+            env_var_name,
+            sensitive=_is_sensitive_field(field_info, field_type),
+        )
+    return value
 
 
 def _process_field(
@@ -900,6 +1104,9 @@ def _process_field(
         else:
             value = _typed_before_hook_result(
                 field_name, raw_value, field_type, field_info, env_var_name
+            )
+            value = _finalize_typed_path_value(
+                field_name, value, field_type, field_info, env_var_name
             )
 
         # Check if coercion resulted in None for a required field

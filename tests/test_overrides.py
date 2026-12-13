@@ -1313,6 +1313,49 @@ class TestTypedAdoption:
         with pytest.raises(TypeCoercionError, match="does not exist"):
             config.with_overrides(cert=tmp_path / "missing.pem")
 
+    def test_typed_path_collection_override_checks_each_element(self, tmp_path: Path) -> None:
+        target = tmp_path / "present.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_PATH_LIST_"
+            certs: list[Path] = Field(default_factory=list, require_file=True)
+
+        config = Paths.load_from_dict({})
+        provided = [target]
+
+        copy = config.with_overrides(certs=provided)
+        assert copy.certs == [target]
+        assert copy.certs is not provided
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            config.with_overrides(certs=[tmp_path])
+
+    def test_sensitive_path_element_override_masks_the_path(self, tmp_path: Path) -> None:
+        """Root sensitivity reaches a ``Path`` element of ``tuple[Path, SecretStr]``."""
+        secret_path = Path("/nonexistent/ovr-collection-secret.pem")
+        seed = tmp_path / "seed.pem"
+        seed.write_text("pem", encoding="utf-8")
+
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_TUPLE_PATH_"
+            pair: tuple[Path, SecretStr] = Field(
+                default=(seed, SecretStr("seed")), require_file=True
+            )
+
+        config = Guarded.load_from_dict({})
+
+        try:
+            raise ValueError(f"ambient failure containing {secret_path}")
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                config.with_overrides(pair=(secret_path, SecretStr("next")))
+
+        assert_secret_absent_from_chain(exc_info.value, str(secret_path))
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
     def test_secret_str_is_adopted_wrapped_and_unnormalized(self) -> None:
         class Secrets(DotEnvConfig):
             env_prefix = "OVR_SECRET_"

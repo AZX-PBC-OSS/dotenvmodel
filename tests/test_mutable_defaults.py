@@ -4,7 +4,9 @@ A literal ``Field(default=[...])`` (or a bare mutable class attr wrapped by the
 metaclass) is deep-copied on every ``load()``, so instances never share default
 objects. ``default_factory`` is invoked on every load and its result is handed
 out as-is (never copied); a factory returning a shared object keeps that object
-shared.
+shared. A collection whose annotation holds ``Path`` elements is the one
+exception: while an active path option applies it is rebuilt so the elements can be finalized
+without writing into the factory's object or into ``FieldInfo.default``.
 """
 
 import threading
@@ -168,7 +170,7 @@ class TestImmutableDefaultsKeepIdentity:
 
 
 class TestDefaultFactoryParity:
-    """Factory results are handed out as-is on every load, never copied."""
+    """Factory results are handed out as-is except for Path finalization."""
 
     def test_default_factory_result_fresh_per_load(self) -> None:
         class Config(DotEnvConfig):
@@ -189,6 +191,30 @@ class TestDefaultFactoryParity:
 
         config = Config.load_from_dict({})
         assert config.hosts is _SHARED_HOSTS
+
+    def test_path_collection_factory_result_rebuilt_but_not_mutated(self) -> None:
+        """A Path-holding collection is rebuilt so its elements can be finalized."""
+        shared = [Path("~/shared-logs")]
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default_factory=lambda: shared)
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs == [(Path.home() / "shared-logs").resolve()]
+        assert config.log_dirs is not shared
+        assert shared == [Path("~/shared-logs")]
+
+    def test_path_collection_factory_result_kept_when_no_option_applies(self) -> None:
+        """With every path option off there is nothing to finalize, so identity stands."""
+        shared = [Path("~/as-is")]
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default_factory=lambda: shared, resolve_path=False)
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs is shared
 
 
 class TestSmartDeepcopy:

@@ -96,6 +96,10 @@ For the complete API reference, see [Types API](../api-reference/types.md).
         # Resolved: ~/logs -> /home/user/logs, ./output -> /cwd/output
 
         log_dir: Path = Field(resolve_path=False)  # raw, no resolution
+
+        # The path must exist, and must be a regular file or a directory
+        certificate: Path = Field(require_file=True)
+        data_dir: Path = Field(require_dir=True)
     ```
 
     ```bash
@@ -106,6 +110,18 @@ For the complete API reference, see [Types API](../api-reference/types.md).
     ```python
     config = Config.load()
     assert config.config_path == Path("/opt/myapp/config").resolve()
+    ```
+
+    `require_file` and `require_dir` imply `require_exists`, accept symlinks that
+    point at the required kind, and reject missing paths, the wrong kind, and
+    broken symlinks. They apply per element in a collection too, and a typed
+    `Path` default inside a collection is finalized on every load without
+    mutating the declared default:
+
+    ```python
+    class Config(DotEnvConfig):
+        certificates: list[Path] = Field(default_factory=list, require_file=True)
+        mounts: dict[Path, Path] = Field(default={Path("~"): Path("~/data")})
     ```
 
 ---

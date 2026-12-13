@@ -4,6 +4,7 @@ import inspect
 import logging
 import re
 import types
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -87,7 +88,9 @@ def _coercion_error_value(value: Any, field_type: TypeForm[Any]) -> Any:
 
 def _is_value_free_coercion_error(error: TypeCoercionError) -> bool:
     """Whether *error* deliberately detached its input and exception chain."""
-    return error.value is None and _has_empty_exception_chain(error)
+    return (
+        error.value is None or error.value == SENSITIVE_MASK or is_sensitive_value(error.value)
+    ) and _has_empty_exception_chain(error)
 
 
 def is_string_like_type(field_type: TypeForm[Any]) -> bool:
@@ -362,39 +365,163 @@ def _declared_type_name(field_type: TypeForm[Any]) -> str:
     )
 
 
+def contains_path_type(field_type: TypeForm[Any]) -> bool:
+    """True when a declared type holds a ``Path`` at any supported nesting depth.
+
+    The single predicate shared by declaration validation and default
+    finalization, so class-definition checks and the loader agree on which
+    annotations a path option can reach. Alias arguments are expanded first.
+    Accepts an exact ``Path``, a single-member ``Optional[...]`` around one,
+    the sequence and mapping containers the loader coerces
+    (``list``/``set``/``frozenset``/variadic and fixed ``tuple``/``dict``),
+    and any nesting of those. It deliberately rejects everything a path
+    option cannot reach: bare containers, ``tuple[()]``, ``Any``, unions with
+    more than one non-``None`` member, ``Json[...]``, ``Literal``, ``Enum``,
+    ``Path`` subclasses, abstract ``collections.abc`` origins, nested
+    ``DotEnvConfig`` sections, and an alias it cannot expand (the load owns
+    that failure).
+
+    Args:
+        field_type: The field's declared type annotation
+
+    Returns:
+        True when a ``Path`` sits at a position the loader finalizes
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    return _contains_path_resolved(resolved)
+
+
+def _contains_path_resolved(node: Any) -> bool:
+    """``contains_path_type`` for an annotation whose aliases are already expanded."""
+    if node is Path:
+        return True
+    origin = get_origin(node)
+    if origin is Union or origin is types.UnionType:
+        members = [arg for arg in get_args(node) if arg is not type(None)]
+        return len(members) == 1 and _contains_path_resolved(members[0])
+    if origin in (list, set, frozenset):
+        args = get_args(node)
+        return len(args) == 1 and _contains_path_resolved(args[0])
+    if origin is tuple:
+        args = get_args(node)
+        if _is_empty_tuple_annotation(node) or not args:
+            return False
+        if args[-1] is Ellipsis:
+            return len(args) == 2 and _contains_path_resolved(args[0])
+        return any(_contains_path_resolved(arg) for arg in args)
+    if origin is dict:
+        args = get_args(node)
+        return len(args) == 2 and any(_contains_path_resolved(arg) for arg in args)
+    return False
+
+
+def _enforce_path_condition(
+    field_name: str,
+    path: Path,
+    condition: Callable[[Path], bool],
+    field_type: TypeForm[Any],
+    env_var_name: str,
+    *,
+    sensitive: bool,
+    failed_msg: str,
+    unverified_msg: str,
+) -> None:
+    """Require one filesystem condition of a ``Path`` value, masking sensitive failures.
+
+    A non-sensitive filesystem error propagates unchanged so the caller sees
+    the real cause (``PermissionError`` in particular). A sensitive field has
+    no safe way to report it: the path itself may be the secret, so it raises
+    a masked, chain-detached `TypeCoercionError` instead.
+
+    Args:
+        field_name: Name of the field (for the diagnostic)
+        path: The value being checked
+        condition: The stdlib ``Path`` predicate to require (``exists``,
+            ``is_file``, or ``is_dir``)
+        field_type: The field's declared type, for the error
+        env_var_name: Environment variable name for error messages
+        sensitive: Whether the path must never appear in a diagnostic
+        failed_msg: The unmet-condition diagnostic, extended with the path
+            for a non-sensitive field
+        unverified_msg: The diagnostic for a condition that could not be
+            evaluated on a sensitive field
+
+    Raises:
+        TypeCoercionError: If the condition is not met, or could not be
+            evaluated on a sensitive field.
+    """
+    try:
+        satisfied = condition(path)
+    except (OSError, RuntimeError):
+        if not sensitive:
+            raise
+        _raise_without_context(
+            TypeCoercionError(
+                field_name=field_name,
+                value=SENSITIVE_MASK,
+                error_msg=(f"{unverified_msg}; value was redacted because the field is sensitive"),
+                field_type=field_type,
+                env_var_name=env_var_name,
+            )
+        )
+    if satisfied:
+        return
+    error = TypeCoercionError(
+        field_name=field_name,
+        value=SENSITIVE_MASK if sensitive else path,
+        error_msg=failed_msg if sensitive else f"{failed_msg}: {path}",
+        field_type=field_type,
+        env_var_name=env_var_name,
+    )
+    if sensitive:
+        _raise_without_context(error)
+    raise error
+
+
 def _finalize_path(
     field_name: str,
     path: Path,
     field_type: TypeForm[Any],
     field_info: "FieldInfo | None",
     env_var_name: str,
+    *,
+    sensitive: bool | None = None,
 ) -> Path:
-    """Apply a ``Path`` field's ``resolve_path`` and ``require_exists`` options.
+    """Apply a ``Path`` field's resolution, existence, and kind options.
 
     Shared by string coercion, typed defaults, and typed override adoption so
-    every surface treats a ``Path`` value identically. A sensitive field never renders its
-    path in the resolution warning or the error message, and its failure
-    reports the shared mask in place of the path.
+    every surface treats a ``Path`` value identically. A sensitive field never
+    renders its path in the resolution warning or an error message, and its
+    failure reports the shared mask in place of the path. The existence and
+    kind checks live here, so they run on every surface, including under
+    ``validate=False``.
 
     Args:
         field_name: Name of the field (for the diagnostic)
         path: The path value to finalize
         field_type: The field's declared type, for the sensitivity decision
-        field_info: Field metadata carrying the two options, or None
+        field_info: Field metadata carrying the path options, or None
         env_var_name: Environment variable name for error messages
+        sensitive: The owning field's effective sensitivity when the caller
+            already decided it (a `Path` element of a sensitive collection),
+            or None to derive it from *field_type*.
 
     Returns:
         The resolved and/or verified path
 
     Raises:
-        TypeCoercionError: If ``require_exists`` is set and the path is absent,
-            or if a sensitive field's existence check fails. Non-sensitive
+        TypeCoercionError: If a required path is absent or of the wrong kind,
+            or if a sensitive field's filesystem check fails. Non-sensitive
             filesystem errors propagate unchanged.
     """
-    sensitive = field_info is not None and is_field_sensitive(
-        sensitive=field_info.sensitive, field_type=field_type
-    )
-    if field_info is not None and field_info.resolve_path:
+    if sensitive is None:
+        sensitive = field_info is not None and _is_sensitive_field(field_info, field_type)
+    if field_info is None:
+        return path
+    if field_info.resolve_path:
         try:
             path = path.expanduser().resolve()
         except (OSError, RuntimeError) as e:
@@ -407,32 +534,43 @@ def _finalize_path(
                 SENSITIVE_MASK if sensitive else path,
                 type(e).__name__ if sensitive else e,
             )
-    if field_info is not None and field_info.require_exists:
-        try:
-            path_exists = path.exists()
-        except (OSError, RuntimeError):
-            if not sensitive:
-                raise
-            _raise_without_context(
-                TypeCoercionError(
-                    field_name=field_name,
-                    value=SENSITIVE_MASK,
-                    error_msg=(
-                        "Path existence could not be verified; "
-                        "value was redacted because the field is sensitive"
-                    ),
-                    field_type=field_type,
-                    env_var_name=env_var_name,
-                )
-            )
-        if not path_exists:
-            raise TypeCoercionError(
-                field_name=field_name,
-                value=SENSITIVE_MASK if sensitive else path,
-                error_msg="Path does not exist" if sensitive else f"Path does not exist: {path}",
-                field_type=field_type,
-                env_var_name=env_var_name,
-            )
+    require_file = field_info.require_file
+    require_dir = field_info.require_dir
+    if field_info.require_exists or require_file or require_dir:
+        # The kind flags imply existence, and checking it first reports "does
+        # not exist" instead of the less specific "is not a file".
+        _enforce_path_condition(
+            field_name,
+            path,
+            Path.exists,
+            field_type,
+            env_var_name,
+            sensitive=sensitive,
+            failed_msg="Path does not exist",
+            unverified_msg="Path existence could not be verified",
+        )
+    if require_file:
+        _enforce_path_condition(
+            field_name,
+            path,
+            Path.is_file,
+            field_type,
+            env_var_name,
+            sensitive=sensitive,
+            failed_msg="Path is not a file",
+            unverified_msg="Path type could not be verified",
+        )
+    elif require_dir:
+        _enforce_path_condition(
+            field_name,
+            path,
+            Path.is_dir,
+            field_type,
+            env_var_name,
+            sensitive=sensitive,
+            failed_msg="Path is not a directory",
+            unverified_msg="Path type could not be verified",
+        )
     return path
 
 
@@ -483,15 +621,20 @@ def _adopt_container_element(
     declared: TypeForm[Any],
     field_info: "FieldInfo",
     env_var_name: str,
+    *,
+    sensitive: bool,
 ) -> Any:
     """Adopt one element of a collection override, locating any failure.
 
     The inner diagnostic names no value, so re-reporting its message with the
     element's position keeps that guarantee while telling the caller exactly
-    which element was rejected.
+    which element was rejected. The owning field's sensitivity is threaded in,
+    so a ``Path`` element of a sensitive collection never reports its path.
     """
     try:
-        return _adopt_override_value(field_name, item, element_type, field_info, env_var_name)
+        return _adopt_override_value(
+            field_name, item, element_type, field_info, env_var_name, sensitive=sensitive
+        )
     except TypeCoercionError as exc:
         _override_type_error(
             field_name,
@@ -509,6 +652,8 @@ def _adopt_override_value(
     field_type: TypeForm[Any],
     field_info: "FieldInfo",
     env_var_name: str,
+    *,
+    sensitive: bool | None = None,
 ) -> Any:
     """Adopt an already-typed override value for one field.
 
@@ -533,6 +678,9 @@ def _adopt_override_value(
         field_type: The field's declared type annotation
         field_info: Field metadata, with the section's policies already resolved
         env_var_name: Environment variable name for error messages
+        sensitive: The owning field's effective sensitivity when the caller
+            already decided it (while adopting a collection element), or None
+            to derive it from *field_type*.
 
     Returns:
         The value to store on the config, independent of the caller's containers.
@@ -547,6 +695,8 @@ def _adopt_override_value(
     except TypeAliasResolutionError as exc:
         _override_type_error(field_name, value, field_type, field_info, env_var_name, str(exc))
     declared = unwrap_optional(field_type)
+    if sensitive is None:
+        sensitive = _is_sensitive_field(field_info, field_type)
     if _is_unusable_json(declared):
         # Match `_process_field()`: an unusable declaration fails even when the
         # override needs no payload coercion (notably None for Optional[Json]).
@@ -585,11 +735,15 @@ def _adopt_override_value(
     container = origin if origin is not None else declared
     if container in (list, set, frozenset, tuple):
         return _adopt_sequence_override(
-            field_name, value, declared, container, field_info, env_var_name
+            field_name, value, declared, container, field_info, env_var_name, sensitive=sensitive
         )
     if container is dict:
-        return _adopt_mapping_override(field_name, value, declared, field_info, env_var_name)
-    return _adopt_declared_scalar(field_name, value, declared, field_type, field_info, env_var_name)
+        return _adopt_mapping_override(
+            field_name, value, declared, field_info, env_var_name, sensitive=sensitive
+        )
+    return _adopt_declared_scalar(
+        field_name, value, declared, field_type, field_info, env_var_name, sensitive=sensitive
+    )
 
 
 def _adopt_json_override(
@@ -658,6 +812,8 @@ def _adopt_sequence_override(
     container: type,
     field_info: "FieldInfo",
     env_var_name: str,
+    *,
+    sensitive: bool,
 ) -> Any:
     """Recursively adopt a sequence override into a fresh container.
 
@@ -704,6 +860,7 @@ def _adopt_sequence_override(
             declared,
             field_info,
             env_var_name,
+            sensitive=sensitive,
         )
         for index, (item, element_type) in enumerate(zip(value, element_types, strict=True))
     ]
@@ -718,6 +875,8 @@ def _adopt_mapping_override(
     declared: TypeForm[Any],
     field_info: "FieldInfo",
     env_var_name: str,
+    *,
+    sensitive: bool,
 ) -> Any:
     """Recursively adopt a ``dict[K, V]`` override into a fresh dict.
 
@@ -749,6 +908,7 @@ def _adopt_mapping_override(
             declared,
             field_info,
             env_var_name,
+            sensitive=sensitive,
         )
         adopted_value = _adopt_container_element(
             field_name,
@@ -759,6 +919,7 @@ def _adopt_mapping_override(
             declared,
             field_info,
             env_var_name,
+            sensitive=sensitive,
         )
         adopted[adopted_key] = adopted_value
     return adopted
@@ -771,6 +932,8 @@ def _adopt_declared_scalar(
     field_type: TypeForm[Any],
     field_info: "FieldInfo",
     env_var_name: str,
+    *,
+    sensitive: bool,
 ) -> Any:
     """Adopt a non-container value that must already match its declared type.
 
@@ -778,8 +941,9 @@ def _adopt_declared_scalar(
     ``int``/``float``/``Decimal`` field (``True == 1`` would otherwise load
     silently), and an ``int`` widens to ``float``/``Decimal`` when that is the
     declared type. Nothing is parsed from a string here. ``Path`` values run
-    the shared `_finalize_path()` so an override honours the same
-    ``resolve_path``/``require_exists`` options a loaded value does.
+    the shared `_finalize_path()` so an override honours the same path options
+    a loaded value does, with the owning field's sensitivity threaded through
+    so a path element of a sensitive collection is never reported.
     """
 
     def reject(error_msg: str) -> NoReturn:
@@ -816,7 +980,9 @@ def _adopt_declared_scalar(
         reject(_override_mismatch_message(value, declared))
     if declared is Path:
         if isinstance(value, Path):
-            return _finalize_path(field_name, value, field_type, field_info, env_var_name)
+            return _finalize_path(
+                field_name, value, field_type, field_info, env_var_name, sensitive=sensitive
+            )
         reject(_override_mismatch_message(value, declared))
     if declared is str:
         if isinstance(value, str):
@@ -1437,7 +1603,7 @@ def _coerce_list(
     sensitive = contains_sensitive_type(element_type)
     result = []
     for index, item in enumerate(items):
-        value_free_error_msg: str | None = None
+        value_free_failure: tuple[Any, str] | None = None
         try:
             coerced = coerce_value(field_name, item, element_type, env_var_name, field_info)
             # Skip None values for non-optional types (empty items in non-str lists)
@@ -1448,10 +1614,9 @@ def _coerce_list(
             result.append(coerced)
         except TypeCoercionError as e:
             if _is_value_free_coercion_error(e):
-                # JSON failures own no input; keep only a payload-free index
-                # locator and raise via _raise_without_context below so no
-                # payload or exception chain attaches.
-                value_free_error_msg = e.error_msg
+                # The child owns no plaintext input. Keep its safe report value
+                # and a payload-free index locator, detached from every chain.
+                value_free_failure = (e.value, e.error_msg)
             else:
                 reported_item = SENSITIVE_MASK if sensitive else item
                 raise TypeCoercionError(
@@ -1464,14 +1629,15 @@ def _coerce_list(
                     field_type=container_type,
                     env_var_name=env_var_name,
                 ) from e
-        if value_free_error_msg is not None:
+        if value_free_failure is not None:
+            report_value, error_msg = value_free_failure
             _raise_without_context(
                 TypeCoercionError(
                     field_name=field_name,
-                    value=None,
+                    value=report_value,
                     error_msg=(
                         f"Failed to coerce {container_type.__name__} element at index "
-                        f"{index}: {value_free_error_msg}"
+                        f"{index}: {error_msg}"
                     ),
                     field_type=container_type,
                     env_var_name=env_var_name,
@@ -1559,14 +1725,14 @@ def _coerce_tuple(
     result: list[Any] = []
     for index, (item, element_type) in enumerate(zip(items, args, strict=True)):
         elem_sensitive = contains_sensitive_type(element_type)
-        value_free_error_msg: str | None = None
+        value_free_failure: tuple[Any, str] | None = None
         redacted_element_failure = False
         coerced: Any = None
         try:
             coerced = coerce_value(field_name, item, element_type, env_var_name, field_info)
         except TypeCoercionError as e:
             if _is_value_free_coercion_error(e):
-                value_free_error_msg = e.error_msg
+                value_free_failure = (e.value, e.error_msg)
             elif sensitive and not elem_sensitive:
                 # A non-sensitive position's error message or __cause__ could
                 # quote a secret misplaced into this slot (e.g. "hunter2,5" for
@@ -1585,14 +1751,13 @@ def _coerce_tuple(
                     env_var_name=env_var_name,
                 ) from e
 
-        if value_free_error_msg is not None:
+        if value_free_failure is not None:
+            report_value, error_msg = value_free_failure
             _raise_without_context(
                 TypeCoercionError(
                     field_name=field_name,
-                    value=None,
-                    error_msg=(
-                        f"Failed to coerce tuple element at index {index}: {value_free_error_msg}"
-                    ),
+                    value=report_value,
+                    error_msg=(f"Failed to coerce tuple element at index {index}: {error_msg}"),
                     field_type=tuple,
                     env_var_name=env_var_name,
                 )
@@ -1647,7 +1812,11 @@ def _coerce_dict(
 
     key_type = args[0] if len(args) >= 1 else str
     value_type = args[1] if len(args) >= 2 else str
-    sensitive = contains_sensitive_type(key_type) or contains_sensitive_type(value_type)
+    sensitive = (
+        contains_sensitive_type(key_type)
+        or contains_sensitive_type(value_type)
+        or bool(field_info and field_info.sensitive)
+    )
 
     for entry_index, pair in enumerate(pairs):
         if "=" not in pair:
@@ -1664,7 +1833,8 @@ def _coerce_dict(
         key_str = key_str.strip()
         val_str = val_str.strip()
 
-        value_free_failure: tuple[str, str] | None = None
+        value_free_failure: tuple[str, Any, str] | None = None
+        redacted_pair_failure = False
         part = "key"
         try:
             coerced_key = coerce_value(field_name, key_str, key_type, env_var_name, field_info)
@@ -1679,28 +1849,45 @@ def _coerce_dict(
             result[coerced_key] = coerced_val
         except TypeCoercionError as e:
             if _is_value_free_coercion_error(e):
-                # Keep only a payload-free entry locator (never raw key/value
-                # text) and raise via _raise_without_context below.
-                value_free_failure = (part, e.error_msg)
+                # Keep the child's safe report value and a payload-free entry
+                # locator (never raw key/value text), detached from every chain.
+                value_free_failure = (part, e.value, e.error_msg)
+            elif sensitive:
+                # A non-sensitive Path position can fail beside a SecretStr.
+                # Its message and cause may name the path, so keep only the
+                # entry locator, exactly as fixed-tuple coercion does.
+                redacted_pair_failure = True
             else:
-                reported_pair = SENSITIVE_MASK if sensitive else pair
                 raise TypeCoercionError(
                     field_name=field_name,
-                    value=_REDACTED_VALUE if sensitive else value,
-                    error_msg=f"Failed to coerce dict pair '{reported_pair}': {e.error_msg}",
+                    value=value,
+                    error_msg=f"Failed to coerce dict pair '{pair}': {e.error_msg}",
                     field_type=dict,
                     env_var_name=env_var_name,
                 ) from e
 
         if value_free_failure is not None:
-            failed_part, child_error_msg = value_free_failure
+            failed_part, report_value, child_error_msg = value_free_failure
             _raise_without_context(
                 TypeCoercionError(
                     field_name=field_name,
-                    value=None,
+                    value=report_value,
                     error_msg=(
                         f"Failed to coerce dict {failed_part} at entry {entry_index}: "
                         f"{child_error_msg}"
+                    ),
+                    field_type=dict,
+                    env_var_name=env_var_name,
+                )
+            )
+        if redacted_pair_failure:
+            _raise_without_context(
+                TypeCoercionError(
+                    field_name=field_name,
+                    value=_REDACTED_VALUE,
+                    error_msg=(
+                        f"Failed to coerce dict {part} at entry {entry_index}: "
+                        "value was redacted because the field is sensitive"
                     ),
                     field_type=dict,
                     env_var_name=env_var_name,

@@ -171,6 +171,10 @@ class Config(DotEnvConfig):
     # ./output becomes /cwd/output
     # To keep paths raw, use resolve_path=False:
     log_dir: Path = Field(resolve_path=False)
+
+    # Require a regular file or a directory:
+    certificate: Path = Field(require_file=True)
+    data_dir: Path = Field(require_dir=True)
 ```
 
 ### Collection Types

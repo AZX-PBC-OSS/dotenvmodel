@@ -23,6 +23,7 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+import typing_extensions
 
 from dotenvmodel import (
     ConstraintViolationError,
@@ -34,6 +35,13 @@ from dotenvmodel import (
     TypeCoercionError,
 )
 from tests.conftest import assert_secret_absent_from_chain
+
+type LogPathList = list[Path]
+type MaybeLogPathList = list[Path] | None
+# Exercise the alias class that is distinct from typing.TypeAliasType on Python 3.12.
+extensions_log_path_list = typing_extensions.TypeAliasType(  # noqa: UP040
+    "extensions_log_path_list", list[Path]
+)
 
 
 class TestDefaultCoercionSecretStr:
@@ -466,3 +474,246 @@ class TestEmptyExternalValueUsesDefault:
             port: int | None = Field(default=8000)
 
         assert Config.load_from_dict({"PORT": ""}).port is None
+
+
+class TestTypedPathCollectionDefaults:
+    """Typed ``Path`` defaults inside a collection finalize on every load.
+
+    A collection default skips string coercion, so before this the elements
+    loaded raw, unresolved, and without the field's path checks. Finalization
+    rebuilds the container instead of writing into it, so neither
+    ``FieldInfo.default`` nor a factory's own object is ever mutated.
+    """
+
+    def test_list_default_resolves_every_element(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default=[Path("~/alpha"), Path("./beta")])
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs == [
+            (Path.home() / "alpha").resolve(),
+            Path("./beta").expanduser().resolve(),
+        ]
+        (spec,) = Config.iter_fields()
+        assert spec.field_info.default == [Path("~/alpha"), Path("./beta")]
+
+    def test_set_default_resolves_and_deduplicates(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: set[Path] = Field(default={Path("~"), Path(str(Path.home()) + "/")})
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs == {Path.home().resolve()}
+
+    def test_frozenset_default_resolves_every_element(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: frozenset[Path] = Field(default=frozenset({Path("~/gamma")}))
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs == frozenset({(Path.home() / "gamma").resolve()})
+
+    def test_variadic_tuple_default_resolves_every_element(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: tuple[Path, ...] = Field(default=(Path("~/delta"), Path("./epsilon")))
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs == (
+            (Path.home() / "delta").resolve(),
+            Path("./epsilon").resolve(),
+        )
+
+    def test_fixed_tuple_default_finalizes_only_path_positions(self) -> None:
+        class Config(DotEnvConfig):
+            pair: tuple[Path, str] = Field(default=(Path("~/zeta"), "~/not-a-path"))
+
+        config = Config.load_from_dict({})
+
+        assert config.pair == ((Path.home() / "zeta").resolve(), "~/not-a-path")
+
+    def test_dict_default_resolves_keys_and_values(self) -> None:
+        class Config(DotEnvConfig):
+            mounts: dict[Path, Path] = Field(
+                default={Path("~"): Path("~/eta"), Path("~"): Path("~/theta")}
+            )
+
+        config = Config.load_from_dict({})
+
+        assert config.mounts == {Path.home().resolve(): (Path.home() / "theta").resolve()}
+
+    def test_last_dict_entry_wins_when_keys_resolve_to_the_same_target(self) -> None:
+        first_key = Path.home() / "iota"
+        second_key = Path.home() / "elsewhere" / ".." / "iota"
+        assert first_key != second_key
+
+        class Config(DotEnvConfig):
+            mounts: dict[Path, str] = Field(default={first_key: "first", second_key: "second"})
+
+        config = Config.load_from_dict({})
+
+        assert config.mounts == {first_key.resolve(): "second"}
+
+    def test_nested_collection_default_resolves_each_leaf(self) -> None:
+        class Config(DotEnvConfig):
+            groups: dict[str, list[Path]] = Field(
+                default={"logs": [Path("~/kappa")], "cache": [Path("./lambda")]}
+            )
+
+        config = Config.load_from_dict({})
+
+        assert config.groups == {
+            "logs": [(Path.home() / "kappa").resolve()],
+            "cache": [Path("./lambda").resolve()],
+        }
+
+    def test_literal_default_container_is_not_mutated(self) -> None:
+        declared = [Path("~/mu")]
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default=declared)
+
+        Config.load_from_dict({})
+
+        assert declared == [Path("~/mu")]
+
+    def test_str_default_is_finalized_exactly_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        expected = [(Path.home() / "one").resolve(), (Path.home() / "two").resolve()]
+        resolve_calls = 0
+        real_resolve = Path.resolve
+
+        def counting_resolve(self: Path) -> Path:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return real_resolve(self)
+
+        monkeypatch.setattr(Path, "resolve", counting_resolve)
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default="~/one,~/two")
+
+        config = Config.load_from_dict({})
+
+        assert config.log_dirs == expected
+        assert resolve_calls == 2
+
+    def test_kind_check_applies_to_each_element(self, tmp_path: Path) -> None:
+        target = tmp_path / "present.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(default=[target], require_file=True)
+
+        assert Config.load_from_dict({}).certs == [target]
+
+    def test_leaf_failure_names_the_element_position(self, tmp_path: Path) -> None:
+        present = tmp_path / "present.pem"
+        present.write_text("pem", encoding="utf-8")
+        missing = tmp_path / "missing.pem"
+
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(default=[present, missing], require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="list element at index 1") as exc_info:
+            Config.load_from_dict({})
+
+        assert "does not exist" in str(exc_info.value)
+
+    def test_nested_leaf_failure_names_every_position(self, tmp_path: Path) -> None:
+        missing = tmp_path / "missing.pem"
+
+        class Config(DotEnvConfig):
+            certs_by_host: dict[str, list[Path]] = Field(
+                default={"alpha": [missing]}, require_file=True
+            )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({})
+
+        message = str(exc_info.value)
+        assert "dict value at entry 0" in message
+        assert "list element at index 0" in message
+
+    def test_sensitive_leaf_failure_masks_the_path_and_detaches_the_chain(
+        self, tmp_path: Path
+    ) -> None:
+        secret_path = str(tmp_path / "secret.pem")
+
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(
+                default=[Path(secret_path)], require_file=True, sensitive=True
+            )
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert "list element at index 0" in str(exc_info.value)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_non_sensitive_kind_check_failure_propagates_unchanged(self, tmp_path: Path) -> None:
+        target = tmp_path / "any.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(default=[target], require_file=True)
+
+        def fail_is_file(_self: Path) -> bool:
+            raise PermissionError(f"cannot stat {tmp_path}")
+
+        with pytest.MonkeyPatch.context() as kind_failure:
+            kind_failure.setattr(Path, "is_file", fail_is_file)
+            with pytest.raises(PermissionError, match="cannot stat"):
+                Config.load_from_dict({})
+
+    def test_alias_default_finalizes(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: LogPathList = Field(default=[Path("~/omicron")])
+
+        assert Config.load_from_dict({}).log_dirs == [(Path.home() / "omicron").resolve()]
+
+    def test_optional_alias_default_finalizes(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: MaybeLogPathList = Field(default=[Path("~/pi")])
+
+        assert Config.load_from_dict({}).log_dirs == [(Path.home() / "pi").resolve()]
+
+    def test_typing_extensions_alias_default_finalizes(self) -> None:
+        class Config(DotEnvConfig):
+            log_dirs: extensions_log_path_list = Field(default=[Path("~/rho")])
+
+        assert Config.load_from_dict({}).log_dirs == [(Path.home() / "rho").resolve()]
+
+    def test_collection_kind_check_runs_without_validation(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(default=[tmp_path], require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({}, validate=False)
+
+    def test_mismatched_default_elements_pass_through(self) -> None:
+        """Author-supplied defaults are lenient, unlike external input."""
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default=[Path("~/nu"), None, "raw-text"])
+
+        assert Config.load_from_dict({}).log_dirs == [
+            (Path.home() / "nu").resolve(),
+            None,
+            "raw-text",
+        ]
+
+    def test_factory_returning_a_mismatched_container_passes_through(self) -> None:
+        """An unexpected container shape loads unchanged rather than newly failing."""
+        shared: dict[str, str] = {}
+
+        class Config(DotEnvConfig):
+            log_dirs: list[Path] = Field(default_factory=lambda: shared)
+
+        assert Config.load_from_dict({}).log_dirs is shared

@@ -1,18 +1,31 @@
-"""Tests for path resolution and require_exists options."""
+"""Tests for Path field options and the checks they enforce."""
 
 import logging
+import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel import DotEnvConfig, Field, SecretStr, ValidatorContext, field_validator
 from dotenvmodel._constants import LOGGER_NAME
+from dotenvmodel.coercion import coerce_value
 from dotenvmodel.exceptions import TypeCoercionError
 from tests.conftest import assert_secret_absent_from_chain
 
 type LogDirPath = Path
 type MaybeLogDirPath = Path | None
+
+
+def make_symlink(link: Path, target: Path, *, directory: bool) -> None:
+    """Create a symlink, skipping where the platform forbids it."""
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as exc:
+        if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip(f"symlink creation unavailable: {exc}")
+        raise
 
 
 class TestPathResolution:
@@ -57,12 +70,7 @@ class TestPathResolution:
         target = tmp_path / "target"
         target.mkdir()
         link = tmp_path / "link"
-        try:
-            link.symlink_to(target, target_is_directory=True)
-        except OSError as exc:
-            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
-                pytest.skip(f"Symlink creation unavailable: {exc}")
-            raise
+        make_symlink(link, target, directory=True)
 
         class Config(DotEnvConfig):
             path: Path = Field()
@@ -345,3 +353,437 @@ class TestTypedPathDefaults:
         assert "could not resolve" not in caplog.text
         assert "**********" in caplog.text
         assert "OSError" in caplog.text
+
+
+class TestRequireFile:
+    """`require_file` accepts regular files and rejects every other entry."""
+
+    def test_regular_file_loads(self, tmp_path: Path) -> None:
+        target = tmp_path / "cert.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        assert Config.load_from_dict({"CERT": str(target)}).cert == target
+
+    def test_symlink_to_file_resolves_to_its_target(self, tmp_path: Path) -> None:
+        target = tmp_path / "cert.pem"
+        target.write_text("pem", encoding="utf-8")
+        link = tmp_path / "cert-link.pem"
+        make_symlink(link, target, directory=False)
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        assert Config.load_from_dict({"CERT": str(link)}).cert == target.resolve()
+
+    def test_resolve_path_false_keeps_the_linked_path(self, tmp_path: Path) -> None:
+        target = tmp_path / "cert.pem"
+        target.write_text("pem", encoding="utf-8")
+        link = tmp_path / "cert-link.pem"
+        make_symlink(link, target, directory=False)
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True, resolve_path=False)
+
+        assert Config.load_from_dict({"CERT": str(link)}).cert == link
+
+    def test_directory_is_rejected(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({"CERT": str(tmp_path)})
+
+    def test_missing_path_is_rejected(self) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"CERT": "/nonexistent/required/cert.pem"})
+
+    def test_broken_symlink_is_rejected(self, tmp_path: Path) -> None:
+        link = tmp_path / "dangling.pem"
+        make_symlink(link, tmp_path / "missing.pem", directory=False)
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"CERT": str(link)})
+
+    def test_special_file_is_rejected(self, tmp_path: Path) -> None:
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("mkfifo is unavailable on this platform")
+        fifo = tmp_path / "pipe"
+        os.mkfifo(fifo)
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({"CERT": str(fifo)})
+
+    def test_require_exists_may_accompany_a_kind_flag(self, tmp_path: Path) -> None:
+        target = tmp_path / "cert.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True, require_exists=True)
+
+        assert Config.load_from_dict({"CERT": str(target)}).cert == target
+
+    def test_optional_path_may_stay_none(self) -> None:
+        class Config(DotEnvConfig):
+            cert: Path | None = Field(default=None, require_file=True)
+
+        assert Config.load_from_dict({}).cert is None
+
+    def test_environment_load_checks_the_file(self, tmp_path: Path, monkeypatch) -> None:
+        target = tmp_path / "env-cert.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            env_prefix = "RF_ENV_"
+            cert: Path = Field(require_file=True)
+
+        monkeypatch.setenv("RF_ENV_CERT", str(target))
+        config = Config.load(read_dotfiles=False)
+        assert config.cert == target
+
+        monkeypatch.setenv("RF_ENV_CERT", str(tmp_path))
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            config.reload()
+
+    def test_reload_keeps_the_previous_value_when_the_check_fails(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        target = tmp_path / "reload-cert.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            env_prefix = "RF_RELOAD_"
+            cert: Path = Field(require_file=True)
+
+        monkeypatch.setenv("RF_RELOAD_CERT", str(target))
+        config = Config.load(read_dotfiles=False)
+
+        monkeypatch.setenv("RF_RELOAD_CERT", str(tmp_path))
+        with pytest.raises(TypeCoercionError):
+            config.reload()
+
+        assert config.cert == target
+
+    def test_override_is_checked(self, tmp_path: Path) -> None:
+        target = tmp_path / "override-cert.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            env_prefix = "RF_OVERRIDE_"
+            cert: Path = Field(default=target, require_file=True)
+
+        config = Config.load_from_dict({})
+        assert config.with_overrides(cert=target).cert == target
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            config.with_overrides(cert=tmp_path)
+
+    def test_load_field_checks_the_file(self, tmp_path: Path, monkeypatch) -> None:
+        target = tmp_path / "field-cert.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            env_prefix = "RF_FIELD_"
+            cert: Path = Field(require_file=True)
+
+        monkeypatch.setenv("RF_FIELD_CERT", str(target))
+        assert Config.load_field("cert", read_dotfiles=False) == target
+
+    def test_collection_elements_are_checked(self, tmp_path: Path) -> None:
+        target = tmp_path / "in-list.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(default_factory=list, require_file=True)
+
+        config = Config.load_from_dict({"CERTS": str(target)})
+        assert config.certs == [target]
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({"CERTS": str(tmp_path)})
+
+    def test_typed_default_is_checked_even_without_validation(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(default=tmp_path, require_file=True)
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({}, validate=False)
+
+    def test_sensitive_failure_masks_the_path_and_detaches_the_chain(self, tmp_path: Path) -> None:
+        secret_path = str(tmp_path / "secret-dir")
+
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True, sensitive=True)
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(
+                TypeCoercionError, match="value was redacted because the field is sensitive"
+            ) as exc_info:
+                Config.load_from_dict({"CERT": secret_path})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_non_sensitive_kind_check_failure_propagates_unchanged(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+        def fail_is_file(_self: Path) -> bool:
+            raise PermissionError(f"cannot stat {tmp_path}")
+
+        with pytest.MonkeyPatch.context() as kind_failure:
+            kind_failure.setattr(Path, "is_file", fail_is_file)
+            with pytest.raises(PermissionError, match="cannot stat"):
+                Config.load_from_dict({"CERT": str(tmp_path)})
+
+    def test_typed_before_hook_result_is_checked(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            cert: Path = Field(require_file=True)
+
+            @field_validator("cert", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> Path:
+                return tmp_path
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({"CERT": "ignored"})
+
+    def test_typed_before_hook_collection_is_checked(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            certs: list[Path] = Field(require_file=True)
+
+            @field_validator("certs", mode="before")
+            def parse(self, value: str, ctx: ValidatorContext) -> list[Path]:
+                return [tmp_path]
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            Config.load_from_dict({"CERTS": "ignored"})
+
+    def test_direct_sensitive_failure_detaches_an_ambient_exception(self, tmp_path: Path) -> None:
+        secret_path = str(tmp_path / "secret-dir")
+        Path(secret_path).mkdir()
+        options = Field(require_file=True, sensitive=True)
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("cert", secret_path, Path, "CERT", options)
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw_value"),
+        [
+            pytest.param(list[Path], "{path}", id="list"),
+            pytest.param(set[Path], "{path}", id="set"),
+            pytest.param(tuple[Path, ...], "{path}", id="tuple"),
+            pytest.param(dict[str, Path], "key={path}", id="dict-value"),
+            pytest.param(dict[Path, str], "{path}=value", id="dict-key"),
+        ],
+    )
+    def test_direct_sensitive_collection_failure_masks_the_path_and_detaches_the_chain(
+        self, tmp_path: Path, field_type: Any, raw_value: str
+    ) -> None:
+        secret_path = str(tmp_path / "secret-dir")
+        Path(secret_path).mkdir()
+        options = Field(require_file=True, sensitive=True)
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value(
+                    "certs",
+                    raw_value.format(path=secret_path),
+                    field_type,
+                    "CERTS",
+                    options,
+                )
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw_value"),
+        [
+            pytest.param(dict[Path, SecretStr], "{path}=secret", id="path-key"),
+            pytest.param(dict[SecretStr, Path], "secret={path}", id="path-value"),
+        ],
+    )
+    def test_sensitive_sibling_masks_a_collection_path_failure(
+        self, tmp_path: Path, field_type: Any, raw_value: str
+    ) -> None:
+        secret_path = str(tmp_path / "secret-dir")
+        Path(secret_path).mkdir()
+
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {"__annotations__": {"certs": field_type}, "certs": Field(require_file=True)},
+        )
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                config_cls.load_from_dict({"CERTS": raw_value.format(path=secret_path)})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_direct_nested_sensitive_sibling_detaches_the_outer_collection_error(
+        self, tmp_path: Path
+    ) -> None:
+        secret_path = str(tmp_path / "secret-dir")
+        Path(secret_path).mkdir()
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value(
+                    "certs",
+                    f"{secret_path}=secret",
+                    list[dict[Path, SecretStr]],
+                    "CERTS",
+                    Field(require_file=True),
+                )
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+
+class TestRequireDir:
+    """`require_dir` accepts directories and rejects every other entry."""
+
+    def test_directory_loads(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True)
+
+        assert Config.load_from_dict({"DATA_DIR": str(tmp_path)}).data_dir == tmp_path
+
+    def test_symlink_to_directory_resolves_to_its_target(self, tmp_path: Path) -> None:
+        target = tmp_path / "target-dir"
+        target.mkdir()
+        link = tmp_path / "linked-dir"
+        make_symlink(link, target, directory=True)
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True)
+
+        assert Config.load_from_dict({"DATA_DIR": str(link)}).data_dir == target.resolve()
+
+    def test_file_is_rejected(self, tmp_path: Path) -> None:
+        target = tmp_path / "not-a-dir.txt"
+        target.write_text("content", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True)
+
+        with pytest.raises(TypeCoercionError, match="is not a directory"):
+            Config.load_from_dict({"DATA_DIR": str(target)})
+
+    def test_missing_path_is_rejected(self) -> None:
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"DATA_DIR": "/nonexistent/required/dir"})
+
+    def test_broken_symlink_is_rejected(self, tmp_path: Path) -> None:
+        link = tmp_path / "dangling-dir"
+        make_symlink(link, tmp_path / "missing-dir", directory=True)
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True)
+
+        with pytest.raises(TypeCoercionError, match="does not exist"):
+            Config.load_from_dict({"DATA_DIR": str(link)})
+
+    def test_resolve_path_false_keeps_the_relative_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / "data").mkdir()
+        monkeypatch.chdir(tmp_path)
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True, resolve_path=False)
+
+        config = Config.load_from_dict({"DATA_DIR": "data"})
+        assert config.data_dir == Path("data")
+
+    def test_typed_default_is_checked_even_without_validation(self, tmp_path: Path) -> None:
+        target = tmp_path / "default-file.txt"
+        target.write_text("content", encoding="utf-8")
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=target, require_dir=True)
+
+        with pytest.raises(TypeCoercionError, match="is not a directory"):
+            Config.load_from_dict({}, validate=False)
+
+    def test_sensitive_failure_masks_the_path_and_detaches_the_chain(self, tmp_path: Path) -> None:
+        secret_file = tmp_path / "secret-file.txt"
+        secret_file.write_text("content", encoding="utf-8")
+        secret_path = str(secret_file)
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True, sensitive=True)
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.raises(
+                TypeCoercionError, match="value was redacted because the field is sensitive"
+            ) as exc_info:
+                Config.load_from_dict({"DATA_DIR": secret_path})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_sensitive_kind_check_failure_is_masked_and_detached(self, tmp_path: Path) -> None:
+        secret_path = str(tmp_path / "unreadable-dir")
+
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(require_dir=True, sensitive=True)
+
+        def fail_is_dir(_self: Path) -> bool:
+            raise PermissionError(f"cannot stat {secret_path}")
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_path}")
+        except RuntimeError:
+            with pytest.MonkeyPatch.context() as kind_failure:
+                kind_failure.setattr(Path, "is_dir", fail_is_dir)
+                with pytest.raises(
+                    TypeCoercionError, match="value was redacted because the field is sensitive"
+                ) as exc_info:
+                    Config.load_from_dict({"DATA_DIR": secret_path})
+
+        assert_secret_absent_from_chain(exc_info.value, secret_path, "cannot stat")
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None

@@ -57,6 +57,8 @@ class Config(DotEnvConfig):
 | `finite` | `bool \| None` | Whether this `float`/`Decimal` field rejects `NaN` and `±inf`. `None` (default) inherits the class-level `allow_non_finite`; `True` requires a finite value; `False` accepts non-finite values on an unbounded field. See [Numeric Finiteness](#numeric-finiteness). |
 | `resolve_path` | `bool` | Whether to resolve `Path` values (`expanduser` + `resolve`). Default: `True`. |
 | `require_exists` | `bool` | Whether a `Path` field must point to an existing path. Default: `False`. |
+| `require_file` | `bool` | Whether a `Path` field must point to a regular file (or a symlink to one). Implies `require_exists`. Default: `False`. |
+| `require_dir` | `bool` | Whether a `Path` field must point to a directory (or a symlink to one). Implies `require_exists`; cannot be combined with `require_file`. Default: `False`. |
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
@@ -168,7 +170,7 @@ There are three ways to mark a field as required. All produce identical runtime 
 
 === "`default_factory` — Mutable values, no copy cost"
 
-    Prefer `default_factory` for mutable defaults: the factory is invoked on every load and its result is handed out as-is — never copied — so there is no per-load deep-copy cost. Construct new values inside the factory: a factory that returns a shared object keeps that object shared across loads. `Field()` raises a `ValueError` if you specify both `default` and `default_factory`.
+    Prefer `default_factory` for mutable defaults: the factory is invoked on every load and its result is normally handed out as-is, avoiding a per-load deep copy. Construct new values inside the factory: a factory that returns a shared object keeps that object shared across loads. The exception is a collection declared to hold `Path` elements while a path option is active: finalization rebuilds that container without mutating the factory's object. With every path option off, its identity is preserved. `Field()` raises a `ValueError` if you specify both `default` and `default_factory`.
 
     ```python
     class Config(DotEnvConfig):
@@ -178,7 +180,7 @@ There are three ways to mark a field as required. All produce identical runtime 
     ```
 
 !!! note "Mutable literal defaults are copied, not shared"
-    `Field(default=[...])` hands every `load()` an independent deep copy (pydantic-style `smart_deepcopy`), so mutating one instance's value cannot leak into other instances or future loads. Immutable defaults are returned as-is at zero cost. `default_factory` remains the idiomatic choice for mutable defaults because it skips the copy entirely.
+    `Field(default=[...])` hands every `load()` an independent deep copy (pydantic-style `smart_deepcopy`), so mutating one instance's value cannot leak into other instances or future loads. Immutable defaults are returned as-is at zero cost. `default_factory` remains the idiomatic choice for mutable defaults because it skips the deep copy; the `Path`-collection finalization exception above still applies.
 
 !!! note "`str` defaults are coerced and validated for non-`str` field types"
     A `str` default for a non-`str` field type is coerced to the declared type and run through validation at load — e.g. a `bool` default of `'false'` becomes `False`, a `SecretStr` default becomes a masked `SecretStr`, and a `PostgresDsn` default is validated (a bad scheme raises at load) with its password redacted in `repr`. Non-`str` defaults (e.g. `int 8000`, `default_factory=list`) and `str` defaults for `str`-typed fields are left untouched.
@@ -459,7 +461,7 @@ A non-matching `Literal` value still raises `TypeCoercionError`: `validate=False
 
 ## Path Options
 
-Two parameters control `Path` field behavior:
+Four parameters control `Path` field behavior:
 
 ```python
 from pathlib import Path
@@ -476,7 +478,41 @@ class Config(DotEnvConfig):
 
     # Require the path to exist
     config_file: Path = Field(require_exists=True)
+
+    # Require a regular file: directories, missing paths, and broken
+    # symlinks are rejected
+    certificate: Path = Field(require_file=True)
+
+    # Require a directory: files and missing paths are rejected
+    data_dir: Path = Field(require_dir=True)
 ```
+
+`require_file` and `require_dir` imply `require_exists`, accept symlinks that
+point at the required kind, and cannot be combined with each other. They apply
+to every `Path` element of a collection too:
+
+```python
+class Config(DotEnvConfig):
+    certificates: list[Path] = Field(default_factory=list, require_file=True)
+    # CERTIFICATES=/etc/ssl/a.pem,/etc/ssl/b.pem
+```
+
+A typed `Path` default inside a collection is finalized like any other value,
+with the source container rebuilt rather than mutated, so a literal or
+factory default never changes between loads:
+
+```python
+class Config(DotEnvConfig):
+    log_dirs: list[Path] = Field(default=[Path("~/logs")])
+    # config.log_dirs == [Path.home() / "logs"]
+```
+
+The checks run on every surface, including `validate=False`. Declaring
+`require_file` or `require_dir` on an unsupported annotation (for example
+`str`, a bare `list`, or a `Path | str` union) raises `TypeError` when the
+class is defined, because the option could never apply. `resolve_path` and
+`require_exists` predate that check and stay declaration-compatible on any
+type. See [Path Checks](validation.md#path-checks) for the failure rules.
 
 ---
 
