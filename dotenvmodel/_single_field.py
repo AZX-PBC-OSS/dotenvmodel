@@ -19,16 +19,18 @@ run through the engine here:
 `read_layer()` is an explicit argument rather than a module import:
 `DotEnvConfig._load_field()` passes this package's live `_layer_for`, which
 keeps `dotenvmodel.config.read_env_files` the single patch point for dotfile
-reads without this module importing `dotenvmodel.config` at runtime.
+reads without this module importing `dotenvmodel.config` at runtime. It also
+receives the caller's `environ` mapping, so a layer's `${VAR}` references
+resolve against that mapping instead of the process environment.
 `DotEnvConfig` and `FieldSource` are imported only under ``TYPE_CHECKING`` for
 the same reason.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from dotenvmodel._field_pipeline import _resolve_environ_input
 from dotenvmodel._hooks import _raise_collected
@@ -38,18 +40,34 @@ from dotenvmodel._schema import (
     _resolve_parent_policies,
     resolve_section_policies,
 )
-from dotenvmodel.exceptions import ValidationError
+from dotenvmodel.exceptions import MultipleValidationErrors, ValidationError
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
+    _validate_environ,
+    _validate_environ_conflict,
     _validate_load_params,
     resolve_load_params,
 )
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig, FieldSource
+
+
+class _LayerReader(Protocol):
+    """Reads the merged dotfile layer for one resolved set of parameters.
+
+    `DotEnvConfig._load_field()` passes this package's live `_layer_for`, which
+    keeps `dotenvmodel.config.read_env_files` the single patch point for
+    dotfile reads. When *environ* is not None the reader must resolve the
+    layer's `${VAR}` references against it instead of the process environment.
+    """
+
+    def __call__(
+        self, params: LoadParams, environ: Mapping[str, str] | None = None, /
+    ) -> DotenvLayer: ...
 
 
 def _leaf_spec(
@@ -175,7 +193,7 @@ def _load_field(
     cls: type[DotEnvConfig],
     field_name: str,
     *,
-    read_layer: Callable[[LoadParams], DotenvLayer],
+    read_layer: _LayerReader,
     env: str | None = None,
     override: bool | None = None,
     env_dir: Path | str | None = None,
@@ -184,6 +202,7 @@ def _load_field(
     load_local: bool | None = None,
     params: LoadParams | None = None,
     dotenv_layer: DotenvLayer | None = None,
+    environ: Mapping[str, str] | None = None,
     validate: bool = True,
     require_explicit: bool = False,
     method_name: str = "load_field",
@@ -204,6 +223,7 @@ def _load_field(
         load_local: Same as `DotEnvConfig.load_field()`.
         params: Same as `DotEnvConfig.load_field()`.
         dotenv_layer: Same as `DotEnvConfig.load_field()`.
+        environ: Same as `DotEnvConfig.load_field()`.
         validate: Same as `DotEnvConfig.load_field()`.
         require_explicit: Same as `DotEnvConfig.load_field()`.
         method_name: The public method the caller used, so a path error names
@@ -213,26 +233,34 @@ def _load_field(
         The coerced, validated value and the `FieldSource` that supplied it.
 
     Invariants:
-        - Boundary validation (`params`, `dotenv_layer`, `require_explicit`,
-          and explicit `read_dotfiles=False` vs `dotenv_layer`) runs before
-          the schema walk and before any filesystem I/O, never echoing values.
+        - Boundary validation (`params`, `dotenv_layer`, `environ`,
+          `require_explicit`, explicit `read_dotfiles=False` vs
+          `dotenv_layer`, and explicit `read_environ=False` vs `environ`) runs
+          before the schema walk and before any filesystem I/O, never echoing
+          values.
         - Every knob merges across four tiers (explicit > `params` > ambient
           > default), always validating `env` via `resolve_load_params()`
           with `cls.env_selector_var`.
         - A supplied *dotenv_layer* bypasses *read_layer* completely and is
           consumed verbatim; a recorded or ambient `read_dotfiles=False`
-          never suppresses it.
+          never suppresses it. A supplied *environ* is a value source in its
+          own right: it beats a recorded or ambient `read_environ=False`, and
+          only an explicit `read_environ=False` contradicts it.
         - `_leaf_spec()` only returns leaf fields, so `processed.source` is
           always a concrete `FieldSource` (`"environ"`, `"dotenv"`, or
           `"default"`).
     """
     _validate_load_params(params)
     _validate_dotenv_layer(dotenv_layer)
+    # The mapping's values are read here, so they are checked too; every guard
+    # reports type names only, because the mapping may hold real secrets.
+    _validate_environ(environ, check_values=True)
     if not isinstance(require_explicit, bool):
         # Type name only: a mistyped flag could be a container holding real
         # values, so no `repr` of it may reach the message.
         raise TypeError(f"require_explicit must be a bool, got {type(require_explicit).__name__}")
     _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
+    _validate_environ_conflict(read_environ, environ)
 
     spec = _leaf_spec(cls, field_name, method_name=method_name)
     # A record fills only the knobs left unset, so one explicit keyword can
@@ -249,6 +277,12 @@ def _load_field(
         # `read_dotfiles=False` cannot switch it off: Tier 1 beats those
         # tiers. Only the explicit `False` above genuinely contradicts it.
         read_dotfiles = True
+    if environ is not None:
+        # Likewise an explicit mapping is its own source: it beats a recorded
+        # or ambient `read_environ=False` (including an empty mapping, which
+        # supplies nothing and must never fall back to the process
+        # environment). Only the explicit `False` above contradicts it.
+        read_environ = True
     resolved = resolve_load_params(
         env,
         env_selector_var=cls.env_selector_var,
@@ -261,13 +295,14 @@ def _load_field(
     # A supplied layer skips the cascade read entirely, so the snapshot is
     # reused verbatim: no probes, no duplicate-key warnings, and no
     # re-interpolation of values the reader already resolved.
-    layer = dotenv_layer if dotenv_layer is not None else read_layer(resolved)
+    layer = dotenv_layer if dotenv_layer is not None else read_layer(resolved, environ)
     env_var_name, raw_value, raw_source = _resolve_environ_input(
         spec.env_vars,
         spec.field_info,
         dotenv_layer=layer,
         override=resolved.override,
         read_environ=resolved.read_environ,
+        environ=environ,
     )
     chain = _enclosing_section_chain(cls, spec.field_path)
     # Process the field on a bare instance of the section that declares it,
@@ -288,6 +323,7 @@ def _load_field(
             dotenv_layer=layer,
             override=resolved.override,
             read_environ=resolved.read_environ,
+            environ=environ,
             section_policies=resolve_section_policies(
                 spec.section_cls, _resolve_parent_policies(chain)
             ),
@@ -302,6 +338,10 @@ def _load_field(
         # _raise_collected always raises for a non-empty list; this is the
         # terminal statement the type checker needs to see.
         raise  # pragma: no cover
+    except MultipleValidationErrors as error:
+        if error.errors:
+            _raise_collected(error.errors)
+        raise
     # `_leaf_spec()` only ever returns a leaf, and a leaf always records its
     # source; the `None` case belongs to section containers.
     if processed.source is None:  # pragma: no cover - leaf invariant

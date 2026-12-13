@@ -13,6 +13,7 @@ from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import ParseResult
 from uuid import UUID
 
 import pytest
@@ -963,6 +964,213 @@ class TestSensitiveValues:
             "top%21secret",
             "top!secret",
         ]
+
+    @pytest.mark.parametrize(
+        ("bad_value", "type_name"),
+        [
+            pytest.param("false", "str", id="string"),
+            pytest.param(0, "int", id="zero"),
+            pytest.param(1, "int", id="one"),
+            pytest.param(None, "NoneType", id="none"),
+        ],
+    )
+    def test_non_bool_include_dsn_credentials_raises_eagerly(
+        self, bad_value: object, type_name: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(default="postgresql://user:pw@localhost/db")
+
+        config = Config.load_from_dict({})
+
+        # A call, not a `next()`, must raise: the outer method validates
+        # before the generator is ever created.
+        with pytest.raises(
+            TypeError,
+            match=rf"^include_dsn_credentials must be bool, got {type_name}$",
+        ):
+            config.iter_sensitive_values(include_dsn_credentials=bad_value)  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately bad argument.
+
+    def test_invalid_include_dsn_credentials_is_rejected_before_schema_traversal(self) -> None:
+        config = _IndirectCycleRoot()
+
+        with pytest.raises(TypeError, match="include_dsn_credentials must be bool, got str"):
+            config.iter_sensitive_values(include_dsn_credentials="false")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately bad argument.
+
+    def test_invalid_include_dsn_credentials_error_does_not_echo_the_value(self) -> None:
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(default="postgresql://user:pw@localhost/db")
+
+        config = Config.load_from_dict({})
+
+        with pytest.raises(TypeError) as raised:
+            config.iter_sensitive_values(include_dsn_credentials="s3cred-echo-value")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately bad argument.
+
+        message = str(raised.value)
+        assert message.endswith("got str")
+        assert "s3cred-echo-value" not in message
+
+    def test_include_dsn_credentials_false_suppresses_every_plain_dsn_branch(self) -> None:
+        class AmqpDsn(BaseDsn):
+            allowed_schemes = ("amqp", "amqps")
+
+        class Broker(Enum):
+            PROD = AmqpDsn("amqps://user:enum-pw@broker.example.com/vhost")
+
+        class Credential(Enum):
+            PROD = SecretStr("enum-secretstr-unchanged")
+
+        class Section(DotEnvConfig):
+            broker: AmqpDsn = Field(default="amqps://user:section-pw@broker.example.com/vhost")
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            scalar: PostgresDsn = Field(default="postgresql://user:scalar-pw@localhost/db")
+            optional: HttpUrl | None = Field(default="https://user:optional-pw@example.com")
+            member: Broker = Field(default=Broker.PROD)
+            sequence: list[HttpUrl] = Field(
+                default_factory=lambda: [HttpUrl("https://user:list-pw@example.com")]
+            )
+            tuple_values: tuple[HttpUrl, ...] = Field(
+                default_factory=lambda: (HttpUrl("https://user:tuple-pw@example.com"),)
+            )
+            set_values: set[HttpUrl] = Field(
+                default_factory=lambda: {HttpUrl("https://user:set-pw@example.com")}
+            )
+            frozenset_values: frozenset[HttpUrl] = Field(
+                default_factory=lambda: frozenset(
+                    {HttpUrl("https://user:frozenset-pw@example.com")}
+                )
+            )
+            values: dict[str, HttpUrl] = Field(
+                default_factory=lambda: {"u": HttpUrl("https://user:dict-value-pw@example.com")}
+            )
+            keys: dict[HttpUrl, str] = Field(
+                default_factory=lambda: {HttpUrl("https://user:dict-key-pw@example.com"): "v"}
+            )
+            broker: AmqpDsn = Field(default="amqps://user:subclass-pw@broker.example.com/vhost")
+            section: Section = Field(default_factory=Section)
+            api_key: SecretStr = Field(default=SecretStr("secretstr-unchanged"))
+            signing_key: str = Field(default="plain-sensitive-unchanged", sensitive=True)
+            credential: Credential = Field(default=Credential.PROD)
+            sensitive_items: list[str] = Field(
+                default_factory=lambda: ["sensitive-list-unchanged"], sensitive=True
+            )
+            payload: Json[dict[str, str]] = Field(
+                default={"token": "json-sensitive-unchanged"}, sensitive=True
+            )
+
+        config = Config.load_from_dict({})
+
+        assert list(config.iter_sensitive_values(include_dsn_credentials=False)) == [
+            "secretstr-unchanged",
+            "plain-sensitive-unchanged",
+            "enum-secretstr-unchanged",
+            "sensitive-list-unchanged",
+            "json-sensitive-unchanged",
+        ]
+
+    def test_flag_off_does_not_reparse_plain_or_sensitive_dsns(self) -> None:
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+            @property
+            def parsed(self) -> ParseResult:
+                raise AssertionError("DSN parsing must be skipped when credentials are excluded")
+
+        class Config(DotEnvConfig):
+            plain: CustomDsn = Field(default="custom://user:plain-pw@example.com/db")
+            sensitive: CustomDsn = Field(
+                default="custom://user:sensitive-pw@example.com/token", sensitive=True
+            )
+
+        config = Config.load_from_dict({})
+
+        assert list(config.iter_sensitive_values(include_dsn_credentials=False)) == [
+            "custom://user:sensitive-pw@example.com/token"
+        ]
+
+    def test_sensitive_dsn_with_flag_off_yields_only_the_whole_url(self) -> None:
+        class Config(DotEnvConfig):
+            webhook: HttpUrl = Field(sensitive=True)
+
+        config = Config.load_from_dict(
+            {
+                "WEBHOOK": (
+                    "https://user:p%40ss@example.com/v1;token=param-secret"
+                    "?password=query-secret#access_token=frag-secret"
+                )
+            }
+        )
+
+        assert list(config.iter_sensitive_values(include_dsn_credentials=False)) == [
+            "https://user:p%40ss@example.com/v1;token=param-secret"
+            "?password=query-secret#access_token=frag-secret"
+        ]
+
+    def test_sensitive_mapping_never_promotes_dsn_keys_even_with_flag_off(self) -> None:
+        class Config(DotEnvConfig):
+            endpoints: dict[object, object] = Field(
+                default_factory=lambda: {
+                    HttpUrl("https://user:key-pw@example.com"): "visible-value"
+                },
+                sensitive=True,
+            )
+
+        config = Config.load_from_dict({})
+
+        # Mapping keys walk with `in_sensitive_field=False`, so a `sensitive=True`
+        # mapping must not turn a DSN key into a whole-URL secret; with the flag
+        # off its credentials are suppressed too. The mapping's plain-string
+        # value is still secret material.
+        assert list(config.iter_sensitive_values(include_dsn_credentials=False)) == [
+            "visible-value"
+        ]
+        assert list(config.iter_sensitive_values()) == [
+            "key-pw",
+            "visible-value",
+        ]
+
+    def test_include_dsn_credentials_true_matches_the_default_walk(self) -> None:
+        class Config(DotEnvConfig):
+            dsn: PostgresDsn = Field(default="postgresql://user:p%40ss@localhost:5432/app")
+            webhook: HttpUrl = Field(sensitive=True)
+            api_key: SecretStr = Field(default=SecretStr("sk-secret"))
+
+        config = Config.load_from_dict({"WEBHOOK": "https://user:p%40ss@example.com/path"})
+
+        explicit = list(config.iter_sensitive_values(include_dsn_credentials=True))
+
+        assert explicit == list(config.iter_sensitive_values())
+        assert explicit == [
+            "p%40ss",
+            "p@ss",
+            "https://user:p%40ss@example.com/path",
+            "sk-secret",
+        ]
+
+    def test_nested_section_dsn_follows_both_flags(self) -> None:
+        class Section(DotEnvConfig):
+            dsn: PostgresDsn = Field(default="postgresql://user:section-pw@localhost/db")
+            token: SecretStr = Field(default=SecretStr("section-secret"))
+
+        class Config(DotEnvConfig):
+            own: SecretStr = Field(default=SecretStr("own-secret"))
+            section: Section = Field(default_factory=Section)
+
+        config = Config.load_from_dict({})
+
+        assert list(config.iter_sensitive_values()) == [
+            "own-secret",
+            "section-pw",
+            "section-secret",
+        ]
+        assert list(config.iter_sensitive_values(include_dsn_credentials=False)) == [
+            "own-secret",
+            "section-secret",
+        ]
+        assert list(
+            config.iter_sensitive_values(recursive=False, include_dsn_credentials=False)
+        ) == ["own-secret"]
 
     def test_nested_section_values_follow_the_recursive_flag(self) -> None:
         class Section(DotEnvConfig):

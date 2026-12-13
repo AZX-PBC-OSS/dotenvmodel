@@ -31,6 +31,7 @@ def iter_secret_strings(
     node_type: object,
     *,
     in_sensitive_field: bool,
+    include_dsn_credentials: bool,
 ) -> Iterator[str]:
     """Yield the non-empty plaintext secret strings held by *value*.
 
@@ -42,6 +43,10 @@ def iter_secret_strings(
         in_sensitive_field: Whether the owning field is declared
             `sensitive=True`, which makes its plain strings and whole DSN
             URLs secret.
+        include_dsn_credentials: Whether credential substrings of runtime
+            `BaseDsn` values (userinfo password, `;`-params, query, fragment)
+            are extracted. With `False`, a DSN contributes only its whole URL
+            when the owning field is declared `sensitive=True`.
 
     Yields:
         Secret strings in traversal order. The same value can be yielded more
@@ -52,6 +57,7 @@ def iter_secret_strings(
         value,
         node_type,
         in_sensitive_field=in_sensitive_field,
+        include_dsn_credentials=include_dsn_credentials,
         active_containers=set(),
     )
 
@@ -61,6 +67,7 @@ def _walk(
     node_type: Any,
     *,
     in_sensitive_field: bool,
+    include_dsn_credentials: bool,
     active_containers: set[int],
 ) -> Iterator[str]:
     """Walk one value, yielding the plaintext secrets it holds."""
@@ -74,7 +81,11 @@ def _walk(
         return
 
     if isinstance(value, BaseDsn):
-        yield from _dsn_secrets(value, in_sensitive_field=in_sensitive_field)
+        yield from _dsn_secrets(
+            value,
+            in_sensitive_field=in_sensitive_field,
+            include_dsn_credentials=include_dsn_credentials,
+        )
         return
 
     # Before `str`: a `str`-mixin enum member is also a `str`, and its value —
@@ -84,6 +95,7 @@ def _walk(
             value.value,
             node_type,
             in_sensitive_field=in_sensitive_field,
+            include_dsn_credentials=include_dsn_credentials,
             active_containers=active_containers,
         )
         return
@@ -102,6 +114,7 @@ def _walk(
             value,
             node_type,
             in_sensitive_field=in_sensitive_field,
+            include_dsn_credentials=include_dsn_credentials,
             active_containers=active_containers,
         )
         return
@@ -116,6 +129,7 @@ def _walk_container(
     node_type: Any,
     *,
     in_sensitive_field: bool,
+    include_dsn_credentials: bool,
     active_containers: set[int],
 ) -> Iterator[str]:
     """Walk a container's items, skipping a container already being walked.
@@ -142,12 +156,14 @@ def _walk_container(
                     key,
                     key_type,
                     in_sensitive_field=False,
+                    include_dsn_credentials=include_dsn_credentials,
                     active_containers=active_containers,
                 )
                 yield from _walk(
                     item,
                     item_type,
                     in_sensitive_field=in_sensitive_field,
+                    include_dsn_credentials=include_dsn_credentials,
                     active_containers=active_containers,
                 )
             return
@@ -159,13 +175,19 @@ def _walk_container(
                 item,
                 item_type,
                 in_sensitive_field=in_sensitive_field,
+                include_dsn_credentials=include_dsn_credentials,
                 active_containers=active_containers,
             )
     finally:
         active_containers.discard(marker)
 
 
-def _dsn_secrets(dsn: BaseDsn, *, in_sensitive_field: bool) -> Iterator[str]:
+def _dsn_secrets(
+    dsn: BaseDsn,
+    *,
+    in_sensitive_field: bool,
+    include_dsn_credentials: bool,
+) -> Iterator[str]:
     """Yield a DSN value's secret material: whole URL (when sensitive) and credentials.
 
     A `sensitive=True` DSN is secret as a whole — fail closed, because a
@@ -174,11 +196,17 @@ def _dsn_secrets(dsn: BaseDsn, *, in_sensitive_field: bool) -> Iterator[str]:
     sensitive yields only its credential components — userinfo password plus
     any sensitive `;`-params, query, or fragment values — in both raw and
     URL-decoded forms, matching the credentials `redact_url_password()` masks.
+    With `include_dsn_credentials=False` the credential components are skipped
+    for every runtime `BaseDsn` instance, so a sensitive DSN yields only its
+    whole URL. The flag governs runtime `BaseDsn` values only: it never touches
+    `SecretStr` or plain `sensitive=True` strings.
     """
     if in_sensitive_field:
         url = str.__str__(dsn)
         if url:
             yield url
+    if not include_dsn_credentials:
+        return
     parsed = dsn.parsed
     for password in (parsed.password, dsn.password):
         if password:

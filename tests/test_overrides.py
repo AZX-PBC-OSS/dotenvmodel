@@ -2,9 +2,10 @@
 
 Covers the override contract end to end: the accepted argument forms and
 field-name-only key rule, independent cloning of the instance and every nested
-section, selective validation and bottom-up `post_load()` ordering, exact-`str`
-versus already-typed adoption (including collections, paths, secrets, and DSNs),
-leaf-local provenance updates, and sensitive-value masking. Also covers
+section, selective validation and bottom-up `post_load()` ordering, aggregated
+validation errors with branch-aware hooks, exact-`str` versus already-typed
+adoption (including collections, paths, secrets, and DSNs), leaf-local
+provenance updates, and sensitive-value masking. Also covers
 `load(overrides=...)` layering above the environment/dotfile cascade, its
 pre-I/O validation, and the secret-safe `_RecordedOverrides` snapshot a layered
 load keeps for `reload()`.
@@ -41,6 +42,7 @@ from dotenvmodel import (
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     MissingFieldError,
+    MultipleValidationErrors,
     TypeCoercionError,
     ValidationError,
 )
@@ -104,6 +106,31 @@ class LayeredRoot(DotEnvConfig):
     token: str = Field(default="default-token", sensitive=True)
     labels: dict[str, str] = Field(default_factory=dict)
     section: LayeredSection = Field(default_factory=LayeredSection)
+
+
+class ConstrainedSection(DotEnvConfig):
+    """Two constrained leaves, so one override call can fail on both."""
+
+    env_prefix = "OVR_ERRORS_SECTION_"
+    port: int = Field(default=8080, ge=1, le=65535)
+    host: str = Field(default="localhost", min_length=3)
+
+
+class OptionalPool(DotEnvConfig):
+    """Optional section with two constrained leaves for activation failures."""
+
+    env_prefix = "OVR_ERRORS_POOL_"
+    size: int = Field(default=4, ge=1)
+    timeout: int = Field(default=30, ge=1)
+
+
+class ConstrainedRoot(DotEnvConfig):
+    """A constrained leaf, a nested section, and an inactive optional section."""
+
+    env_prefix = "OVR_ERRORS_"
+    name: str = Field(default="root", min_length=3)
+    section: ConstrainedSection = Field(default_factory=ConstrainedSection)
+    pool: OptionalPool | None = Field(default=None)
 
 
 _lifecycle_calls: list[str] = []
@@ -1950,6 +1977,604 @@ class TestProvenanceAndPostLoad:
             config.with_overrides({"strict": {"port": 0}})
 
         assert config.strict.port == 10
+
+
+class TestErrorAggregation:
+    """`with_overrides()` reports every failure together, like `load()`."""
+
+    def test_aggregates_invalid_leaves_nested_sections_and_optional_activation(
+        self,
+    ) -> None:
+        config = ConstrainedRoot.load_from_dict({})
+        before_sources = dict(config.field_sources)
+        before_section_sources = dict(config.section.field_sources)
+        assert config._load_overrides is None
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config.with_overrides(
+                {
+                    "name": "x",
+                    "section": {"port": 0, "host": "db.local"},
+                    "pool": {"size": 0, "timeout": 0},
+                }
+            )
+
+        errors = exc_info.value.errors
+        assert [error.field_name for error in errors] == ["name", "port", "size", "timeout"]
+        assert [error.env_var_name for error in errors] == [
+            "OVR_ERRORS_NAME",
+            "OVR_ERRORS_SECTION_PORT",
+            "OVR_ERRORS_POOL_SIZE",
+            "OVR_ERRORS_POOL_TIMEOUT",
+        ]
+        assert all(isinstance(error, ConstraintViolationError) for error in errors)
+
+        # Nothing from the failed call survives on the source: values,
+        # provenance, and the recorded override tree all stay as they were.
+        assert config.name == "root"
+        assert config.section.port == 8080
+        assert config.section.host == "localhost"
+        assert config.pool is None
+        assert dict(config.field_sources) == before_sources
+        assert dict(config.section.field_sources) == before_section_sources
+        assert config._load_overrides is None
+
+    def test_aggregate_with_a_sensitive_failure_detaches_the_whole_exception_graph(self) -> None:
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SENSITIVE_"
+            token: SecretStr = Field(default=SecretStr("sufficiently-long"), min_length=12)
+            port: int = Field(default=1, ge=1)
+
+        config = Guarded.load_from_dict({})
+        secret = "tiny"
+
+        try:
+            raise ValueError(f"ambient failure containing {secret}")
+        except ValueError:
+            with pytest.raises(MultipleValidationErrors) as exc_info:
+                config.with_overrides({"token": secret, "port": 0})
+
+        assert [error.field_name for error in exc_info.value.errors] == ["token", "port"]
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert all(error.__context__ is None for error in exc_info.value.errors)
+        assert_secret_absent_from_chain(exc_info.value, secret)
+        assert config.token.get_secret_value() == "sufficiently-long"
+        assert config.port == 1
+
+    def test_single_optional_activation_failure_joins_the_aggregate(self) -> None:
+        config = ConstrainedRoot.load_from_dict({})
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config.with_overrides({"name": "x", "pool": {"size": 0}})
+
+        assert [error.field_name for error in exc_info.value.errors] == ["name", "size"]
+        assert config.pool is None
+
+    @pytest.mark.parametrize(
+        ("overrides", "expected", "env_var_name"),
+        [
+            ({"name": "x"}, ConstraintViolationError, "OVR_ERRORS_NAME"),
+            (
+                {"section": {"port": "not-a-port"}},
+                TypeCoercionError,
+                "OVR_ERRORS_SECTION_PORT",
+            ),
+        ],
+        ids=["constraint", "coercion"],
+    )
+    def test_single_failure_raises_that_error_type_directly(
+        self,
+        overrides: dict[str, object],
+        expected: type[ValidationError],
+        env_var_name: str,
+    ) -> None:
+        config = ConstrainedRoot.load_from_dict({})
+
+        with pytest.raises(expected) as exc_info:
+            config.with_overrides(overrides)
+
+        assert exc_info.value.env_var_name == env_var_name
+
+    def test_branch_with_errors_skips_its_hook_while_a_clean_sibling_still_runs(self) -> None:
+        calls: list[str] = []
+
+        class Strict(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_STRICT_"
+            port: int = Field(default=10, ge=1)
+
+            def post_load(self) -> None:
+                calls.append(f"strict:{self.port}")
+
+        class CrossField(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_CROSS_"
+            low: int = Field(default=1)
+            high: int = Field(default=10)
+
+            def post_load(self) -> list[ValidationError] | None:
+                calls.append(f"cross:{self.low}")
+                if self.low > self.high:
+                    return [
+                        ValidationError(
+                            field_name="low",
+                            value=self.low,
+                            error_msg="low exceeds high",
+                        )
+                    ]
+                return None
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_BRANCH_"
+            name: str = Field(default="root")
+            strict: Strict = Field(default_factory=Strict)
+            cross: CrossField = Field(default_factory=CrossField)
+
+            def post_load(self) -> None:
+                calls.append("root")
+
+        config = Root.load_from_dict({})
+        calls.clear()
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config.with_overrides({"strict": {"port": 0}, "cross": {"low": 5, "high": 3}})
+
+        # The failed branch never runs its hook; the unaffected sibling does and
+        # its returned error joins the aggregate. The root, having a failed
+        # descendant, does not run its own hook either.
+        assert calls == ["cross:5"]
+        assert [error.field_name for error in exc_info.value.errors] == ["port", "low"]
+        assert exc_info.value.errors[1].error_msg == "low exceeds high"
+        assert config.strict.port == 10
+        assert config.cross.low == 1
+
+    def test_hook_errors_are_collected_in_branch_order(self) -> None:
+        class RaisingHook(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_RAISING_"
+            value: int = Field(default=1)
+
+            def post_load(self) -> None:
+                if self.value == 1:  # The base load must succeed.
+                    return
+                raise ConstraintViolationError(
+                    field_name="value",
+                    value=self.value,
+                    constraint="custom",
+                    error_msg="rejected by a raised hook",
+                )
+
+        class AggregatingHook(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_AGGREGATING_"
+            value: int = Field(default=1)
+
+            def post_load(self) -> None:
+                if self.value == 1:  # The base load must succeed.
+                    return
+                raise MultipleValidationErrors(
+                    [
+                        ValidationError(field_name="value", value=self.value, error_msg="first"),
+                        ValidationError(field_name="value", value=self.value, error_msg="second"),
+                    ]
+                )
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_HOOKS_"
+            raising: RaisingHook = Field(default_factory=RaisingHook)
+            aggregating: AggregatingHook = Field(default_factory=AggregatingHook)
+
+        config = Root.load_from_dict({})
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config.with_overrides({"raising": {"value": 2}, "aggregating": {"value": 3}})
+
+        assert [error.error_msg for error in exc_info.value.errors] == [
+            "rejected by a raised hook",
+            "first",
+            "second",
+        ]
+        assert config.raising.value == 1
+        assert config.aggregating.value == 1
+
+    def test_non_validation_error_from_a_hook_propagates_past_collected_failures(self) -> None:
+        class FatalHook(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_FATAL_"
+            value: int = Field(default=1)
+
+            def post_load(self) -> None:
+                if self.value == 1:  # The base load must succeed.
+                    return
+                raise RuntimeError("hook crashed")
+
+        class Strict(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_FATAL_STRICT_"
+            port: int = Field(default=10, ge=1)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_FATAL_ROOT_"
+            strict: Strict = Field(default_factory=Strict)
+            fatal: FatalHook = Field(default_factory=FatalHook)
+
+        config = Root.load_from_dict({})
+
+        with pytest.raises(RuntimeError, match="hook crashed"):
+            config.with_overrides({"strict": {"port": 0}, "fatal": {"value": 2}})
+
+        assert config.strict.port == 10
+
+    def test_empty_override_mapping_copies_and_runs_only_the_root_hook(self) -> None:
+        calls: list[str] = []
+
+        class HookSection(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_EMPTY_SECTION_"
+            port: int = Field(default=10)
+
+            def post_load(self) -> None:
+                calls.append("section")
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_EMPTY_"
+            section: HookSection = Field(default_factory=HookSection)
+
+            def post_load(self) -> None:
+                calls.append("root")
+
+        config = Root.load_from_dict({})
+        calls.clear()
+
+        copy = config.with_overrides({})
+
+        assert copy is not config
+        assert copy.section is not config.section
+        assert copy.section.port == 10
+        assert calls == ["root"]
+
+    def test_structural_error_fails_fast_before_any_field_is_processed(self) -> None:
+        calls: list[str] = []
+
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_GUARDED_"
+            port: int = Field(default=10)
+
+            @field_validator("port", mode="before")
+            def record_before(self, value: str, ctx: ValidatorContext) -> str:
+                calls.append("before")
+                return value
+
+            def post_load(self) -> None:
+                calls.append("post_load")
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_GUARDED_ROOT_"
+            guarded: Guarded = Field(default_factory=Guarded)
+
+        config = Root.load_from_dict({})
+        calls.clear()
+
+        with pytest.raises(ValueError, match="unknown override field 'port'"):
+            config.with_overrides({"guarded": {"port": "not-a-number"}, "port": 0})
+
+        assert calls == []
+        assert config.guarded.port == 10
+
+    def test_structural_errors_are_rejected_before_field_values_are_copied(self) -> None:
+        copies: list[str] = []
+
+        class CopyTracked:
+            def __deepcopy__(self, memo: dict[int, Any]) -> "CopyTracked":
+                copies.append("copy")
+                return CopyTracked()
+
+        class Config(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_COPY_"
+            payload: object = Field(default_factory=CopyTracked)
+            section: Section = Field(default_factory=Section)
+
+        config = Config.load_from_dict({})
+        config.with_overrides({})
+        assert copies == ["copy"]
+        copies.clear()
+
+        with pytest.raises(ValueError, match="unknown override field 'missing'"):
+            config.with_overrides({"missing": 1})
+
+        del config.section
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType"):
+            config.with_overrides({"section": {"port": 0}})
+
+        assert copies == []
+
+    def test_structural_target_error_is_not_aggregated_with_field_failures(self) -> None:
+        class DeletedSectionRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_DELETED_"
+            name: str = Field(default="root")
+            section: ConstrainedSection = Field(default_factory=ConstrainedSection)
+
+            def post_load(self) -> None:
+                if hasattr(self, "section") and self.section is not None:
+                    del self.section
+
+        config = DeletedSectionRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType"):
+            config.with_overrides({"name": 1, "section": {"port": 0}})
+
+        assert config.name == "root"
+
+    def test_deleted_optional_section_is_a_structural_target_error(self) -> None:
+        class DeletedOptionalRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_DELETED_OPTIONAL_"
+            pool: OptionalPool | None = Field(default=None)
+
+            def post_load(self) -> None:
+                if "pool" in self.__dict__:
+                    del self.pool
+
+        config = DeletedOptionalRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'pool'.*NoneType"):
+            config.with_overrides({"pool": {"size": 8}})
+
+        assert "pool" not in config.__dict__
+
+    def test_optional_section_deleted_by_an_earlier_override_hook_fails_structurally(self) -> None:
+        class MutatingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_MUTATING_OPTIONAL_"
+            drop: bool = Field(default=False)
+            pool: OptionalPool | None = Field(default=None)
+
+            @field_validator("drop")
+            def drop_the_section(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    del self.pool
+                return value
+
+        config = MutatingRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'pool'.*NoneType"):
+            config.with_overrides({"drop": True, "pool": {"size": 8}})
+
+        assert config.pool is None
+
+    def test_optional_section_replaced_by_an_earlier_override_hook_fails_structurally(
+        self,
+    ) -> None:
+        class MutatingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REPLACING_OPTIONAL_"
+            drop: bool = Field(default=False)
+            pool: OptionalPool | None = Field(default=None)
+
+            @field_validator("drop")
+            def replace_the_section(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.pool = None
+                return value
+
+        config = MutatingRoot.load_from_dict({"OVR_ERRORS_POOL_SIZE": "4"})
+        assert config.pool is not None
+
+        with pytest.raises(ValueError, match=r"nested section 'pool'.*NoneType"):
+            config.with_overrides({"drop": True, "pool": {"size": 8}})
+
+        assert config.pool is not None
+        assert config.pool.size == 4
+
+    def test_section_replaced_with_loaded_section_by_an_earlier_hook_fails_structurally(
+        self,
+    ) -> None:
+        class MutatingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REPLACING_LOADED_"
+            replace: bool = Field(default=False)
+            section: ConstrainedSection = Field(default_factory=ConstrainedSection)
+
+            @field_validator("replace")
+            def replace_the_section(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.section = config.section
+                return value
+
+        config = MutatingRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'section'.*replaced"):
+            config.with_overrides({"replace": True, "section": {"port": 9000}})
+
+        assert config.section.port == 8080
+
+    def test_section_deleted_by_an_earlier_override_hook_fails_structurally(self) -> None:
+        class MutatingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_MUTATING_"
+            drop: bool = Field(default=False)
+            section: ConstrainedSection = Field(default_factory=ConstrainedSection)
+
+            @field_validator("drop")
+            def drop_the_section(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    del self.section
+                return value
+
+        config = MutatingRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'section'.*NoneType"):
+            config.with_overrides({"drop": True, "section": {"port": 0}})
+
+        assert config.section.port == 8080
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param(
+                {"swap": True, "outer": {"inner": {"port": 3333}}},
+                id="valid-sibling",
+            ),
+            pytest.param(
+                {"swap": True, "other": 0, "outer": {"inner": {"port": 2222}}},
+                id="failing-sibling",
+            ),
+        ],
+    )
+    def test_grandchild_redirected_to_live_source_by_ancestor_hook_fails_structurally(
+        self, overrides: dict[str, object]
+    ) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REDIRECT_INNER_"
+            port: int = Field(default=8080, ge=1)
+
+        class Outer(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REDIRECT_OUTER_"
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REDIRECT_ROOT_"
+            swap: bool = Field(default=False)
+            other: int = Field(default=1, ge=1)
+            outer: Outer = Field(default_factory=Outer)
+
+            @field_validator("swap")
+            def redirect_grandchild(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer.inner = live[0].outer.inner
+                return value
+
+        source = Root.load_from_dict({})
+        live: list[Root] = [source]
+
+        with pytest.raises(ValueError, match=r"nested section 'outer\.inner'.*replaced"):
+            source.with_overrides(overrides)
+
+        assert source.outer.inner.port == 8080
+        assert source.outer.inner._load_overrides is None
+        assert dict(source.outer.inner.field_sources) == {"port": "default"}
+
+    def test_leaf_validator_raising_multiple_validation_errors_keeps_later_failures(
+        self,
+    ) -> None:
+        class LeafAggregate(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_LEAF_MVE_"
+            first: int = Field(default=1, ge=1)
+            second: int = Field(default=6, ge=5)
+
+            @field_validator("first")
+            def report_several(self, value: int, ctx: ValidatorContext) -> int:
+                if value == 2:
+                    raise MultipleValidationErrors(
+                        [
+                            ValidationError(field_name="first", value=value, error_msg="one"),
+                            ValidationError(field_name="first", value=value, error_msg="two"),
+                        ]
+                    )
+                return value
+
+        config = LeafAggregate.load_from_dict({})
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config.with_overrides({"first": 2, "second": 0})
+
+        assert [error.field_name for error in exc_info.value.errors] == [
+            "first",
+            "first",
+            "second",
+        ]
+        assert config.first == 1
+        assert config.second == 6
+
+    def test_sibling_and_cousin_staged_clone_swaps_fail_structurally(self) -> None:
+        class LeafSection(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_LEAF_"
+            port: int = Field(default=8080, ge=1)
+
+        class OuterSection(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_OUTER_"
+            inner: LeafSection = Field(default_factory=LeafSection)
+
+        class SiblingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_SIBLING_"
+            swap: bool = Field(default=False)
+            a: LeafSection = Field(default_factory=LeafSection)
+            b: LeafSection = Field(default_factory=LeafSection)
+
+            @field_validator("swap")
+            def swap_siblings(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.a = self.b
+                return value
+
+        class CousinRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_COUSIN_"
+            swap: bool = Field(default=False)
+            outer_a: OuterSection = Field(default_factory=OuterSection)
+            outer_b: OuterSection = Field(default_factory=OuterSection)
+
+            @field_validator("swap")
+            def swap_cousins(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer_a.inner = self.outer_b.inner
+                return value
+
+        sibling_source = SiblingRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'a'.*replaced"):
+            sibling_source.with_overrides({"swap": True, "a": {"port": 9001}})
+        assert sibling_source.a.port == 8080
+        assert sibling_source.b.port == 8080
+
+        cousin_source = CousinRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'outer_a\.inner'.*replaced"):
+            cousin_source.with_overrides({"swap": True, "outer_a": {"inner": {"port": 9002}}})
+        assert cousin_source.outer_a.inner.port == 8080
+        assert cousin_source.outer_b.inner.port == 8080
+
+    def test_active_optional_grandchild_cleared_by_ancestor_hook_fails_structurally(self) -> None:
+        class Outer(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_CLEAR_OUTER_"
+            pool: OptionalPool | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_CLEAR_ROOT_"
+            clear: bool = Field(default=False)
+            outer: Outer = Field(default_factory=Outer)
+
+            @field_validator("clear")
+            def clear_grandchild(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer.pool = None
+                return value
+
+        config = Root.load_from_dict({"OVR_ERRORS_POOL_SIZE": "4"})
+        assert config.outer.pool is not None
+
+        with pytest.raises(ValueError, match=r"nested section 'outer\.pool'.*NoneType"):
+            config.with_overrides({"clear": True, "outer": {"pool": {"size": 8}}})
+
+        assert config.outer.pool is not None
+        assert config.outer.pool.size == 4
+
+    @pytest.mark.parametrize("source_kind", ["staged", "fresh"])
+    def test_inactive_optional_grandchild_assigned_section_by_ancestor_hook_fails_structurally(
+        self, source_kind: str
+    ) -> None:
+        class Outer(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_ASSIGN_OUTER_"
+            pool: OptionalPool | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_ASSIGN_ROOT_"
+            assign: bool = Field(default=False)
+            other: OptionalPool = Field(default_factory=OptionalPool)
+            outer: Outer = Field(default_factory=Outer)
+
+            @field_validator("assign")
+            def assign_grandchild(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer.pool = (
+                        self.other if source_kind == "staged" else OptionalPool.load_from_dict({})
+                    )
+                return value
+
+        config = Root.load_from_dict({})
+        assert config.outer.pool is None
+
+        with pytest.raises(ValueError, match=r"nested section 'outer\.pool'.*replaced"):
+            config.with_overrides({"assign": True, "outer": {"pool": {"size": 8}}})
+
+        assert config.outer.pool is None
+        assert config.other.size == 4
 
 
 class TestLayeredLoadOverrides:

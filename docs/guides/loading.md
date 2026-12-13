@@ -615,6 +615,17 @@ The argument is a **Python field path**, never an environment variable name: a t
 
 Every knob this method shares with `load()` works exactly as it does there — `env`, `override`, `env_dir`, `read_dotfiles`, `read_environ`, `load_local`, and the class's `env_selector_var` — and the value goes through the same inherited `SectionPolicies`, coercion, constraints, `Field(validator=...)` / `@field_validator` hooks, and sensitive-value redaction, so `AppConfig.load_field("db.port")` equals what `AppConfig.load().db.port` receives for the same arguments when the enclosing section is active, before any `post_load()` hook rewrites it.
 
+`environ=` resolves one field against a mapping you supply instead of `os.environ`, with no process-environment values read as field or interpolation sources. Use it in tests, in a CLI that has already parsed its own environment, or wherever one process resolves several tenants. The mapping is the `${VAR}` base for dotfile values and for literal string defaults too, so it cannot pull an ambient secret in through a `${SECRET}` reference. It may be any `Mapping`, including a read-only `types.MappingProxyType`:
+
+```python
+port, source = AppConfig.load_field_with_source(
+    "db.port", read_dotfiles=False, environ={"APP_DB_PORT": "6543"}
+)
+assert (port, source) == (6543, "environ")
+```
+
+The mapping is a source in its own right, so it wins over a recorded or ambient `read_environ=False` (`params=LoadParams(read_environ=False, ...)` or `DOTENV_READ_ENVIRON=false`). An empty mapping is still explicit: no field value or `${VAR}` reference falls back to `os.environ`. Pairing it with an explicit `read_environ=False` raises `ValueError`, because nothing would be read from it. Field lookup and interpolation stay exact-case on every platform. The load-control knobs themselves (`ENV`, the class's `env_selector_var`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`, `DOTENV_LOAD_LOCAL`) still resolve through `resolve_load_params()` from the process environment, so pass explicit knobs or a resolved `params` record when a lookup must be fully hermetic. A supplied `dotenv_layer=` is never re-interpolated, so with a snapshot `environ=` supplies only the field lookup and string-default templates.
+
 `params=` and `dotenv_layer=` let several lookups share one resolved snapshot. Assemble the pair from one resolved `LoadParams` record — either `config.loaded_with()` or `resolve_load_params(..., env_selector_var=AppConfig.env_selector_var)` — and pass that same `params` into `read_env_files(params=params)`. Passing `env_selector_var=AppConfig.env_selector_var` when `env` is omitted keeps class-scoped selectors aligned with `load()`. `params` supplies every knob left unset, and `dotenv_layer` is consumed verbatim so the cascade is read once and later calls neither probe the filesystem nor re-interpolate its values. Because a `DotenvLayer` holds the already-merged, already-interpolated snapshot rather than the knobs used to read it, later explicit lookup knobs (such as `read_environ=False` or `load_local=False`) affect only per-field process-environment lookup and string-default interpolation — they do not re-read the cascade, drop `.local` keys already merged into the layer, or rewrite/undo `${VAR}` interpolation already applied when the layer was read. An explicit keyword still wins over the record, which wins over the ambient `ENV` / `DOTENV_*` tier. A supplied layer wins over a recorded or ambient `read_dotfiles=False`, because the snapshot is already in hand; an explicit `read_dotfiles=False` together with a layer raises `ValueError`, because nothing would be read from it. `params=config.loaded_with()` carries the load settings only — it never replays the overrides a `load(overrides=...)` adopted.
 
 ```python
@@ -640,7 +651,7 @@ Only that field is touched. Nothing else is resolved or validated, so:
 
 ### Single-Field Provenance and Explicit Values
 
-`load_field_with_source()` is the same lookup, returning the resolved value together with the [`FieldSource`](../api-reference/config.md) that supplied it. A single-field lookup reports `"environ"` for the process environment, `"dotenv"` for the dotfile cascade, and `"default"` when the field's own default was used — matching what `load()` records in `field_sources` for an active leaf without overrides:
+`load_field_with_source()` is the same lookup, returning the resolved value together with the [`FieldSource`](../api-reference/config.md) that supplied it. A single-field lookup reports `"environ"` for the process environment or an explicit `environ=` mapping, `"dotenv"` for the dotfile cascade, and `"default"` when the field's own default was used — matching what `load()` records in `field_sources` for an active leaf without overrides:
 
 ```python
 level, source = AppConfig.load_field_with_source("log_level")
@@ -661,7 +672,7 @@ For an active leaf without overrides, `require_explicit=True` matches [`fields_s
 - **Leaf-only optional sections:** single-field lookups never evaluate optional-section activation (`Optional[NestedConfig]`), so a leaf inside an inactive or required optional section can succeed with external provenance (for example, `""` on a `str` leaf, which never activates a section) even when a full `load()` leaves that section `None` or raises `MissingFieldError` for it.
 - **Non-replayed overrides:** recorded `load(overrides=...)` entries count in the loaded instance's `fields_set`, whereas `params=config.loaded_with()` carries load settings only and never replays overrides, so an override-only field still raises `MissingFieldError` under `require_explicit=True`.
 
-A mistyped `require_explicit` — anything that is not a `bool` — raises a `TypeError` naming only the argument's type, before the schema walk or any I/O, like the boundary checks on `params` and `dotenv_layer`.
+A mistyped `require_explicit` — anything that is not a `bool` — raises a `TypeError` naming only the argument's type, before the schema walk or any I/O, like the boundary checks on `params`, `dotenv_layer`, and `environ`.
 
 ## Checking for Unknown Variables Before Load
 

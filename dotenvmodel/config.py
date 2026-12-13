@@ -4,6 +4,7 @@ import builtins
 import logging
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
@@ -14,6 +15,7 @@ from dotenvmodel._field_pipeline import (
     _apply_overrides,
     _load_fields,
     _ProcessedField,
+    _validate_override_targets,
 )
 from dotenvmodel._field_pipeline import (
     _process_field as _pipeline_process_field,
@@ -55,6 +57,7 @@ from dotenvmodel.fields import FieldInfo
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
+    _interpolate,
     interpolate_value,
     read_env_files,
     resolve_load_params,
@@ -74,7 +77,7 @@ if TYPE_CHECKING:
 FieldSource = Literal["environ", "dotenv", "dict", "override", "default"]
 
 
-def _layer_for(params: LoadParams) -> DotenvLayer:
+def _layer_for(params: LoadParams, environ: Mapping[str, str] | None = None) -> DotenvLayer:
     """Read the merged dotfile layer for *params*.
 
     Shared by ``load()``, ``reload()``, and ``load_field()``: all resolve the
@@ -82,8 +85,20 @@ def _layer_for(params: LoadParams) -> DotenvLayer:
     surrounding logging and bookkeeping. ``read_env_files()`` owns the
     ``read_dotfiles=False`` case, returning an empty layer without probing
     the filesystem.
+
+    An explicit *environ* mapping is the `${VAR}` interpolation base in place
+    of the process environment, so a hermetic single-field lookup never reads
+    an ambient value through a dotfile reference. The cascade is read with
+    interpolation off and its pre-interpolation text is resolved against the
+    mapping here, which keeps ``values`` interpolated and ``raw_values``
+    exactly as the files wrote them.
     """
-    return read_env_files(params=params)
+    if environ is None:
+        return read_env_files(params=params)
+    layer = read_env_files(params=params, interpolate=False)
+    if not layer.raw_values:
+        return layer
+    return replace(layer, values=_interpolate(layer.raw_values, environ=environ))
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -335,6 +350,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         dotenv_layer: DotenvLayer | None = None,
         override: bool = False,
         read_environ: bool,
+        environ: Mapping[str, str] | None = None,
         section_policies: SectionPolicies,
         parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
@@ -365,6 +381,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             dotenv_layer=dotenv_layer,
             override=override,
             read_environ=read_environ,
+            environ=environ,
             section_policies=section_policies,
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
@@ -968,15 +985,38 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Provenance and load state are committed before `post_load()` runs, so
         the hook sees the updated `is_loaded`, `fields_set`, `field_sources`,
-        and `field_env_vars`. `post_load()` runs bottom-up: first on every nested
-        section with at least one applied override in its subtree, then on the
-        root. A nested section with no override in its subtree does not re-run
-        its hook. `loaded_with()` is preserved on the copy (and still raises
-        for an instance created by `load_from_dict()`). A failed override — a
-        coercion, constraint, or validator error, or errors a changed section's
-        `post_load()` returns — discards the copy and leaves the source exactly
-        as it was; as with `reload()`, external side effects a hook already
-        performed are not rolled back.
+        and `field_env_vars`. `post_load()` runs bottom-up: first on each changed
+        nested section whose own subtree reported no failure, then on the root
+        when no failure was reported anywhere. A nested section with no override
+        in its subtree does not re-run its hook. `loaded_with()` is preserved on
+        the copy (and still raises for an instance created by
+        `load_from_dict()`).
+
+        Every failure is reported together, the way `load()` reports its own.
+        One invalid value raises its specific `ValidationError` subclass
+        directly; several invalid overrides, across sibling fields, nested
+        sections, an optional section activation, or the `post_load()` hooks of
+        branches that changed, are collected in traversal order and raised as
+        `MultipleValidationErrors`, so one call surfaces every mistake instead
+        of hiding all but the first. A branch whose own fields or descendants
+        failed does not run its `post_load()`, because a cross-field check must
+        see a section that loaded cleanly; an unaffected sibling branch with
+        overrides still runs its hook and contributes the errors it raises or
+        returns. The copy is discarded on any failure and leaves the source,
+        its nested sections, its provenance maps, and its recorded overrides
+        exactly as they were; as with `reload()`, external side effects a hook
+        already performed are not rolled back. An exception from a hook that is
+        neither a `ValidationError` nor a `MultipleValidationErrors` propagates
+        immediately rather than joining the aggregate.
+
+        Structural mistakes already present at call time are rejected before
+        the copy exists: an unknown key, a dotted path, an environment variable
+        name, a non-mapping nested override, or an override that targets a
+        nested section which is deleted, replaced, or never loaded raises
+        `TypeError` or `ValueError` before anything is cloned or coerced. A
+        leaf hook that subsequently deletes or replaces a targeted section
+        fails at that target with the same structural error. Neither kind
+        appears inside `MultipleValidationErrors`.
 
         Note:
             The copy is independent for its declared fields and for every nested
@@ -1032,12 +1072,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 field, a dotted path such as `"db.port"`, or an environment
                 variable name), or if a targeted nested section was deleted,
                 replaced with a non-section object, or left unloaded.
-            TypeCoercionError: If an overridden value cannot be coerced or
+            TypeCoercionError: If a single overridden value cannot be coerced or
                 adopted, or fails a hook that returns `None` for a
-                non-optional field.
-            ConstraintViolationError: If an overridden value fails a built-in
-                constraint or a validator hook.
-            MultipleValidationErrors: If `post_load()` returns several errors.
+                non-optional field, and no other failure is collected.
+            ConstraintViolationError: If a single overridden value fails a
+                built-in constraint or a validator hook, and no other failure
+                is collected.
+            MultipleValidationErrors: If several overridden values, optional
+                section activations, or changed sections' `post_load()` hooks
+                fail. Contains every collected error in traversal order.
 
         Example:
             ```python
@@ -1064,37 +1107,50 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 "nested section"
             )
         merged = merge_override_updates(overrides, updates)
+        # Structural mistakes are caller errors, not validation failures, so
+        # they fail fast here before the copy is cloned or any value is
+        # coerced. `validated_overrides()` rejects an unknown key, dotted path,
+        # env var name, or non-mapping nested override anywhere in the tree
+        # (including a subtree that activates an optional section, which has no
+        # loaded target yet); `_validate_override_targets()` then rejects a
+        # nested section this instance deleted, replaced, or never loaded.
+        validated_overrides(type(self), merged, subject="with_overrides()")
+        _validate_override_targets(self, merged)
 
         clone = _clone_staging_instance(self)
         clones = [clone]
         cloned_bindings: list[tuple[DotEnvConfig, str, DotEnvConfig]] = []
-        changed_sections: list[DotEnvConfig] = []
+        errors: list[ValidationError] = []
         try:
             _clone_nested_sections(clone, clones, cloned_bindings, config_base=DotEnvConfig)
+            # Capture every pre-hook parent->child clone edge while strong
+            # references in `clones` / `cloned_bindings` keep every `id` live
+            # for the whole call, so no hook can redirect a nested target.
+            expected_children: dict[tuple[int, str], DotEnvConfig] = {
+                (id(parent), field_name): child for parent, field_name, child in cloned_bindings
+            }
             _apply_overrides(
                 clone,
                 merged,
                 validate=validate,
                 read_environ=self._read_environ,
                 parent_policies=_resolve_parent_policies(clone._parent_section_chain),
-                changed_sections=changed_sections,
+                errors=errors,
+                expected_children=expected_children,
+                is_root=True,
             )
-            # Bottom-up: each list entry is a changed section whose descendants
-            # are already earlier in the list, and the root always runs last.
-            for section in (*changed_sections, clone):
-                _raise_collected(section.post_load())
+            # The single boundary for every collected failure: one error keeps
+            # its exact type, several aggregate into `MultipleValidationErrors`,
+            # and a masked sensitive diagnostic sheds any ambient caller
+            # exception. The copy is discarded either way.
+            _raise_collected(errors)
             _clear_detached_section_clones(clone, clones, cloned_bindings)
-        except BaseException as error:
+        except BaseException:
             # Nothing here is visible to the caller yet. Clear the allocated
             # clones themselves: a failing hook may have deleted or replaced the
             # attributes through which a tree walk would otherwise find them.
             for staged in reversed(clones):
                 _clear_staging_instance(staged)
-            if isinstance(error, ValidationError):
-                # Field overrides do not pass through _load_fields()'s error
-                # collector. Reuse its single-error boundary so an already-masked
-                # sensitive failure also sheds any ambient caller exception.
-                _raise_collected([error])
             raise
         return cast(Self, clone)
 
@@ -1193,6 +1249,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         load_local: bool | None = None,
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
+        environ: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
     ) -> Any:
@@ -1241,11 +1298,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         fields.
 
         Validate at the boundary before the schema walk or any I/O: a
-        non-`LoadParams` *params* or non-`DotenvLayer` *dotenv_layer* raises a
-        `TypeError` naming only the value's type, and an explicit
-        `read_dotfiles=False` together with a *dotenv_layer* raises
-        `ValueError` — that pair contradicts itself, because nothing would be
-        read from the layer.
+        non-`LoadParams` *params*, non-`DotenvLayer` *dotenv_layer*, or
+        non-`Mapping` *environ* raises a `TypeError` naming only the value's
+        type, and an explicit `read_dotfiles=False` together with a
+        *dotenv_layer* (or an explicit `read_environ=False` together with an
+        *environ* mapping) raises `ValueError`: each pair contradicts itself,
+        because nothing would be read from the supplied argument.
 
         With `require_explicit=True` the lookup refuses to fall back to the
         field's own default: an unset variable, or a blank value that would
@@ -1323,6 +1381,29 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 supplied layer wins over a recorded or ambient
                 `read_dotfiles=False`, because the snapshot is already in hand;
                 only an explicit `read_dotfiles=False` conflicts with it.
+            environ: A `Mapping[str, str]` to read instead of `os.environ` for
+                this lookup: the field's own value, the `${VAR}` base for
+                dotfile values, and the `${VAR}` base for a string default.
+                Nothing is read from the process environment as a value
+                source, so a test, a CLI, or a multi-tenant caller can resolve
+                one field hermetically, including with a read-only mapping
+                such as `types.MappingProxyType`, without mutating
+                `os.environ`. The mapping is a value source in its own right:
+                it wins over a `params=LoadParams(read_environ=False, ...)`
+                record and over `DOTENV_READ_ENVIRON`, while an explicit
+                `read_environ=False` alongside it raises `ValueError` because
+                nothing would be read from it. An empty mapping is still
+                explicit: no value falls back to `os.environ`. Field lookup
+                and interpolation stay exact-case on every platform. The
+                load-control knobs (`ENV`, the class's `env_selector_var`,
+                `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
+                `DOTENV_LOAD_LOCAL`) still resolve through
+                `resolve_load_params()` from the process environment, so pass
+                explicit knobs or a resolved *params* record for a fully
+                hermetic lookup. A supplied
+                *dotenv_layer* is never re-interpolated, so with a snapshot
+                the mapping only supplies the field lookup and string-default
+                interpolation.
             validate: Whether to enforce the field's built-in constraints
                 (default True). Custom hooks run either way, because they may
                 transform the value rather than only reject it.
@@ -1354,16 +1435,19 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Raises:
             TypeError: If *params* is not a `LoadParams` instance or None,
-                *dotenv_layer* is not a `DotenvLayer` or None, or
+                *dotenv_layer* is not a `DotenvLayer` or None, *environ* is not
+                a `Mapping` (or carries a non-`str` key or value), or
                 *require_explicit* is not a `bool`. The message names only the
                 offending type, never the value, so a mistyped record, layer,
-                or flag cannot leak a secret into a diagnostic.
+                mapping, or flag cannot leak a secret into a diagnostic.
             ValueError: If `field_name` is not a leaf field path of this schema
                 (an unknown name, an environment variable name, or a nested
                 section container), if `env` contains invalid characters, if
-                the config tree contains a cyclic nested section, or if an
+                the config tree contains a cyclic nested section, if an
                 explicit `read_dotfiles=False` is combined with a
-                *dotenv_layer*. The path check runs before any dotfile is read.
+                *dotenv_layer*, or if an explicit `read_environ=False` is
+                combined with *environ*. The path and argument checks run
+                before any dotfile is read.
             MissingFieldError: If the field is required and no source supplies
                 it, or if `require_explicit=True` and the only available value
                 is the field's own default.
@@ -1398,6 +1482,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             level = AppConfig.load_field("log_level")
             port = AppConfig.load_field("db.port")
 
+            # Hermetic: this mapping is the whole environment for the lookup.
+            port = AppConfig.load_field(
+                "db.port", read_dotfiles=False, environ={"APP_DB_PORT": "6543"}
+            )
+
             # One cascade snapshot, reused across every field.
             # Pass `env_selector_var=AppConfig.env_selector_var` when omitting `env`.
             from dotenvmodel import read_env_files, resolve_load_params
@@ -1428,6 +1517,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
             params=params,
             dotenv_layer=dotenv_layer,
+            environ=environ,
             validate=validate,
             require_explicit=require_explicit,
             method_name="load_field",
@@ -1447,6 +1537,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         load_local: bool | None = None,
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
+        environ: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
     ) -> tuple[Any, FieldSource]:
@@ -1476,6 +1567,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `resolve_load_params(..., env_selector_var=cls.env_selector_var)`.
             dotenv_layer: Same as `load_field()` — pair with `params` via
                 `read_env_files(params=params)`; consumed verbatim.
+            environ: Same as `load_field()`: a value from the mapping reports
+                `"environ"`, exactly as a process-environment value does.
             validate: Same as `load_field()`.
             require_explicit: Same as `load_field()` — guarantee the value does
                 not come from the field's own default (`source != "default"`).
@@ -1485,12 +1578,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
             it: `"environ"`, `"dotenv"`, or `"default"`.
 
         Raises:
-            TypeError: If *params*, *dotenv_layer*, or *require_explicit* has
-                the wrong type; the message names only the offending type.
+            TypeError: If *params*, *dotenv_layer*, *environ*, or
+                *require_explicit* has the wrong type; the message names only
+                the offending type.
             ValueError: If `field_name` is not a leaf field path, `env`
                 contains invalid characters, the config tree contains a cyclic
-                nested section, or an explicit `read_dotfiles=False` is
-                combined with *dotenv_layer*.
+                nested section, an explicit `read_dotfiles=False` is combined
+                with *dotenv_layer*, or an explicit `read_environ=False` is
+                combined with *environ*.
             MissingFieldError: If the field is required and unset, or if
                 `require_explicit=True` and only the field's own default is
                 available.
@@ -1513,6 +1608,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
             # Fail fast instead of falling back to a default.
             port, _ = AppConfig.load_field_with_source("db.port", require_explicit=True)
+
+            # Provenance from a hermetic mapping: source is "environ".
+            port, source = AppConfig.load_field_with_source(
+                "db.port", read_dotfiles=False, environ={"APP_DB_PORT": "6543"}
+            )
             ```
 
         See Also:
@@ -1531,6 +1631,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
             params=params,
             dotenv_layer=dotenv_layer,
+            environ=environ,
             validate=validate,
             require_explicit=require_explicit,
             method_name="load_field_with_source",
@@ -1549,6 +1650,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         load_local: bool | None = None,
         params: LoadParams | None = None,
         dotenv_layer: DotenvLayer | None = None,
+        environ: Mapping[str, str] | None = None,
         validate: bool = True,
         require_explicit: bool = False,
         method_name: str = "load_field",
@@ -1574,6 +1676,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             load_local=load_local,
             params=params,
             dotenv_layer=dotenv_layer,
+            environ=environ,
             validate=validate,
             require_explicit=require_explicit,
             method_name=method_name,
@@ -1895,7 +1998,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Runs once after all fields are loaded and validated on `load()`,
         `load_from_dict()`, `reload()`, and nested config loading.
         `with_overrides()` runs it on changed nested sections and then on the
-        root copy. Always runs, including with `validate=False` (consistent
+        root copy, skipping any branch (and its ancestors) whose overrides
+        failed. Always runs, including with `validate=False` (consistent
         with the per-field `validator` hook: transformation is part of
         loading). The default implementation is a no-op.
 
@@ -2166,7 +2270,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
         return frozenset(env_schema(cls).owned_prefixes)
 
-    def iter_sensitive_values(self, *, recursive: bool = True) -> Iterator[str]:
+    def iter_sensitive_values(
+        self, *, recursive: bool = True, include_dsn_credentials: bool = True
+    ) -> Iterator[str]:
         """Yield the plaintext secret values this instance currently holds.
 
         Walks the schema `iter_fields()` reports and extracts the actual secret
@@ -2180,6 +2286,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         through `str()`, and mapping keys are ignored unless their declared or
         runtime type is itself secret — a sensitive `dict[str, str]` yields its
         values without leaking ordinary key names.
+
+        Set `include_dsn_credentials=False` to seed a scrubber from `SecretStr`
+        and `sensitive=True` fields alone: runtime `BaseDsn` instances then
+        contribute nothing unless the field is `sensitive=True`, in which case
+        only the whole URL is yielded, never its credential substrings. The
+        flag governs credential extraction from runtime `BaseDsn` instances
+        only; `SecretStr` and plain `sensitive=True` values are unaffected.
 
         Each value is yielded once, in first-seen traversal order (for `set`
         and `frozenset` fields, element order follows Python iteration order).
@@ -2201,12 +2314,18 @@ class DotEnvConfig(metaclass=ConfigMeta):
             recursive: Whether to descend into nested `DotEnvConfig` sections
                 (default `True`). With `False`, only this class's own leaf
                 values are inspected.
+            include_dsn_credentials: Whether to extract credential substrings
+                (userinfo password, `;`-params, query, fragment values) from
+                runtime `BaseDsn` values (default `True`). With `False`, a DSN
+                yields only its whole URL when its field is `sensitive=True`.
 
         Yields:
             Each distinct non-empty plaintext secret string, in first-seen
             traversal order.
 
         Raises:
+            TypeError: If `include_dsn_credentials` is not a `bool`. The
+                argument is validated eagerly, before iteration starts.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2216,12 +2335,26 @@ class DotEnvConfig(metaclass=ConfigMeta):
             config = AppConfig.load()
             secrets = list(config.iter_sensitive_values())
             # Hand `secrets` to your scrubber; never log the list itself.
+            # Or seed it from SecretStr/sensitive fields only:
+            secrets = list(config.iter_sensitive_values(include_dsn_credentials=False))
             ```
 
         See Also:
             - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]: The
               schema this walk is driven by.
         """
+        if not isinstance(include_dsn_credentials, bool):
+            raise TypeError(
+                f"include_dsn_credentials must be bool, got {type(include_dsn_credentials).__name__}"
+            )
+        return self._iter_sensitive_values(
+            recursive=recursive, include_dsn_credentials=include_dsn_credentials
+        )
+
+    def _iter_sensitive_values(
+        self, *, recursive: bool, include_dsn_credentials: bool
+    ) -> Iterator[str]:
+        """Run the sensitive-value walk behind the eager `iter_sensitive_values()` check."""
         seen: set[str] = set()
         for spec in type(self).iter_fields(recursive=recursive):
             # A bare instance, or a partially populated one, has no attribute
@@ -2236,6 +2369,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 value,
                 spec.field_type,
                 in_sensitive_field=spec.field_info.sensitive,
+                include_dsn_credentials=include_dsn_credentials,
             ):
                 if secret not in seen:
                     seen.add(secret)

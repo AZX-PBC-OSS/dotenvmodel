@@ -14,6 +14,7 @@ import logging
 from enum import StrEnum
 from functools import reduce
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import pytest
@@ -28,10 +29,12 @@ from dotenvmodel import (
     Json,
     LoadParams,
     MissingFieldError,
+    MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
     TypeCoercionError,
     UnknownFieldError,
+    ValidationError,
     ValidatorContext,
     field_validator,
     read_env_files,
@@ -70,6 +73,21 @@ type _ClusterAlias = Cluster
 class AliasedRoot(DotEnvConfig):
     env_prefix = "LFA_"
     cluster: _ClusterAlias = Field(default_factory=Cluster)
+
+
+class EnvMapConfig(DotEnvConfig):
+    """Schema for explicit-`environ` lookups: aliases, templates, and an opt-out.
+
+    `endpoint` resolves from the dotfile layer or from its own `${LFEM_HOST}`
+    template, `raw_endpoint` opts out of interpolation, and `port` carries a
+    legacy alias so alias order inside one mapping is observable.
+    """
+
+    env_prefix = "LFEM_"
+    log_level: str = Field(default="INFO")
+    port: int = Field(default=8000, alias=["LFEM_PORT", "LFEM_LEGACY_PORT"])
+    endpoint: str = Field(default="http://${LFEM_HOST}:80")
+    raw_endpoint: str = Field(default="", interpolate=False)
 
 
 def _leaf_value(instance: DotEnvConfig, dotted_name: str) -> object:
@@ -886,6 +904,308 @@ class TestSnapshotBoundaryValidation:
         )
 
 
+class TestExplicitEnvironMapping:
+    """`environ=` makes a caller's mapping the whole environment for one lookup.
+
+    The mapping supplies field values, the `${VAR}` base for dotfile values,
+    and the `${VAR}` base for string defaults. The process environment is not
+    consulted for any of them, and an empty mapping is an explicit source that
+    supplies nothing rather than a request to fall back.
+    """
+
+    def test_nested_leaf_resolves_from_the_mapping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LFD_PORT", "1111")
+        (tmp_path / ".env").write_text("LFD_PORT=2222\n")
+
+        assert App.load_field_with_source(
+            "db.port", env_dir=tmp_path, environ={"LFD_PORT": "6543"}
+        ) == (6543, "environ")
+        # With no mapping value and no dotfiles, the section leaf keeps its default.
+        assert App.load_field("db.port", read_dotfiles=False, environ={}) == 5432
+
+    def test_mapping_value_wins_and_reports_the_environ_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LFEM_LOG_LEVEL", "from-process")
+
+        assert EnvMapConfig.load_field_with_source(
+            "log_level", read_dotfiles=False, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+        ) == ("from-mapping", "environ")
+        # The same lookup without a mapping still reads the process environment.
+        assert EnvMapConfig.load_field_with_source("log_level", read_dotfiles=False) == (
+            "from-process",
+            "environ",
+        )
+
+    def test_read_only_mapping_proxy_is_accepted(self) -> None:
+        values = MappingProxyType({"LFEM_LOG_LEVEL": "from-proxy"})
+
+        assert EnvMapConfig.load_field_with_source(
+            "log_level", read_dotfiles=False, environ=values
+        ) == (
+            "from-proxy",
+            "environ",
+        )
+
+    def test_empty_mapping_never_falls_back_to_the_process_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LFEM_LOG_LEVEL", "from-process")
+
+        assert EnvMapConfig.load_field_with_source(
+            "log_level", read_dotfiles=False, environ={}
+        ) == (
+            "INFO",
+            "default",
+        )
+        with pytest.raises(MissingFieldError):
+            EnvMapConfig.load_field(
+                "log_level", read_dotfiles=False, environ={}, require_explicit=True
+            )
+
+    def test_multi_alias_priority_stays_inside_the_mapping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        observed: list[str] = []
+
+        def record_ctx(value: int, ctx: ValidatorContext) -> int:
+            observed.append(ctx.env_var_name)
+            return value
+
+        class AliasConfig(DotEnvConfig):
+            env_prefix = "LFEM_"
+            port: int = Field(
+                default=8000, alias=["LFEM_PORT", "LFEM_LEGACY_PORT"], validator=record_ctx
+            )
+
+        monkeypatch.setenv("LFEM_PORT", "1111")
+
+        assert (
+            AliasConfig.load_field(
+                "port", read_dotfiles=False, environ={"LFEM_LEGACY_PORT": "2222"}
+            )
+            == 2222
+        )
+        assert observed[-1] == "LFEM_LEGACY_PORT"
+
+        assert (
+            AliasConfig.load_field(
+                "port",
+                read_dotfiles=False,
+                environ={"LFEM_PORT": "3333", "LFEM_LEGACY_PORT": "2222"},
+            )
+            == 3333
+        )
+        assert observed[-1] == "LFEM_PORT"
+
+        # A mapping with neither alias never falls through to the process env.
+        assert AliasConfig.load_field("port", read_dotfiles=False, environ={}) == 8000
+
+    def test_mapping_stays_case_sensitive(self) -> None:
+        assert (
+            EnvMapConfig.load_field(
+                "log_level", read_dotfiles=False, environ={"lfem_log_level": "lower"}
+            )
+            == "INFO"
+        )
+        assert (
+            EnvMapConfig.load_field(
+                "log_level", read_dotfiles=False, environ={"LFEM_LOG_LEVEL": "exact"}
+            )
+            == "exact"
+        )
+
+    def test_override_controls_the_dotfile_layer_against_the_mapping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LFEM_LOG_LEVEL", "from-process")
+        (tmp_path / ".env").write_text("LFEM_LOG_LEVEL=from-dotfile\n")
+
+        assert EnvMapConfig.load_field_with_source(
+            "log_level", env_dir=tmp_path, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+        ) == ("from-mapping", "environ")
+        assert EnvMapConfig.load_field_with_source(
+            "log_level",
+            env_dir=tmp_path,
+            override=True,
+            environ={"LFEM_LOG_LEVEL": "from-mapping"},
+        ) == ("from-dotfile", "dotenv")
+
+    def test_mapping_beats_recorded_and_ambient_read_environ_opt_outs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        params = resolve_load_params(
+            "dev", env_dir=tmp_path, read_dotfiles=False, read_environ=False, load_local=False
+        )
+        assert (
+            EnvMapConfig.load_field(
+                "log_level", params=params, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+            )
+            == "from-mapping"
+        )
+
+        monkeypatch.setenv("DOTENV_READ_ENVIRON", "false")
+        assert (
+            EnvMapConfig.load_field(
+                "log_level", read_dotfiles=False, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+            )
+            == "from-mapping"
+        )
+
+        # A malformed ambient knob is never parsed, so it cannot warn either.
+        monkeypatch.setenv("DOTENV_READ_ENVIRON", "maybe")
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            assert (
+                EnvMapConfig.load_field(
+                    "log_level", read_dotfiles=False, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+                )
+                == "from-mapping"
+            )
+        assert [r for r in caplog.records if "DOTENV_READ_ENVIRON" in r.getMessage()] == []
+
+    @pytest.mark.parametrize(
+        "mapping", [{}, {"LFEM_LOG_LEVEL": "hunter2"}], ids=["empty", "populated"]
+    )
+    def test_explicit_read_environ_false_with_a_mapping_is_rejected_before_schema_and_io(
+        self, tmp_path: Path, mapping: dict[str, str]
+    ) -> None:
+        with pytest.raises(ValueError, match="read_environ=False contradicts environ"):
+            EnvMapConfig.load_field(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                read_environ=False,
+                environ=mapping,
+            )
+
+        with pytest.raises(ValueError, match="read_environ=False contradicts environ"):
+            EnvMapConfig.load_field_with_source(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                read_environ=False,
+                environ=mapping,
+            )
+
+    def test_boundary_checks_reject_mistyped_mappings_before_schema_and_io(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(TypeError, match="environ must be a Mapping") as not_mapping:
+            # Deliberately invalid: exercises the runtime guard.
+            EnvMapConfig.load_field(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                environ=["hunter2"],  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+            )
+        assert_secret_absent_from_chain(not_mapping.value, "hunter2")
+
+        with pytest.raises(TypeError, match="environ keys must be str") as bad_key:
+            # Deliberately invalid: a bytes key is the realistic `os.environb` case.
+            EnvMapConfig.load_field(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                environ={b"LFEM_LOG_LEVEL": "hunter2"},  # type: ignore[dict-item]  # ty: ignore[invalid-argument-type]
+            )
+        assert_secret_absent_from_chain(bad_key.value, "hunter2")
+
+        with pytest.raises(TypeError, match="environ values must be str") as bad_value:
+            # Deliberately invalid: exercises the runtime guard.
+            EnvMapConfig.load_field(
+                "no_such_field",
+                env_dir=tmp_path / "missing",
+                environ={"LFEM_LOG_LEVEL": {"nested": "hunter2"}},  # type: ignore[dict-item]  # ty: ignore[invalid-argument-type]
+            )
+        assert_secret_absent_from_chain(bad_value.value, "hunter2")
+
+    def test_dotfile_values_interpolate_against_the_mapping_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LFEM_HOST", "ambient")
+        (tmp_path / ".env").write_text(
+            "LFEM_ENDPOINT=${LFEM_HOST}:8080\nLFEM_RAW_ENDPOINT=${LFEM_HOST}/raw\n"
+        )
+
+        assert EnvMapConfig.load_field_with_source(
+            "endpoint", env_dir=tmp_path, environ={"LFEM_HOST": "mapped"}
+        ) == ("mapped:8080", "dotenv")
+        # An opted-out field still gets the files' text exactly as written.
+        assert (
+            EnvMapConfig.load_field(
+                "raw_endpoint", env_dir=tmp_path, environ={"LFEM_HOST": "mapped"}
+            )
+            == "${LFEM_HOST}/raw"
+        )
+
+        # An empty mapping leaves the reference unresolved instead of leaking.
+        assert EnvMapConfig.load_field("endpoint", env_dir=tmp_path, environ={}) == ":8080"
+
+    def test_a_monkeypatched_reader_still_resolves_against_the_mapping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The live reader stays the dotfile patch point, and its text uses the mapping."""
+        import dotenvmodel.config as config_module
+
+        monkeypatch.setenv("LFEM_HOST", "ambient")
+        raw = {"LFEM_ENDPOINT": "${LFEM_HOST}:8080"}
+
+        def reader(*, params: LoadParams, interpolate: bool = True) -> DotenvLayer:
+            return DotenvLayer(values=dict(raw), base_dir=params.env_dir, files=(), raw_values=raw)
+
+        monkeypatch.setattr(config_module, "read_env_files", reader)
+
+        assert (
+            EnvMapConfig.load_field("endpoint", env_dir=tmp_path, environ={"LFEM_HOST": "mapped"})
+            == "mapped:8080"
+        )
+
+    def test_string_default_interpolates_against_the_mapping(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("LFEM_HOST", "ambient")
+
+        assert (
+            EnvMapConfig.load_field(
+                "endpoint", read_dotfiles=False, environ={"LFEM_HOST": "mapped"}
+            )
+            == "http://mapped:80"
+        )
+        assert EnvMapConfig.load_field("endpoint", read_dotfiles=False, environ={}) == "http://:80"
+
+        # A dotfile value still outranks the mapping in the default's base.
+        (tmp_path / ".env").write_text("LFEM_HOST=layer-host\n")
+        assert (
+            EnvMapConfig.load_field("endpoint", env_dir=tmp_path, environ={"LFEM_HOST": "mapped"})
+            == "http://layer-host:80"
+        )
+
+    @pytest.mark.parametrize("field_set", [False, True], ids=["unset", "blank-fallback"])
+    def test_blank_and_unset_defaults_interpolate_against_the_mapping(
+        self, monkeypatch: pytest.MonkeyPatch, field_set: bool
+    ) -> None:
+        class RetriesConfig(DotEnvConfig):
+            env_prefix = "LFEMR_"
+            retries: int = Field(default="${LFEMR_FALLBACK}")
+
+        monkeypatch.setenv("LFEMR_FALLBACK", "9")
+        environ = {"LFEMR_FALLBACK": "3"}
+        if field_set:
+            environ["LFEMR_RETRIES"] = ""
+
+        assert RetriesConfig.load_field("retries", read_dotfiles=False, environ=environ) == 3
+
+    def test_a_supplied_layer_is_consumed_verbatim_under_a_mapping(self, tmp_path: Path) -> None:
+        layer = DotenvLayer(
+            values={"LFEM_ENDPOINT": "${LFEM_HOST}:9000"}, base_dir=tmp_path, files=()
+        )
+
+        assert EnvMapConfig.load_field_with_source(
+            "endpoint", dotenv_layer=layer, environ={"LFEM_HOST": "mapped"}
+        ) == ("${LFEM_HOST}:9000", "dotenv")
+
+
 class TestValidation:
     """`validate` gates built-in constraints; hooks and coercion always run."""
 
@@ -1170,6 +1490,63 @@ class TestSensitiveDiagnostics:
             Config.load_field("token", env_dir=tmp_path, read_environ=False)
 
         assert_secret_absent_from_chain(exc_info.value, "hunter2-plain")
+
+    def test_validator_multiple_validation_errors_detaches_ambient_context(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            value: str = Field(default="ok")
+
+            @field_validator("value")
+            def report_several(self, value: str, ctx: ValidatorContext) -> str:
+                if value == "multi":
+                    raise MultipleValidationErrors(
+                        [
+                            ConstraintViolationError(
+                                field_name="value",
+                                value=SecretStr("hunter2-inner"),
+                                constraint="custom",
+                                error_msg="masked",
+                            ),
+                            ValidationError(field_name="value", value=value, error_msg="second"),
+                        ]
+                    )
+                if value == "single":
+                    raise MultipleValidationErrors(
+                        [
+                            ConstraintViolationError(
+                                field_name="value",
+                                value=SecretStr("hunter2-single"),
+                                constraint="custom",
+                                error_msg="masked single",
+                            )
+                        ]
+                    )
+                if value == "empty":
+                    raise MultipleValidationErrors([])
+                return value
+
+        try:
+            raise RuntimeError("ambient hunter2-context")
+        except RuntimeError:
+            with pytest.raises(MultipleValidationErrors) as multi_info:
+                Config.load_field("value", read_dotfiles=False, environ={"LFSEC_VALUE": "multi"})
+            with pytest.raises(ConstraintViolationError, match="masked single") as single_info:
+                Config.load_field("value", read_dotfiles=False, environ={"LFSEC_VALUE": "single"})
+            with pytest.raises(MultipleValidationErrors) as empty_info:
+                Config.load_field("value", read_dotfiles=False, environ={"LFSEC_VALUE": "empty"})
+
+        err = multi_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert all(item.__context__ is None for item in err.errors)
+        assert_secret_absent_from_chain(err, "hunter2-inner", "hunter2-context")
+
+        single_err = single_info.value
+        assert single_err.__cause__ is None
+        assert single_err.__context__ is None
+        assert_secret_absent_from_chain(single_err, "hunter2-single", "hunter2-context")
+
+        assert empty_info.value.errors == []
 
 
 class TestAssembledLeafParity:

@@ -7,7 +7,7 @@ strict-mode consumer does. A construct that needs a suppression here is a
 defect in the typing surface, not in this file.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Literal, assert_type
@@ -104,6 +104,18 @@ def load_from_read_only_mapping(values: dict[str, str]) -> Settings:
 def load_from_any_mapping(values: Mapping[str, str]) -> Settings:
     """Any `Mapping`, not just a `dict`, is accepted by name."""
     return Settings.load_from_dict(values)
+
+
+def single_field_from_mapping(values: Mapping[str, str]) -> tuple[str, FieldSource]:
+    """One hermetic single-field lookup against a caller-supplied mapping."""
+    value, source = Settings.load_field_with_source("mode", environ=values, read_dotfiles=False)
+    return str(value), source
+
+
+def single_field_from_read_only_mapping() -> str:
+    """A read-only `MappingProxyType` supplies the environment for one lookup."""
+    environ = MappingProxyType({"CONSUMER_MODE": "prod"})
+    return str(Settings.load_field("mode", environ=environ, read_dotfiles=False))
 
 
 def load_with_dotfiles_from_cwd() -> Settings:
@@ -224,3 +236,10 @@ def custom_base_components(dsn: AnnotatedGrpcDsn) -> tuple[str | None, str]:
     """A custom DSN subclass exposes the inherited decoded component properties."""
     assert_type(dsn.port, int | None)
     return dsn.username, dsn.fragment
+
+
+def scrubber_secrets(config: Settings, include_dsn_credentials: bool) -> Iterator[str]:
+    """The scrubber seed honours the documented DSN credential flag."""
+    if include_dsn_credentials:
+        return config.iter_sensitive_values()
+    return config.iter_sensitive_values(include_dsn_credentials=False)
