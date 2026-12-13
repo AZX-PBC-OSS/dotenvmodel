@@ -1,11 +1,12 @@
 """Tests for URL and DSN types (HttpUrl, PostgresDsn, RedisDsn)."""
 
-from typing import assert_type
+from typing import ClassVar, assert_type
 
 import pytest
 
 from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
-from dotenvmodel.types import HttpUrl, PostgresDsn, RedisDsn
+from dotenvmodel.types import BaseDsn, HttpUrl, PostgresDsn, RedisDsn
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestHttpUrl:
@@ -289,6 +290,81 @@ class TestUrlProperties:
             _ = parsed.port
         assert dsn.hosts == (("::1", 5432), ("2001:db8::1", 5432))
         assert dsn.database == "appdb"
+
+
+class TestDsnSubclassConfiguration:
+    """Custom DSN subclasses configured with ClassVar-annotated class knobs."""
+
+    def test_annotated_subclasses_load_decoded_components(self) -> None:
+        """ClassVar knobs, decoded components, and the fragment compose through config."""
+
+        class QueueDsn(BaseDsn):
+            allowed_schemes: ClassVar[tuple[str, ...]] = ("queue",)
+            require_host: ClassVar[bool] = True
+            default_port: ClassVar[int | None] = 7100
+
+        class PinnedAsyncpgDsn(PostgresDsn):
+            allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql+asyncpg",)
+            default_port: ClassVar[int | None] = None
+            allow_driver: ClassVar[bool] = False
+
+        class Config(DotEnvConfig):
+            queue_url: QueueDsn = Field()
+            database_url: PinnedAsyncpgDsn = Field()
+
+        database_url = "postgresql+asyncpg://db%40team@host;params/metrics%20db#primary"
+
+        config = Config.load_from_dict(
+            {
+                "QUEUE_URL": "queue://worker%40team@broker.example/v1%20jobs#ready",
+                "DATABASE_URL": database_url,
+            }
+        )
+
+        assert config.queue_url.username == "worker@team"
+        assert config.queue_url.port == 7100
+        assert config.queue_url.fragment == "ready"
+
+        assert config.database_url.driver == "asyncpg"
+        assert config.database_url.username == "db@team"
+        assert config.database_url.host == "host;params"
+        assert config.database_url.database == "metrics db"
+        assert config.database_url.port == 5432
+        assert config.database_url.fragment == "primary"
+        assert str(config.database_url) == database_url
+
+        with pytest.raises(TypeCoercionError) as semicolon_exc:
+            Config.load_from_dict(
+                {
+                    "QUEUE_URL": "queue://worker@broker.example;other/v1",
+                    "DATABASE_URL": database_url,
+                }
+            )
+
+        assert semicolon_exc.value.error_msg == "Invalid QueueDsn value"
+
+    def test_pinned_driver_policy_rejects_implicit_driver_scheme(self) -> None:
+        """A driver outside the allowlist fails closed through config loading."""
+
+        class PinnedAsyncpgDsn(PostgresDsn):
+            allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql+asyncpg",)
+            allow_driver: ClassVar[bool] = False
+
+        class Config(DotEnvConfig):
+            database_url: PinnedAsyncpgDsn = Field()
+
+        secret = "pinned-driver-s3cr3t"
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict(
+                {"DATABASE_URL": f"postgresql+psycopg://dbuser:{secret}@localhost/db"}
+            )
+
+        error = exc_info.value
+        assert error.error_msg == "Invalid PinnedAsyncpgDsn value"
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert_secret_absent_from_chain(error, secret)
 
 
 class TestDsnConstructorTyping:

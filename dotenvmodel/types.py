@@ -14,6 +14,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     ForwardRef,
     Literal,
     Self,
@@ -290,9 +291,18 @@ class BaseDsn(str):
     segment; spaces inside userinfo (such as a password) remain accepted.
 
     Class Attributes:
-        allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https"))
-        require_host: Whether the URL must have a host/netloc component (default True)
-        default_port: Default port number when not specified in the URL
+        allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https")),
+            declared `ClassVar[tuple[str, ...]]`. A subclass may override it
+            either as a plain assignment or with the same annotation.
+        require_host: Whether the URL must have a host/netloc component
+            (default True), declared `ClassVar[bool]`.
+        default_port: Default port number when not specified in the URL,
+            declared `ClassVar[int | None]` so a `default_port = None`
+            override stays type-safe.
+
+    These knobs are class-level configuration rather than per-instance state,
+    which is why every DSN subclass repeats the exact parent `ClassVar[...]`
+    annotation on the knobs it overrides.
 
     Properties:
         parsed: The `urllib.parse.ParseResult` for the URL. `parsed.params`
@@ -321,9 +331,9 @@ class BaseDsn(str):
     """
 
     # Class attributes that subclasses should override
-    allowed_schemes: tuple[str, ...] = ()
-    require_host: bool = True
-    default_port: int | None = None
+    allowed_schemes: ClassVar[tuple[str, ...]] = ()
+    require_host: ClassVar[bool] = True
+    default_port: ClassVar[int | None] = None
 
     def __new__(cls, value: str) -> Self:
         """Validate and create DSN instance."""
@@ -595,7 +605,7 @@ class HttpUrl(BaseDsn):
         - [`RedisDsn`][dotenvmodel.types.RedisDsn]: For Redis DSNs.
     """
 
-    allowed_schemes = ("http", "https")
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("http", "https")
 
 
 # The built-in PostgreSQL endpoint port and the fallback when a subclass sets
@@ -606,11 +616,22 @@ _POSTGRES_DEFAULT_PORT = 5432
 # (`postgresql+asyncpg`); `urllib.parse` lowercases it like any other scheme.
 _POSTGRES_DRIVER_SCHEME_PREFIX = "postgresql+"
 
+# The wildcard form named in scheme diagnostics.
+_POSTGRES_DRIVER_SCHEME_FORM = f"{_POSTGRES_DRIVER_SCHEME_PREFIX}<driver>"
+
 # SQLAlchemy 2.x splits the dialect on `+` and then on `-`, so a driver is a
 # single lowercase alphanumeric word starting with a letter (`asyncpg`,
 # `psycopg2`, `psycopg2cffi`). Underscores are outside the URL scheme grammar
 # and dashes would be read as a second dialect separator.
 _POSTGRES_DRIVER_NAME = re.compile(r"[a-z][a-z0-9]*")
+
+
+def _is_postgres_driver_scheme(scheme: str) -> bool:
+    """True when `scheme` is SQLAlchemy's `postgresql+<driver>` form."""
+    if not scheme.startswith(_POSTGRES_DRIVER_SCHEME_PREFIX):
+        return False
+    driver = scheme[len(_POSTGRES_DRIVER_SCHEME_PREFIX) :]
+    return _POSTGRES_DRIVER_NAME.fullmatch(driver) is not None
 
 
 def _recover_libpq_multi_host(value: str) -> ParseResult | None:
@@ -963,6 +984,20 @@ class PostgresDsn(BaseDsn):
         be empty, contain a second `+`, `-`, `_`, or start with a digit.
     Default port: 5432
 
+    Class Attributes:
+        allowed_schemes: The explicit scheme allowlist, declared
+            `ClassVar[tuple[str, ...]]`. An entry is always accepted, so it can
+            also name one driver form (`("postgresql+asyncpg",)`).
+        allow_driver: Whether the implicit `postgresql+<driver>` wildcard
+            grammar is accepted, declared `ClassVar[bool]` and defaulting to
+            `True`. Set it to `False` on a subclass to accept only its explicit
+            `allowed_schemes`, which pins a single driver cleanly. A non-`bool`
+            value raises `TypeError` when the subclass is defined or when a
+            DSN is constructed, so a mutated knob fails closed. Explicit
+            `allowed_schemes` entries always win over this knob.
+        default_port: Default port for every endpoint that omits one, declared
+            `ClassVar[int | None]`; a `None` override falls back to 5432.
+
     Query endpoint parameters (libpq §34.1.1.2):
         `host=` supplies the host list, `hostaddr=` an IP-address list, and
         `port=` a port list. Each one replaces its authority counterpart
@@ -1014,36 +1049,75 @@ class PostgresDsn(BaseDsn):
         - [`HttpUrl`][dotenvmodel.types.HttpUrl]: For HTTP/HTTPS URLs.
     """
 
-    allowed_schemes = ("postgresql", "postgres")
-    default_port = _POSTGRES_DEFAULT_PORT
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql", "postgres")
+    default_port: ClassVar[int | None] = _POSTGRES_DEFAULT_PORT
+    allow_driver: ClassVar[bool] = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Reject a non-`bool` `allow_driver` as soon as a subclass is defined."""
+        super().__init_subclass__(**kwargs)
+        cls._allows_driver()
+
+    @classmethod
+    def _allows_driver(cls) -> bool:
+        """Return `allow_driver`, raising `TypeError` for any non-`bool` value.
+
+        The annotation says `bool`, but a subclass body or a later attribute
+        assignment is untrusted at runtime. The knob is read through `Any` so
+        the runtime check is the authority; the value is narrowed to `bool`
+        before it is returned. The message names only the type: the value may
+        be a credential-shaped string and must never be echoed.
+
+        Raises:
+            TypeError: when `allow_driver` is not a `bool`, including `1`, `0`,
+                `"false"`, and `None`.
+        """
+        allow_driver: Any = cls.allow_driver
+        if not isinstance(allow_driver, bool):
+            raise TypeError(f"allow_driver must be a bool, got {type(allow_driver).__name__}")
+        return allow_driver
 
     @classmethod
     @override
     def _is_allowed_scheme(cls, scheme: str) -> bool:
-        """Accept the libpq schemes and SQLAlchemy's `postgresql+<driver>` form."""
+        """Accept an explicit allowlist entry or, while enabled, a driver scheme.
+
+        `allowed_schemes` is authoritative: a pinned entry such as
+        `("postgresql+asyncpg",)` is accepted even with `allow_driver = False`.
+        The bool guard runs first so a mutated `allow_driver` fails closed even
+        for a plain `postgresql://` scheme.
+        """
+        allow_driver = cls._allows_driver()
         if scheme in cls.allowed_schemes:
             return True
-        return (
-            scheme.startswith(_POSTGRES_DRIVER_SCHEME_PREFIX)
-            and _POSTGRES_DRIVER_NAME.fullmatch(scheme[len(_POSTGRES_DRIVER_SCHEME_PREFIX) :])
-            is not None
-        )
+        return allow_driver and _is_postgres_driver_scheme(scheme)
 
     @classmethod
     @override
     def _validate_scheme(cls, scheme: str) -> None:
-        """Reject schemes outside the libpq and SQLAlchemy driver forms.
+        """Reject schemes outside the allowlist and enabled driver grammar.
 
-        The message keeps the libpq scheme names first so existing callers and
-        documentation that match on them keep working, and names the accepted
-        driver form so a `postgres+asyncpg://` typo points at the fix.
+        The message echoes only the scheme, never the rest of the value. With
+        the default policy and a non-empty `allowed_schemes` it names the
+        libpq schemes first and the accepted driver form second. Disabling
+        `allow_driver` drops the driver clause (accurate even when the
+        allowlist pins one driver), and an empty allowlist is reported on its
+        own rather than as an empty "must be" list.
         """
         if cls._is_allowed_scheme(scheme):
             return
         schemes_str = " or ".join(cls.allowed_schemes)
-        raise ValueError(
-            f"URL scheme must be {schemes_str} (or postgresql+<driver>), got: {scheme}"
-        )
+        if cls._allows_driver():
+            accepted = (
+                f"{schemes_str} (or {_POSTGRES_DRIVER_SCHEME_FORM})"
+                if schemes_str
+                else _POSTGRES_DRIVER_SCHEME_FORM
+            )
+        elif schemes_str:
+            accepted = schemes_str
+        else:
+            raise ValueError(f"URL scheme is not allowed: {scheme}")
+        raise ValueError(f"URL scheme must be {accepted}, got: {scheme}")
 
     @classmethod
     @override
@@ -1206,8 +1280,8 @@ class RedisDsn(BaseDsn):
         - [`PostgresDsn`][dotenvmodel.types.PostgresDsn]: For PostgreSQL DSNs.
     """
 
-    allowed_schemes = ("redis", "rediss")
-    default_port = _REDIS_DEFAULT_PORT
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("redis", "rediss")
+    default_port: ClassVar[int | None] = _REDIS_DEFAULT_PORT
 
     @property
     @override

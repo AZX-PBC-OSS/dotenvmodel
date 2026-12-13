@@ -479,6 +479,33 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     constructed. Multi-host endpoints, Unix socket query endpoints, `str(dsn)`,
     and password redaction behave exactly as for a plain PostgreSQL scheme.
 
+    The implicit `postgresql+<driver>` grammar is controlled by the class knob
+    `allow_driver`, a `bool` that defaults to `True`. An explicit
+    `allowed_schemes` entry is always accepted, so `allow_driver = False`
+    restricts a subclass to its explicit allowlist (by default the two libpq
+    schemes), and pairing it with one driver entry pins that driver:
+
+    ```python
+    from typing import ClassVar
+
+    from dotenvmodel import PostgresDsn
+
+
+    class LibpqDsn(PostgresDsn):
+        # Plain postgresql:// and postgres:// only.
+        allow_driver: ClassVar[bool] = False
+
+
+    class AsyncpgDsn(PostgresDsn):
+        # Only postgresql+asyncpg:// is accepted.
+        allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql+asyncpg",)
+        allow_driver: ClassVar[bool] = False
+    ```
+
+    `allow_driver` must be a real `bool`: `1`, `0`, `"false"`, and `None`
+    raise `TypeError` naming only the type, both when the subclass is defined
+    and, for a later attribute assignment, when the next DSN is constructed.
+
     libpq's comma-separated multi-host form is accepted too, including IPv6
     literals. Every endpoint is validated when the DSN is constructed, `hosts`
     exposes all of them, and `host`/`port` report the primary (first) one:
@@ -586,17 +613,25 @@ its own schemes and parsed components; it works as a `DotEnvConfig` field type
 like the built-in ones:
 
 ```python
+from typing import ClassVar
+
 from dotenvmodel import BaseDsn, DotEnvConfig, Field
 
 
 class GrpcDsn(BaseDsn):
-    allowed_schemes = ("grpc", "grpcs")
-    default_port = 443
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("grpc", "grpcs")
+    require_host: ClassVar[bool] = True
+    default_port: ClassVar[int | None] = 443
 
 
 class Config(DotEnvConfig):
     grpc_endpoint: GrpcDsn = Field()
 ```
+
+The three knobs are class-level configuration declared as `ClassVar[...]`. A
+subclass may override them with a plain assignment or repeat the parent
+annotation; both type-check, and `default_port` stays `int | None` so a
+`default_port = None` override remains valid.
 
 Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
 `_validate_authority` for scheme or authority rules beyond the built-ins. A
