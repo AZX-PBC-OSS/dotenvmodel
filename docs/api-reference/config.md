@@ -28,7 +28,10 @@ reported by `FieldDescription.env_vars` on a recursive `describe_fields()` row
 
 `with_overrides()` derives an independent copy of a loaded instance with only
 the named fields changed, keeping untouched values and provenance and running
-`post_load()` on the copy.
+`post_load()` on the copy. A single invalid override raises its specific
+`ValidationError` subclass, several are raised together as
+`MultipleValidationErrors`, and a structural mapping mistake fails fast as
+`TypeError` or `ValueError` before the copy is built.
 
 `load(overrides=...)` and `reload(overrides=...)` layer a partial programmatic
 override tree above the environment/dotfile cascade and the field defaults,

@@ -14,6 +14,7 @@ from dotenvmodel._field_pipeline import (
     _apply_overrides,
     _load_fields,
     _ProcessedField,
+    _validate_override_targets,
 )
 from dotenvmodel._field_pipeline import (
     _process_field as _pipeline_process_field,
@@ -968,15 +969,36 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Provenance and load state are committed before `post_load()` runs, so
         the hook sees the updated `is_loaded`, `fields_set`, `field_sources`,
-        and `field_env_vars`. `post_load()` runs bottom-up: first on every nested
-        section with at least one applied override in its subtree, then on the
-        root. A nested section with no override in its subtree does not re-run
-        its hook. `loaded_with()` is preserved on the copy (and still raises
-        for an instance created by `load_from_dict()`). A failed override — a
-        coercion, constraint, or validator error, or errors a changed section's
-        `post_load()` returns — discards the copy and leaves the source exactly
-        as it was; as with `reload()`, external side effects a hook already
-        performed are not rolled back.
+        and `field_env_vars`. `post_load()` runs bottom-up: first on each changed
+        nested section whose own subtree reported no failure, then on the root
+        when no failure was reported anywhere. A nested section with no override
+        in its subtree does not re-run its hook. `loaded_with()` is preserved on
+        the copy (and still raises for an instance created by
+        `load_from_dict()`).
+
+        Every failure is reported together, the way `load()` reports its own.
+        One invalid value raises its specific `ValidationError` subclass
+        directly; several invalid overrides, across sibling fields, nested
+        sections, an optional section activation, or the `post_load()` hooks of
+        branches that changed, are collected in traversal order and raised as
+        `MultipleValidationErrors`, so one call surfaces every mistake instead
+        of hiding all but the first. A branch whose own fields or descendants
+        failed does not run its `post_load()`, because a cross-field check must
+        see a section that loaded cleanly; an unaffected sibling branch with
+        overrides still runs its hook and contributes the errors it raises or
+        returns. The copy is discarded on any failure and leaves the source,
+        its nested sections, its provenance maps, and its recorded overrides
+        exactly as they were; as with `reload()`, external side effects a hook
+        already performed are not rolled back. An exception from a hook that is
+        neither a `ValidationError` nor a `MultipleValidationErrors` propagates
+        immediately rather than joining the aggregate.
+
+        Structural mistakes are rejected before the copy exists: an unknown key,
+        a dotted path, an environment variable name, a non-mapping nested
+        override, or an override that targets a nested section which is
+        deleted, replaced, or never loaded raises `TypeError` or `ValueError`
+        before anything is cloned or coerced, and never appears inside
+        `MultipleValidationErrors`.
 
         Note:
             The copy is independent for its declared fields and for every nested
@@ -1032,12 +1054,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 field, a dotted path such as `"db.port"`, or an environment
                 variable name), or if a targeted nested section was deleted,
                 replaced with a non-section object, or left unloaded.
-            TypeCoercionError: If an overridden value cannot be coerced or
+            TypeCoercionError: If a single overridden value cannot be coerced or
                 adopted, or fails a hook that returns `None` for a
-                non-optional field.
-            ConstraintViolationError: If an overridden value fails a built-in
-                constraint or a validator hook.
-            MultipleValidationErrors: If `post_load()` returns several errors.
+                non-optional field, and no other failure is collected.
+            ConstraintViolationError: If a single overridden value fails a
+                built-in constraint or a validator hook, and no other failure
+                is collected.
+            MultipleValidationErrors: If several overridden values, optional
+                section activations, or changed sections' `post_load()` hooks
+                fail. Contains every collected error in traversal order.
 
         Example:
             ```python
@@ -1064,11 +1089,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 "nested section"
             )
         merged = merge_override_updates(overrides, updates)
+        # Structural mistakes are caller errors, not validation failures, so
+        # they fail fast here before the copy is cloned or any value is
+        # coerced. `validated_overrides()` rejects an unknown key, dotted path,
+        # env var name, or non-mapping nested override anywhere in the tree
+        # (including a subtree that activates an optional section, which has no
+        # loaded target yet); `_validate_override_targets()` then rejects a
+        # nested section this instance deleted, replaced, or never loaded.
+        validated_overrides(type(self), merged, subject="with_overrides()")
+        _validate_override_targets(self, merged)
 
         clone = _clone_staging_instance(self)
         clones = [clone]
         cloned_bindings: list[tuple[DotEnvConfig, str, DotEnvConfig]] = []
-        changed_sections: list[DotEnvConfig] = []
+        errors: list[ValidationError] = []
         try:
             _clone_nested_sections(clone, clones, cloned_bindings, config_base=DotEnvConfig)
             _apply_overrides(
@@ -1077,24 +1111,21 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 validate=validate,
                 read_environ=self._read_environ,
                 parent_policies=_resolve_parent_policies(clone._parent_section_chain),
-                changed_sections=changed_sections,
+                errors=errors,
+                is_root=True,
             )
-            # Bottom-up: each list entry is a changed section whose descendants
-            # are already earlier in the list, and the root always runs last.
-            for section in (*changed_sections, clone):
-                _raise_collected(section.post_load())
+            # The single boundary for every collected failure: one error keeps
+            # its exact type, several aggregate into `MultipleValidationErrors`,
+            # and a masked sensitive diagnostic sheds any ambient caller
+            # exception. The copy is discarded either way.
+            _raise_collected(errors)
             _clear_detached_section_clones(clone, clones, cloned_bindings)
-        except BaseException as error:
+        except BaseException:
             # Nothing here is visible to the caller yet. Clear the allocated
             # clones themselves: a failing hook may have deleted or replaced the
             # attributes through which a tree walk would otherwise find them.
             for staged in reversed(clones):
                 _clear_staging_instance(staged)
-            if isinstance(error, ValidationError):
-                # Field overrides do not pass through _load_fields()'s error
-                # collector. Reuse its single-error boundary so an already-masked
-                # sensitive failure also sheds any ambient caller exception.
-                _raise_collected([error])
             raise
         return cast(Self, clone)
 
@@ -1895,7 +1926,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Runs once after all fields are loaded and validated on `load()`,
         `load_from_dict()`, `reload()`, and nested config loading.
         `with_overrides()` runs it on changed nested sections and then on the
-        root copy. Always runs, including with `validate=False` (consistent
+        root copy, skipping any branch (and its ancestors) whose overrides
+        failed. Always runs, including with `validate=False` (consistent
         with the per-field `validator` hook: transformation is part of
         loading). The default implementation is a no-op.
 

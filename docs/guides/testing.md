@@ -133,6 +133,19 @@ inside a *default* uses `os.environ` for a dict-loaded source, or the source
 load's recorded `read_environ` policy; it never re-reads dotfiles. Calling it
 on a bare, unloaded instance raises `RuntimeError`.
 
+A bad override is reported the way `load()` reports a bad value. One invalid
+value raises its specific `ValidationError` subclass; several invalid
+overrides, whether across sibling fields, nested sections, an activated
+optional section, or the `post_load()` hooks of the branches that changed, are
+raised together as `MultipleValidationErrors` so one call lists every mistake
+instead of hiding all but the first. A branch that failed does not run its
+`post_load()`, while an unaffected sibling branch with overrides still runs its
+hook and contributes any errors it reports. Nothing is written back either way,
+so a test can try an invalid variant without restoring the original. Structural
+mistakes, such as an unknown field name or a non-mapping value for a nested
+section, raise `TypeError` or `ValueError` before the copy is built and never
+appear inside `MultipleValidationErrors`.
+
 Because the result is a normal loaded instance, it composes with the scoped
 singleton override below — produce the variant with `with_overrides()` and
 install it with `cached_override()`.
