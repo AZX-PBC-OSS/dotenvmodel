@@ -30,6 +30,7 @@ from dotenvmodel import (
     RedisDsn,
     SecretStr,
     UnknownEnvVar,
+    UnknownFieldError,
     describe_configs,
     find_unknown_env_vars,
     generate_env_example,
@@ -38,6 +39,7 @@ from dotenvmodel import (
     read_env_file,
     resolve_load_params,
 )
+from dotenvmodel.diagnostics import EnvVarSource
 from dotenvmodel.testing import DOTENV_KNOB_VARS, isolated_env
 
 
@@ -199,6 +201,29 @@ def scan_env_report(
     return report, report.recognized, report.ignored, report.unknown, unknowns
 
 
+def scan_env_report_sources(
+    report: EnvScanReport,
+) -> tuple[Mapping[str, tuple[EnvVarSource, ...]], tuple[EnvVarSource, ...]]:
+    """Read-only per-variable source attribution on the scan report."""
+    per_var_sources: Mapping[str, tuple[EnvVarSource, ...]] = report.sources
+    return per_var_sources, per_var_sources["ANY_KEY"]
+
+
+def scan_env_report_with_record(
+    params: LoadParams,
+    values: Mapping[str, str],
+) -> tuple[EnvScanReport, list[UnknownEnvVar]]:
+    """A resolved record fills both scan surfaces, alongside explicit overrides."""
+    report = inspect_env_vars([Settings], params=params, environ=values)
+    unknowns = find_unknown_env_vars(
+        [Settings, Database],
+        params=params,
+        environ=MappingProxyType(dict(values)),
+        include_suggestions=False,
+    )
+    return report, unknowns
+
+
 def loaded_values(config: Settings) -> tuple[str, str, dict[str, bool], str]:
     """Typed reads of the values a loaded config exposes."""
     return (
@@ -243,3 +268,10 @@ def scrubber_secrets(config: Settings, include_dsn_credentials: bool) -> Iterato
     if include_dsn_credentials:
         return config.iter_sensitive_values()
     return config.iter_sensitive_values(include_dsn_credentials=False)
+
+
+def unknown_field_error(suggestions: Sequence[str]) -> UnknownFieldError:
+    """An unknown-key error accepts suggested spellings and exposes them as a tuple."""
+    error = UnknownFieldError("CONSUMER_PROT", suggestions=suggestions)
+    assert_type(error.suggestions, tuple[str, ...])
+    return error

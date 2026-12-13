@@ -970,6 +970,36 @@ assert "dotenvmodel.config" not in sys.modules
 
         assert result.returncode == 0, result.stderr or result.stdout
 
+    def test_suggestions_module_imports_only_the_standard_library(self) -> None:
+        """The shared close-match engine sits at the bottom of the import graph."""
+        package_dir = Path(__file__).resolve().parents[1] / "dotenvmodel"
+        script = """
+import importlib
+import sys
+import types
+
+package = types.ModuleType("dotenvmodel")
+package.__path__ = [sys.argv[1]]
+sys.modules["dotenvmodel"] = package
+importlib.import_module("dotenvmodel._suggestions")
+siblings = sorted(
+    name
+    for name in sys.modules
+    if name.startswith("dotenvmodel.") and name != "dotenvmodel._suggestions"
+)
+assert not siblings, siblings
+"""
+
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(package_dir)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+        assert result.returncode == 0, result.stderr or result.stdout
+
 
 if sys.version_info >= (3, 13):
 

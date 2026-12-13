@@ -76,7 +76,8 @@ Public API:
       test environment (`dotenvmodel.testing.isolated_env` does this for you)
     - `EnvScanReport` / `inspect_env_vars`: The names-only recognized /
       ignored / unknown partition of every variable a multi-config scan sees,
-      and the scan that produces it
+      with each name attributed to the scanned source(s) it was found in, and
+      the scan that produces it
     - `UnknownEnvVar` / `find_unknown_env_vars`: A variable no scanned config
       class reads, and the multi-config scan that reports them with the source
       each came from and typo suggestions (the unknown-only projection of

@@ -367,6 +367,29 @@ class ConstraintViolationError(ValidationError):
         return msg
 
 
+def _suggestion_names(suggestions: Sequence[str]) -> tuple[str, ...]:
+    """Validate suggested names and freeze them, naming only types on failure.
+
+    A bare string is rejected even though it is a `Sequence`: iterating it
+    would yield one suggestion per character. Blank entries are rejected so
+    rendered hints never contain empty items. Every rejection keeps a caller's
+    malformed argument from putting value text into an error message.
+    """
+    if isinstance(suggestions, (str, bytes, bytearray)):
+        raise TypeError(
+            f"suggestions must be a sequence of str, got a single {type(suggestions).__name__}; "
+            "wrap it in a tuple"
+        )
+    if not isinstance(suggestions, Sequence):
+        raise TypeError(f"suggestions must be a sequence of str, got {type(suggestions).__name__}")
+    for suggestion in suggestions:
+        if not isinstance(suggestion, str):
+            raise TypeError(f"suggestions entries must be str, got {type(suggestion).__name__}")
+        if not suggestion.strip():
+            raise ValueError("suggestions entries must be non-empty strings")
+    return tuple(suggestions)
+
+
 class UnknownFieldError(ValidationError):
     """Raised when `extra_policy="forbid"` finds an unrecognised env var.
 
@@ -379,10 +402,11 @@ class UnknownFieldError(ValidationError):
     removed field.
 
     The error is **values-free**: `value` is always `None`, and the message
-    carries only the variable name, so a secret that happens to sit in an
-    unknown variable never reaches logs or error reports. One error is raised
-    per key; several aggregate into `MultipleValidationErrors` like any other
-    validation failure.
+    carries only the variable name and, when the load found close declared
+    names, the spellings it most likely meant, so a secret that happens to sit
+    in an unknown variable never reaches logs or error reports. One error is
+    raised per key; several aggregate into `MultipleValidationErrors` like any
+    other validation failure.
 
     When to catch:
         - When you want to fail startup on misconfigured or stale env vars
@@ -392,6 +416,10 @@ class UnknownFieldError(ValidationError):
         field_name: The unknown key (no field exists to name instead)
         env_var_name: The unknown key
         value: Always `None`
+        suggestions: Close matches among the config tree's declared env-var
+            names, nearest first, empty when the unknown key resembles no
+            declared name. Filled by a load; construct the error yourself to
+            report the same hint from your own inspection.
 
     Example:
         ```python
@@ -415,11 +443,30 @@ class UnknownFieldError(ValidationError):
           known non-field variable namespaces from the scan.
     """
 
-    def __init__(self, env_var_name: str) -> None:
+    def __init__(self, env_var_name: str, *, suggestions: Sequence[str] = ()) -> None:
+        """Create an unknown-key error.
+
+        Args:
+            env_var_name: The unknown key, exactly as spelled in its source.
+            suggestions: Close matches among the config tree's declared names,
+                nearest first. Must be a sequence of non-empty strings; a bare
+                string or bytes, any non-sequence iterable, or a non-string
+                entry raises `TypeError` naming only the offending type, and a
+                blank entry raises `ValueError`, so no value text can leak
+                through a malformed call.
+
+        Raises:
+            TypeError: If *suggestions* is not a sequence of strings.
+            ValueError: If any entry in *suggestions* is empty or whitespace-only.
+        """
+        self.suggestions: tuple[str, ...] = _suggestion_names(suggestions)
+        error_msg = "Unknown environment variable: no field in the config tree reads it"
+        if self.suggestions:
+            error_msg += f". Did you mean: {', '.join(self.suggestions)}?"
         super().__init__(
             field_name=env_var_name,
             value=None,
-            error_msg="Unknown environment variable: no field in the config tree reads it",
+            error_msg=error_msg,
             env_var_name=env_var_name,
         )
 
@@ -427,6 +474,8 @@ class UnknownFieldError(ValidationError):
         """Format an actionable, values-free message for an unknown key."""
         msg = f"UnknownFieldError: Unknown environment variable '{self.env_var_name}'.\n\n"
         msg += f"Environment variable: {self.env_var_name}\n"
+        if self.suggestions:
+            msg += f"Did you mean: {', '.join(self.suggestions)}?\n"
         msg += (
             "Hint: Remove it, add a matching field, list it in extra_ignored_vars or "
             "extra_ignored_prefixes, or set extra_policy='ignore' to allow variables "

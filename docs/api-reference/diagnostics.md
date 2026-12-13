@@ -23,6 +23,21 @@ sibling class is recognised instead of being reported by another class's
 projection of the same scan: it takes the identical arguments and returns
 `list(report.unknown)` from one schema walk and one source read.
 
+Pass an already-resolved [`LoadParams`][dotenvmodel.loading.LoadParams]
+record as `params=`, typically `config.loaded_with()` or
+`resolve_load_params(..., env_selector_var=Config.env_selector_var)`, to
+reuse the environment, directory, and source knobs an earlier call settled.
+When `env=` is omitted, a bare `resolve_load_params()` ignores class-level
+`env_selector_var` selectors and reads `ENV`, so prefer `config.loaded_with()`
+or pass `env_selector_var=` explicitly when a class declares a custom
+selector. An explicit non-`None` keyword still wins over the record. A
+supplied record settles the environment outright, so the scan never consults
+ambient `ENV`, a class's `env_selector_var`, or any `DOTENV_*` variable:
+classes with differing selectors do not conflict, and a malformed ambient knob
+cannot change the result or log a warning. A supplied `dotenv_layer=` or
+`environ=` still promotes the corresponding `read_dotfiles` / `read_environ`
+setting to `True`, exactly as it does without a record.
+
 The classification is the same engine `extra_policy` uses — declared field
 names (aliases included), root `env_selector_var` names, and every class's
 `extra_ignored_vars` / `extra_ignored_prefixes` — so the report and a strict
@@ -36,13 +51,16 @@ namespaces outside the scanned trees' declared prefixes and unscoped names) are
 omitted, so `recognized`, `ignored`, and `unknown` are sorted, unique, and
 pairwise disjoint over every in-scope candidate: `recognized` and `ignored` are
 tuples of variable names, while `unknown` is a tuple of `UnknownEnvVar` records
-containing names, sources, and suggested names, never values.
+containing names, sources, and suggested names, never values. The `sources`
+mapping attributes every one of those names to the scanned source(s) it was
+found in.
 
 | Attribute | Description |
 |---|---|
 | `recognized` | Sorted tuple of variable names present in a scanned source that some scanned class reads: every leaf field's env-var name (aliases included) and the root classes' `env_selector_var` names. On Windows (`os.name == "nt"`), an ambient `os.environ` key is recorded under the declared spelling(s) it backs rather than its OS-uppercased source spelling |
 | `ignored` | Sorted tuple of in-scope variable names no field reads but an exact or prefix exemption allowlists, from the classes or the caller's `extra_ignored_vars` / `extra_ignored_prefixes` |
 | `unknown` | Sorted tuple of `UnknownEnvVar` records for the in-scope variables none of the scanned classes reads or exempts, identical to `find_unknown_env_vars()`'s result |
+| `sources` | Read-only mapping from every in-scope variable name to the scanned source(s) it was found in, in canonical order: `("dotenv",)`, `("environ",)`, or `("dotenv", "environ")`. Its keys are exactly the names in `recognized`, `ignored`, and `unknown`, in the same sorted order and the same spellings, and it never holds an out-of-scope name or a value. A dict passed to the constructor is snapshotted, so later mutations of the caller's dict are not visible, and item assignment on the mapping raises `TypeError` |
 
 Each `UnknownEnvVar` in the `unknown` bucket carries:
 
@@ -104,8 +122,10 @@ and suggestion logic iterate variable names only. Dotfiles are parsed with
 interpolation off, so a `${SECRET}` reference in a scanned file is reported by
 name and is never resolved, and the report's `repr` contains no values. The
 report holds only the three buckets (`recognized` and `ignored` tuples of
-variable names and `unknown` `UnknownEnvVar` records): no source mapping,
-`DotenvLayer`, `LoadParams`, schema, or config class is attached to it.
+variable names and `unknown` `UnknownEnvVar` records) and their per-name
+`sources` attribution: no `DotenvLayer`, `LoadParams`, schema, or config class
+is attached to it. The attribution stores variable names and source labels,
+never source values.
 
 Two caveats follow from reading dotfiles via
 `read_env_files(..., interpolate=False)`:
@@ -124,14 +144,21 @@ Two caveats follow from reading dotfiles via
 All argument validation happens before any dotfile is read: non-`bool`
 `include_suggestions` / `include_ignored_in_suggestions`,
 `include_ignored_in_suggestions=True` with `include_suggestions=False`, bare
-`str`/`bytes`/`bytearray` ignore iterables, blank ignore entries, a
-non-`str`-keyed `environ` (`os.environb` is rejected), non-`DotEnvConfig`
-entries in `configs`, cyclic config trees, conflicting `env_selector_var`
-settings without an explicit `env` when the scan reads the dotfile cascade, and
-the `read_dotfiles=False` + `dotenv_layer` / `read_environ=False` + `environ`
-contradictions raise `TypeError` or `ValueError`. An empty `configs` iterable
-returns `EnvScanReport()` (and `[]` from `find_unknown_env_vars()`) without
-touching the filesystem.
+`str`/`bytes`/`bytearray` ignore iterables, blank ignore entries, a `params`
+that is not a `LoadParams` record (which raises `TypeError` even when `configs`
+is empty), a non-`str`-keyed `environ` (`os.environb` is rejected),
+non-`DotEnvConfig` entries in `configs`, cyclic config trees, conflicting
+`env_selector_var` settings without an explicit `env` or a supplied record when
+the scan reads the dotfile cascade, and the `read_dotfiles=False` +
+`dotenv_layer` / `read_environ=False` + `environ` contradictions raise
+`TypeError` or `ValueError`. When `configs` is non-empty, both an invalid
+recorded `env` and a hand-built `LoadParams` record that still has unresolved
+(`None`) fields after applying explicit keyword overrides and `dotenv_layer` /
+`environ` promotions raise `ValueError` before the per-root scope checks and
+before any dotfile is read, while a valid explicit override replaces the
+offending field. An empty `configs` iterable returns `EnvScanReport()` (and
+`[]` from `find_unknown_env_vars()`) without touching the filesystem or
+validating the fields inside a `LoadParams` record.
 
 ## API Reference
 

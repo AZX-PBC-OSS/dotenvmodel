@@ -15,6 +15,7 @@ from dotenvmodel import (
     Required,
     SecretStr,
     TypeCoercionError,
+    UnknownFieldError,
     ValidationError,
 )
 
@@ -718,3 +719,116 @@ class TestMultiAliasErrorAttribution:
         assert error.env_var_name == "OLD_SECRET"
         assert "short" not in str(error)
         assert "**********" in str(error)
+
+
+class TestUnknownFieldErrorSuggestions:
+    """Suggested spellings stay type-checked, values-free, and format cleanly."""
+
+    def test_messages_are_unchanged_without_suggestions(self) -> None:
+        error = UnknownFieldError("APP_PROT")
+
+        assert error.suggestions == ()
+        assert (
+            error.error_msg == "Unknown environment variable: no field in the config tree reads it"
+        )
+        assert str(error) == (
+            "UnknownFieldError: Unknown environment variable 'APP_PROT'.\n\n"
+            "Environment variable: APP_PROT\n"
+            "Hint: Remove it, add a matching field, list it in extra_ignored_vars or "
+            "extra_ignored_prefixes, or set extra_policy='ignore' to allow variables "
+            "that no field reads"
+        )
+
+    def test_suggestions_render_in_the_summary_and_detail_messages(self) -> None:
+        error = UnknownFieldError("APP_PROT", suggestions=("APP_PORT", "APP_POST"))
+
+        assert error.suggestions == ("APP_PORT", "APP_POST")
+        assert error.error_msg.endswith(". Did you mean: APP_PORT, APP_POST?")
+        assert ("Environment variable: APP_PROT\nDid you mean: APP_PORT, APP_POST?\nHint:") in str(
+            error
+        )
+
+    def test_suggestions_are_snapshotted_as_a_tuple(self) -> None:
+        suggestions = ["APP_PORT"]
+
+        error = UnknownFieldError("APP_PROT", suggestions=suggestions)
+        suggestions.append("APP_POST")
+
+        assert error.suggestions == ("APP_PORT",)
+        assert "APP_POST" not in error.error_msg
+        assert "APP_POST" not in str(error)
+
+    def test_multiple_validation_errors_surface_the_suggestion(self) -> None:
+        error = UnknownFieldError("APP_PROT", suggestions=("APP_PORT",))
+
+        message = str(MultipleValidationErrors([error]))
+
+        assert (
+            "UnknownFieldError: Unknown environment variable: no field in the config "
+            "tree reads it. Did you mean: APP_PORT?"
+        ) in message
+
+    @pytest.mark.parametrize(
+        "suggestions",
+        [
+            "APP_PORT",
+            b"APP_PORT",
+            bytearray(b"APP_PORT"),
+        ],
+        ids=["str", "bytes", "bytearray"],
+    )
+    def test_rejects_single_string_or_bytes_suggestions_with_tuple_hint(
+        self, suggestions: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            UnknownFieldError("APP_PROT", suggestions=suggestions)
+
+        message = str(exc_info.value)
+        assert f"got a single {type(suggestions).__name__}; wrap it in a tuple" in message
+        assert "APP_PORT" not in message
+
+    @pytest.mark.parametrize(
+        "suggestions",
+        [
+            {"APP_PORT"},
+            {"APP_PORT": None},
+            (name for name in ["APP_PORT"]),
+        ],
+        ids=["set", "dict", "generator"],
+    )
+    def test_rejects_non_sequence_suggestions_without_leaking_text(self, suggestions: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            UnknownFieldError("APP_PROT", suggestions=suggestions)
+
+        assert "APP_PORT" not in str(exc_info.value)
+        assert type(suggestions).__name__ in str(exc_info.value)
+
+    def test_rejects_a_non_string_entry_without_leaking_its_value(self) -> None:
+        wrong_entries: Any = ("APP_PORT", 9000)
+
+        with pytest.raises(TypeError) as exc_info:
+            UnknownFieldError("APP_PROT", suggestions=wrong_entries)
+
+        assert "int" in str(exc_info.value)
+        assert "9000" not in str(exc_info.value)
+        assert "APP_PORT" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "suggestions",
+        [
+            ("",),
+            ("   ",),
+            ("APP_PORT", "\t\n"),
+        ],
+        ids=["empty", "spaces", "whitespace_after_valid"],
+    )
+    def test_rejects_blank_suggestion_entries_without_leaking_text(
+        self, suggestions: tuple[str, ...]
+    ) -> None:
+        with pytest.raises(ValueError, match="non-empty strings") as exc_info:
+            UnknownFieldError("APP_PROT", suggestions=suggestions)
+
+        message = str(exc_info.value)
+        assert "APP_PORT" not in message
+        assert "   " not in message
+        assert "\\t" not in message

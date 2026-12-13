@@ -1387,8 +1387,8 @@ except UnknownFieldError as e:
 ```
 
 - `"ignore"` (default) performs no scan at all — zero overhead.
-- `"warn"` logs one sorted, values-free warning per load naming every unknown variable.
-- `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`.
+- `"warn"` logs one sorted, values-free warning per load naming every unknown variable, with close declared spellings inline.
+- `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`, each carrying the close declared spellings in `suggestions`.
 
 The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy needs prefix scope when the scan includes the process environment (the default `extra_policy_scope = "all"`): either a non-empty root `env_prefix`, or an empty-prefix root container with at least one prefixed child section, where every leaf sits under a prefixed child section or declares a non-empty alias — so unrelated ambient variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
 
@@ -1467,10 +1467,10 @@ from dotenvmodel import find_unknown_env_vars
 
 for unknown in find_unknown_env_vars([AppConfig, DatabaseConfig, RedisConfig], env="prod"):
     print(unknown.name, unknown.sources, unknown.suggestions)
-    # APP_PROT ('dotenv',) ('APP_PORT',)
+    # DB_PROT ('dotenv',) ('DB_PORT',)
 ```
 
-Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. Pass `environ=` to replace `os.environ` or `dotenv_layer=` to replace the dotfile cascade (use `read_dotfiles=False` or `read_environ=False` to skip the other source), and invalid arguments fail before any dotfile is read. Use `inspect_env_vars()` when you also want the recognized and ignored names; pass `include_ignored_in_suggestions=True` to either function to let a typo suggest an exact `extra_ignored_vars` entry. See [Diagnostics](docs/api-reference/diagnostics.md).
+Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. Pass `environ=` to replace `os.environ`, `dotenv_layer=` to replace the dotfile cascade, or a resolved `LoadParams` record as `params=` such as `config.loaded_with()` to reuse an earlier call's settings without resolving the ambient `ENV` / `DOTENV_*` knobs again; `read_dotfiles=False` and `read_environ=False` skip a source. Invalid arguments fail before any dotfile is read. Use `inspect_env_vars()` when you also want the recognized and ignored names; pass `include_ignored_in_suggestions=True` to either function to let a typo suggest an exact `extra_ignored_vars` entry. See [Diagnostics](docs/api-reference/diagnostics.md).
 
 ### Nested Configuration
 
@@ -1580,7 +1580,7 @@ except ConstraintViolationError as e:
 
 ### Unknown Environment Variable
 
-Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
+Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name and, when the key resembles a declared name, the closest spellings, never the variable's value:
 
 ```python
 try:
@@ -1590,6 +1590,7 @@ except UnknownFieldError as e:
     # UnknownFieldError: Unknown environment variable 'APP_PROT'.
     #
     # Environment variable: APP_PROT
+    # Did you mean: APP_PORT?
     # Hint: Remove it, add a matching field, list it in extra_ignored_vars or extra_ignored_prefixes, or set extra_policy='ignore' to allow variables that no field reads
 ```
 

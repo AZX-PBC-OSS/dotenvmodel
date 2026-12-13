@@ -8,7 +8,10 @@ and ``ignore`` skips the scan entirely. This module owns that scan:
 - `_unknown_env_var_names()` gathers the keys in scope and delegates
   classification to `_schema.filter_unknown_env_vars()`, the same engine every
   other namespace inspection uses.
-- `_check_unknown_env_vars()` applies the root class's policy once per load.
+- `_check_unknown_env_vars()` applies the root class's policy once per load,
+  adding the declared names closest to each unknown key so a typo is reported
+  with its likely spelling. The match index is built only when a load actually
+  found an unknown key.
 - `_check_strict_policy_scope()` builds the tree schema a strict load reuses
   and rejects an unscoped process-environment scan before any dotfile I/O.
 
@@ -19,9 +22,10 @@ imports `dotenvmodel.config` at runtime.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Literal
 
+from dotenvmodel import _suggestions
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._schema import (
     ConfigEnvSchema,
@@ -87,6 +91,19 @@ def _unknown_env_var_names(
     return filter_unknown_env_vars(candidates, schema)
 
 
+def _close_matches(schema: ConfigEnvSchema, names: Iterable[str]) -> dict[str, tuple[str, ...]]:
+    """Declared names closest to each of *names*, computed once per load.
+
+    Only the tree's declared env-var names are candidates: an
+    `extra_ignored_vars` entry is exempt from the scan, so it is never
+    suggested as a spelling to steer a typo towards. Callers reach this only
+    after a load has found an unknown key, so a clean load never builds the
+    index.
+    """
+    index = _suggestions._build_suggestion_index(schema.owned_prefixes, schema.env_names)
+    return {name: _suggestions._suggestions_for(name, index) for name in names}
+
+
 def _check_unknown_env_vars(
     cls: type[DotEnvConfig],
     *,
@@ -101,10 +118,11 @@ def _check_unknown_env_vars(
     Called once per root load: the policy of the class named in `load()`,
     `reload()`, or `load_from_dict()` governs its whole nested tree, so
     nested loads never run it again — no duplicate warnings or errors.
-    `warn` logs one names-only warning listing every unknown key, sorted;
-    `forbid` appends one `UnknownFieldError` per key to *errors* so they
-    aggregate with field errors like any other validation failure. Names and
-    prefixes allowlisted through any class's `extra_ignored_vars` /
+    `warn` logs one names-only warning listing every unknown key, sorted, with
+    the declared names closest to each key in parentheses; `forbid` appends one
+    `UnknownFieldError` per key to *errors*, carrying the same close matches, so
+    they aggregate with field errors like any other validation failure. Names
+    and prefixes allowlisted through any class's `extra_ignored_vars` /
     `extra_ignored_prefixes` are recognised and never reported.
 
     Args:
@@ -142,15 +160,22 @@ def _check_unknown_env_vars(
     )
     if not unknown:
         return
+    matches = _close_matches(schema, unknown)
     if policy == "warn":
+        labelled = ", ".join(
+            f"{name} (did you mean: {', '.join(matches[name])}?)" if matches[name] else name
+            for name in unknown
+        )
         logger.warning(
             f"{cls.__name__} extra_policy='warn': unknown environment variable(s) in "
-            f"scope: {', '.join(unknown)}. Remove them, add matching fields, list them "
+            f"scope: {labelled}. Remove them, add matching fields, list them "
             "in extra_ignored_vars or extra_ignored_prefixes, or set "
             "extra_policy='forbid' to raise instead."
         )
         return
-    errors.extend(UnknownFieldError(env_var_name=name) for name in unknown)
+    errors.extend(
+        UnknownFieldError(env_var_name=name, suggestions=matches[name]) for name in unknown
+    )
 
 
 def _check_strict_policy_scope(

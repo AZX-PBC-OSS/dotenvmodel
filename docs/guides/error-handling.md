@@ -174,7 +174,7 @@ The curated `error_msg` is surfaced on a freshly constructed `ConstraintViolatio
 
 ## UnknownFieldError
 
-Raised when a class with `extra_policy = "forbid"` finds an environment variable the load's `extra_policy_scope` checks that no field in the config tree reads and no `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix exempts. The key is reported by name only — the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports.
+Raised when a class with `extra_policy = "forbid"` finds an environment variable the load's `extra_policy_scope` checks that no field in the config tree reads and no `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix exempts. The key and any suggested spellings are reported by name only, and the value never enters the message or the exception, so a secret sitting in an unknown variable stays out of logs and error reports. When the key resembles a declared env-var name, the message also names the closest spellings and the exception lists them in `suggestions`.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, UnknownFieldError
@@ -186,6 +186,7 @@ class AppConfig(DotEnvConfig):
     port: int = Field(default=8000)
 
 
+# APP_PROT is set in the environment or in the config's dotfiles.
 try:
     AppConfig.load()
 except UnknownFieldError as e:
@@ -198,8 +199,11 @@ except UnknownFieldError as e:
     UnknownFieldError: Unknown environment variable 'APP_PROT'.
 
     Environment variable: APP_PROT
+    Did you mean: APP_PORT?
     Hint: Remove it, add a matching field, list it in extra_ignored_vars or extra_ignored_prefixes, or set extra_policy='ignore' to allow variables that no field reads
     ```
+
+The `Did you mean:` line is omitted when the key has no close declared name, so the rest of the message is the same either way. The `extra_policy = "warn"` warning reports the same matches inline as `APP_PROT (did you mean: APP_PORT?)`; both surfaces draw from one shared matching engine, so a pre-flight check with [`find_unknown_env_vars()`](../api-reference/diagnostics.md) and a later load of the same schema agree on the suggestions.
 
 One error is raised per unknown key; several aggregate into `MultipleValidationErrors` together with any field errors.
 
@@ -237,6 +241,7 @@ In an application composed of several config classes with overlapping prefix sco
 |-----------|-------------|
 | `field_name` | The unknown key (no field exists to name instead) |
 | `env_var_name` | The unknown key |
+| `suggestions` | Close matches among the config tree's declared env-var names, nearest first; empty when the key resembles no declared name |
 | `value` | Always `None` — values are never reported |
 | `error_msg` | Short description of the problem |
 

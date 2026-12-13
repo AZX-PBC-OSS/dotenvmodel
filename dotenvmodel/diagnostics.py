@@ -20,11 +20,11 @@ Dotfiles are parsed with interpolation off for the same reason — a
 
 from __future__ import annotations
 
-import difflib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from types import MappingProxyType
+from typing import Final, Literal
 
 from dotenvmodel._constants import DOTENV_READ_DOTFILES, ENV
 from dotenvmodel._schema import (
@@ -34,30 +34,33 @@ from dotenvmodel._schema import (
     real_environ_keys,
     validate_strict_policy_scope,
 )
+from dotenvmodel._suggestions import _build_suggestion_index, _suggestions_for
 from dotenvmodel.config import DotEnvConfig
 from dotenvmodel.loading import (
     DotenvLayer,
+    LoadParams,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
     _validate_environ,
     _validate_environ_conflict,
+    _validate_load_params,
     read_env_files,
     resolve_bool,
+    resolve_env_dir,
+    resolve_env_name,
     resolve_load_params,
 )
 
-# Where an unknown variable was found: a `.env` layer or the environment.
+# Where a classified variable was found: a `.env` layer or the environment.
 type EnvVarSource = Literal["dotenv", "environ"]
 
-# Canonical reporting order for `UnknownEnvVar.sources`: alphabetical, so the
-# dotfile layer is named before the process environment.
+# Canonical reporting order for per-variable source attribution: alphabetical,
+# so the dotfile layer is named before the process environment.
 _SOURCES: tuple[EnvVarSource, ...] = ("dotenv", "environ")
 
-# Close-match tuning, internal by design: stripping a variable's own declared
-# prefix removes the shared stem that inflates `difflib`'s ratio, so callers
-# never need to retune the similarity scale themselves.
-_SUGGESTION_CUTOFF = 0.6
-_MAX_SUGGESTIONS = 3
+# Shared default for `EnvScanReport.sources`, so a default-constructed report
+# holds one immutable empty mapping instead of allocating a fresh one per scan.
+_EMPTY_SOURCES: Final[Mapping[str, tuple[EnvVarSource, ...]]] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -121,14 +124,39 @@ class EnvScanReport:
             variables none of the scanned classes reads or exempts, each with
             the source(s) it was found in and its typo suggestions (never
             values). Identical to `find_unknown_env_vars()`'s result.
+            `report.sources[unknown.name]` is always `unknown.sources`.
+        sources: Read-only mapping from every in-scope variable name to the
+            scanned source(s) it was found in, in canonical order: `("dotenv",)`
+            (a `.env` layer), `("environ",)` (the process environment or an
+            explicit *environ* mapping), or `("dotenv", "environ")`. Its keys
+            are exactly the names in `recognized`, `ignored`, and `unknown`
+            (sorted, the same spellings, Windows declared-key parity
+            included), and it never holds an out-of-scope name. A dict passed
+            to the constructor is snapshotted, so later mutations of the
+            caller's dict are not visible.
 
-    The report retains no source mappings, dotfile layer, load parameters,
-    schemas, or config classes, so its `repr` contains no variable values.
+    The report retains variable names and, per name, which scanned source(s)
+    it was found in, never a variable value: no dotfile layer, load
+    parameters, schemas, or config classes are kept, so its `repr` contains
+    no variable values.
     """
 
     recognized: tuple[str, ...] = ()
     ignored: tuple[str, ...] = ()
     unknown: tuple[UnknownEnvVar, ...] = ()
+    # `hash=False` keeps `hash()` over the three name tuples only: a mapping is
+    # unhashable, but it still joins equality and `repr` (`compare=True`,
+    # `repr=True`).
+    sources: Mapping[str, tuple[EnvVarSource, ...]] = field(default=_EMPTY_SOURCES, hash=False)
+
+    def __post_init__(self) -> None:
+        if self.sources is _EMPTY_SOURCES:
+            return
+        if not isinstance(self.sources, Mapping):
+            # Type name only: a mistyped mapping may hold real variable values.
+            raise TypeError(f"sources must be a Mapping, got {type(self.sources).__name__}")
+        # Snapshot into a read-only mapping detached from the caller's dict.
+        object.__setattr__(self, "sources", MappingProxyType(dict(self.sources)))
 
 
 def inspect_env_vars(
@@ -140,6 +168,7 @@ def inspect_env_vars(
     read_dotfiles: bool | None = None,
     read_environ: bool | None = None,
     load_local: bool | None = None,
+    params: LoadParams | None = None,
     environ: Mapping[str, str] | None = None,
     dotenv_layer: DotenvLayer | None = None,
     extra_ignored_vars: Iterable[str] = (),
@@ -174,7 +203,9 @@ def inspect_env_vars(
 
     The process environment and the merged `.env` files are both inspected,
     as *read_environ* and *read_dotfiles* select: a key that would be ignored
-    today is still a typo worth reporting. Candidate scope compares
+    today is still a typo worth reporting. Pass *params* to reuse a record an
+    earlier call settled instead of resolving the knobs from the ambient
+    environment again. Candidate scope compares
     case-insensitively, while exact and prefix exemptions stay literal. On
     Windows (`os.name == "nt"`), the real process environment is matched to
     declared spellings the way `load()` reads it, so `recognized` records the
@@ -189,11 +220,12 @@ def inspect_env_vars(
             known. Duplicates are collapsed; an empty iterable scans nothing
             and returns an empty report without touching the filesystem.
         env: Environment name for the `.env.{env}` files, or None to use the
-            config classes' `env_selector_var` and then `ENV`. When the scan
-            reads the dotfile cascade and the classes resolve to more than one
-            distinct selector (including mixing a declared `env_selector_var`
-            with a selector-less root that uses `ENV`) while *env* is None,
-            the scan cannot know which environment to read and raises.
+            config classes' `env_selector_var` and then `ENV`. When no *params*
+            record is supplied, the scan reads the dotfile cascade, and the
+            classes resolve to more than one distinct selector (including
+            mixing a declared `env_selector_var` with a selector-less root that
+            uses `ENV`) while *env* is None, the scan cannot know which
+            environment to read and raises.
         env_dir: Base directory for the `.env` cascade, or None for
             `DOTENV_DIR` and then the current working directory.
         override: Passed through to the load-parameter resolution for parity
@@ -206,6 +238,21 @@ def inspect_env_vars(
             that mapping, matching `load()`).
         load_local: Whether to include `.local` files, or None for the
             environment-aware default.
+        params: An already-resolved `LoadParams` record, typically
+            `config.loaded_with()` or
+            `resolve_load_params(..., env_selector_var=Config.env_selector_var)`,
+            whose knobs fill every argument left as None here. When `env=` is
+            omitted, a bare `resolve_load_params()` ignores class-level
+            `env_selector_var` selectors and reads `ENV`, so prefer
+            `config.loaded_with()` or pass `env_selector_var=` explicitly when
+            a class declares a custom selector. An explicit non-`None`
+            keyword still wins over the record. Supplying a record settles
+            the environment outright, so the scan never consults ambient
+            `ENV`, a class's `env_selector_var`, or any `DOTENV_*` variable;
+            classes with differing selectors therefore do not conflict. A
+            supplied *dotenv_layer* or *environ* still promotes the
+            corresponding `read_dotfiles` / `read_environ` setting to True,
+            exactly as it does without a record.
         environ: An explicit environment mapping to scan instead of
             `os.environ`. Keys must be `str` (`os.environb` is rejected). A
             mapping is caller-bounded, so a tree without a prefix scope is
@@ -239,24 +286,30 @@ def inspect_env_vars(
         variable (out-of-scope variables are omitted). `recognized` and
         `ignored` are sorted, unique tuples of variable names; `unknown` is a
         sorted, unique tuple of `UnknownEnvVar` records containing names,
-        sources, and suggested names, never values. The three buckets are
-        pairwise disjoint and retain no source values.
+        sources, and suggested names, never values. `sources` maps every
+        name in the three buckets to the scanned source(s) it was found in,
+        with the same sorted, value-free keys. The buckets are pairwise
+        disjoint and retain no source values.
 
     Raises:
         TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
             is not a `bool`, an ignore iterable is a bare
-            `str`/`bytes`/`bytearray` or holds a non-`str` item, *environ* is
-            not a `str`-keyed mapping, or *configs* is not an iterable of
-            concrete `DotEnvConfig` subclasses.
+            `str`/`bytes`/`bytearray` or holds a non-`str` item, *params* is
+            not a `LoadParams` record, *environ* is not a `str`-keyed mapping,
+            or *configs* is not an iterable of concrete `DotEnvConfig`
+            subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
             *include_suggestions* is False, an ignore entry is blank,
             *read_dotfiles* is False while *dotenv_layer* is given,
             *read_environ* is False while *environ* is given, the config
-            classes declare conflicting selectors with *env* None when the scan
-            reads the dotfile cascade, the environment name is invalid, or a
-            tree has no usable prefix scope while the scan would read the
-            unbounded ambient environment. All of these are raised before any
-            dotfile is read.
+            classes declare conflicting selectors with *env* and *params* both
+            None when the scan reads the dotfile cascade, a hand-built
+            *params* record still has unresolved (`None`) fields after
+            explicit keyword overrides and *dotenv_layer* / *environ*
+            promotions, the environment name is invalid, or a tree has no
+            usable prefix scope while the scan would read the unbounded
+            ambient environment. All of these are raised before any dotfile is
+            read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
@@ -299,6 +352,7 @@ def inspect_env_vars(
     caller_ignored_prefixes = _validate_ignore_entries(
         extra_ignored_prefixes, "extra_ignored_prefixes"
     )
+    _validate_load_params(params)
     _validate_environ(environ)
     _validate_dotenv_layer(dotenv_layer)
     _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
@@ -312,31 +366,83 @@ def inspect_env_vars(
     schemas = [env_schema(config_cls) for config_cls in roots]
     merged = merge_env_schemas(schemas)
 
-    # Resolve read_dotfiles once so class selectors are only consulted and
-    # validated when the scan will actually read the dotfile cascade (never
-    # for a pre-read dotenv_layer or read_dotfiles=False), without
-    # double-reading DOTENV_READ_DOTFILES.
-    resolved_read_dotfiles = (
-        True
-        if dotenv_layer is not None and read_dotfiles is None
-        else resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True)
-    )
-    will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
-    selector = _resolve_selector(roots, env=env, read_cascade=will_read_cascade)
-    params = resolve_load_params(
-        env,
-        env_selector_var=selector,
-        override=override,
-        env_dir=env_dir,
-        read_dotfiles=resolved_read_dotfiles,
-        # An explicit mapping is a source in its own right, so it wins over a
-        # DOTENV_READ_ENVIRON env var that would switch that source off — the
-        # same tier rule load() applies to explicit arguments.
-        read_environ=True if environ is not None and read_environ is None else read_environ,
-        load_local=load_local,
-    )
+    if params is not None:
+        # A supplied record settles every knob itself, so the ambient `ENV` and
+        # `DOTENV_*` variables and the roots' `env_selector_var` settings are
+        # never consulted and cannot emit a malformed-knob warning. An explicit
+        # non-None keyword still wins over the recorded value.
+        effective_env = params.env if env is None else env
+        if effective_env is None:
+            # `resolve_env_name(None)` means "consult the ambient tiers", which
+            # is never valid for a record that must already be resolved.
+            raise ValueError(
+                "Invalid environment name: a supplied LoadParams.env must be a resolved string"
+            )
+        effective_env_dir = params.env_dir if env_dir is None else env_dir
+        effective_override = params.override if override is None else override
+        effective_read_dotfiles = params.read_dotfiles if read_dotfiles is None else read_dotfiles
+        effective_read_environ = params.read_environ if read_environ is None else read_environ
+        effective_load_local = params.load_local if load_local is None else load_local
+        if dotenv_layer is not None:
+            # The snapshot is the whole file layer, so a recorded
+            # `read_dotfiles=False` cannot switch it off: Tier 1 beats the
+            # record, exactly as it beats the ambient tier. Only an explicit
+            # `False`, rejected above, genuinely contradicts it.
+            effective_read_dotfiles = True
+        if environ is not None:
+            # Likewise an explicit mapping is its own source (an empty one
+            # included), so it beats a recorded `read_environ=False` and never
+            # falls back to the process environment.
+            effective_read_environ = True
+        for field_name, value in (
+            ("env_dir", effective_env_dir),
+            ("override", effective_override),
+            ("read_dotfiles", effective_read_dotfiles),
+            ("read_environ", effective_read_environ),
+            ("load_local", effective_load_local),
+        ):
+            if value is None:
+                # A record must stay resolved after overlays and promotions:
+                # unresolved fields either alter scanning silently or let
+                # read_env_files() reopen an ambient DOTENV_* tier.
+                raise ValueError(
+                    f"Invalid LoadParams.{field_name}: a supplied record must contain "
+                    "resolved values"
+                )
+        resolved = LoadParams(
+            env=resolve_env_name(effective_env),
+            override=effective_override,
+            env_dir=resolve_env_dir(effective_env_dir),
+            read_dotfiles=effective_read_dotfiles,
+            read_environ=effective_read_environ,
+            load_local=effective_load_local,
+        )
+    else:
+        # Resolve read_dotfiles once so class selectors are only consulted and
+        # validated when the scan will actually read the dotfile cascade (never
+        # for a pre-read dotenv_layer or read_dotfiles=False), without
+        # double-reading DOTENV_READ_DOTFILES.
+        resolved_read_dotfiles = (
+            True
+            if dotenv_layer is not None and read_dotfiles is None
+            else resolve_bool(read_dotfiles, DOTENV_READ_DOTFILES, default=True)
+        )
+        will_read_cascade = dotenv_layer is None and bool(resolved_read_dotfiles)
+        selector = _resolve_selector(roots, env=env, read_cascade=will_read_cascade)
+        resolved = resolve_load_params(
+            env,
+            env_selector_var=selector,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=resolved_read_dotfiles,
+            # An explicit mapping is a source in its own right, so it wins over
+            # a DOTENV_READ_ENVIRON env var that would switch that source off —
+            # the same tier rule load() applies to explicit arguments.
+            read_environ=(True if environ is not None and read_environ is None else read_environ),
+            load_local=load_local,
+        )
 
-    if params.read_environ and environ is None:
+    if resolved.read_environ and environ is None:
         # The ambient process environment is shared and unbounded: each root
         # must bring its own scope before any dotfile is read, exactly as a
         # strict extra_policy load requires.
@@ -348,18 +454,18 @@ def inspect_env_vars(
             )
 
     layer = dotenv_layer
-    if layer is None and params.read_dotfiles:
+    if layer is None and resolved.read_dotfiles:
         # interpolate=False: a ${SECRET} reference in a scanned file must not
         # pull a secret value into memory for a scan that reports names only.
         # Pass the resolved LoadParams record directly so an explicit
         # read_dotfiles=True is preserved instead of falling back to an ambient
         # DOTENV_READ_DOTFILES=false env var inside read_env_files().
-        layer = read_env_files(params=params, interpolate=False)
+        layer = read_env_files(params=resolved, interpolate=False)
 
     # Only the implicit process environment gets the declared-spelling parity
     # `load()` has on Windows; a caller-supplied mapping stays case-sensitive
     # exactly as given on every platform.
-    if params.read_environ:
+    if resolved.read_environ:
         environ_keys = set(environ) if environ is not None else real_environ_keys(merged)
     else:
         environ_keys = set()
@@ -370,12 +476,20 @@ def inspect_env_vars(
     recognized: list[str] = []
     ignored: list[str] = []
     unknowns: list[str] = []
+    attribution: dict[str, tuple[EnvVarSource, ...]] = {}
     for name, disposition in iter_env_var_dispositions(
         keys_by_source["dotenv"] | keys_by_source["environ"],
         merged,
         extra_ignored_vars=caller_ignored_vars,
         extra_ignored_prefixes=caller_ignored_prefixes,
     ):
+        # One attribution per classified name, reused for the unknown record.
+        # Annotated explicitly: inference widens the literal elements to plain
+        # str, which the dict's tuple[EnvVarSource, ...] value type rejects.
+        var_sources: tuple[EnvVarSource, ...] = tuple(
+            source for source in _SOURCES if name in keys_by_source[source]
+        )
+        attribution[name] = var_sources
         if disposition == "recognized":
             recognized.append(name)
         elif disposition == "ignored":
@@ -405,11 +519,14 @@ def inspect_env_vars(
         unknown=tuple(
             UnknownEnvVar(
                 name=name,
-                sources=tuple(source for source in _SOURCES if name in keys_by_source[source]),
+                sources=attribution[name],
                 suggestions=() if index is None else _suggestions_for(name, index),
             )
             for name in unknowns
         ),
+        # Sorted explicitly: the disposition iterator yields names in order,
+        # but the report's sorted-keys contract should not lean on that detail.
+        sources=dict(sorted(attribution.items())),
     )
 
 
@@ -422,6 +539,7 @@ def find_unknown_env_vars(
     read_dotfiles: bool | None = None,
     read_environ: bool | None = None,
     load_local: bool | None = None,
+    params: LoadParams | None = None,
     environ: Mapping[str, str] | None = None,
     dotenv_layer: DotenvLayer | None = None,
     extra_ignored_vars: Iterable[str] = (),
@@ -442,7 +560,8 @@ def find_unknown_env_vars(
             known. Duplicates are collapsed; an empty iterable scans nothing
             and returns immediately without touching the filesystem.
         env: Environment name for the `.env.{env}` files, or None to use the
-            config classes' `env_selector_var` and then `ENV`.
+            config classes' `env_selector_var` and then `ENV` (a supplied
+            *params* record settles the environment instead).
         env_dir: Base directory for the `.env` cascade, or None for
             `DOTENV_DIR` and then the current working directory.
         override: Passed through to the load-parameter resolution for parity
@@ -453,6 +572,8 @@ def find_unknown_env_vars(
             for `DOTENV_READ_ENVIRON`.
         load_local: Whether to include `.local` files, or None for the
             environment-aware default.
+        params: An already-resolved `LoadParams` record whose knobs fill every
+            argument left as None here, exactly as on `inspect_env_vars()`.
         environ: An explicit environment mapping to scan instead of
             `os.environ`.
         dotenv_layer: An already-read dotfile layer to scan instead of reading
@@ -472,11 +593,14 @@ def find_unknown_env_vars(
     Raises:
         TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
             is not a `bool`, an ignore iterable is a bare
-            `str`/`bytes`/`bytearray` or holds a non-`str` item, *environ* is
-            not a `str`-keyed mapping, or *configs* is not an iterable of
-            concrete `DotEnvConfig` subclasses.
+            `str`/`bytes`/`bytearray` or holds a non-`str` item, *params* is
+            not a `LoadParams` record, *environ* is not a `str`-keyed mapping,
+            or *configs* is not an iterable of concrete `DotEnvConfig`
+            subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
-            *include_suggestions* is False, or any other documented
+            *include_suggestions* is False, a hand-built *params* record still
+            has unresolved (`None`) fields after explicit keyword overrides
+            and *dotenv_layer* / *environ* promotions, or any other documented
             `inspect_env_vars()` argument contradiction occurs. All of these
             are raised before any dotfile is read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
@@ -515,6 +639,7 @@ def find_unknown_env_vars(
             read_dotfiles=read_dotfiles,
             read_environ=read_environ,
             load_local=load_local,
+            params=params,
             environ=environ,
             dotenv_layer=dotenv_layer,
             extra_ignored_vars=extra_ignored_vars,
@@ -625,178 +750,3 @@ def _resolve_selector(
         )
     selector = next(iter(effective_selectors))
     return None if selector == ENV else selector
-
-
-@dataclass(frozen=True, slots=True)
-class _SuggestionPool:
-    """One set of comparison keys and the suggestion targets each key stands for.
-
-    Keys are always case-folded. A prefixed pool's keys are the suffixes left
-    after a declared prefix; the unscoped pool's keys are whole target names.
-    Several names can share one key (declared aliases differing only in case),
-    so each key maps to the names to suggest for it, already in tie-break
-    order: names declared under the same prefix first, then the unprefixed
-    fallback, with declared names ahead of ignored ones inside each group and
-    each subgroup ordered by name. `keys` is sorted once so every lookup in the
-    scan passes the same deterministic candidate list to
-    `difflib.get_close_matches()` without re-sorting it.
-    """
-
-    by_key: Mapping[str, tuple[str, ...]]
-    keys: tuple[str, ...]
-
-
-# One name a scan may suggest: its original spelling and whether it reached the
-# scan through an exact-ignore allowlist rather than a field or selector. The
-# flag sorts declared names ahead of ignored ones on a shared comparison key.
-type _SuggestionTarget = tuple[bool, str]
-
-
-@dataclass(frozen=True, slots=True)
-class _SuggestionIndex:
-    """A scan-local, case-folded view of the names a scan may suggest.
-
-    Attributes:
-        prefixes: The tree's declared `env_prefix` values, case-folded and
-            ordered longest first, so choosing a variable's own prefix never
-            re-sorts them and the most specific prefix always wins. Matching
-            and slicing use these folded strings only, so a prefix whose
-            casefold spelling is longer than its literal spelling (`ß` -> `ss`)
-            slices correctly.
-        prefix_pools: One pool per folded prefix, keyed by the suffix left
-            after that prefix. Each pool also carries the unprefixed names
-            (names matching none of the scanned trees' declared `env_prefix`
-            values), so a variable written with its prefix can still suggest an
-            unprefixed alias, bare field, or root selector.
-        unscoped_pool: Whole target names, used for a variable that matches
-            no declared prefix (including a misspelled prefix).
-    """
-
-    prefixes: tuple[str, ...]
-    prefix_pools: Mapping[str, _SuggestionPool]
-    unscoped_pool: _SuggestionPool
-
-
-def _build_suggestion_index(
-    owned_prefixes: Iterable[str],
-    declared_names: Iterable[str],
-    ignored_names: Iterable[str] = (),
-) -> _SuggestionIndex:
-    """Index *declared_names* and *ignored_names* for case-folded close matches.
-
-    Each name is filed under the suffix left after every declared prefix it
-    starts with, so a suffix typo is compared against the corresponding part
-    of a declared name instead of against the shared prefix stem that used to
-    push unrelated names over the similarity cutoff. A name that matches none
-    of the scanned trees' declared `env_prefix` values (such as a bare field,
-    a root selector, or an absolute alias outside any scanned prefix) is
-    unprefixed, which keeps it eligible for prefixed variables too.
-
-    Declared names are filed first, so a name that is both declared and
-    exact-ignored keeps its declared rank and appears once.
-
-    Args:
-        owned_prefixes: The tree's declared `env_prefix` values, in any order.
-        declared_names: The declared names the scan may suggest, in any order.
-        ignored_names: Exact-ignored names the caller opted into suggesting.
-
-    Returns:
-        The index for the whole scan.
-    """
-    prefixes = tuple(
-        sorted({prefix.casefold() for prefix in owned_prefixes}, key=lambda p: (-len(p), p))
-    )
-    scoped: dict[str, dict[str, list[_SuggestionTarget]]] = {prefix: {} for prefix in prefixes}
-    unprefixed: dict[str, list[_SuggestionTarget]] = {}
-    unscoped: dict[str, list[_SuggestionTarget]] = {}
-    seen: set[str] = set()
-
-    for is_ignored, names in ((False, declared_names), (True, ignored_names)):
-        for name in sorted(names):
-            if name in seen:
-                continue
-            seen.add(name)
-            folded = name.casefold()
-            target: _SuggestionTarget = (is_ignored, name)
-            unscoped.setdefault(folded, []).append(target)
-            matches_prefix = False
-            for prefix in prefixes:
-                if not folded.startswith(prefix):
-                    continue
-                matches_prefix = True
-                suffix = folded[len(prefix) :]
-                # An empty suffix is the prefix itself: it has nothing to compare.
-                if suffix:
-                    scoped[prefix].setdefault(suffix, []).append(target)
-            if not matches_prefix:
-                unprefixed.setdefault(folded, []).append(target)
-
-    return _SuggestionIndex(
-        prefixes=prefixes,
-        prefix_pools={
-            prefix: _suggestion_pool(suffixes, fallback=unprefixed)
-            for prefix, suffixes in scoped.items()
-        },
-        unscoped_pool=_suggestion_pool(unscoped),
-    )
-
-
-def _suggestion_pool(
-    groups: Mapping[str, list[_SuggestionTarget]],
-    *,
-    fallback: Mapping[str, list[_SuggestionTarget]] | None = None,
-) -> _SuggestionPool:
-    """Freeze one pool in the documented tie-break order.
-
-    Same-prefix names come ahead of the unprefixed fallback, and inside each
-    group declared names come ahead of exact-ignored ones, each ordered by its
-    original spelling.
-    """
-    by_key: dict[str, tuple[str, ...]] = {}
-    for key in set(groups) | set(fallback or ()):
-        names = sorted(groups.get(key, ()))
-        if fallback is not None:
-            names.extend(sorted(fallback.get(key, ())))
-        by_key[key] = tuple(name for _, name in names)
-    return _SuggestionPool(by_key=by_key, keys=tuple(sorted(by_key)))
-
-
-def _suggestions_for(name: str, index: _SuggestionIndex) -> tuple[str, ...]:
-    """Return the declared or opted-in ignored names closest to *name*, nearest first.
-
-    The variable is compared under its single longest declared prefix: a typo
-    inside a more specific nested prefix is never retried under a shorter
-    ancestor prefix, which keeps `APP_TELEMETRY_PORT` from suggesting an
-    unrelated variable from another prefix. Longest-prefix stripping
-    intentionally trades some cross-prefix recall (for example, a key under
-    `APP_` against a field under `APP_TELEMETRY_`) for higher precision. A
-    variable that matches no declared prefix — a misspelled prefix included —
-    is compared by its full name against every target name, so an unscoped typo
-    can still find the right spelling.
-    """
-    folded = name.casefold()
-    prefix = _owning_prefix(folded, index.prefixes)
-    if prefix is None:
-        word = folded
-        pool = index.unscoped_pool
-    else:
-        word = folded[len(prefix) :]
-        if not word:
-            return ()
-        pool = index.prefix_pools[prefix]
-
-    suggestions: list[str] = []
-    for key in difflib.get_close_matches(
-        word, pool.keys, n=_MAX_SUGGESTIONS, cutoff=_SUGGESTION_CUTOFF
-    ):
-        for canonical in pool.by_key[key]:
-            if canonical != name and canonical not in suggestions:
-                suggestions.append(canonical)
-                if len(suggestions) == _MAX_SUGGESTIONS:
-                    return tuple(suggestions)
-    return tuple(suggestions)
-
-
-def _owning_prefix(folded: str, prefixes: tuple[str, ...]) -> str | None:
-    """Return the longest folded declared prefix *folded* starts with, if any."""
-    return next((prefix for prefix in prefixes if folded.startswith(prefix)), None)
