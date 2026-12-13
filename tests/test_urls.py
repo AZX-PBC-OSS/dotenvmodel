@@ -321,3 +321,12 @@ class TestDsnConstructorTyping:
         assert_type(http.port, int | None)
         assert_type(postgres.port, int)
         assert_type(redis.port, int)
+
+    def test_username_and_database_types_match_declarations(self) -> None:
+        """`username` stays `str | None` and `PostgresDsn.database` stays `str`."""
+        http: HttpUrl = HttpUrl("https://user@api.example.com")
+        postgres: PostgresDsn = PostgresDsn("postgresql://user@localhost:5432/db")
+
+        assert_type(http.username, str | None)
+        assert_type(postgres.username, str | None)
+        assert_type(postgres.database, str)

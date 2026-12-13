@@ -976,6 +976,98 @@ class TestPostgresDsn:
         assert exc_info.value.__context__ is None
 
 
+class TestPostgresDatabaseDecoding:
+    """Test that the database name in the path is percent-decoded."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected_database"),
+        [
+            pytest.param(
+                "postgresql://localhost/my%20db",
+                "my db",
+                id="single-host",
+            ),
+            pytest.param(
+                "postgresql://localhost/my%2520db",
+                "my%20db",
+                id="single-host-decodes-once",
+            ),
+            pytest.param(
+                "postgresql://localhost/my+db",
+                "my+db",
+                id="single-host-plus-stays-literal",
+            ),
+            pytest.param(
+                "postgresql://localhost/a%2Fb",
+                "a/b",
+                id="single-host-encoded-slash",
+            ),
+            pytest.param(
+                "postgresql://localhost/%2Fslashdb",
+                "/slashdb",
+                id="single-host-leading-encoded-slash",
+            ),
+            pytest.param(
+                "postgresql://h1:5432,h2:5433/my%20db",
+                "my db",
+                id="multi-host",
+            ),
+            pytest.param(
+                "postgresql://[::1],[2001:db8::1]/my%20db",
+                "my db",
+                id="ipv6-multi-host",
+            ),
+            pytest.param(
+                "postgresql+asyncpg://localhost/my%20db",
+                "my db",
+                id="driver-qualified",
+            ),
+            pytest.param(
+                "postgresql:///my%20db?host=/var/run/postgresql",
+                "my db",
+                id="query-endpoint",
+            ),
+            pytest.param(
+                "postgresql://localhost/my%ZZdb",
+                "my%ZZdb",
+                id="lenient-malformed-escape",
+            ),
+            pytest.param(
+                "postgresql://localhost/my%FFdb",
+                "my\ufffddb",
+                id="lenient-invalid-utf8",
+            ),
+        ],
+    )
+    def test_database_is_decoded(self, url: str, expected_database: str) -> None:
+        """Percent-escapes in the path decode once, after the leading slash is stripped."""
+        dsn = PostgresDsn(url)
+
+        assert dsn.database == expected_database
+        assert str(dsn) == url
+
+    def test_decoded_database_keeps_wire_level_representations(self) -> None:
+        """The raw URL and redacted repr keep their percent-encoded components."""
+        url = "postgresql://user%40x:p%40ss@localhost/my%20db"
+        dsn = PostgresDsn(url)
+
+        assert dsn.database == "my db"
+        assert dsn.parsed.path == "/my%20db"
+        assert str(dsn) == url
+        assert repr(dsn) == repr("postgresql://user%40x:***@localhost/my%20db")
+
+    @pytest.mark.parametrize(
+        ("url", "expected_database"),
+        [
+            pytest.param("postgresql://localhost", "", id="empty-path"),
+            pytest.param("postgresql://localhost/", "", id="bare-slash"),
+        ],
+    )
+    def test_empty_database_stays_empty(self, url: str, expected_database: str) -> None:
+        """An empty path or a bare ``/`` is an empty database name."""
+        assert PostgresDsn(url).database == expected_database
+
+
 class TestRedisDsn:
     """Test RedisDsn type."""
 

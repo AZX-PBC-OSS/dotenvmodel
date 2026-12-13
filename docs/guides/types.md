@@ -562,6 +562,8 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     `password` distinguishes an absent password (`None`, e.g. `postgresql://user@localhost/db`) from an explicitly empty one (`""`, e.g. `postgresql://user:@localhost/db`), mirroring `urllib.parse`. An empty password is not a secret: it never appears in `iter_sensitive_values()` and `redact_url_password()` leaves `user:@host` unmasked rather than fabricating `***`.
 
+    `username`, `password`, and the `PostgresDsn.database` name are percent-decoded with `urllib.parse.unquote`: `%40` reads as `@`, `+` stays literal (it only means space in form encoding), double escapes decode once (`%2540` reads as `%40`), and malformed escapes such as `%ZZ` are kept as-is. `username` likewise distinguishes an absent username (`None`) from an explicitly empty one (`""`, e.g. `postgresql://:@localhost/db`). The wire-level forms are untouched: `.parsed.username`, `str(dsn)`, and `repr(dsn)` still show the raw percent-encoded URL, and `PostgresDsn.database` strips the leading `/` from the path before decoding, so `postgresql://host/%2Fslashdb` reads as `/slashdb`.
+
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 

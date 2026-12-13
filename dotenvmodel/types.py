@@ -304,7 +304,8 @@ class BaseDsn(str):
         query: URL query string
         query_params: Parsed query parameters as an immutable mapping of
             repeated values
-        username: URL username (or None)
+        username: URL username, URL-decoded (or None; an explicitly empty
+            username, e.g. `:@host`, is `""` rather than None)
         password: URL password, URL-decoded (or None; an explicitly empty
             password, e.g. `user:@host`, is `""` rather than None)
 
@@ -504,8 +505,15 @@ class BaseDsn(str):
 
     @property
     def username(self) -> str | None:
-        """Get the URL username."""
-        return self.parsed.username
+        """Get the URL username (decoded from percent-encoding).
+
+        Distinguishes an absent username (``None``, e.g. ``localhost/db``)
+        from an explicitly empty one (``""``, e.g. ``:@localhost``). Lenient
+        like `password`: `+` stays literal, ``%2540`` decodes once to
+        ``%40``, and malformed escapes such as ``%ZZ`` are kept as-is.
+        """
+        raw_username = self.parsed.username
+        return None if raw_username is None else unquote(raw_username)
 
     @property
     def password(self) -> str | None:
@@ -934,7 +942,8 @@ class PostgresDsn(BaseDsn):
         as UTF-8.
 
     Additional Properties:
-        database: Database name extracted from the URL path
+        database: Database name extracted from the URL path, URL-decoded (the
+            leading `/` is stripped before decoding)
         driver: SQLAlchemy driver name (`"asyncpg"`), or `None` for a plain
             `postgresql://` / `postgres://` DSN
         hosts: Every endpoint as an ordered tuple of `(host, port)` pairs, one
@@ -1102,8 +1111,17 @@ class PostgresDsn(BaseDsn):
 
     @property
     def database(self) -> str:
-        """Get the database name from the path."""
-        return self.path.lstrip("/") if self.path else ""
+        """Get the database name from the path (decoded from percent-encoding).
+
+        The leading ``/`` is stripped before decoding, so a leading ``%2F``
+        (``postgresql://host/%2Fslashdb``) reads as ``/slashdb`` instead of
+        being stripped. An empty path or a bare ``/`` is ``""``. Lenient like
+        `username` and `password`: `+` stays literal and malformed escapes
+        such as ``%ZZ`` are kept as-is.
+        """
+        if not self.path:
+            return ""
+        return unquote(self.path.lstrip("/"))
 
 
 # The built-in Redis endpoint port and the fallback when a subclass sets
