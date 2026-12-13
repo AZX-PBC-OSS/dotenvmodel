@@ -1467,7 +1467,7 @@ from dotenvmodel import find_unknown_env_vars
 
 for unknown in find_unknown_env_vars([AppConfig, DatabaseConfig, RedisConfig], env="prod"):
     print(unknown.name, unknown.sources, unknown.suggestions)
-    # APP_PROT ('dotenv',) ('APP_PORT',)
+    # DB_PROT ('dotenv',) ('DB_PORT',)
 ```
 
 Recognition is exactly `extra_policy`'s — declared field names and aliases, nested sections, root selector variables, `extra_ignored_vars`, and `extra_ignored_prefixes` — applied to the union of the given classes. Reports are sorted by name and name their source(s); scanned values are never returned or expanded. Pass `environ=` to replace `os.environ`, `dotenv_layer=` to replace the dotfile cascade, or a resolved `LoadParams` record as `params=` such as `config.loaded_with()` to reuse an earlier call's settings without resolving the ambient `ENV` / `DOTENV_*` knobs again; `read_dotfiles=False` and `read_environ=False` skip a source. Invalid arguments fail before any dotfile is read. Use `inspect_env_vars()` when you also want the recognized and ignored names; pass `include_ignored_in_suggestions=True` to either function to let a typo suggest an exact `extra_ignored_vars` entry. See [Diagnostics](docs/api-reference/diagnostics.md).

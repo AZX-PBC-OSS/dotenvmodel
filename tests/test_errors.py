@@ -774,11 +774,27 @@ class TestUnknownFieldErrorSuggestions:
             "APP_PORT",
             b"APP_PORT",
             bytearray(b"APP_PORT"),
+        ],
+        ids=["str", "bytes", "bytearray"],
+    )
+    def test_rejects_single_string_or_bytes_suggestions_with_tuple_hint(
+        self, suggestions: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            UnknownFieldError("APP_PROT", suggestions=suggestions)
+
+        message = str(exc_info.value)
+        assert f"got a single {type(suggestions).__name__}; wrap it in a tuple" in message
+        assert "APP_PORT" not in message
+
+    @pytest.mark.parametrize(
+        "suggestions",
+        [
             {"APP_PORT"},
             {"APP_PORT": None},
             (name for name in ["APP_PORT"]),
         ],
-        ids=["str", "bytes", "bytearray", "set", "dict", "generator"],
+        ids=["set", "dict", "generator"],
     )
     def test_rejects_non_sequence_suggestions_without_leaking_text(self, suggestions: Any) -> None:
         with pytest.raises(TypeError) as exc_info:
@@ -796,3 +812,23 @@ class TestUnknownFieldErrorSuggestions:
         assert "int" in str(exc_info.value)
         assert "9000" not in str(exc_info.value)
         assert "APP_PORT" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "suggestions",
+        [
+            ("",),
+            ("   ",),
+            ("APP_PORT", "\t\n"),
+        ],
+        ids=["empty", "spaces", "whitespace_after_valid"],
+    )
+    def test_rejects_blank_suggestion_entries_without_leaking_text(
+        self, suggestions: tuple[str, ...]
+    ) -> None:
+        with pytest.raises(ValueError, match="non-empty strings") as exc_info:
+            UnknownFieldError("APP_PROT", suggestions=suggestions)
+
+        message = str(exc_info.value)
+        assert "APP_PORT" not in message
+        assert "   " not in message
+        assert "\\t" not in message

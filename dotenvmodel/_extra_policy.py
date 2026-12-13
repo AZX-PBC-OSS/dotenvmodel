@@ -25,6 +25,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Literal
 
+from dotenvmodel import _suggestions
 from dotenvmodel._constants import LOGGER_NAME
 from dotenvmodel._schema import (
     ConfigEnvSchema,
@@ -33,7 +34,6 @@ from dotenvmodel._schema import (
     real_environ_keys,
     validate_strict_policy_scope,
 )
-from dotenvmodel._suggestions import _build_suggestion_index, _suggestions_for
 from dotenvmodel.exceptions import TypeAliasResolutionError, UnknownFieldError, ValidationError
 from dotenvmodel.loading import DotenvLayer
 
@@ -100,8 +100,8 @@ def _close_matches(schema: ConfigEnvSchema, names: Iterable[str]) -> dict[str, t
     after a load has found an unknown key, so a clean load never builds the
     index.
     """
-    index = _build_suggestion_index(schema.owned_prefixes, schema.env_names)
-    return {name: _suggestions_for(name, index) for name in names}
+    index = _suggestions._build_suggestion_index(schema.owned_prefixes, schema.env_names)
+    return {name: _suggestions._suggestions_for(name, index) for name in names}
 
 
 def _check_unknown_env_vars(

@@ -25,15 +25,18 @@ projection of the same scan: it takes the identical arguments and returns
 
 Pass an already-resolved [`LoadParams`][dotenvmodel.loading.LoadParams]
 record as `params=`, typically `config.loaded_with()` or
-`resolve_load_params()`, to reuse the
-environment, directory, and source knobs an earlier call settled. An explicit
-non-`None` keyword still wins over the record. A supplied record settles the
-environment outright, so the scan never consults ambient `ENV`, a class's
-`env_selector_var`, or any `DOTENV_*` variable: classes with differing
-selectors do not conflict, and a malformed ambient knob cannot change the
-result or log a warning. A supplied `dotenv_layer=` or `environ=` still
-promotes the corresponding `read_dotfiles` / `read_environ` setting to `True`,
-exactly as it does without a record.
+`resolve_load_params(..., env_selector_var=Config.env_selector_var)`, to
+reuse the environment, directory, and source knobs an earlier call settled.
+When `env=` is omitted, a bare `resolve_load_params()` ignores class-level
+`env_selector_var` selectors and reads `ENV`, so prefer `config.loaded_with()`
+or pass `env_selector_var=` explicitly when a class declares a custom
+selector. An explicit non-`None` keyword still wins over the record. A
+supplied record settles the environment outright, so the scan never consults
+ambient `ENV`, a class's `env_selector_var`, or any `DOTENV_*` variable:
+classes with differing selectors do not conflict, and a malformed ambient knob
+cannot change the result or log a warning. A supplied `dotenv_layer=` or
+`environ=` still promotes the corresponding `read_dotfiles` / `read_environ`
+setting to `True`, exactly as it does without a record.
 
 The classification is the same engine `extra_policy` uses — declared field
 names (aliases included), root `env_selector_var` names, and every class's
@@ -142,16 +145,20 @@ All argument validation happens before any dotfile is read: non-`bool`
 `include_suggestions` / `include_ignored_in_suggestions`,
 `include_ignored_in_suggestions=True` with `include_suggestions=False`, bare
 `str`/`bytes`/`bytearray` ignore iterables, blank ignore entries, a `params`
-that is not a `LoadParams` record (even when `configs` is empty), a
-non-`str`-keyed `environ` (`os.environb` is rejected), non-`DotEnvConfig`
-entries in `configs`, cyclic config trees, conflicting `env_selector_var`
-settings without an explicit `env` or a supplied record when the scan reads the
-dotfile cascade, and the `read_dotfiles=False` + `dotenv_layer` /
-`read_environ=False` + `environ` contradictions raise `TypeError` or
-`ValueError`. An invalid recorded `env` is rejected before the per-root scope
-checks and before any dotfile is read, while a valid explicit `env` overrides
-it. An empty `configs` iterable returns `EnvScanReport()` (and `[]` from
-`find_unknown_env_vars()`) without touching the filesystem.
+that is not a `LoadParams` record (which raises `TypeError` even when `configs`
+is empty), a non-`str`-keyed `environ` (`os.environb` is rejected),
+non-`DotEnvConfig` entries in `configs`, cyclic config trees, conflicting
+`env_selector_var` settings without an explicit `env` or a supplied record when
+the scan reads the dotfile cascade, and the `read_dotfiles=False` +
+`dotenv_layer` / `read_environ=False` + `environ` contradictions raise
+`TypeError` or `ValueError`. When `configs` is non-empty, both an invalid
+recorded `env` and a hand-built `LoadParams` record that still has unresolved
+(`None`) fields after applying explicit keyword overrides and `dotenv_layer` /
+`environ` promotions raise `ValueError` before the per-root scope checks and
+before any dotfile is read, while a valid explicit override replaces the
+offending field. An empty `configs` iterable returns `EnvScanReport()` (and
+`[]` from `find_unknown_env_vars()`) without touching the filesystem or
+validating the fields inside a `LoadParams` record.
 
 ## API Reference
 

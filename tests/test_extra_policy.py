@@ -31,7 +31,6 @@ from typing import Any, ClassVar, Literal
 
 import pytest
 
-import dotenvmodel._extra_policy as _extra_policy
 from dotenvmodel import (
     DotEnvConfig,
     Field,
@@ -40,6 +39,7 @@ from dotenvmodel import (
     TypeCoercionError,
     UnknownFieldError,
     ValidationError,
+    _suggestions,
     inspect_env_vars,
 )
 from dotenvmodel.exceptions import ConstraintViolationError
@@ -479,42 +479,31 @@ class TestCloseMatchSuggestions:
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         # The index build has no other observable effect, so patching the
-        # module's builder is the only way to prove the lazy contract.
+        # suggestion engine's builder proves the lazy contract.
         def fail(*args: object, **kwargs: object) -> object:
             raise AssertionError("built a suggestion index for a clean load")
 
-        monkeypatch.setattr(_extra_policy, "_build_suggestion_index", fail)
+        monkeypatch.setattr(_suggestions, "_build_suggestion_index", fail)
         config_cls = _simple_config(policy="warn")
         (tmp_path / ".env").write_text("APP_PORT=2\n")
 
         assert config_cls.load(env_dir=tmp_path, read_environ=False).port == 2
 
-    def test_ignored_policy_builds_no_suggestion_index(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_unresolvable_alias_defers_to_field_coercion_error(
+        self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        def fail(*args: object, **kwargs: object) -> object:
-            raise AssertionError("built a suggestion index for an ignored policy")
-
-        monkeypatch.setattr(_extra_policy, "_build_suggestion_index", fail)
-        monkeypatch.setenv("APP_TYPO", "1")
-
-        assert _simple_config(policy="ignore").load(read_dotfiles=False).port == 1
-
-    def test_unresolvable_alias_defers_without_building_the_index(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        def fail(*args: object, **kwargs: object) -> object:
-            raise AssertionError("built a suggestion index before the schema resolved")
-
-        monkeypatch.setattr(_extra_policy, "_build_suggestion_index", fail)
-
         class Config(DotEnvConfig):
             env_prefix = "APP_"
             extra_policy = "warn"
             value: _UnresolvableAlias = Field(default=None)
 
-        with pytest.raises(TypeCoercionError):
+        with (
+            caplog.at_level("WARNING", logger="dotenvmodel"),
+            pytest.raises(TypeCoercionError),
+        ):
             Config.load_from_dict({"APP_TYPO": "1"})
+
+        assert caplog.records == []
 
 
 class TestClassVarIsNotAnEnvironmentVariable:

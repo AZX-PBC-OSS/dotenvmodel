@@ -371,14 +371,22 @@ def _suggestion_names(suggestions: Sequence[str]) -> tuple[str, ...]:
     """Validate suggested names and freeze them, naming only types on failure.
 
     A bare string is rejected even though it is a `Sequence`: iterating it
-    would yield one suggestion per character. The remaining rejections keep a
-    caller's malformed argument from putting value text into an error message.
+    would yield one suggestion per character. Blank entries are rejected so
+    rendered hints never contain empty items. Every rejection keeps a caller's
+    malformed argument from putting value text into an error message.
     """
-    if isinstance(suggestions, (str, bytes, bytearray)) or not isinstance(suggestions, Sequence):
+    if isinstance(suggestions, (str, bytes, bytearray)):
+        raise TypeError(
+            f"suggestions must be a sequence of str, got a single {type(suggestions).__name__}; "
+            "wrap it in a tuple"
+        )
+    if not isinstance(suggestions, Sequence):
         raise TypeError(f"suggestions must be a sequence of str, got {type(suggestions).__name__}")
     for suggestion in suggestions:
         if not isinstance(suggestion, str):
             raise TypeError(f"suggestions entries must be str, got {type(suggestion).__name__}")
+        if not suggestion.strip():
+            raise ValueError("suggestions entries must be non-empty strings")
     return tuple(suggestions)
 
 
@@ -441,13 +449,15 @@ class UnknownFieldError(ValidationError):
         Args:
             env_var_name: The unknown key, exactly as spelled in its source.
             suggestions: Close matches among the config tree's declared names,
-                nearest first. Must be a sequence of strings; a bare string or
-                bytes, any non-sequence iterable, or a non-string entry raises
-                `TypeError` naming only the offending type, so no value text
-                can leak through a malformed call.
+                nearest first. Must be a sequence of non-empty strings; a bare
+                string or bytes, any non-sequence iterable, or a non-string
+                entry raises `TypeError` naming only the offending type, and a
+                blank entry raises `ValueError`, so no value text can leak
+                through a malformed call.
 
         Raises:
             TypeError: If *suggestions* is not a sequence of strings.
+            ValueError: If any entry in *suggestions* is empty or whitespace-only.
         """
         self.suggestions: tuple[str, ...] = _suggestion_names(suggestions)
         error_msg = "Unknown environment variable: no field in the config tree reads it"

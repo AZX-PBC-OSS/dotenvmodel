@@ -37,6 +37,7 @@ from dotenvmodel import (
     UnknownEnvVar,
     find_unknown_env_vars,
     inspect_env_vars,
+    resolve_load_params,
 )
 from dotenvmodel.diagnostics import EnvVarSource
 from dotenvmodel.exceptions import UnknownFieldError
@@ -2273,6 +2274,54 @@ class TestReusedLoadParams:
         assert _names(reports) == ["APP_FILE"]
         assert "Invalid boolean value" not in caplog.text
         assert "hunter2!" not in caplog.text
+
+    def test_loaded_with_record_matches_explicit_scan_after_selector_changes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            env_selector_var = "APP_ENV"
+            port: int = Field(default=8000)
+
+        (tmp_path / ".env.staging").write_text("APP_PORT=8080\nAPP_PROT=9000\n")
+        (tmp_path / ".env.prod").write_text("APP_PORT=443\nAPP_PROD_ONLY=1\n")
+        monkeypatch.setenv("APP_ENV", "staging")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+        recorded = config.loaded_with()
+        assert recorded is not None
+        assert recorded.env == "staging"
+
+        # Mutate both the custom selector and ambient ENV after loading;
+        # scanning with the recorded LoadParams must stay pinned to staging.
+        monkeypatch.setenv("APP_ENV", "prod")
+        monkeypatch.setenv("ENV", "prod")
+
+        report_from_record = inspect_env_vars([Config], params=recorded)
+        unknown_from_record = find_unknown_env_vars([Config], params=recorded)
+        explicit_report = inspect_env_vars(
+            [Config], env="staging", env_dir=tmp_path, read_environ=False
+        )
+        explicit_unknown = find_unknown_env_vars(
+            [Config], env="staging", env_dir=tmp_path, read_environ=False
+        )
+
+        assert report_from_record == explicit_report
+        assert unknown_from_record == explicit_unknown
+        assert _names(unknown_from_record) == ["APP_PROT"]
+
+    def test_resolve_load_params_preserves_derived_test_defaults(self, tmp_path: Path) -> None:
+        (tmp_path / ".env.test").write_text("APP_PORT=8080\nAPP_TEST_ONLY=1\n")
+        (tmp_path / ".env.test.local").write_text("APP_LOCAL_ONLY=1\n")
+
+        params = resolve_load_params(env="test", env_dir=tmp_path, read_environ=False)
+        assert params.load_local is False
+
+        report = inspect_env_vars([_AppConfig], params=params)
+
+        assert report.recognized == ("APP_PORT",)
+        assert _names(report.unknown) == ["APP_TEST_ONLY"]
+        assert report.sources == {"APP_PORT": ("dotenv",), "APP_TEST_ONLY": ("dotenv",)}
 
 
 class TestValuesFreeReporting:

@@ -239,8 +239,13 @@ def inspect_env_vars(
         load_local: Whether to include `.local` files, or None for the
             environment-aware default.
         params: An already-resolved `LoadParams` record, typically
-            `config.loaded_with()` or `resolve_load_params()`, whose knobs
-            fill every argument left as None here. An explicit non-`None`
+            `config.loaded_with()` or
+            `resolve_load_params(..., env_selector_var=Config.env_selector_var)`,
+            whose knobs fill every argument left as None here. When `env=` is
+            omitted, a bare `resolve_load_params()` ignores class-level
+            `env_selector_var` selectors and reads `ENV`, so prefer
+            `config.loaded_with()` or pass `env_selector_var=` explicitly when
+            a class declares a custom selector. An explicit non-`None`
             keyword still wins over the record. Supplying a record settles
             the environment outright, so the scan never consults ambient
             `ENV`, a class's `env_selector_var`, or any `DOTENV_*` variable;
@@ -298,10 +303,13 @@ def inspect_env_vars(
             *read_dotfiles* is False while *dotenv_layer* is given,
             *read_environ* is False while *environ* is given, the config
             classes declare conflicting selectors with *env* and *params* both
-            None when the scan reads the dotfile cascade, the environment name
-            is invalid, or a tree has no usable prefix scope while the scan
-            would read the unbounded ambient environment. All of these are
-            raised before any dotfile is read.
+            None when the scan reads the dotfile cascade, a hand-built
+            *params* record still has unresolved (`None`) fields after
+            explicit keyword overrides and *dotenv_layer* / *environ*
+            promotions, the environment name is invalid, or a tree has no
+            usable prefix scope while the scan would read the unbounded
+            ambient environment. All of these are raised before any dotfile is
+            read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
             type alias that cannot be expanded.
         FileNotFoundError: If the resolved `.env` directory does not exist.
@@ -590,7 +598,9 @@ def find_unknown_env_vars(
             or *configs* is not an iterable of concrete `DotEnvConfig`
             subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
-            *include_suggestions* is False, or any other documented
+            *include_suggestions* is False, a hand-built *params* record still
+            has unresolved (`None`) fields after explicit keyword overrides
+            and *dotenv_layer* / *environ* promotions, or any other documented
             `inspect_env_vars()` argument contradiction occurs. All of these
             are raised before any dotfile is read.
         TypeAliasResolutionError: If a scanned field's annotation contains a
