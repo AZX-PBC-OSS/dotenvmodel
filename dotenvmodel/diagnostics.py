@@ -22,9 +22,10 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from types import MappingProxyType
+from typing import Final, Literal
 
 from dotenvmodel._constants import DOTENV_READ_DOTFILES, ENV
 from dotenvmodel._schema import (
@@ -50,12 +51,16 @@ from dotenvmodel.loading import (
     resolve_load_params,
 )
 
-# Where an unknown variable was found: a `.env` layer or the environment.
+# Where a classified variable was found: a `.env` layer or the environment.
 type EnvVarSource = Literal["dotenv", "environ"]
 
-# Canonical reporting order for `UnknownEnvVar.sources`: alphabetical, so the
-# dotfile layer is named before the process environment.
+# Canonical reporting order for per-variable source attribution: alphabetical,
+# so the dotfile layer is named before the process environment.
 _SOURCES: tuple[EnvVarSource, ...] = ("dotenv", "environ")
+
+# Shared default for `EnvScanReport.sources`, so a default-constructed report
+# holds one immutable empty mapping instead of allocating a fresh one per scan.
+_EMPTY_SOURCES: Final[Mapping[str, tuple[EnvVarSource, ...]]] = MappingProxyType({})
 
 # Close-match tuning, internal by design: stripping a variable's own declared
 # prefix removes the shared stem that inflates `difflib`'s ratio, so callers
@@ -125,14 +130,39 @@ class EnvScanReport:
             variables none of the scanned classes reads or exempts, each with
             the source(s) it was found in and its typo suggestions (never
             values). Identical to `find_unknown_env_vars()`'s result.
+            `report.sources[unknown.name]` is always `unknown.sources`.
+        sources: Read-only mapping from every in-scope variable name to the
+            scanned source(s) it was found in, in canonical order: `("dotenv",)`
+            (a `.env` layer), `("environ",)` (the process environment or an
+            explicit *environ* mapping), or `("dotenv", "environ")`. Its keys
+            are exactly the names in `recognized`, `ignored`, and `unknown`
+            (sorted, the same spellings, Windows declared-key parity
+            included), and it never holds an out-of-scope name. A dict passed
+            to the constructor is snapshotted, so later mutations of the
+            caller's dict are not visible.
 
-    The report retains no source mappings, dotfile layer, load parameters,
-    schemas, or config classes, so its `repr` contains no variable values.
+    The report retains variable names and, per name, which scanned source(s)
+    it was found in, never a variable value: no dotfile layer, load
+    parameters, schemas, or config classes are kept, so its `repr` contains
+    no variable values.
     """
 
     recognized: tuple[str, ...] = ()
     ignored: tuple[str, ...] = ()
     unknown: tuple[UnknownEnvVar, ...] = ()
+    # `hash=False` keeps `hash()` over the three name tuples only: a mapping is
+    # unhashable, but it still joins equality and `repr` (`compare=True`,
+    # `repr=True`).
+    sources: Mapping[str, tuple[EnvVarSource, ...]] = field(default=_EMPTY_SOURCES, hash=False)
+
+    def __post_init__(self) -> None:
+        if self.sources is _EMPTY_SOURCES:
+            return
+        if not isinstance(self.sources, Mapping):
+            # Type name only: a mistyped mapping may hold real variable values.
+            raise TypeError(f"sources must be a Mapping, got {type(self.sources).__name__}")
+        # Snapshot into a read-only mapping detached from the caller's dict.
+        object.__setattr__(self, "sources", MappingProxyType(dict(self.sources)))
 
 
 def inspect_env_vars(
@@ -257,8 +287,10 @@ def inspect_env_vars(
         variable (out-of-scope variables are omitted). `recognized` and
         `ignored` are sorted, unique tuples of variable names; `unknown` is a
         sorted, unique tuple of `UnknownEnvVar` records containing names,
-        sources, and suggested names, never values. The three buckets are
-        pairwise disjoint and retain no source values.
+        sources, and suggested names, never values. `sources` maps every
+        name in the three buckets to the scanned source(s) it was found in,
+        with the same sorted, value-free keys. The buckets are pairwise
+        disjoint and retain no source values.
 
     Raises:
         TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
@@ -421,12 +453,20 @@ def inspect_env_vars(
     recognized: list[str] = []
     ignored: list[str] = []
     unknowns: list[str] = []
+    attribution: dict[str, tuple[EnvVarSource, ...]] = {}
     for name, disposition in iter_env_var_dispositions(
         keys_by_source["dotenv"] | keys_by_source["environ"],
         merged,
         extra_ignored_vars=caller_ignored_vars,
         extra_ignored_prefixes=caller_ignored_prefixes,
     ):
+        # One attribution per classified name, reused for the unknown record.
+        # Annotated explicitly: inference widens the literal elements to plain
+        # str, which the dict's tuple[EnvVarSource, ...] value type rejects.
+        var_sources: tuple[EnvVarSource, ...] = tuple(
+            source for source in _SOURCES if name in keys_by_source[source]
+        )
+        attribution[name] = var_sources
         if disposition == "recognized":
             recognized.append(name)
         elif disposition == "ignored":
@@ -456,11 +496,14 @@ def inspect_env_vars(
         unknown=tuple(
             UnknownEnvVar(
                 name=name,
-                sources=tuple(source for source in _SOURCES if name in keys_by_source[source]),
+                sources=attribution[name],
                 suggestions=() if index is None else _suggestions_for(name, index),
             )
             for name in unknowns
         ),
+        # Sorted explicitly: the disposition iterator yields names in order,
+        # but the report's sorted-keys contract should not lean on that detail.
+        sources=dict(sorted(attribution.items())),
     )
 
 

@@ -38,6 +38,7 @@ from dotenvmodel import (
     find_unknown_env_vars,
     inspect_env_vars,
 )
+from dotenvmodel.diagnostics import EnvVarSource
 from dotenvmodel.exceptions import UnknownFieldError
 from dotenvmodel.loading import DotenvLayer
 from tests.conftest import assert_secret_absent_from_chain, simulate_windows_environ
@@ -440,6 +441,137 @@ class TestScanReport:
         assert report.recognized == ("CLOUD_REGION",)
         assert report.ignored == ("CLOUD_EXTRA",)
         assert [unknown.name for unknown in report.unknown] == ["CLOUD_ai_typo"]
+
+
+class TestScanReportSources:
+    """``EnvScanReport.sources`` attributes every bucketed name to its scanned source(s)."""
+
+    def test_default_report_sources_is_an_empty_read_only_mapping(self) -> None:
+        report = EnvScanReport()
+
+        assert report.sources == {}
+        assert list(report.sources) == []
+        with pytest.raises(TypeError):
+            report.sources["APP_PORT"] = ("environ",)  # type: ignore[index]  # ty: ignore[invalid-assignment]  # Runtime immutability check.
+
+    def test_a_passed_dict_is_snapshotted_against_later_mutations(self) -> None:
+        environ: dict[str, tuple[EnvVarSource, ...]] = {"APP_PORT": ("environ",)}
+
+        report = EnvScanReport(recognized=("APP_PORT",), sources=environ)
+        environ["APP_TYPO"] = ("dotenv",)
+
+        assert dict(report.sources) == {"APP_PORT": ("environ",)}
+        with pytest.raises(TypeError):
+            report.sources["APP_TYPO"] = ("dotenv",)  # type: ignore[index]  # ty: ignore[invalid-assignment]  # Runtime immutability check.
+
+    def test_non_mapping_sources_is_rejected_with_a_type_name_only(self) -> None:
+        with pytest.raises(TypeError, match="sources must be a Mapping, got list") as exc_info:
+            EnvScanReport(sources=[("APP_PORT", "hunter2")])  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Runtime validation check.
+
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_report_stays_hashable_and_compares_sources(self) -> None:
+        """The mapping joins equality but not the hash, keeping reports usable as keys."""
+
+        report = EnvScanReport(recognized=("APP_PORT",), sources={"APP_PORT": ("environ",)})
+        identical = EnvScanReport(recognized=("APP_PORT",), sources={"APP_PORT": ("environ",)})
+        other_sources = EnvScanReport(
+            recognized=("APP_PORT",), sources={"APP_PORT": ("dotenv", "environ")}
+        )
+
+        assert report == identical
+        assert hash(report) == hash(identical)
+        assert len({report, identical}) == 1
+        assert {report: "scan"}[identical] == "scan"
+        assert report != other_sources
+        assert report != EnvScanReport(recognized=("APP_PORT",))
+
+    def test_sources_cover_every_bucketed_name_in_canonical_form(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_ignored_vars = frozenset({"APP_LEGACY_FLAG"})
+            port: int = Field(default=8000)
+
+        layer_values = {
+            "APP_PORT": "8000",
+            "APP_LEGACY_FLAG": "1",
+            "APP_TYPO": "1",
+            "APP_FILE_ONLY": "1",
+        }
+        report = inspect_env_vars(
+            [Config],
+            dotenv_layer=DotenvLayer(values=layer_values, base_dir=tmp_path, files=()),
+            environ={
+                "APP_PORT": "8000",
+                "APP_LEGACY_FLAG": "1",
+                "APP_TYPO": "1",
+                "APP_ENV_ONLY": "1",
+            },
+        )
+
+        # Every bucketed name is attributed, in canonical per-name order.
+        assert report.sources == {
+            "APP_ENV_ONLY": ("environ",),
+            "APP_FILE_ONLY": ("dotenv",),
+            "APP_LEGACY_FLAG": ("dotenv", "environ"),
+            "APP_PORT": ("dotenv", "environ"),
+            "APP_TYPO": ("dotenv", "environ"),
+        }
+
+    def test_sources_partitions_exactly_the_scan_buckets(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("APP_SHARED=1\nAPP_FILE_TYPO=1\n")
+
+        report = inspect_env_vars([_AppConfig], env_dir=tmp_path, environ={"APP_ENV_TYPO": "1"})
+
+        bucket_names = (
+            set(report.recognized),
+            set(report.ignored),
+            {unknown.name for unknown in report.unknown},
+        )
+        assert set(report.sources) == set().union(*bucket_names)
+        assert list(report.sources) == sorted(report.sources)
+        assert all(report.sources[unknown.name] == unknown.sources for unknown in report.unknown)
+
+    def test_out_of_scope_candidates_never_reach_sources(self) -> None:
+        report = inspect_env_vars(
+            [_AppConfig],
+            environ={"APP_TYPO": "1", "UNRELATED_NAMESPACE": "1"},
+            read_dotfiles=False,
+        )
+
+        assert set(report.sources) == {"APP_TYPO"}
+
+    def test_sources_keys_use_the_declared_windows_spellings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """On Windows the ambient keys map to the declared spellings ``load()`` reads."""
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+
+        report = inspect_env_vars([_MixedCasePrefixConfig], read_dotfiles=False)
+
+        assert report.recognized == ("App_HOST",)
+        assert report.sources == {"App_HOST": ("environ",)}
+
+    def test_windows_sources_follow_each_classified_spelling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        simulate_windows_environ(monkeypatch)
+        monkeypatch.setenv("APP_HOST", "db.internal")
+        layer = DotenvLayer(
+            values={"App_HOST": "from-file", "APP_HOST": "uppercase-file"},
+            base_dir=tmp_path,
+            files=(),
+        )
+
+        report = inspect_env_vars([_MixedCasePrefixConfig], dotenv_layer=layer)
+
+        assert report.recognized == ("App_HOST",)
+        assert [unknown.name for unknown in report.unknown] == ["APP_HOST"]
+        assert report.sources == {
+            "APP_HOST": ("dotenv",),
+            "App_HOST": ("dotenv", "environ"),
+        }
 
 
 class TestSiblingRecognition:
@@ -2163,17 +2295,26 @@ class TestValuesFreeReporting:
             "APP_SECRET_LEFTOVER",
             "APP_TOKEN",
         ]
+        # `sources` is part of the repr, so its name-only mapping is covered too.
+        assert "sources=" in repr(report)
         assert "hunter2" not in repr(report)
-        # The report keeps only the three name tuples: no source mapping,
-        # dotfile layer, load parameters, schema, or config class.
+        # The report keeps only the three name tuples and the per-name source
+        # attribution: no dotfile layer, load parameters, schema, or config class.
         assert [field.name for field in dataclasses.fields(report)] == [
             "recognized",
             "ignored",
             "unknown",
+            "sources",
         ]
         assert all(
-            isinstance(getattr(report, field.name), tuple) for field in dataclasses.fields(report)
+            isinstance(getattr(report, field.name), tuple)
+            for field in dataclasses.fields(report)
+            if field.name != "sources"
         )
+        assert isinstance(report.sources, Mapping)
+        assert set(report.sources) == set(report.recognized) | set(report.ignored) | {
+            unknown.name for unknown in report.unknown
+        }
 
     def test_environment_values_never_reach_the_report(self) -> None:
         reports = find_unknown_env_vars(

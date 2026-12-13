@@ -38,6 +38,7 @@ from dotenvmodel import (
     read_env_file,
     resolve_load_params,
 )
+from dotenvmodel.diagnostics import EnvVarSource
 from dotenvmodel.testing import DOTENV_KNOB_VARS, isolated_env
 
 
@@ -197,6 +198,14 @@ def scan_env_report(
         include_ignored_in_suggestions=True,
     )
     return report, report.recognized, report.ignored, report.unknown, unknowns
+
+
+def scan_env_report_sources(
+    report: EnvScanReport,
+) -> tuple[Mapping[str, tuple[EnvVarSource, ...]], tuple[EnvVarSource, ...]]:
+    """Read-only per-variable source attribution on the scan report."""
+    per_var_sources: Mapping[str, tuple[EnvVarSource, ...]] = report.sources
+    return per_var_sources, per_var_sources["ANY_KEY"]
 
 
 def scan_env_report_with_record(

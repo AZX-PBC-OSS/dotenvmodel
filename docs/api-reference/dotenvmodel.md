@@ -25,7 +25,7 @@ The package exports the following public API:
 - [`FieldSpec`][dotenvmodel._schema.FieldSpec]: One env-var-bearing leaf of a configuration schema, as yielded by `DotEnvConfig.iter_fields()`
 - [`FieldSource`][dotenvmodel.config.FieldSource]: The layer that supplied a field's value (`"environ"`, `"dotenv"`, `"dict"`, `"override"`, or `"default"`), as reported by `DotEnvConfig.field_sources`, whose winning env-var names `DotEnvConfig.field_env_vars` reports
 - [`UnknownEnvVar`][dotenvmodel.diagnostics.UnknownEnvVar]: One variable no scanned config class reads, as returned by `find_unknown_env_vars()` and the `unknown` bucket of `inspect_env_vars()`
-- [`EnvScanReport`][dotenvmodel.diagnostics.EnvScanReport]: The names-only recognized / ignored / unknown partition returned by `inspect_env_vars()`
+- [`EnvScanReport`][dotenvmodel.diagnostics.EnvScanReport]: The names-only recognized / ignored / unknown partition returned by `inspect_env_vars()`, with each name attributed to the scanned source(s) it was found in
 - [`inspect_env_vars`][dotenvmodel.diagnostics.inspect_env_vars]: Scan the process environment and `.env` cascade across several config classes and partition every candidate into recognized, ignored, and unknown names
 - [`find_unknown_env_vars`][dotenvmodel.diagnostics.find_unknown_env_vars]: The unknown-only projection of `inspect_env_vars()`, returning the variables none of the scanned classes reads
 - [`get_env_var_name`][dotenvmodel.loading.get_env_var_name]: Compute a field's primary env var name, honouring its alias and prefix
