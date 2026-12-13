@@ -1387,8 +1387,8 @@ except UnknownFieldError as e:
 ```
 
 - `"ignore"` (default) performs no scan at all — zero overhead.
-- `"warn"` logs one sorted, values-free warning per load naming every unknown variable.
-- `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`.
+- `"warn"` logs one sorted, values-free warning per load naming every unknown variable, with close declared spellings inline.
+- `"forbid"` raises one `UnknownFieldError` per unknown variable, aggregated with field errors in `MultipleValidationErrors`, each carrying the close declared spellings in `suggestions`.
 
 The root class's policy governs its whole nested tree, and the root class's `env_selector_var` is never reported. A strict policy needs prefix scope when the scan includes the process environment (the default `extra_policy_scope = "all"`): either a non-empty root `env_prefix`, or an empty-prefix root container with at least one prefixed child section, where every leaf sits under a prefixed child section or declares a non-empty alias — so unrelated ambient variables cannot be mistaken for config. `load_from_dict(validate=False)` performs no unknown-key enforcement. See [Environment Prefixes](docs/guides/prefixes.md#strict-unknown-key-handling) for the full rules.
 
@@ -1580,7 +1580,7 @@ except ConstraintViolationError as e:
 
 ### Unknown Environment Variable
 
-Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name only — never its value:
+Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name and, when the key resembles a declared name, the closest spellings, never the variable's value:
 
 ```python
 try:
@@ -1590,6 +1590,7 @@ except UnknownFieldError as e:
     # UnknownFieldError: Unknown environment variable 'APP_PROT'.
     #
     # Environment variable: APP_PROT
+    # Did you mean: APP_PORT?
     # Hint: Remove it, add a matching field, list it in extra_ignored_vars or extra_ignored_prefixes, or set extra_policy='ignore' to allow variables that no field reads
 ```
 

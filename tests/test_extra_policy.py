@@ -31,12 +31,16 @@ from typing import Any, ClassVar, Literal
 
 import pytest
 
+import dotenvmodel._extra_policy as _extra_policy
 from dotenvmodel import (
     DotEnvConfig,
     Field,
+    LoadParams,
     MultipleValidationErrors,
+    TypeCoercionError,
     UnknownFieldError,
     ValidationError,
+    inspect_env_vars,
 )
 from dotenvmodel.exceptions import ConstraintViolationError
 from tests.conftest import simulate_windows_environ
@@ -45,6 +49,10 @@ from tests.conftest import simulate_windows_environ
 # the way a user would declare it.
 type _CyclicChild = _CyclicSection | None
 type _CyclicParent = _UnprefixedCyclicRoot | None
+
+# A self-referential alias no tree walk can expand, used to prove a strict
+# policy defers to the field-scoped error instead of scanning a partial schema.
+type _UnresolvableAlias = int | list[_UnresolvableAlias]
 
 
 class _UnprefixedCyclicRoot(DotEnvConfig):
@@ -277,16 +285,19 @@ class TestWarnPolicy:
         assert "APP_LEAKED_SECRET" in message
         assert "hunter2" not in message
 
-    def test_warning_does_not_add_close_match_suggestions(self, monkeypatch, caplog) -> None:
+    def test_warning_inlines_close_matches_and_names_others_bare(self, monkeypatch, caplog) -> None:
         config_cls = _simple_config(policy="warn")
         monkeypatch.setenv("APP_PROT", "9000")
+        monkeypatch.setenv("APP_ZZZ", "1")
 
         with caplog.at_level("WARNING", logger="dotenvmodel"):
             config_cls.load(read_dotfiles=False)
 
-        message = " ".join(record.getMessage() for record in caplog.records)
-        assert "APP_PROT" in message
-        assert "APP_PORT" not in message
+        warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert "in scope: APP_PROT (did you mean: APP_PORT?), APP_ZZZ." in message
+        assert "9000" not in message
 
     def test_no_warning_when_every_key_is_recognized(self, tmp_path: Path, caplog) -> None:
         class Config(DotEnvConfig):
@@ -331,8 +342,9 @@ class TestForbidPolicy:
         assert error.field_name == "APP_PROT"
         assert error.value is None
         assert isinstance(error, ValidationError)
-        assert "APP_PROT" in str(error)
-        assert "APP_PORT" not in str(error)
+        assert error.suggestions == ("APP_PORT",)
+        assert "Did you mean: APP_PORT?" in error.error_msg
+        assert "Environment variable: APP_PROT\nDid you mean: APP_PORT?\nHint:" in str(error)
         assert "9000" not in str(error)
 
     def test_multiple_unknown_keys_aggregate_sorted(self) -> None:
@@ -386,6 +398,123 @@ class TestForbidPolicy:
 
         assert config.port == 2
         assert caplog.records == []
+
+
+class TestCloseMatchSuggestions:
+    """An unknown key is reported with the declared names it most resembles."""
+
+    def test_warning_is_unchanged_when_no_key_has_a_close_match(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        config_cls = _simple_config(policy="warn")
+        monkeypatch.setenv("APP_ALPHA", "1")
+        monkeypatch.setenv("APP_ZEBRA", "2")
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            config_cls.load(read_dotfiles=False)
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert message == (
+            "Config extra_policy='warn': unknown environment variable(s) in scope: "
+            "APP_ALPHA, APP_ZEBRA. Remove them, add matching fields, list them "
+            "in extra_ignored_vars or extra_ignored_prefixes, or set "
+            "extra_policy='forbid' to raise instead."
+        )
+
+    def test_forbid_reload_carries_the_close_match(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        config_cls = _simple_config(policy="forbid")
+        config = config_cls.load(read_dotfiles=False)
+        monkeypatch.setenv("APP_PROT", "9000")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            config.reload()
+
+        assert exc_info.value.suggestions == ("APP_PORT",)
+        assert "Did you mean: APP_PORT?" in str(exc_info.value)
+
+    def test_nested_typo_suggests_the_nested_declared_name(self) -> None:
+        class Database(DotEnvConfig):
+            env_prefix = "APP_DB_"
+            host: str = Field(default="localhost")
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            database: Database = Field(default_factory=Database)
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_DB_HOTS": "db"})
+
+        assert exc_info.value.suggestions == ("APP_DB_HOST",)
+
+    def test_alias_typo_suggests_the_declared_alias(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "forbid"
+            api_key: str = Field(default="", alias="APP_API_KEY")
+
+        with pytest.raises(UnknownFieldError) as exc_info:
+            Config.load_from_dict({"APP_API_KEI": "x"})
+
+        assert exc_info.value.suggestions == ("APP_API_KEY",)
+
+    def test_extra_ignored_vars_are_never_offered_as_a_spelling(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "warn"
+            extra_ignored_vars = frozenset({"APP_TELEMETRY_ENDPOINT"})
+            port: int = Field(default=1)
+
+        monkeypatch.setenv("APP_TELEMETRY_ENDPOIN", "1")
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            Config.load(read_dotfiles=False)
+
+        message = " ".join(record.getMessage() for record in caplog.records)
+        assert "in scope: APP_TELEMETRY_ENDPOIN." in message
+        assert "did you mean" not in message
+
+    def test_clean_load_builds_no_suggestion_index(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # The index build has no other observable effect, so patching the
+        # module's builder is the only way to prove the lazy contract.
+        def fail(*args: object, **kwargs: object) -> object:
+            raise AssertionError("built a suggestion index for a clean load")
+
+        monkeypatch.setattr(_extra_policy, "_build_suggestion_index", fail)
+        config_cls = _simple_config(policy="warn")
+        (tmp_path / ".env").write_text("APP_PORT=2\n")
+
+        assert config_cls.load(env_dir=tmp_path, read_environ=False).port == 2
+
+    def test_ignored_policy_builds_no_suggestion_index(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args: object, **kwargs: object) -> object:
+            raise AssertionError("built a suggestion index for an ignored policy")
+
+        monkeypatch.setattr(_extra_policy, "_build_suggestion_index", fail)
+        monkeypatch.setenv("APP_TYPO", "1")
+
+        assert _simple_config(policy="ignore").load(read_dotfiles=False).port == 1
+
+    def test_unresolvable_alias_defers_without_building_the_index(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args: object, **kwargs: object) -> object:
+            raise AssertionError("built a suggestion index before the schema resolved")
+
+        monkeypatch.setattr(_extra_policy, "_build_suggestion_index", fail)
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            extra_policy = "warn"
+            value: _UnresolvableAlias = Field(default=None)
+
+        with pytest.raises(TypeCoercionError):
+            Config.load_from_dict({"APP_TYPO": "1"})
 
 
 class TestClassVarIsNotAnEnvironmentVariable:
@@ -729,18 +858,25 @@ class TestCaseFoldedPrefixScope:
             with pytest.raises(MultipleValidationErrors) as exc_info:
                 config_cls.load(read_dotfiles=False)
 
-            assert [error.env_var_name for error in exc_info.value.errors] == [
+            errors = exc_info.value.errors
+            assert [error.env_var_name for error in errors] == [
                 "App_Host",
                 "app_port",
+            ]
+            assert [
+                error.suggestions for error in errors if isinstance(error, UnknownFieldError)
+            ] == [
+                ("APP_HOST",),
+                ("APP_PORT",),
             ]
         else:
             with caplog.at_level("WARNING", logger="dotenvmodel"):
                 config = config_cls.load(read_dotfiles=False)
 
             message = " ".join(record.getMessage() for record in caplog.records)
-            assert "App_Host" in message
-            assert "app_port" in message
-            assert "APP_PORT" not in message
+            assert (
+                "in scope: App_Host (did you mean: APP_HOST?), app_port (did you mean: APP_PORT?)."
+            ) in message
             assert config.port == 9000
 
     @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
@@ -763,7 +899,8 @@ class TestCaseFoldedPrefixScope:
             with caplog.at_level("WARNING", logger="dotenvmodel"):
                 config.reload()
 
-            assert "app_port" in " ".join(record.getMessage() for record in caplog.records)
+            message = " ".join(record.getMessage() for record in caplog.records)
+            assert "app_port (did you mean: APP_PORT?)" in message
 
     @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
     def test_dict_load_reports_a_case_mismatched_key(
@@ -781,7 +918,8 @@ class TestCaseFoldedPrefixScope:
             with caplog.at_level("WARNING", logger="dotenvmodel"):
                 config = config_cls.load_from_dict(payload)
 
-            assert "app_port" in " ".join(record.getMessage() for record in caplog.records)
+            message = " ".join(record.getMessage() for record in caplog.records)
+            assert "app_port (did you mean: APP_PORT?)" in message
             assert config.port == 9000
 
     @pytest.mark.parametrize("policy", ["warn", "forbid"], ids=["warn", "forbid"])
@@ -2746,3 +2884,60 @@ class TestAssembledScopePolicyAndPrefixes:
         )
         assert loaded.debug is True
         assert loaded.cloud.ai.endpoint == "https://ai.internal"
+
+
+class _ScanLoadDatabase(DotEnvConfig):
+    """A nested section for the scan and load suggestion parity check."""
+
+    env_prefix = "APP_DB_"
+    host: str = Field(default="localhost")
+
+
+class _ScanLoadConfig(DotEnvConfig):
+    """A strict root whose typos both entry points report identically."""
+
+    env_prefix = "APP_"
+    extra_policy: ClassVar[Literal["ignore", "warn", "forbid"]] = "forbid"
+    port: int = Field(default=8000)
+    database: _ScanLoadDatabase = Field(default_factory=_ScanLoadDatabase)
+
+
+class TestScannedAndLoadedSuggestionsAgree:
+    """A scan and a load of the same schema suggest the same declared names."""
+
+    def test_scan_and_load_report_the_same_declared_names(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        values = {"APP_PROT": "9000", "APP_DB_HOTS": "db", "APP_ZZZ": "1"}
+        for name, value in values.items():
+            monkeypatch.setenv(name, value)
+
+        params = LoadParams(
+            env="test",
+            override=False,
+            env_dir=tmp_path,
+            read_dotfiles=False,
+            read_environ=True,
+            load_local=False,
+        )
+        report = inspect_env_vars([_ScanLoadConfig], params=params, environ=values)
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            _ScanLoadConfig.load(env_dir=tmp_path, read_dotfiles=False)
+        loaded = {
+            error.env_var_name: error.suggestions
+            for error in exc_info.value.errors
+            if isinstance(error, UnknownFieldError)
+        }
+
+        scanned = {unknown.name: unknown.suggestions for unknown in report.unknown}
+        assert (
+            scanned
+            == loaded
+            == {
+                "APP_DB_HOTS": ("APP_DB_HOST",),
+                "APP_PROT": ("APP_PORT",),
+                "APP_ZZZ": (),
+            }
+        )
+        assert report.sources["APP_PROT"] == ("environ",)

@@ -30,6 +30,7 @@ from dotenvmodel import (
     RedisDsn,
     SecretStr,
     UnknownEnvVar,
+    UnknownFieldError,
     describe_configs,
     find_unknown_env_vars,
     generate_env_example,
@@ -267,3 +268,10 @@ def scrubber_secrets(config: Settings, include_dsn_credentials: bool) -> Iterato
     if include_dsn_credentials:
         return config.iter_sensitive_values()
     return config.iter_sensitive_values(include_dsn_credentials=False)
+
+
+def unknown_field_error(suggestions: Sequence[str]) -> UnknownFieldError:
+    """An unknown-key error accepts suggested spellings and exposes them as a tuple."""
+    error = UnknownFieldError("CONSUMER_PROT", suggestions=suggestions)
+    assert_type(error.suggestions, tuple[str, ...])
+    return error
