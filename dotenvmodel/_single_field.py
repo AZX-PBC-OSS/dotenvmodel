@@ -329,6 +329,10 @@ def _load_field(
             ),
             parent_section_chain=chain,
             section_ancestors=(*chain, spec.section_cls),
+            # A relative Path anchors to the parameters this lookup resolved,
+            # never to the base directory of a supplied layer: a snapshot may
+            # have been read from another directory in another process.
+            path_base_dir=resolved.env_dir,
         )
     except ValidationError as error:
         # Reuse the load pipeline's single-error boundary so an already

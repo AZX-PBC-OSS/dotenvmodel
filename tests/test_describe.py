@@ -37,9 +37,12 @@ from dotenvmodel.describe.renderers import (
     render_table,
 )
 from dotenvmodel.fields import FieldInfo
+from tests.conftest import forbid_path_filesystem_access
 
 type _AliasedPortList = list[int]
 type _AliasedPort = int
+type _MaybeTargetPath = Path | None
+type _CertificatePathList = list[Path]
 
 
 def _table_cells(line: str) -> list[str]:
@@ -4192,3 +4195,113 @@ class TestCaseInsensitiveDescribe:
             "constraints",
             "separator",
         }
+
+
+class TestDescribePathOptions:
+    """Non-default Path options appear in the constraints column.
+
+    Only what changes a load is named: the resolution choice when it differs
+    from the default, and one existence or kind requirement, with
+    `require_exists` left out when a kind flag already implies it.
+    """
+
+    def test_resolution_and_kind_options_render_for_scalar_and_collection_paths(self) -> None:
+        class Config(DotEnvConfig):
+            raw: Path = Field(default=Path("raw"), resolve_path=False)
+            anchored: Path = Field(default=Path("cache"), resolve_relative_to="env_dir")
+            existing: Path = Field(default=Path("data"), require_exists=True)
+            certificate: Path = Field(default=Path("cert.pem"), require_file=True)
+            uploads: Path = Field(default=Path("uploads"), require_dir=True)
+            certs: list[Path] = Field(default_factory=list, require_file=True)
+
+        constraints = {row.field_name: row.constraints for row in Config.describe_fields()}
+
+        assert constraints == {
+            "raw": "resolve_path=False",
+            "anchored": "resolve_relative_to='env_dir'",
+            "existing": "require_exists=True",
+            "certificate": "require_file=True",
+            "uploads": "require_dir=True",
+            "certs": "require_file=True",
+        }
+
+    def test_default_path_settings_render_nothing(self) -> None:
+        class Config(DotEnvConfig):
+            data_dir: Path = Field(default=Path("data"))
+
+        assert Config.describe_fields()[0].constraints == "-"
+
+    @pytest.mark.parametrize(
+        ("require_file", "require_dir", "expected"),
+        [
+            (True, False, "require_file=True"),
+            (False, True, "require_dir=True"),
+        ],
+        ids=["file", "directory"],
+    )
+    def test_require_exists_is_omitted_when_a_kind_flag_implies_it(
+        self, require_file: bool, require_dir: bool, expected: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            target: Path = Field(
+                default=Path("target"),
+                require_exists=True,
+                require_file=require_file,
+                require_dir=require_dir,
+            )
+
+        assert Config.describe_fields()[0].constraints == expected
+
+    def test_options_render_for_an_optional_path_and_inside_aliases(self) -> None:
+        class Config(DotEnvConfig):
+            target: _MaybeTargetPath = Field(default=None, require_dir=True)
+            certificates: _CertificatePathList = Field(default_factory=list, require_file=True)
+
+        constraints = {row.field_name: row.constraints for row in Config.describe_fields()}
+
+        assert constraints == {
+            "target": "require_dir=True",
+            "certificates": "require_file=True",
+        }
+
+    def test_legacy_path_options_on_a_non_path_field_render_nothing(self) -> None:
+        """`resolve_path` and `require_exists` predate the Path annotation check."""
+
+        class Config(DotEnvConfig):
+            mode: str = Field(default="dev", resolve_path=False, require_exists=True)
+
+        assert Config.describe_fields()[0].constraints == "-"
+
+    def test_direct_call_without_an_annotation_renders_path_options(self) -> None:
+        field_info = FieldInfo(require_file=True, resolve_relative_to="env_dir")
+
+        assert format_constraints(field_info) == "resolve_relative_to='env_dir', require_file=True"
+
+    def test_every_render_format_surfaces_the_options(self) -> None:
+        class Config(DotEnvConfig):
+            certificate: Path = Field(default=Path("cert.pem"), require_file=True)
+
+        for output_format in ("table", "markdown", "json", "html", "dotenv"):
+            rendered = Config.describe(output_format=output_format)
+            assert "require_file=True" in rendered, output_format
+        assert "require_file=True" in Config.generate_env_example()
+
+    def test_rendering_scalar_and_collection_path_defaults_never_touches_the_filesystem(
+        self,
+    ) -> None:
+        class Config(DotEnvConfig):
+            log_dir: Path = Field(default=Path("~/raw-logs"), require_exists=True)
+            cache_dirs: list[Path] = Field(default=[Path("~/cache")], require_dir=True)
+
+        # Render while filesystem access is forbidden; assert afterwards so a
+        # failure cannot make pytest's traceback rendering call a stub.
+        with forbid_path_filesystem_access():
+            rows = Config.describe_fields(truncate=False)
+            rendered = Config.describe(truncate=False)
+            example = Config.generate_env_example()
+
+        constraints = {row.field_name: row.constraints for row in rows}
+        assert constraints == {"log_dir": "require_exists=True", "cache_dirs": "require_dir=True"}
+        assert "~/raw-logs" in rendered
+        assert "~/cache" in rendered
+        assert "~/raw-logs" in example

@@ -268,10 +268,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # `_field_sources`, so both maps always carry the same keys. It stores
     # names only, never values, so it stays a plain picklable dict.
     _field_env_vars: builtins.dict[str, str | None] | None = None
-    # Resolved load settings from the most recent load()/reload(); None
-    # until an environment load succeeds. load_from_dict() records nothing
-    # — a dict load has no environment parameters to record, so
-    # loaded_with() raises for its instances.
+    # Resolved load settings from the most recent load()/reload(), installed
+    # before post_load() runs so the hook can read them; None until an
+    # environment load succeeds. Every nested section carries the same record,
+    # so a direct section reload() replays the root's settings. load_from_dict()
+    # records nothing, because a dict load has no environment parameters to
+    # record, so loaded_with() raises for its instances.
     _load_params: LoadParams | None = None
     # The override tree the last successful load()/reload()/with_overrides()
     # applied, so a bare reload() replays it. None whenever no overrides (or an
@@ -355,6 +357,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
         nested_overrides: Mapping[str, object] | None = None,
+        path_base_dir: Path | None,
     ) -> _ProcessedField:
         """Forward to the field pipeline with this module's live interpolator.
 
@@ -386,6 +389,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
             nested_overrides=nested_overrides,
+            path_base_dir=path_base_dir,
         )
 
     @property
@@ -670,9 +674,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         instance = cls()
         logger.debug(f"Processing {len(cls._fields)} field(s)")
-        # Record the applied overrides before the fields load, matching how
-        # the provenance maps and `_loaded` are committed before post_load() runs.
+        # Record the applied overrides and the resolved parameters before the
+        # fields load, matching how the provenance maps and `_loaded` are
+        # committed before post_load() runs. `post_load()` can therefore read
+        # this load's parameters through loaded_with(). A failed load discards
+        # `instance`, so the premature assignment is never observable.
         instance._load_overrides = record_overrides(cls, overrides)
+        instance._load_params = params
 
         _load_fields(
             instance,
@@ -683,12 +691,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
             is_root=True,
             root_schema=root_schema,
             overrides=overrides,
+            path_base_dir=params.env_dir,
         )
 
         logger.info(f"{cls.__name__} configuration loaded successfully")
         logger.debug(f"Loaded fields: {', '.join(cls._fields.keys())}")
 
-        instance._load_params = params
         return instance
 
     def loaded_with(self) -> LoadParams:
@@ -706,6 +714,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Values reflect the most recent `reload()`, not only the original `load()`; the
         recorded values are the *resolved* ones (booleans never `None`, `env_dir` the
         resolved base directory), so a bare `reload()` is stable across cwd changes.
+
+        Available inside `post_load()` too: a root config and every nested section
+        report the `LoadParams` of the load that is running, already on `load()` and
+        on the new record during `reload()`. That lets a hook pick behaviour from the
+        selected environment or file settings without re-deriving them, for example to
+        apply a role-specific default when `loaded_with().env == "prod"`.
+
+        An instance built by `load_from_dict()` has no environment load behind it, so
+        calling `loaded_with()` on it, including from its `post_load()`, raises the same
+        `RuntimeError` callers see outside a load. A later `reload()` records the
+        parameters it resolves, and a nested section inherits the root's record.
 
         Raises:
             RuntimeError: If the instance was never loaded from the
@@ -778,8 +797,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `load()`/`reload()` returns instead. The clone is shallow, so in-place
         mutation of a *shared* object made while a hook runs is not rolled
         back — that covers a shared custom attribute, a shared slot value, and
-        a `default_factory` that deliberately returns a shared object (its
-        identity is preserved). External side effects (I/O, registries, caches
+        a `default_factory` that deliberately returns a shared object (apart
+        from a Path-containing collection rebuilt during default finalization).
+        External side effects (I/O, registries, caches
         outside the config) are never rolled back either. And `reload()` is
         not thread-safe: other threads reading the instance concurrently are
         not synchronized with the state replacement.
@@ -890,9 +910,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         parent_policies = _resolve_parent_policies(self._parent_section_chain)
         staging = _clone_staging_instance(self)
         try:
-            # Commit the staged record before loading so post_load() sees the
-            # same load state a successful reload will publish.
+            # Commit the staged records before loading so post_load() sees the
+            # same load state a successful reload will publish, including this
+            # reload's parameters through loaded_with().
             staging._load_overrides = recorded_overrides
+            staging._load_params = params
             _load_fields(
                 staging,
                 None,
@@ -904,12 +926,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 parent_policies=parent_policies,
                 parent_section_chain=self._parent_section_chain,
                 overrides=applied_overrides,
+                path_base_dir=params.env_dir,
             )
             # Loading, validation, and post_load() all ran against the staging
             # clone, which also carries the staged load state (`_loaded`, both
-            # provenance maps, and the recorded overrides); any failure above
-            # left this instance untouched.
-            staging._load_params = params
+            # provenance maps, the recorded overrides, and the load
+            # parameters); any failure above left this instance untouched.
             _commit_staged_state(self, staging)
         finally:
             _clear_staging_instance(staging)
@@ -970,8 +992,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
           strictly rather than re-parsed: a `SecretStr`/`BaseDsn` stays wrapped
           (never unwrapped to plaintext), a `bool` never satisfies an
           `int`/`float`/`Decimal` field, `None` is valid only for an
-          `Optional[...]` field, a typed `Path` honours the field's
-          `resolve_path`/`require_exists` options, and parameterized
+          `Optional[...]` field, a typed `Path` honours the field's path
+          options (`resolve_path`, `resolve_relative_to`, `require_exists`,
+          `require_file`, `require_dir`), and parameterized
           collections (`list`, `set`, `frozenset`, `tuple`, `dict`) are adopted
           element by element into fresh containers — so `list[SecretStr]`
           rejects unwrapped plaintext and the caller cannot mutate the config
@@ -1129,6 +1152,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             expected_children: dict[tuple[int, str], DotEnvConfig] = {
                 (id(parent), field_name): child for parent, field_name, child in cloned_bindings
             }
+            # The copy inherits the source load's `env_dir` so a
+            # `resolve_relative_to="env_dir"` override keeps the anchor its
+            # loaded siblings have. A dict-loaded source recorded none, which
+            # keeps the working-directory fallback.
+            recorded_params = self._load_params
             _apply_overrides(
                 clone,
                 merged,
@@ -1138,6 +1166,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 errors=errors,
                 expected_children=expected_children,
                 is_root=True,
+                path_base_dir=None if recorded_params is None else recorded_params.env_dir,
             )
             # The single boundary for every collected failure: one error keeps
             # its exact type, several aggregate into `MultipleValidationErrors`,
@@ -1232,8 +1261,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # os.environ (see the Note in this method's docstring). No prefix-scope
         # guard here: a dict load's unknown-key candidates are exactly
         # its own keys, never `os.environ`, so strict policies stay bounded
-        # without a prefix.
-        _load_fields(instance, data, validate=validate, read_environ=True, is_root=True)
+        # without a prefix. A dict load has no `env_dir` context, so a
+        # `resolve_relative_to="env_dir"` field keeps its working-directory
+        # fallback.
+        _load_fields(
+            instance,
+            data,
+            validate=validate,
+            read_environ=True,
+            is_root=True,
+            path_base_dir=None,
+        )
         return instance
 
     @classmethod
@@ -2020,6 +2058,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         the hook: they propagate unmasked, so never interpolate secrets
         into a raised exception's message. The hook runs only when every
         field loaded cleanly, and does not run on bare `Cls()` construction.
+
+        Load state is committed before the hook runs, so `self.loaded_with()`
+        returns the parameters of the load in progress. That covers a root
+        config and every nested section, on `load()` and on the new record
+        during `reload()`. Use it to branch on the selected environment or
+        file settings without re-deriving them. It raises `RuntimeError` for an
+        instance built by `load_from_dict()`, which has no environment load to
+        report.
 
         On a successful `reload()`, its mutations are committed to the
         caller's instance together with the reloaded fields; when it returns

@@ -18,7 +18,7 @@ from typing import Any, Literal, Optional
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, Required, SecretStr
+from dotenvmodel import DotEnvConfig, Field, LoadParams, Required, SecretStr
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     MissingFieldError,
@@ -934,6 +934,93 @@ class TestNestedConfigReload:
         assert config.top == "top-default"
         assert config.nested is nested_before
         assert config.nested.port == 20
+
+
+class TestNestedLoadedWith:
+    """A nested section's post_load() reports the enclosing load's parameters."""
+
+    def test_nested_hook_sees_the_root_load_parameters(self, tmp_path: Path) -> None:
+        seen: dict[str, LoadParams] = {}
+
+        class Inner(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_INNER_"
+            port: int = Field(default=1)
+
+            def post_load(self) -> None:
+                seen["inner"] = self.loaded_with()
+
+        class Outer(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_"
+            inner: Inner = Field(default_factory=Inner)
+
+            def post_load(self) -> None:
+                seen["outer"] = self.loaded_with()
+
+        config = Outer.load(env="prod", env_dir=tmp_path)
+
+        assert seen["inner"] is config.loaded_with()
+        assert seen["outer"] is config.loaded_with()
+        assert config.inner.loaded_with() is config.loaded_with()
+
+    def test_active_optional_section_hook_sees_the_root_load_parameters(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        seen: list[LoadParams] = []
+
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_OPTIONAL_"
+            port: int = Field(default=1)
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        class Root(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_OPTIONAL_ROOT_"
+            section: OptionalSection | None = Field(default=None)
+
+        monkeypatch.setenv("NESTED_PARAMS_OPTIONAL_PORT", "20")
+        config = Root.load(env="staging", read_dotfiles=False)
+
+        assert config.section is not None
+        assert len(seen) == 1
+        assert seen[0] is config.loaded_with()
+        assert config.section.loaded_with() is config.loaded_with()
+
+    def test_hydrated_factory_section_hook_sees_the_root_load_parameters(self) -> None:
+        seen: list[LoadParams] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_FACTORY_"
+            label: str = Field(default="section-default")
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        class Root(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_FACTORY_ROOT_"
+            section: Section | None = Field(default_factory=Section)
+
+        config = Root.load(env="prod", read_dotfiles=False)
+
+        assert config.section is not None
+        assert len(seen) == 1
+        assert seen[0] is config.loaded_with()
+        assert config.section.loaded_with() is config.loaded_with()
+
+    def test_dict_loaded_nested_hook_cannot_read_load_parameters(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_DICT_"
+            port: int = Field(default=1)
+
+            def post_load(self) -> None:
+                self.loaded_with()
+
+        class Outer(DotEnvConfig):
+            env_prefix = "NESTED_PARAMS_DICT_ROOT_"
+            inner: Inner = Field(default_factory=Inner)
+
+        with pytest.raises(RuntimeError, match="never loaded from the environment"):
+            Outer.load_from_dict({})
 
 
 class TestNestedConfigIntrospection:

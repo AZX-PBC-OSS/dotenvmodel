@@ -1,6 +1,7 @@
 """Tests for advanced type coercion (Path, UUID, Decimal, datetime, date,
 timedelta) and the declared-type sensitive-value predicates."""
 
+import sys
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -757,6 +758,76 @@ class TestSecretStrType:
         unwrapped = SecretStr("round-trip").get_secret_value()
         assert isinstance(unwrapped, str)
         assert SecretStr(unwrapped).get_secret_value() == "round-trip"
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["", "   ", "\u00a0", "\u2003", "\u3000", "\u200b", "a", " a "],
+        ids=["empty", "spaces", "nbsp", "em-space", "ideographic", "zero-width", "word", "padded"],
+    )
+    def test_secret_str_truthiness_matches_len(self, raw: str) -> None:
+        """bool(secret) matches the plain-string invariant bool(x) == len(x) > 0."""
+        secret = SecretStr(raw)
+        assert bool(secret) == (len(secret) > 0)
+
+    def test_blank_secret_is_truthy(self) -> None:
+        """A whitespace-only secret is truthy, like any non-empty str."""
+        assert bool(SecretStr("")) is False
+        assert bool(SecretStr("   ")) is True
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("", True),
+            ("   ", True),
+            ("\t\n\r\f\v", True),
+            ("\u00a0\u2003\u3000", True),
+            ("\u200b", False),
+            ("secret", False),
+            (" secret ", False),
+        ],
+        ids=[
+            "empty",
+            "ascii-spaces",
+            "ascii-control",
+            "unicode-spaces",
+            "zero-width",
+            "word",
+            "padded",
+        ],
+    )
+    def test_is_blank_matches_string_strip(self, raw: str, expected: bool) -> None:
+        """is_blank() agrees with not value.strip() across Unicode whitespace."""
+        assert SecretStr(raw).is_blank() is expected
+
+    def test_is_blank_matches_strip_for_every_unicode_code_point(self) -> None:
+        """Every single-code-point string follows str.strip() blankness."""
+        for codepoint in range(sys.maxunicode + 1):
+            raw = chr(codepoint)
+            assert SecretStr(raw).is_blank() is (not raw.strip()), f"U+{codepoint:04X}"
+
+    def test_is_blank_on_loaded_config_value(self) -> None:
+        """is_blank() works on loaded fields without unwrapping plaintext."""
+
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field()
+
+        blank = Config.load_from_dict({"API_KEY": "\u3000"})
+        assert blank.api_key.is_blank() is True
+        assert bool(blank.api_key) is True
+
+        populated = Config.load_from_dict({"API_KEY": "real-key"})
+        assert populated.api_key.is_blank() is False
+
+    def test_secret_str_subclass_inherits_bool_and_is_blank(self) -> None:
+        """Subclasses inherit both methods unchanged."""
+
+        class ApiKey(SecretStr):
+            pass
+
+        key = ApiKey("  ")
+        assert bool(key) is True
+        assert key.is_blank() is True
+        assert ApiKey("token").is_blank() is False
 
     def test_secret_str_with_validation(self) -> None:
         """Test SecretStr with min_length validation."""

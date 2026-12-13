@@ -96,17 +96,55 @@ For the complete API reference, see [Types API](../api-reference/types.md).
         # Resolved: ~/logs -> /home/user/logs, ./output -> /cwd/output
 
         log_dir: Path = Field(resolve_path=False)  # raw, no resolution
+
+        # The path must exist, and must be a regular file or a directory
+        certificate: Path = Field(require_file=True)
+        data_dir: Path = Field(require_dir=True)
+
+        # A relative value resolves against the load's env_dir, not the cwd
+        cache_dir: Path = Field(resolve_relative_to="env_dir")
     ```
 
     ```bash
     # .env
     CONFIG_PATH=/opt/myapp/config
+    LOG_DIR=logs/raw
+    CERTIFICATE=/etc/ssl/cert.pem  # an existing regular file
+    DATA_DIR=/var/lib/app  # an existing directory
+    CACHE_DIR=cache/models
     ```
 
     ```python
-    config = Config.load()
+    config = Config.load(env_dir="/srv/app/config")
     assert config.config_path == Path("/opt/myapp/config").resolve()
+    assert config.cache_dir == Path("/srv/app/config/cache/models").resolve()
     ```
+
+    `resolve_relative_to="env_dir"` keeps a relative value meaningful when the
+    process runs from a different working directory than the one the
+    configuration was written for. Absolute paths and `~/` paths are unaffected,
+    because both already name their own location. A load with no `env_dir`
+    context, such as `load_from_dict()`, falls back to the working directory. On
+    Windows, a value that is drive-relative (`C:folder`) or root-relative
+    (`\folder`) is rejected, because its location depends on a current drive the
+    base directory cannot supply.
+
+    `require_file` and `require_dir` imply `require_exists`, accept symlinks that
+    point at the required kind, and reject missing paths, the wrong kind, and
+    broken symlinks. They apply per element in a collection too, and a typed
+    `Path` default inside a collection is finalized on every load without
+    mutating the declared default:
+
+    ```python
+    class Config(DotEnvConfig):
+        certificates: list[Path] = Field(default_factory=list, require_file=True)
+        mounts: dict[Path, Path] = Field(default={Path("~"): Path("~/data")})
+    ```
+
+    `describe()` and `generate_env_example()` name the non-default options in
+    their constraints column, so generated documentation shows which paths are
+    required and which are anchored to the load's `env_dir`. See
+    [Configuration Documentation](configuration-docs.md#shared-variables-across-configurations).
 
 ---
 
@@ -395,6 +433,22 @@ print(config.api_key.get_secret_value())  # 'super-secret-key-with-at-least-32-c
 
 !!! warning "SecretStr cannot be pickled"
     `SecretStr` prevents pickling for security reasons. Extract the value with `get_secret_value()` before serializing if needed.
+
+### Truthiness and blank secrets
+
+`SecretStr` follows plain-string truthiness: it is falsy exactly when the value is empty. An all-whitespace value is truthy but blank, so `bool(secret)` alone cannot tell you whether a secret is usable. Use `is_blank()` to treat empty and whitespace-only values the same, without calling `get_secret_value()` or exposing plaintext:
+
+```python
+secret = SecretStr("   ")
+
+bool(secret)  # True: non-empty, like any whitespace-only str
+secret.is_blank()  # True: empty or Unicode whitespace only
+
+if config.api_key.is_blank():
+    raise RuntimeError("API_KEY is missing or blank")
+```
+
+`is_blank()` matches `not value.strip()` for every value, including non-breaking and other Unicode whitespace; U+200B ZERO WIDTH SPACE is not whitespace, so a value containing only it is neither falsy nor blank.
 
 ### Sensitive plain types
 

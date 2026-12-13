@@ -298,9 +298,10 @@ def _typed_before_hook_result(
     """Adopt a non-``str`` raw value coming out of the before-hook pipeline.
 
     ``None`` keeps its Optional meaning. A value already of the field's
-    Optional-unwrapped declared type is used as-is: parameterized generics
+    Optional-unwrapped declared type is accepted: parameterized generics
     such as ``list[str]`` match by their origin, and ``Literal`` members match
-    by exact type. A ``datetime`` is never adopted by a ``date`` field even
+    by exact type. The caller then applies any declared Path options. A
+    ``datetime`` is never adopted by a ``date`` field even
     though ``datetime`` subclasses ``date``. Re-coercing a typed value would
     at best rebuild it and at worst die on a string-only method (``bool`` has
     no ``lower``, ``list`` no ``split``, ``UUID`` no ``replace``). ``Any``

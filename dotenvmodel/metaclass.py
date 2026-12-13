@@ -29,7 +29,7 @@ from typing import (
 from dotenvmodel._casefold import casefold_collision, plain_str_members
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
-from dotenvmodel.coercion import _is_unusable_json, is_non_finite_capable_type
+from dotenvmodel.coercion import _is_unusable_json, contains_path_type, is_non_finite_capable_type
 from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import (
     _MISSING,
@@ -528,6 +528,68 @@ def _reject_finite_on_unsupported_types(
             f"{class_name}.{field_name} declares finite={field_info.finite!r}, which is "
             f"not supported for type {rendered_type}; explicit Field(finite=...) applies "
             "only to float, Decimal, and their Optional forms"
+        )
+
+
+def _reject_path_options_on_non_path_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when a Path-only option cannot apply.
+
+    ``require_file``, ``require_dir``, and ``resolve_relative_to="env_dir"``
+    all describe a ``Path`` value, so declaring one on an annotation with no
+    reachable ``Path`` would check or anchor nothing and silently load. The
+    declaration fails at class definition instead, using the same predicate
+    the loader uses to decide which annotations it finalizes. Runs after
+    forward references resolve, so the annotation checked is the live type
+    ``load()`` uses; inherited fields were already checked against the
+    annotation they were declared with. The original path options
+    (``resolve_path``, ``require_exists``) predate this rule and stay
+    declaration-compatible on every type.
+
+    Raises:
+        TypeError: If a field declares one of those options on an annotation
+            without a supported, reachable ``Path``.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields:
+            continue
+        anchored = field_info.resolve_relative_to != "cwd"
+        if not (field_info.require_file or field_info.require_dir or anchored):
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if contains_path_type(resolved_type):
+            continue
+        declared = ", ".join(
+            [
+                f"{option}={value!r}"
+                for option, value in (
+                    ("require_file", field_info.require_file),
+                    ("require_dir", field_info.require_dir),
+                )
+                if value
+            ]
+            + ([f"resolve_relative_to={field_info.resolve_relative_to!r}"] if anchored else [])
+        )
+        # An annotation can carry Literal values, including through a runtime
+        # Json[...] class name. Never stringify one on a sensitive field: those
+        # values are declaration data, but they are still secrets to redact.
+        rendered_type = (
+            "<sensitive>"
+            if field_info.sensitive or contains_sensitive_type(resolved_type)
+            else (field_type.__name__ if inspect.isclass(field_type) else str(field_type))
+        )
+        raise TypeError(
+            f"{class_name}.{field_name} declares {declared}, but its type "
+            f"{rendered_type} is not a supported Path-containing annotation; "
+            "these options apply only to Path, Optional[Path], and collections of Path"
         )
 
 
@@ -1130,5 +1192,6 @@ class ConfigMeta(type):
         _reject_mismatched_bound_families(name, fields, own_fields)
         _reject_finite_on_unsupported_types(name, fields, own_fields)
         _reject_unsupported_case_insensitive_fields(name, fields, own_fields)
+        _reject_path_options_on_non_path_types(name, fields, own_fields)
 
         return cls

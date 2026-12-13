@@ -2393,3 +2393,78 @@ class TestMethodAwarePathErrors:
         message = str(exc_info.value)
         assert "App.load_field() takes a leaf field path" in message
         assert "load_field_with_source" not in message
+
+
+class TestEnvDirPathAnchor:
+    """A relative Path anchors to the resolved parameters, not a supplied layer."""
+
+    def test_a_dotfile_value_anchors_to_the_requested_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFED_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFED_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        value = Config.load_field("data_dir", env_dir=tmp_path, read_environ=False)
+
+        assert value == (tmp_path / "var/data").resolve()
+
+    def test_a_supplied_layer_base_dir_does_not_override_the_env_dir(self, tmp_path: Path) -> None:
+        """A snapshot may have been read elsewhere, so its base_dir is not the anchor."""
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFED_LAYER_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        layer = DotenvLayer(
+            values={"LFED_LAYER_DATA_DIR": "var/data"},
+            base_dir=elsewhere,
+            files=(),
+        )
+
+        value = Config.load_field(
+            "data_dir", env_dir=tmp_path, dotenv_layer=layer, read_environ=False
+        )
+
+        assert value == (tmp_path / "var/data").resolve()
+        assert value != (elsewhere / "var/data").resolve()
+
+    def test_a_recorded_params_env_dir_anchors_the_lookup(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFED_REC_DATA_DIR=var/data\n")
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFED_REC_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Config.load(env_dir=tmp_path, read_environ=False)
+        params = config.loaded_with()
+
+        value = Config.load_field("data_dir", params=params)
+
+        assert value == (tmp_path / "var/data").resolve()
+
+    def test_a_default_anchors_to_the_requested_env_dir(self, tmp_path: Path) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFED_DEF_"
+            data_dir: Path = Field(default=Path("var/default"), resolve_relative_to="env_dir")
+
+        value = Config.load_field("data_dir", env_dir=tmp_path, read_dotfiles=False)
+
+        assert value == (tmp_path / "var/default").resolve()
+
+    def test_a_nested_leaf_anchors_to_the_requested_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("LFED_SEC_DATA_DIR=var/data\n")
+
+        class Storage(DotEnvConfig):
+            env_prefix = "LFED_SEC_"
+            data_dir: Path = Field(resolve_relative_to="env_dir")
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFED_ROOT_"
+            storage: Storage = Field(default_factory=Storage)
+
+        value = Config.load_field("storage.data_dir", env_dir=tmp_path, read_environ=False)
+
+        assert value == (tmp_path / "var/data").resolve()

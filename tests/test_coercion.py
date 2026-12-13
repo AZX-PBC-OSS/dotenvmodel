@@ -4,7 +4,7 @@ import typing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, IntEnum, IntFlag, StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, cast
 from uuid import UUID
 
@@ -20,9 +20,12 @@ from dotenvmodel.coercion import (
     _coerce_literal,
     _coerce_set,
     _coerce_tuple,
+    _rebase_relative_path,
     coerce_value,
+    contains_path_type,
 )
 from dotenvmodel.types import HttpUrl, Json, PostgresDsn, RedisDsn, SecretStr
+from tests.conftest import assert_secret_absent_from_chain
 
 
 def _type_form(tp: object) -> TypeForm[Any]:
@@ -897,3 +900,238 @@ class TestCoercionIntegration:
 
         assert config.ports == [8000, 8001, 8002]
         assert config.settings == {"timeout": 30, "retries": 3}
+
+
+class TestContainsPathType:
+    """Path detection stays safe when describe() cannot expand an alias."""
+
+    def test_unexpandable_alias_is_not_path_containing(self) -> None:
+        namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", namespace)  # the cycle needs lazy alias source
+
+        assert contains_path_type(namespace["Loop"]) is False
+
+
+class TestPathRebasing:
+    """A relative Path anchors to the load's `env_dir` when the field opts in."""
+
+    def test_relative_posix_path_joins_the_base_directory(self) -> None:
+        rebased = _rebase_relative_path(
+            "logs",
+            PurePosixPath("logs/app"),
+            Path,
+            Field(resolve_relative_to="env_dir"),
+            "LOGS",
+            base_dir=PurePosixPath("/srv/config"),
+            sensitive=False,
+        )
+
+        assert rebased == PurePosixPath("/srv/config/logs/app")
+        assert type(rebased) is PurePosixPath
+
+    def test_relative_windows_path_joins_the_base_directory(self) -> None:
+        rebased = _rebase_relative_path(
+            "logs",
+            PureWindowsPath(r"logs\app"),
+            Path,
+            Field(resolve_relative_to="env_dir"),
+            "LOGS",
+            base_dir=PureWindowsPath("C:/srv/config"),
+            sensitive=False,
+        )
+
+        assert rebased == PureWindowsPath("C:/srv/config/logs/app")
+        assert type(rebased) is PureWindowsPath
+
+    @pytest.mark.parametrize(
+        ("path", "base_dir"),
+        [
+            pytest.param(PurePosixPath("/var/log/app"), PurePosixPath("/srv"), id="posix"),
+            pytest.param(PureWindowsPath("D:/logs/app"), PureWindowsPath("C:/srv"), id="windows"),
+        ],
+    )
+    def test_absolute_path_is_left_alone(self, path: Any, base_dir: Any) -> None:
+        rebased = _rebase_relative_path(
+            "logs",
+            path,
+            Path,
+            Field(resolve_relative_to="env_dir"),
+            "LOGS",
+            base_dir=base_dir,
+            sensitive=False,
+        )
+
+        assert rebased == path
+
+    def test_missing_base_directory_keeps_the_relative_path(self) -> None:
+        rebased = _rebase_relative_path(
+            "logs",
+            PurePosixPath("logs/app"),
+            Path,
+            Field(resolve_relative_to="env_dir"),
+            "LOGS",
+            base_dir=None,
+            sensitive=False,
+        )
+
+        assert rebased == PurePosixPath("logs/app")
+
+    def test_working_directory_anchor_leaves_the_path_alone(self) -> None:
+        rebased = _rebase_relative_path(
+            "logs",
+            PurePosixPath("logs/app"),
+            Path,
+            Field(),
+            "LOGS",
+            base_dir=PurePosixPath("/srv/config"),
+            sensitive=False,
+        )
+
+        assert rebased == PurePosixPath("logs/app")
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param(PureWindowsPath("C:logs"), id="drive-relative"),
+            pytest.param(PureWindowsPath(r"\logs"), id="root-relative"),
+        ],
+    )
+    def test_windows_drive_and_root_relative_paths_are_rejected(self, path: Any) -> None:
+        with pytest.raises(TypeCoercionError) as exc_info:
+            _rebase_relative_path(
+                "logs",
+                path,
+                Path,
+                Field(resolve_relative_to="env_dir"),
+                "LOGS",
+                base_dir=PureWindowsPath("C:/srv/config"),
+                sensitive=False,
+            )
+
+        message = str(exc_info.value)
+        assert "drive-relative or root-relative" in message
+        assert str(path) in message
+
+    def test_sensitive_rejection_masks_the_path_and_detaches_the_chain(self) -> None:
+        secret_segment = "campaign-vault"
+
+        try:
+            raise RuntimeError(f"ambient failure containing {secret_segment}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                _rebase_relative_path(
+                    "logs",
+                    PureWindowsPath(f"C:{secret_segment}\\logs"),
+                    Path,
+                    Field(resolve_relative_to="env_dir", sensitive=True),
+                    "LOGS",
+                    base_dir=PureWindowsPath("C:/srv/config"),
+                    sensitive=True,
+                )
+
+        assert_secret_absent_from_chain(exc_info.value, secret_segment)
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_direct_coercion_anchors_to_a_supplied_base(self, tmp_path: Path) -> None:
+        coerced = coerce_value(
+            "log",
+            "logs/app",
+            Path,
+            "LOG",
+            Field(resolve_relative_to="env_dir"),
+            base_dir=tmp_path,
+        )
+
+        assert coerced == (tmp_path / "logs/app").resolve()
+
+    def test_direct_coercion_without_a_base_keeps_the_working_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        coerced = coerce_value("log", "logs/app", Path, "LOG", Field(resolve_relative_to="env_dir"))
+
+        assert coerced == (tmp_path / "logs/app").resolve()
+
+    def test_the_working_directory_anchor_ignores_a_supplied_base(self, tmp_path: Path) -> None:
+        coerced = coerce_value("log", "logs/app", Path, "LOG", Field(), base_dir=tmp_path)
+
+        assert coerced == Path("logs/app").resolve()
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw_value", "shape"),
+        [
+            pytest.param(Path | None, "logs/app", "scalar", id="optional"),
+            pytest.param(list[Path], "logs/app,cache/raw", "list", id="list"),
+            pytest.param(set[Path], "logs/app,cache/raw", "set", id="set"),
+            pytest.param(tuple[Path, ...], "logs/app,cache/raw", "tuple", id="variadic-tuple"),
+            pytest.param(tuple[Path, str], "logs/app,raw", "fixed-tuple", id="fixed-tuple"),
+            pytest.param(dict[str, Path], "logs=logs/app", "dict", id="dict-value"),
+            pytest.param(dict[Path, str], "logs/app=value", "dict-key", id="dict-key"),
+        ],
+    )
+    def test_optional_and_collection_values_anchor_each_path(
+        self, tmp_path: Path, field_type: Any, raw_value: str, shape: str
+    ) -> None:
+        anchored_log = (tmp_path / "logs/app").resolve()
+        anchored_cache = (tmp_path / "cache/raw").resolve()
+
+        coerced = coerce_value(
+            "paths",
+            raw_value,
+            field_type,
+            "PATHS",
+            Field(resolve_relative_to="env_dir"),
+            base_dir=tmp_path,
+        )
+
+        assert (
+            coerced
+            == {
+                "scalar": anchored_log,
+                "list": [anchored_log, anchored_cache],
+                "set": {anchored_log, anchored_cache},
+                "tuple": (anchored_log, anchored_cache),
+                "fixed-tuple": (anchored_log, "raw"),
+                "dict": {"logs": anchored_log},
+                "dict-key": {anchored_log: "value"},
+            }[shape]
+        )
+
+    def test_tilde_path_is_expanded_not_anchored(self, tmp_path: Path) -> None:
+        coerced = coerce_value(
+            "log",
+            "~/logs",
+            Path,
+            "LOG",
+            Field(resolve_relative_to="env_dir"),
+            base_dir=tmp_path,
+        )
+
+        assert coerced == (Path.home() / "logs").resolve()
+
+    def test_a_rebased_path_is_resolved_exactly_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_resolve = Path.resolve
+        resolve_calls = 0
+
+        def counting_resolve(self: Path) -> Path:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return real_resolve(self)
+
+        monkeypatch.setattr(Path, "resolve", counting_resolve)
+
+        coerce_value(
+            "log",
+            "logs/app",
+            Path,
+            "LOG",
+            Field(resolve_relative_to="env_dir"),
+            base_dir=tmp_path,
+        )
+
+        assert resolve_calls == 1

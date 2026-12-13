@@ -760,6 +760,100 @@ class TestSharedVariableReconciliation:
         with pytest.raises(ValueError, match=r"SHARED_PATH.*differ in constraints"):
             generate_env_example([DefaultPath, DifferentPath])
 
+    @pytest.mark.parametrize(
+        ("resolve_path", "require_exists"),
+        [(False, False), (True, True)],
+        ids=["do-not-resolve", "require-exists"],
+    )
+    def test_legacy_path_options_on_non_path_fields_still_fail_closed(
+        self, resolve_path: bool, require_exists: bool
+    ) -> None:
+        """Structural comparison sees options that non-Path rendering omits."""
+
+        class PlainText(DotEnvConfig):
+            value: str = Field(alias="SHARED_VALUE", default="x")
+
+        class DifferentText(DotEnvConfig):
+            value: str = Field(
+                alias="SHARED_VALUE",
+                default="x",
+                resolve_path=resolve_path,
+                require_exists=require_exists,
+            )
+
+        with pytest.raises(ValueError, match=r"SHARED_VALUE.*differ in constraints"):
+            generate_env_example([PlainText, DifferentText])
+
+    @pytest.mark.parametrize("kind", ["require_file", "require_dir"])
+    def test_redundant_require_exists_beside_a_kind_flag_merges(self, kind: str) -> None:
+        """A kind flag already requires existence, so the explicit flag adds nothing."""
+        is_file = kind == "require_file"
+
+        class Plain(DotEnvConfig):
+            path: Path = Field(
+                alias="SHARED_PATH",
+                default=Path("data"),
+                require_file=is_file,
+                require_dir=not is_file,
+            )
+
+        class Explicit(DotEnvConfig):
+            path: Path = Field(
+                alias="SHARED_PATH",
+                default=Path("data"),
+                require_exists=True,
+                require_file=is_file,
+                require_dir=not is_file,
+            )
+
+        output = generate_env_example([Plain, Explicit], line_ending="\n")
+
+        assert output.count("# SHARED_PATH=data") == 1
+        assert "# Also used by: Explicit" in output
+
+    @pytest.mark.parametrize(
+        ("require_exists", "require_file", "require_dir", "resolve_relative_to"),
+        [
+            (False, False, False, "env_dir"),
+            (False, True, False, "cwd"),
+            (False, False, True, "cwd"),
+            (True, False, False, "cwd"),
+        ],
+        ids=["env-dir-anchor", "require-file", "require-dir", "require-exists"],
+    )
+    def test_differing_path_requirements_fail_closed(
+        self,
+        require_exists: bool,
+        require_file: bool,
+        require_dir: bool,
+        resolve_relative_to: Literal["cwd", "env_dir"],
+    ) -> None:
+        class DefaultPath(DotEnvConfig):
+            path: Path = Field(alias="SHARED_PATH", default=Path("data"))
+
+        class DifferentPath(DotEnvConfig):
+            path: Path = Field(
+                alias="SHARED_PATH",
+                default=Path("data"),
+                require_exists=require_exists,
+                require_file=require_file,
+                require_dir=require_dir,
+                resolve_relative_to=resolve_relative_to,
+            )
+
+        with pytest.raises(ValueError, match=r"SHARED_PATH.*differ in constraints"):
+            generate_env_example([DefaultPath, DifferentPath])
+
+    def test_a_file_requirement_and_a_directory_requirement_fail_closed(self) -> None:
+        class AsFile(DotEnvConfig):
+            path: Path = Field(alias="SHARED_PATH", default=Path("data"), require_file=True)
+
+        class AsDirectory(DotEnvConfig):
+            path: Path = Field(alias="SHARED_PATH", default=Path("data"), require_dir=True)
+
+        with pytest.raises(ValueError, match=r"SHARED_PATH.*differ in constraints"):
+            generate_env_example([AsFile, AsDirectory])
+
     def test_differing_strip_pattern_flags_fail_closed(self) -> None:
         class CaseSensitiveStrip(DotEnvConfig):
             value: str = Field(alias="SHARED_VALUE", default="x", strip=re.compile("x"))

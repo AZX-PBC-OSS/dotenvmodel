@@ -8,6 +8,7 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    LoadParams,
     MissingFieldError,
     MultipleValidationErrors,
     ValidationError,
@@ -96,6 +97,46 @@ class TestPostLoadInvocation:
         with pytest.raises(ConstraintViolationError):
             Config.load_from_dict({"PORT": "99999"})
         assert calls == []
+
+
+class TestPostLoadLoadedWith:
+    """loaded_with() reports the running load's parameters inside post_load()."""
+
+    def test_root_hook_sees_the_parameters_load_publishes(self, tmp_path: Path) -> None:
+        seen: list[LoadParams] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        config = Config.load(env="prod", env_dir=tmp_path)
+
+        assert len(seen) == 1
+        assert seen[0] is config.loaded_with()
+        assert seen[0].env == "prod"
+        assert seen[0].env_dir == tmp_path
+
+    def test_hook_branches_on_the_resolved_environment(self, tmp_path: Path) -> None:
+        class RoleConfig(DotEnvConfig):
+            workers: int = Field(default=1)
+
+            def post_load(self) -> None:
+                self.workers = 8 if self.loaded_with().env == "prod" else self.workers
+
+        assert RoleConfig.load(env="prod", env_dir=tmp_path).workers == 8
+        assert RoleConfig.load(env="dev", env_dir=tmp_path).workers == 1
+
+    def test_dict_loaded_hook_cannot_read_load_parameters(self) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+            def post_load(self) -> None:
+                self.loaded_with()
+
+        with pytest.raises(RuntimeError, match="never loaded from the environment"):
+            Config.load_from_dict({})
 
 
 class TestPostLoadReturnedErrors:

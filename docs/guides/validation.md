@@ -323,6 +323,39 @@ The normalization happens before validation, so `load_from_dict(..., validate=Fa
 
 ---
 
+## Path Checks
+
+Three `Path` options check the filesystem: `require_exists`, `require_file`, and `require_dir`. `require_file` and `require_dir` imply `require_exists`, accept a symlink that points at the required kind, and cannot be combined.
+
+```python
+from pathlib import Path
+
+
+class Config(DotEnvConfig):
+    certificate: Path = Field(require_file=True)
+    data_dir: Path = Field(require_dir=True)
+```
+
+```python
+Config.load_from_dict({"CERTIFICATE": "/etc/ssl/cert.pem", "DATA_DIR": "/var/lib/app"})
+Config.load_from_dict({"CERTIFICATE": "/var/lib/app", "DATA_DIR": "/var/lib/app"})
+# TypeCoercionError: ... Path is not a file: /var/lib/app
+```
+
+| Option | Accepts | Rejects |
+|--------|---------|---------|
+| `require_exists` | any existing path, file or directory | a missing path, a broken symlink |
+| `require_file` | a regular file, or a symlink to one | a directory, a missing path, a broken symlink, a FIFO or socket |
+| `require_dir` | a directory, or a symlink to one | a file, a missing path, a broken symlink |
+
+The checks run whenever a `Path` value is finalized, so they apply on every surface (`load()`, `load_from_dict()`, `reload()`, `with_overrides()`, `load_field()`) and even with `validate=False`. They apply per element when a collection holds `Path`, and to a typed `Path` default or `default_factory` result, not just to values read from the environment. Resolution still runs first when `resolve_path` is `True`, so the check sees the symlink's target and, for a `resolve_relative_to="env_dir"` field, the path anchored to the load's base directory.
+
+A filesystem error that is not an absent path, such as `PermissionError`, propagates unchanged on a non-sensitive field. On a sensitive field the path is masked and the exception chain is detached, because the path itself may be the secret. Declaring `require_file`, `require_dir`, or `resolve_relative_to="env_dir"` on an unsupported annotation raises `TypeError` when the class is defined. See [Path Options](fields.md#path-options) for the declaration rules.
+
+`describe()` and `generate_env_example()` name these options in the constraints column, so a required file, a required directory, or a path anchored to the load's `env_dir` is visible in generated documentation. They render only the options that change a load: `require_exists` is left out when `require_file` or `require_dir` already implies it, and a default `Path` setting adds nothing. See [Configuration Documentation](configuration-docs.md#shared-variables-across-configurations) for how two declarations of one variable reconcile their path requirements.
+
+---
+
 ## Custom Validators
 
 For logic the built-in constraints can't express, attach a `validator` hook. It receives the **coerced, built-in-constraint-validated** value plus a `ValidatorContext` (field name and resolved env var name), and its return value becomes the final field value — so a hook can also transform.
@@ -533,7 +566,7 @@ Semantics:
 - The hook runs **only when every field loaded cleanly** — cross-field checks always see **coerced** values; constraint validation has also been applied unless you loaded with `validate=False` (which skips constraints but still runs the hook). A nested config's hook fires when the nested instance finishes loading, before the parent's hook; its returned errors flatten into the parent's collection. A `ValidationError` or `MultipleValidationErrors` **raised** (rather than returned) by a nested hook is treated the same way — its errors join the parent's collection like nested field failures: a single collected error is re-raised as-is (a solo raised `MultipleValidationErrors` surfaces as its bare member), several aggregate into `MultipleValidationErrors`.
 - **Hook-author contract:** tag each returned error with the *primary* field name (`lock_lease` above) and reference the other participating fields in `error_msg`. `env_var_name` defaults to the uppercased field name if not passed.
 
-Because load state is committed before `post_load()` runs, the hook can also read `self.is_loaded`, `self.fields_set`, `self.field_sources`, and `self.field_env_vars` to tell a value someone configured from one that fell back to its default, and to see which alias supplied it. Provenance records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()`. A nested section's hook sees that section's own leaf-local maps, never the parent's:
+Because load state is committed before `post_load()` runs, the hook can also read `self.is_loaded`, `self.fields_set`, `self.field_sources`, and `self.field_env_vars` to tell a value someone configured from one that fell back to its default, and to see which alias supplied it. `self.loaded_with()` is available for the same reason: it returns the resolved load parameters of the load in progress, on the root and on every nested section, and raises `RuntimeError` for an instance built by `load_from_dict()`. Provenance records the incoming load or override layer and does not track subsequent in-place attribute mutations inside `post_load()`. A nested section's hook sees that section's own leaf-local maps, never the parent's:
 
 ```python
 import logging
@@ -554,6 +587,9 @@ class ServiceConfig(DotEnvConfig):
 ```
 
 See [Inspecting Load State and Provenance](loading.md#inspecting-load-state-and-provenance) for the full contract.
+
+!!! tip "One schema, several roles"
+    A hook that has to behave differently per deployment has three idiomatic shapes, none of which needs a context argument passed to `post_load()`: branch on `self.loaded_with().env` (or another recorded setting) inside the hook; declare role-specific settings as an `Optional[NestedConfig]` that only activates when one of its leaves is set; or subclass the config per role and override `post_load()`. A nested section's hook reports the same `LoadParams` as its root, so all three read one resolved record rather than a second source of truth.
 
 !!! warning "Keep secrets out of error messages"
     The library applies sensitive-field redaction to per-field load errors for `SecretStr`, DSN types, collection types holding either, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.

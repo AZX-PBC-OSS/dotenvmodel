@@ -104,6 +104,7 @@ The override tree is validated **before any dotfile is read**, so an unknown key
 
 Every instance exposes read-only load state, so callers — and `post_load()` hooks — can tell what was loaded without re-deriving precedence:
 
+- `loaded_with()` reports the resolved `LoadParams` of the load in progress (inside `post_load()`) or of the most recent one, so a hook or a cache accessor reads exactly how this instance was loaded. A section loaded with its root reports the same record as the root, and a `load_from_dict()` instance has none: calling it there raises `RuntimeError`.
 - `is_loaded` — `False` on a bare `Cls()`, `True` after `load()`, `load_from_dict()`, a successful `reload()`, or `with_overrides()`. A loaded nested section reports its own `True`.
 - `field_sources` — a read-only `Mapping[str, FieldSource]` from each direct leaf field to the layer that supplied its value: `"environ"` (the process environment), `"dotenv"` (the merged `.env` cascade), `"dict"` (`load_from_dict()`), `"override"` (an explicit override), or `"default"` (the field's own default or `default_factory` produced the value, including a blank external value that fell back to it).
 - `field_env_vars`: a read-only `Mapping[str, str | None]` with exactly the same keys, reporting the environment variable name that supplied each field: the matched alias in the winning layer, or `None` when no environment variable name did. That covers `"default"`, `"override"`, and a `load_from_dict()` value matched by the bare Python field name rather than one of the field's aliases. A field declaring `Field(alias=("NEW_KEY", "LEGACY_KEY"))` therefore reports which of the two names won, which is what deprecation logs and migration telemetry need.
@@ -481,6 +482,48 @@ config = AppConfig.load()
 
     The `env_dir` parameter takes precedence over the `DOTENV_DIR` environment variable, which takes precedence over the current working directory.
 
+### Relative `Path` Values and `env_dir`
+
+A `Path` field declares where its relative values anchor. By default they resolve
+against the process working directory, which is what `Path.resolve()` does. A
+field that opts in with `resolve_relative_to="env_dir"` resolves them against
+the load's resolved base directory instead:
+
+```python
+class StorageConfig(DotEnvConfig):
+    cache_dir: Path = Field(resolve_relative_to="env_dir")
+```
+
+```bash
+# /app/config/.env
+CACHE_DIR=cache/models
+```
+
+```python
+config = StorageConfig.load(env_dir=Path("/app/config"))
+assert config.cache_dir == Path("/app/config/cache/models").resolve()
+```
+
+The anchor follows every surface that resolves a field: `load()`, `reload()`
+(including a bare reload that reuses the recorded `env_dir`), `load_field()` /
+`load_field_with_source()`, a layered `load(overrides=...)`, and
+`with_overrides()` on a loaded instance. Each nested section keeps the anchor of
+the load it belongs to.
+
+Three cases deliberately do not follow the anchor:
+
+- Absolute values and `~/` values already name their own location.
+- `load_from_dict()` has no `env_dir` context, so relative paths fall back to the
+  working directory. An instance created that way keeps that fallback for
+  `with_overrides()` too.
+- A supplied `DotenvLayer` is read as a value snapshot, so its own `base_dir` is
+  never used as the anchor. `load_field()` anchors to the `env_dir` it resolved
+  from its arguments or the recorded `LoadParams`.
+
+A Windows value that is drive-relative (`C:folder`) or root-relative (`\folder`)
+is rejected with a `TypeCoercionError`, because where it points depends on a
+current drive that the base directory cannot supply.
+
 ## The `read_dotfiles` Parameter
 
 Set `read_dotfiles=False` to skip the `.env` cascade entirely: no files are probed, no `No .env files found` message is logged, and an unusable `env_dir` does not raise — neither `FileNotFoundError` for a missing directory nor `NotADirectoryError` for a path that isn't one. Fields resolve from the process environment and field defaults only — and `override` has nothing to promote in this mode.
@@ -549,7 +592,7 @@ Boolean env vars parse case-insensitively (`true/1/yes/on` vs `false/0/no/off`).
 
 The environment name has one class-level tier above `ENV`: when `env` is `None` and the class sets [`env_selector_var`](#the-env_selector_var-class-setting), that variable's non-empty value is used. It is not a per-call argument, so it does not appear in the table above.
 
-The resolved values are recorded on the instance as a `LoadParams` (returned by `loaded_with()`), and they are exactly what a bare `reload()` repeats.
+The resolved values are recorded on the instance as a `LoadParams` (returned by `loaded_with()`), and they are exactly what a bare `reload()` repeats. The record is installed before `post_load()` runs, so the hook sees the parameters of the load that is running; on `reload()` it sees the new record, and the previous one stays on your instance if the reload fails.
 
 Two paths deliberately deviate from the full tier walk: `reload()` on an instance that has recorded parameters substitutes the recorded values for the env-var tier (see [Reusing Original Parameters](#reusing-original-parameters)), and a warm `cached()` ignores its arguments entirely — it only warns when they resolve differently from the recorded `LoadParams`.
 
@@ -742,6 +785,8 @@ config.reload()  # Uses env="dev", override=True (and every other recorded param
 
 An instance loaded via `load_from_dict()` has nothing recorded; its `reload()` resolves all six parameters from the tiers.
 
+A nested section records the same parameters as its root, so `config.section.loaded_with()` reports them and a direct `config.section.reload()` replays them even after the working directory or `DOTENV_DIR` changes. That direct reload records the parameters it resolves for that section; the root keeps its own. `load_from_dict()` records nothing on either the root or its sections.
+
 ### Overriding Parameters During Reload
 
 You can override any parameter by passing new values:
@@ -788,7 +833,7 @@ Override values are held privately and render as field paths only (`_RecordedOve
 
     Both instance-bound `@field_validator` methods and `post_load()` execute against that temporary staging clone during `reload()`, not your live instance, and the clone's attributes are cleared once `reload()` completes. Hooks must not retain or publish `self` or bound methods of `self` in external registries, caches, or callbacks — register the instance after `load()` or `reload()` returns instead.
 
-    The staging clone is shallow, so it cannot roll back in-place mutation of an object that is already shared: a mutable custom attribute, a mutable slot value, a `default_factory` that returns a shared object (its identity is preserved by design), or anything mutated outside the config (I/O, registries, caches). Keep such objects immutable, or treat their contents as outside the reload's atomicity guarantee.
+    The staging clone is shallow, so it cannot roll back in-place mutation of an object that is already shared: a mutable custom attribute, a mutable slot value, a `default_factory` that returns a shared object (apart from a `Path`-containing collection rebuilt during default finalization), or anything mutated outside the config (I/O, registries, caches). Keep such objects immutable, or treat their contents as outside the reload's atomicity guarantee.
 
 !!! info "reload() returns the same instance"
 

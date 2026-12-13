@@ -19,7 +19,8 @@ boolean, its leaf-local `field_sources` mapping (each direct field's
 [`FieldSource`][dotenvmodel.config.FieldSource]), `field_env_vars` (the exact
 environment variable name that supplied each field, or `None` when no variable
 did), and `fields_set`, the leaf fields an external source supplied. The four
-are visible inside `post_load()`, are committed atomically by `reload()`, and
+are visible inside `post_load()`, which can also read the load in progress
+through `loaded_with()`. They are committed atomically by `reload()` and
 survive pickle round trips whenever the instance's field values are otherwise
 picklable. `field_env_vars` reports the alias that actually supplied each value
 on this instance; the aliases a leaf field is declared to read are the schema's,

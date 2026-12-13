@@ -1313,6 +1313,94 @@ class TestTypedAdoption:
         with pytest.raises(TypeCoercionError, match="does not exist"):
             config.with_overrides(cert=tmp_path / "missing.pem")
 
+    def test_typed_path_override_anchors_to_the_recorded_env_dir(self, tmp_path: Path) -> None:
+        (tmp_path / ".env").write_text("OVR_ENV_DIR_PATH_LOG_DIR=var/base\n")
+
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_ENV_DIR_PATH_"
+            log_dir: Path = Field(resolve_relative_to="env_dir")
+
+        config = Paths.load(env_dir=tmp_path, read_environ=False)
+
+        copy = config.with_overrides(log_dir=Path("var/override"))
+
+        assert copy.log_dir == (tmp_path / "var/override").resolve()
+
+    def test_typed_nested_collection_override_anchors_to_the_recorded_env_dir(
+        self, tmp_path: Path
+    ) -> None:
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_ENV_DIR_COLLECTION_"
+            groups: dict[str, list[Path]] = Field(
+                default_factory=dict, resolve_relative_to="env_dir"
+            )
+
+        config = Paths.load(env_dir=tmp_path, read_dotfiles=False, read_environ=False)
+        provided = {"logs": [Path("var/override")]}
+
+        copy = config.with_overrides(groups=provided)
+
+        assert copy.groups == {"logs": [(tmp_path / "var/override").resolve()]}
+        assert provided == {"logs": [Path("var/override")]}
+
+    def test_dict_derived_path_override_keeps_the_working_directory_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_DICT_PATH_"
+            log_dir: Path = Field(default=Path("var/base"), resolve_relative_to="env_dir")
+
+        config = Paths.load_from_dict({})
+
+        copy = config.with_overrides(log_dir=Path("var/override"))
+
+        assert copy.log_dir == (tmp_path / "var/override").resolve()
+
+    def test_typed_path_collection_override_checks_each_element(self, tmp_path: Path) -> None:
+        target = tmp_path / "present.pem"
+        target.write_text("pem", encoding="utf-8")
+
+        class Paths(DotEnvConfig):
+            env_prefix = "OVR_PATH_LIST_"
+            certs: list[Path] = Field(default_factory=list, require_file=True)
+
+        config = Paths.load_from_dict({})
+        provided = [target]
+
+        copy = config.with_overrides(certs=provided)
+        assert copy.certs == [target]
+        assert copy.certs is not provided
+
+        with pytest.raises(TypeCoercionError, match="is not a file"):
+            config.with_overrides(certs=[tmp_path])
+
+    def test_sensitive_path_element_override_masks_the_path(self, tmp_path: Path) -> None:
+        """Root sensitivity reaches a ``Path`` element of ``tuple[Path, SecretStr]``."""
+        secret_path = Path("/nonexistent/ovr-collection-secret.pem")
+        seed = tmp_path / "seed.pem"
+        seed.write_text("pem", encoding="utf-8")
+
+        class Guarded(DotEnvConfig):
+            env_prefix = "OVR_TUPLE_PATH_"
+            pair: tuple[Path, SecretStr] = Field(
+                default=(seed, SecretStr("seed")), require_file=True
+            )
+
+        config = Guarded.load_from_dict({})
+
+        try:
+            raise ValueError(f"ambient failure containing {secret_path}")
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                config.with_overrides(pair=(secret_path, SecretStr("next")))
+
+        assert_secret_absent_from_chain(exc_info.value, str(secret_path))
+        assert exc_info.value.value == "**********"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
     def test_secret_str_is_adopted_wrapped_and_unnormalized(self) -> None:
         class Secrets(DotEnvConfig):
             env_prefix = "OVR_SECRET_"
@@ -1898,6 +1986,37 @@ class TestProvenanceAndPostLoad:
         assert copy.is_loaded is True
         with pytest.raises(RuntimeError, match="never loaded from the environment"):
             copy.loaded_with()
+        with pytest.raises(RuntimeError, match="never loaded from the environment"):
+            copy.section.loaded_with()
+
+    def test_env_loaded_copy_keeps_the_load_parameters_on_root_and_sections(
+        self,
+    ) -> None:
+        seen: list[LoadParams] = []
+
+        class Section(DotEnvConfig):
+            env_prefix = "OVR_PARAMS_SECTION_"
+            value: str = Field(default="default")
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        class Config(DotEnvConfig):
+            env_prefix = "OVR_PARAMS_"
+            name: str = Field(default="root")
+            section: Section = Field(default_factory=Section)
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        config = Config.load(env="prod", read_dotfiles=False)
+
+        copy = config.with_overrides(name="copy", section={"value": "changed"})
+
+        assert copy.loaded_with() is config.loaded_with()
+        assert copy.section.loaded_with() is config.loaded_with()
+        assert len(seen) == 4
+        assert all(params is config.loaded_with() for params in seen)
 
     def test_post_load_sees_the_committed_override_provenance(self) -> None:
         class Observed(DotEnvConfig):
@@ -3352,6 +3471,31 @@ class TestOptionalNestedSectionOverrides:
         deactivated.reload(overrides={})
         assert deactivated.metrics is not None
         assert deactivated.metrics.host == "env-metrics"
+
+    def test_activated_optional_section_hook_sees_the_root_load_parameters(self) -> None:
+        seen: list[LoadParams] = []
+
+        class OptSection(DotEnvConfig):
+            env_prefix = "OVR_ACT_PARAMS_OPT_"
+            host: str = Field(default="localhost")
+
+            def post_load(self) -> None:
+                seen.append(self.loaded_with())
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_ACT_PARAMS_APP_"
+            metrics: OptSection | None = Field(default=None)
+
+        base = App.load(env="prod", read_dotfiles=False)
+        assert base.metrics is None
+
+        activated = base.with_overrides({"metrics": {"host": "otel.prod"}})
+
+        assert activated.metrics is not None
+        assert len(seen) == 1
+        assert seen[0] is base.loaded_with()
+        assert activated.loaded_with() is base.loaded_with()
+        assert activated.metrics.loaded_with() is base.loaded_with()
 
 
 class TestTypedDateTemporalFiniteAndCaseInsensitiveOverrides:

@@ -220,9 +220,10 @@ def field_validator(
             or `load_from_dict` string) before built-in `strip` and before
             type coercion, and may replace it — a `str` return re-enters the
             built-in strip and coercion, while a non-str return already
-            typed as the field's declared type is used as-is (any other
-            non-str return raises `TypeCoercionError`). Not applied to
-            field defaults (defaults are author-controlled values, not
+            typed as the field's declared type is accepted as-is (any other
+            non-str return raises `TypeCoercionError`), then any declared
+            Path options apply. Not applied to field defaults (defaults are
+            author-controlled values, not
             external input needing normalization). Also runs with
             `validate=False`.
 
@@ -667,6 +668,13 @@ class FieldInfo:
             `allow_non_finite` policy at
             load/introspection time (resolved to a `bool` by
             `with_class_defaults()`)
+        resolve_path: Whether a `Path` value is expanded and resolved
+        require_exists: Whether a `Path` value must exist
+        require_file: Whether a `Path` value must be a regular file
+        require_dir: Whether a `Path` value must be a directory
+        resolve_relative_to: The directory a relative `Path` value anchors to:
+            the process working directory (default) or the load's resolved
+            `env_dir`
         sensitive: Whether the field's value is masked in errors, ``repr()``,
             ``describe()``, and generated `.env.example` output (default False)
         required: Whether the field is required (computed from default)
@@ -710,6 +718,9 @@ class FieldInfo:
     finite: bool | None
     resolve_path: bool
     require_exists: bool
+    require_file: bool
+    require_dir: bool
+    resolve_relative_to: Literal["cwd", "env_dir"]
     sensitive: bool
     required: bool
     _explicit_required: bool
@@ -759,6 +770,9 @@ class FieldInfo:
         # Path options
         resolve_path: bool = True,
         require_exists: bool = False,
+        require_file: bool = False,
+        require_dir: bool = False,
+        resolve_relative_to: Literal["cwd", "env_dir"] = "cwd",
         # Display/security options
         sensitive: bool = False,
     ) -> None:
@@ -880,6 +894,38 @@ class FieldInfo:
             raise ValueError(
                 "finite=False cannot be combined with ge, le, gt, or lt bounds; "
                 "a bounded field always requires a finite value"
+            )
+
+        # Path options: each is a strict bool so a misspelled string cannot
+        # silently read as truthy, and a path cannot be required to be both a
+        # file and a directory.
+        for option_name, option_value in (
+            ("resolve_path", resolve_path),
+            ("require_exists", require_exists),
+            ("require_file", require_file),
+            ("require_dir", require_dir),
+        ):
+            if not isinstance(option_value, bool):
+                raise TypeError(f"{option_name} must be bool, got {type(option_value).__name__}")
+        if require_file and require_dir:
+            raise ValueError(
+                "require_file and require_dir cannot both be True; a path is either a "
+                "file or a directory, never both"
+            )
+        # `resolve_relative_to` names the directory a relative path anchors to,
+        # which is only meaningful while the path is being resolved.
+        if not isinstance(resolve_relative_to, str):
+            raise TypeError(
+                f"resolve_relative_to must be str, got {type(resolve_relative_to).__name__}"
+            )
+        if resolve_relative_to not in ("cwd", "env_dir"):
+            raise ValueError(
+                f"resolve_relative_to must be 'cwd' or 'env_dir', got {resolve_relative_to!r}"
+            )
+        if not resolve_path and resolve_relative_to != "cwd":
+            raise ValueError(
+                "resolve_relative_to='env_dir' requires resolve_path=True; a path that "
+                "is never resolved cannot anchor to the env_dir"
             )
 
         # Validate the sensitive display flag
@@ -1022,9 +1068,13 @@ class FieldInfo:
         # resolves it against the owning section's `allow_non_finite` policy.
         self.finite = finite
 
-        # Path options
+        # Path options. `require_file` / `require_dir` imply existence, so they
+        # stand alone: `require_exists` narrows neither of them.
         self.resolve_path = resolve_path
         self.require_exists = require_exists
+        self.require_file = require_file
+        self.require_dir = require_dir
+        self.resolve_relative_to = resolve_relative_to
 
         # Display/security options
         self.sensitive = sensitive
@@ -1170,6 +1220,9 @@ class FieldInfo:
             and self.finite == other.finite
             and self.resolve_path == other.resolve_path
             and self.require_exists == other.require_exists
+            and self.require_file == other.require_file
+            and self.require_dir == other.require_dir
+            and self.resolve_relative_to == other.resolve_relative_to
             and self.sensitive == other.sensitive
             and self.required == other.required
             and self._explicit_required == other._explicit_required
@@ -1185,8 +1238,16 @@ class FieldInfo:
         holding state ``copy.deepcopy`` cannot handle (a lock, a socket)
         raises here; use ``default_factory`` for such values. Immutable
         defaults are returned as-is. ``default_factory`` is invoked on
-        every load and its result is handed out as-is, never copied: if
-        the factory returns a shared object, that object stays shared.
+        every load and its result is normally handed out as-is: if the
+        factory returns a shared object, that object stays shared. During
+        default resolution, a scalar ``Path`` is finalized when its options
+        apply, and a collection whose annotation holds ``Path`` elements is
+        rebuilt while an active path option applies (``resolve_path``,
+        ``require_exists``, ``require_file``, or ``require_dir``;
+        ``resolve_relative_to="env_dir"`` implies ``resolve_path``). This
+        finalizes the elements without writing to the factory's object or to
+        ``default`` itself. A value with every path option turned off is still
+        handed out as-is.
         """
         if self.default_factory is not None:
             return self.default_factory()
@@ -1261,6 +1322,16 @@ class FieldInfo:
             parts.append(f"interpolate={self.interpolate!r}")
         if self.finite is not None:
             parts.append(f"finite={self.finite!r}")
+        if not self.resolve_path:
+            parts.append("resolve_path=False")
+        if self.require_exists:
+            parts.append("require_exists=True")
+        if self.require_file:
+            parts.append("require_file=True")
+        if self.require_dir:
+            parts.append("require_dir=True")
+        if self.resolve_relative_to != "cwd":
+            parts.append(f"resolve_relative_to={self.resolve_relative_to!r}")
         if self.sensitive:
             parts.append("sensitive=True")
 
@@ -1297,6 +1368,9 @@ def Field(
     finite: bool | None = None,
     resolve_path: bool = True,
     require_exists: bool = False,
+    require_file: bool = False,
+    require_dir: bool = False,
+    resolve_relative_to: Literal["cwd", "env_dir"] = "cwd",
     sensitive: bool = False,
 ) -> Any:
     """Define a configuration field with validation and default values.
@@ -1315,8 +1389,14 @@ def Field(
           deep-copies them — but `default_factory` avoids that per-load
           copy cost
         - `default_factory` is invoked on every load and its result is
-          handed out as-is, never copied — construct new values inside
-          the factory; a factory returning a shared object keeps it shared
+          normally handed out as-is. Construct new values inside the
+          factory; a factory returning a shared object keeps it shared.
+          During default resolution, a scalar `Path` is finalized when its
+          options apply, and a collection whose annotation holds `Path`
+          elements is rebuilt while an active path option applies, without
+          writing to the factory's object. See the `resolve_path` /
+          `require_exists` / `require_file` / `require_dir` /
+          `resolve_relative_to` arguments.
 
     Args:
         default: Default value if environment variable not set. Omit for
@@ -1329,8 +1409,9 @@ def Field(
             not (locks, sockets).
         default_factory: Callable that returns a default value. Prefer this over a
             mutable `default` (e.g. a list or dict) to avoid the per-load deep-copy
-            cost; the factory is invoked on every load and its result is handed
-            out as-is, never copied — construct new values inside the factory.
+            cost; the factory is invoked on every load and its result is normally
+            handed out as-is, subject to the Path finalization described above.
+            Construct new values inside the factory.
             Example: `default_factory=list`
         alias: Alternative environment variable name(s) to read from. A `str`
             declares one alias; an ordered `Sequence[str]` (list or tuple)
@@ -1464,7 +1545,27 @@ def Field(
         resolve_path: Whether to resolve Path values (expanduser + resolve).
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.
-            Default False.
+            Default False. Implied by `require_file` and `require_dir`.
+        require_file: Whether a Path field must point to a regular file (or a
+            symlink to one). Default False. Implies `require_exists`, and
+            applies to every Path element of a collection too. Declaring it
+            on an unsupported annotation raises `TypeError` when the class is
+            defined. See the validation guide's Path Checks section.
+        require_dir: Whether a Path field must point to a directory (or a
+            symlink to one). Default False. Implies `require_exists`, cannot
+            be combined with `require_file`, and follows the same collection
+            and declaration rules. See the validation guide's Path Checks
+            section.
+        resolve_relative_to: The directory a relative Path value anchors to.
+            `"cwd"` (default) keeps the process working directory, so
+            `logs/app` becomes `<cwd>/logs/app`. `"env_dir"` anchors it to the
+            load's resolved `env_dir` instead, so the same value becomes
+            `<env_dir>/logs/app`; a load with no `env_dir` context (such as
+            `load_from_dict()`) still falls back to the working directory.
+            Absolute and `~`-prefixed paths are unaffected. Requires
+            `resolve_path=True` and a Path-holding annotation; combined with
+            `resolve_path=False`, or declared on another type, it raises
+            `ValueError` / `TypeError`.
         sensitive: Mask this field's value in error messages, `repr()`,
             `describe()`, and generated `.env.example` output, without changing
             its runtime type. Use it for secrets declared as a plain `str` (or
@@ -1487,7 +1588,11 @@ def Field(
             is not 1/3/4/5, if `alias` is an empty sequence, contains a blank
             or repeated name, if `finite=False` is combined with any bound,
             if `case_sensitive=False` names `choices` entries that collide
-            under `str.casefold()`, if `strip` is an empty string, or if
+            under `str.casefold()`, if `strip` is an empty string, if
+            `require_file` and `require_dir` are both True, if
+            `resolve_relative_to` is not `"cwd"` or `"env_dir"`, if
+            `resolve_relative_to="env_dir"` is combined with
+            `resolve_path=False`, or if
             `example` contains a control character or a Unicode line separator
         TypeError: If a bound (`ge`, `le`, `gt`, `lt`) is not int, float,
             Decimal, timedelta, datetime, or date (bool is rejected), if
@@ -1498,7 +1603,10 @@ def Field(
             a bytes pattern is also rejected), if `alias` is not a str, an
             ordered sequence of str, or None (bytes, bytearray, and sets are
             rejected), if `url_unquote` / `interpolate` / `finite`
-            are neither a bool nor None, if `case_sensitive` or `sensitive` is
+            are neither a bool nor None, if `resolve_path`, `require_exists`,
+            `require_file`, or `require_dir` is not a bool, if
+            `resolve_relative_to` is not a str, if
+            `case_sensitive` or `sensitive` is
             not a bool, if `example` is neither a `str` nor `None`, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
@@ -1603,5 +1711,8 @@ def Field(
         finite=finite,
         resolve_path=resolve_path,
         require_exists=require_exists,
+        require_file=require_file,
+        require_dir=require_dir,
+        resolve_relative_to=resolve_relative_to,
         sensitive=sensitive,
     )

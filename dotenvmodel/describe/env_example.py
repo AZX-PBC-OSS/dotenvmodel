@@ -447,6 +447,12 @@ def _constraint_signature(spec: FieldSpec) -> tuple[object, ...]:
     never reach the comparison: inline validator identity is checked in
     ``_reject_incompatible``, decorator hook chains and path options are
     compared structurally here, and effective strip patterns include their flags.
+    The path options compare in their load-behaviour form: `require_file` and
+    `require_dir` imply existence, so an explicit `require_exists` beside either
+    kind flag reconciles with a plain kind flag declaration, while any differing
+    resolution or kind requirement still fails closed. Comparing them here also
+    keeps an inert legacy option on a non-`Path` declaration a mismatch, because
+    the rendered constraints only name path options on annotations that use them.
     Required-section activation compares by nesting depth only, so one section
     class mounted under different attribute names still merges. Nothing here
     reaches the output; the raised error names dimensions only.
@@ -458,10 +464,18 @@ def _constraint_signature(spec: FieldSpec) -> tuple[object, ...]:
         if isinstance(effective_strip, re.Pattern)
         else effective_strip
     )
+    path_signature = (
+        spec.field_info.resolve_path,
+        spec.field_info.resolve_relative_to,
+        spec.field_info.require_exists
+        or spec.field_info.require_file
+        or spec.field_info.require_dir,
+        spec.field_info.require_file,
+        spec.field_info.require_dir,
+    )
     return (
         len(spec.required_section_activation),
-        spec.field_info.resolve_path,
-        spec.field_info.require_exists,
+        *path_signature,
         tuple(spec.field_info.before_validators),
         tuple(spec.field_info.after_validators),
         strip_signature,

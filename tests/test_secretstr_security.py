@@ -1,6 +1,7 @@
 """Tests for SecretStr security features."""
 
 import pickle
+from typing import override
 
 import pytest
 
@@ -153,3 +154,31 @@ class TestSecretStrSecurity:
 
         config = Config.load_from_dict({"API_KEY": "   "})
         assert config.api_key.get_secret_value() == "   "
+        assert str(config.api_key) == "**********"
+
+    def test_blankness_check_does_not_expose_plaintext(self) -> None:
+        """is_blank() answers blankness without ever materializing the value."""
+
+        class Config(DotEnvConfig):
+            api_key: SecretStr = Field()
+
+        config = Config.load_from_dict({"API_KEY": "super-secret-value"})
+        blankness = config.api_key.is_blank()
+
+        assert isinstance(blankness, bool)
+        assert blankness is False
+        # Masking is untouched: no call needed to get_secret_value(), and the
+        # plaintext appears nowhere in the observable surface.
+        assert str(config.api_key) == "**********"
+        assert "super-secret-value" not in repr(config.api_key)
+
+    def test_blankness_does_not_call_plaintext_accessor(self) -> None:
+        """Blankness remains available when plaintext extraction is forbidden."""
+
+        class GuardedSecret(SecretStr):
+            @override
+            def get_secret_value(self) -> str:
+                raise AssertionError("get_secret_value() must not be called")
+
+        assert GuardedSecret("\u2003").is_blank() is True
+        assert GuardedSecret("token").is_blank() is False

@@ -11,7 +11,15 @@ from typing import Any, Literal
 
 import pytest
 
-from dotenvmodel import ConstraintViolationError, DotEnvConfig, Field, HttpUrl, Json, SecretStr
+from dotenvmodel import (
+    ConstraintViolationError,
+    DotEnvConfig,
+    Field,
+    HttpUrl,
+    Json,
+    SecretStr,
+    TypeCoercionError,
+)
 from dotenvmodel.fields import FieldInfo
 from tests.conftest import assert_secret_absent_from_chain
 
@@ -20,6 +28,20 @@ type RatioSetting = float
 type PortSetting = int
 type LevelSetting = Literal["Dev", "dev"]
 type EnvNameSetting = str
+type RequiredFilePath = Path
+type MaybeRequiredFilePath = Path | None
+
+
+class _Color(Enum):
+    RED = "red"
+
+
+class _StampPath(Path):
+    """A Path subclass annotation: path options only accept exact ``Path``."""
+
+
+class _PathlessSection(DotEnvConfig):
+    name: str = Field(default="plain")
 
 
 def _config_class(field_type: Any, field_info: FieldInfo) -> type[DotEnvConfig]:
@@ -29,6 +51,19 @@ def _config_class(field_type: Any, field_info: FieldInfo) -> type[DotEnvConfig]:
         "value": field_info,
     }
     return type("Config", (DotEnvConfig,), namespace)
+
+
+def _field_declaring(option: str, value: Any) -> FieldInfo:
+    """Declare one Path option by name, for the option-validation matrix."""
+    if option == "resolve_path":
+        return Field(resolve_path=value)
+    if option == "require_exists":
+        return Field(require_exists=value)
+    if option == "require_file":
+        return Field(require_file=value)
+    if option == "require_dir":
+        return Field(require_dir=value)
+    raise AssertionError(f"not a path option: {option}")
 
 
 class TestFieldConstraintValidation:
@@ -1043,3 +1078,200 @@ class TestFinitenessPolicyEnforcement:
             config_cls.load_from_dict({"VALUE": "NaN"})
 
         assert exc_info.value.constraint == "finite"
+
+
+class TestPathOptionDeclaration:
+    """Path options are validated where the class is defined."""
+
+    @pytest.mark.parametrize(
+        "option",
+        ["resolve_path", "require_exists", "require_file", "require_dir"],
+    )
+    @pytest.mark.parametrize("value", [1, 0, "false", None], ids=repr)
+    def test_non_bool_path_option_is_rejected(self, option: str, value: Any) -> None:
+        with pytest.raises(TypeError, match=f"{option} must be bool"):
+            _field_declaring(option, value)
+
+    def test_file_and_directory_requirements_are_mutually_exclusive(self) -> None:
+        with pytest.raises(ValueError, match="require_file and require_dir cannot both be True"):
+            Field(require_file=True, require_dir=True)
+
+    @pytest.mark.parametrize("value", [1, 0, None, ["env_dir"]], ids=repr)
+    def test_non_string_relative_anchor_is_rejected(self, value: Any) -> None:
+        with pytest.raises(TypeError, match="resolve_relative_to must be str"):
+            Field(resolve_relative_to=value)
+
+    @pytest.mark.parametrize("value", ["envdir", "ENV_DIR", "", "cwd "])
+    def test_unknown_relative_anchor_is_rejected(self, value: Any) -> None:
+        with pytest.raises(ValueError, match="resolve_relative_to must be 'cwd' or 'env_dir'"):
+            Field(resolve_relative_to=value)
+
+    def test_env_dir_anchor_requires_resolution(self) -> None:
+        with pytest.raises(ValueError, match="resolve_relative_to='env_dir' requires"):
+            Field(resolve_path=False, resolve_relative_to="env_dir")
+
+    def test_working_directory_anchor_may_skip_resolution(self) -> None:
+        assert Field(resolve_path=False, resolve_relative_to="cwd").resolve_relative_to == "cwd"
+
+    @pytest.mark.parametrize("option", ["require_file", "require_dir"])
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            Path,
+            Path | None,
+            RequiredFilePath,
+            MaybeRequiredFilePath,
+            list[Path],
+            set[Path],
+            frozenset[Path],
+            tuple[Path, ...],
+            tuple[Path, str],
+            dict[str, Path],
+            dict[Path, str],
+            list[list[Path]],
+            dict[str, list[Path]],
+            list[Path] | None,
+        ],
+        ids=[
+            "path",
+            "optional-path",
+            "alias",
+            "optional-alias",
+            "list",
+            "set",
+            "frozenset",
+            "variadic-tuple",
+            "fixed-tuple",
+            "dict-value",
+            "dict-key",
+            "nested-list",
+            "nested-dict",
+            "optional-list",
+        ],
+    )
+    def test_path_holding_annotations_accept_the_kind_flags(
+        self, field_type: Any, option: str
+    ) -> None:
+        _config_class(field_type, _field_declaring(option, True))
+
+    @pytest.mark.parametrize("option", ["require_file", "require_dir"])
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            str,
+            int,
+            Any,
+            list,
+            list[str],
+            tuple[()],
+            Path | str,
+            Json[Path],
+            Literal["a"],
+            _Color,
+            _StampPath,
+            Sequence[Path],
+            _PathlessSection,
+        ],
+        ids=[
+            "str",
+            "int",
+            "any",
+            "bare-list",
+            "list-str",
+            "empty-tuple",
+            "union",
+            "json",
+            "literal",
+            "enum",
+            "path-subclass",
+            "abstract-sequence",
+            "nested-section",
+        ],
+    )
+    def test_annotations_without_a_path_reject_the_kind_flags(
+        self, field_type: Any, option: str
+    ) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation"):
+            _config_class(field_type, _field_declaring(option, True))
+
+    @pytest.mark.parametrize(
+        ("field_type", "field_info"),
+        [
+            pytest.param(list[Path], Field(resolve_path=False), id="list-resolve-path"),
+            pytest.param(str, Field(resolve_path=False), id="str-resolve-path"),
+            pytest.param(str, Field(require_exists=True), id="str-require-exists"),
+            pytest.param(list[Path], Field(require_exists=True), id="list-require-exists"),
+        ],
+    )
+    def test_legacy_path_options_stay_declaration_compatible(
+        self, field_type: Any, field_info: FieldInfo
+    ) -> None:
+        _config_class(field_type, field_info)
+
+    def test_forward_reference_is_checked_after_resolution(self) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation"):
+
+            class Config(DotEnvConfig):
+                value: "list[str]" = Field(require_file=True)
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            Path,
+            Path | None,
+            list[Path],
+            tuple[Path, Path],
+            dict[Path, str],
+            RequiredFilePath,
+        ],
+        ids=[
+            "path",
+            "optional-path",
+            "list",
+            "fixed-tuple",
+            "dict-key",
+            "alias",
+        ],
+    )
+    def test_path_holding_annotations_accept_the_env_dir_anchor(self, field_type: Any) -> None:
+        _config_class(field_type, Field(resolve_relative_to="env_dir"))
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [str, int, Any, list[str], tuple[()], Path | str, Literal["a"], _StampPath],
+        ids=["str", "int", "any", "list-str", "empty-tuple", "union", "literal", "subclass"],
+    )
+    def test_annotations_without_a_path_reject_the_env_dir_anchor(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation"):
+            _config_class(field_type, Field(resolve_relative_to="env_dir"))
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(Literal["declaration-secret"], id="literal"),
+            pytest.param(Json[Literal["declaration-secret"]], id="json-literal"),
+        ],
+    )
+    def test_sensitive_unsupported_annotation_does_not_leak_values(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="supported Path-containing annotation") as exc_info:
+            _config_class(field_type, Field(require_file=True, sensitive=True))
+
+        assert "declaration-secret" not in str(exc_info.value)
+
+    def test_type_derived_sensitive_annotation_does_not_leak_literal_values(self) -> None:
+        field_type = tuple[Literal["declaration-secret"], SecretStr]
+
+        with pytest.raises(TypeError, match="supported Path-containing annotation") as exc_info:
+            _config_class(field_type, Field(require_file=True))
+
+        assert "declaration-secret" not in str(exc_info.value)
+
+    def test_declaration_tolerates_an_alias_it_cannot_expand(self) -> None:
+        """A cyclic alias is a load-time error, not a class-definition one."""
+        namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", namespace)  # the cycle needs lazy alias source
+
+        config_cls = _config_class(namespace["Loop"], Field(require_file=True))
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            config_cls.load_from_dict({})

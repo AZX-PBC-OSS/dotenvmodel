@@ -441,7 +441,7 @@ The `.env.example` file includes:
 
 - **Type information** — Shows the expected Python type
 - **Parsing hints** — Explains how to format complex types (e.g., comma-separated values for lists)
-- **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.)
+- **Constraints** — Documents validation rules (min/max length, numeric ranges, etc.), including the non-default `Path` options on a field that can use them: `resolve_path=False`, `resolve_relative_to='env_dir'`, `require_exists=True`, `require_file=True`, and `require_dir=True`. A kind flag already implies existence, so `require_exists` is not repeated beside it, and a default `Path` setting adds nothing to the column.
 - **Examples** — Shows an author-declared `Field(example=...)` for any field, and generic type-based examples for required fields and empty collection defaults (a field with a real default shows it on its own commented line instead)
 - **Commented defaults** — Optional fields are commented out with their default values
 - **Secret handling** — `SecretStr` and DSN values are masked, including inside collections and `Enum` members; on a `Field(sensitive=True)` field the default, declared `Enum`/`Literal` member values, and `choices` render `<secret>`, and the field is listed as `sensitive` in the constraints column (an exactly empty default — `""`, an empty `SecretStr`, or an empty collection — carries no secret material and renders unmasked; whitespace-only defaults stay masked)
@@ -543,6 +543,7 @@ Compatible declarations merge into one entry:
 - **Requiredness promotes.** If any declaration is required, the entry is a required `VAR=` line (`# VAR=` with `comment_required=True`) presented from the first required declaration's type and constraints, so an optional sibling's default is discarded rather than documented as the value.
 - **Ownership is named.** The retained entry keeps the first occurrence's position, description, and example, and an `# Also used by: ...` comment names every other consumer that declares it: the config root when that declaration sits in another root's block — including a root whose own block deduplication pruned entirely — the nested section class when another section lives in the same block, or `ClassName.field_name` when a distinct second field on the same class resolves to the same variable. A later declaration that required the variable is marked as `Other (required)`.
 - **Activated sections are enumerated.** A merged entry whose declarations sit under explicitly required optional sections names every such section path (`activates required section 'db'`), because setting the retained variable activates each of them from its own root.
+- **Path requirements compare in their load form.** `require_file` and `require_dir` already imply `require_exists`, so a declaration that also spells out `require_exists=True` merges with one that names only the kind flag. Declarations that genuinely differ still fail closed: a different resolution (`resolve_path=False` or `resolve_relative_to="env_dir"`) or a different required kind (`require_file=True` beside `require_dir=True`) is reported as a constraint difference.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, PostgresDsn

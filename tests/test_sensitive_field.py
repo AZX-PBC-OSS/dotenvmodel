@@ -8,6 +8,7 @@ assert both that the secret is absent and that the runtime value is unchanged.
 
 import json
 import logging
+from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
@@ -26,8 +27,18 @@ from dotenvmodel import (
     ValidatorContext,
     field_validator,
 )
+from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import format_constraints, format_default
 from dotenvmodel.fields import FieldInfo
+from tests.conftest import assert_secret_absent_from_chain
+
+
+class _CredEnum(Enum):
+    """Enum whose members hold sensitive credentials."""
+
+    PRIMARY = SecretStr("enum-secret-primary")
+    SECONDARY = SecretStr("enum-secret-secondary")
+
 
 # ``Value: '**********'`` — the shared plain-string mask, never a SecretStr.
 MASK = "'**********'"
@@ -269,6 +280,104 @@ class TestSensitiveCoercionErrors:
         assert err.value == "**********"
         assert "wrong-value" not in str(err)
         assert "hunter2" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw_template", "field_info", "expected_locator"),
+        [
+            pytest.param(
+                list[int],
+                "1,{secret}",
+                Field(sensitive=True),
+                "list element at index 1",
+                id="list-sensitive-flag",
+            ),
+            pytest.param(
+                set[int],
+                "1,{secret}",
+                Field(sensitive=True),
+                "set element at index 1",
+                id="set-sensitive-flag",
+            ),
+            pytest.param(
+                tuple[int, ...],
+                "1,{secret}",
+                Field(sensitive=True),
+                "tuple element at index 1",
+                id="variadic-tuple-sensitive-flag",
+            ),
+            pytest.param(
+                tuple[int, str],
+                "{secret},ok",
+                Field(sensitive=True),
+                "tuple element at index 0",
+                id="fixed-tuple-sensitive-flag",
+            ),
+            pytest.param(
+                dict[str, int],
+                "key={secret}",
+                Field(sensitive=True),
+                "dict value at entry 0",
+                id="dict-bad-value-sensitive-flag",
+            ),
+            pytest.param(
+                dict[int, str],
+                "{secret}=val",
+                Field(sensitive=True),
+                "dict key at entry 0",
+                id="dict-bad-key-sensitive-flag",
+            ),
+            pytest.param(
+                dict[str, int],
+                "{secret}",
+                Field(sensitive=True),
+                "Expected 'key=value', got: **********",
+                id="dict-missing-equals-sensitive-flag",
+            ),
+            pytest.param(
+                list[_CredEnum],
+                "{secret}",
+                Field(),
+                "list element at index 0",
+                id="list-cred-enum",
+            ),
+            pytest.param(
+                tuple[_CredEnum, int],
+                "{secret},1",
+                Field(),
+                "tuple element at index 0",
+                id="fixed-tuple-cred-enum",
+            ),
+            pytest.param(
+                tuple[list[int], SecretStr],
+                "{secret},tok",
+                Field(),
+                "tuple element at index 0",
+                id="nested-tuple-list-secretstr",
+            ),
+        ],
+    )
+    def test_direct_collection_coercion_redacts_and_detaches_ambient_context(
+        self,
+        field_type: Any,
+        raw_template: str,
+        field_info: FieldInfo,
+        expected_locator: str,
+    ) -> None:
+        """Direct `coerce_value()` on sensitive collections masks values and detaches chains."""
+        secret = "hunter2-direct-collection-secret"
+        raw_value = raw_template.format(secret=secret)
+
+        try:
+            raise RuntimeError(f"ambient {secret}")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                coerce_value("secret", raw_value, field_type, "SECRET", field_info)
+
+        err = exc_info.value
+        assert expected_locator in str(err)
+        assert_secret_absent_from_chain(err, secret)
         assert err.__cause__ is None
         assert err.__context__ is None
 
