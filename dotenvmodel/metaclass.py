@@ -249,6 +249,21 @@ _CLASS_SETTINGS = frozenset(
 _EXTRA_IGNORED_SETTINGS = ("extra_ignored_vars", "extra_ignored_prefixes")
 
 
+def _is_field_declaration_value(value: object) -> bool:
+    """True when *value* is a field marker rather than a plain class-setting value."""
+    return isinstance(value, (FieldInfo, _RequiredSentinel)) or value is ...
+
+
+def _reserved_class_setting_error(class_name: str, setting_name: str) -> TypeError:
+    """Build the diagnostic for a field-shaped declaration of a reserved class setting."""
+    return TypeError(
+        f"{class_name}.{setting_name} is a reserved DotEnvConfig class setting and cannot be "
+        f"declared as an environment-backed field; rename the field and pass "
+        f"Field(alias={setting_name.upper()!r}) to read that environment variable, or assign "
+        f"{setting_name} directly without Field()/Required/... to configure the class setting"
+    )
+
+
 def _render_allowed_values(allowed: tuple[str, ...]) -> str:
     """Render a closed set of accepted settings values for an error message."""
     quoted = [repr(value) for value in allowed]
@@ -1528,8 +1543,15 @@ class ConfigMeta(type):
                 )
             if field_name.startswith("_"):
                 continue
-            # Class-level settings, not fields
+            # Class-level settings, not fields. Reject unambiguous field-shaped
+            # declarations (annotation-only without ClassVar, or Field()/Required/...)
+            # instead of silently dropping the field or emitting a cryptic value error.
             if field_name in _CLASS_SETTINGS:
+                if field_name not in namespace:
+                    if not _is_classvar_annotation(field_type, module_globals, namespace, localns):
+                        raise _reserved_class_setting_error(name, field_name)
+                elif _is_field_declaration_value(namespace[field_name]):
+                    raise _reserved_class_setting_error(name, field_name)
                 continue
             # ClassVar declares class state, not an environment-backed field.
             # A subclass redeclaring an inherited field as ClassVar removes it.
@@ -1570,6 +1592,12 @@ class ConfigMeta(type):
             if field_name in namespace:
                 namespace[field_name] = None
 
+        # Reject unannotated field markers assigned to reserved class settings
+        # (for example ``cached_ttl = Field()`` or ``env_prefix = Required``).
+        for attr_name, attr_value in namespace.items():
+            if attr_name in _CLASS_SETTINGS and _is_field_declaration_value(attr_value):
+                raise _reserved_class_setting_error(name, attr_name)
+
         # Attach @field_validator hooks from this class body. Runs after the
         # field map is assembled so a hook may target an inherited field;
         # unknown names fail here, at class definition time.
@@ -1577,6 +1605,12 @@ class ConfigMeta(type):
 
         namespace["_fields"] = fields
         cls = cast("ConfigMeta", super().__new__(mcs, name, bases, namespace))
+
+        # Reject field markers inherited through a plain mixin before the
+        # per-setting validators turn them into generic type errors.
+        for setting in sorted(_CLASS_SETTINGS):
+            if _is_field_declaration_value(getattr(cls, setting, None)):
+                raise _reserved_class_setting_error(cls.__name__, setting)
 
         # Validate effective class-level settings after MRO assembly. A plain
         # mixin's value is inherited without passing through ConfigMeta itself,

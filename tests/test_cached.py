@@ -9,7 +9,7 @@ import threading
 import typing
 from datetime import timedelta
 from pathlib import Path
-from typing import assert_type
+from typing import ClassVar, assert_type
 
 import pytest
 
@@ -20,6 +20,7 @@ from dotenvmodel import (
     Field,
     LoadParams,
     MissingFieldError,
+    Required,
     ValidationError,
     ValidatorContext,
 )
@@ -1035,6 +1036,76 @@ class TestCachedTtlDeclaration:
 
         assert not has_cached(Config)
 
+    def test_annotation_only_reserved_class_setting_is_rejected(self) -> None:
+        """Bare non-ClassVar annotations on reserved settings fail instead of vanishing."""
+        with pytest.raises(TypeError, match=r"BadTtl\.cached_ttl.*reserved.*Field\(alias="):
+
+            class BadTtl(DotEnvConfig):
+                cached_ttl: int  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]  # Deliberately exercises the reserved-setting guard.
+
+        with pytest.raises(TypeError, match=r"BadPrefix\.env_prefix.*reserved.*Field\(alias="):
+
+            class BadPrefix(DotEnvConfig):
+                env_prefix: str  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]  # Deliberately exercises the reserved-setting guard.
+
+        with pytest.raises(TypeError, match=r"QuotedTtl\.cached_ttl.*reserved"):
+
+            class QuotedTtl(DotEnvConfig):
+                cached_ttl: "int"  # pyright: ignore[reportIncompatibleVariableOverride]  # ty: ignore[incompatible-attribute-override]  # Deliberately exercises PEP 563 / string annotation handling.
+
+    @pytest.mark.parametrize(
+        "marker",
+        [Field(), Required, ...],
+        ids=["field", "required", "ellipsis"],
+    )
+    def test_annotated_field_marker_on_reserved_setting_is_rejected(self, marker: object) -> None:
+        """``Field()`` / ``Required`` / ``...`` on a reserved setting reports the reservation."""
+        with pytest.raises(TypeError, match=r"Config\.cached_ttl.*reserved.*Field\(alias="):
+
+            class Config(DotEnvConfig):
+                cached_ttl: timedelta = marker  # pyright: ignore[reportAssignmentType,reportIncompatibleVariableOverride]  # ty: ignore[invalid-assignment,incompatible-attribute-override]  # Deliberately exercises the reserved-setting guard.
+
+    @pytest.mark.parametrize(
+        "marker",
+        [Field(), Required, ...],
+        ids=["field", "required", "ellipsis"],
+    )
+    def test_unannotated_field_marker_on_reserved_setting_is_rejected(self, marker: object) -> None:
+        """Unannotated ``cached_ttl = Field()`` / ``Required`` / ``...`` is rejected clearly."""
+        with pytest.raises(TypeError, match=r"Config\.cached_ttl.*reserved.*Field\(alias="):
+
+            class Config(DotEnvConfig):
+                cached_ttl = marker  # pyright: ignore[reportAssignmentType]  # ty: ignore[invalid-assignment]  # Deliberately exercises the reserved-setting guard.
+
+    def test_field_marker_inherited_from_plain_mixin_is_rejected(self) -> None:
+        """A plain mixin assigning ``Field()`` to a reserved setting fails clearly."""
+
+        class Mixin:
+            cached_ttl = Field()
+
+        with pytest.raises(TypeError, match=r"Config\.cached_ttl.*reserved.*Field\(alias="):
+
+            class Config(Mixin, DotEnvConfig):
+                value: str = Field(default="x")
+
+    def test_bare_classvar_redeclaration_inherits_setting_cleanly(self) -> None:
+        """A bare ``ClassVar[...]`` redeclaration without ``=`` keeps inheriting the setting."""
+
+        class Base(DotEnvConfig):
+            cached_ttl = 45.0
+            value: str = Field(default="x")
+
+        class Child(Base):
+            cached_ttl: ClassVar[float | timedelta | None]
+
+        class QuotedChild(Base):
+            cached_ttl: "ClassVar[float | timedelta | None]"
+
+        assert Child.cached_ttl == 45.0
+        assert "cached_ttl" not in Child.get_fields()
+        assert QuotedChild.cached_ttl == 45.0
+        assert "cached_ttl" not in QuotedChild.get_fields()
+
 
 class TestCachedTtlExpiration:
     """Cached instances expire on their monotonic deadline and refresh on demand."""
@@ -1324,10 +1395,11 @@ class TestCachedTtlConcurrency:
         """Eight threads hitting an expired cache provoke exactly one load.
 
         Deterministic rather than timing-widened: the winning refresh is held
-        open until all workers have observed the expiry through the module's
-        ``get_cached`` seam, so the double-checked lock is exercised by
-        construction. A missing second live read releases the gate immediately
-        and the run fails on the assertions rather than stalling.
+        open until all eight workers have observed the expiry through the
+        module's ``get_cached`` seam, so the double-checked lock is exercised
+        by construction. If single-flight breaks and a second refresh starts,
+        the gate opens immediately so the run fails on the count and identity
+        assertions rather than stalling.
         """
 
         class Config(DotEnvConfig):
@@ -1771,7 +1843,7 @@ class TestCachedStateFixture:
             value: str = Field(default="x")
 
         base_hints = typing.get_type_hints(DotEnvConfig)
-        assert "_cached_entry" in base_hints
+        assert "cached_ttl" in base_hints
         assert typing.get_type_hints(Config)["value"] is str
 
     def test_fixture_restores_base_class_entry_present_before_setup(self) -> None:

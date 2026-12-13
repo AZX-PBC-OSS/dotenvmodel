@@ -2,6 +2,7 @@
 
 import decimal
 import math
+import tracemalloc
 from collections.abc import Callable
 from decimal import Decimal
 
@@ -221,12 +222,25 @@ class TestMultipleOfEdgeNumbers:
         class Config(DotEnvConfig):
             huge: Decimal = Field(multiple_of=Decimal("3"))
 
-        assert Config.load_from_dict({"HUGE": "3e10000000"}).huge == Decimal("3e10000000")
+        already_tracing = tracemalloc.is_tracing()
+        if not already_tracing:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            baseline, _ = tracemalloc.get_traced_memory()
 
-        with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"HUGE": "1e10000000"})
+            assert Config.load_from_dict({"HUGE": "3e10000000"}).huge == Decimal("3e10000000")
+
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_from_dict({"HUGE": "1e10000000"})
+
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            if not already_tracing:
+                tracemalloc.stop()
 
         assert exc_info.value.constraint == "multiple_of=3"
+        assert peak - baseline < 1_000_000
 
     def test_a_coefficient_longer_than_the_int_string_digit_limit_is_checked(self) -> None:
         """Digit folding never goes through int(str), which is length-limited."""

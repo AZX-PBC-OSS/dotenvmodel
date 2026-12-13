@@ -574,6 +574,8 @@ class Config(DotEnvConfig):
 
 The instance-attribute spelling (`env_prefix: str = "APP_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. Use one of the two forms above so the override stays type-checked.
 
+These built-in knob names are reserved as class settings and cannot be declared as environment-backed fields: an annotation-only declaration without `ClassVar[...]` or a `Field()`/`Required`/`...` declaration on any of them raises `TypeError` at class definition. If you need an environment variable with the same name (for example `CACHED_TTL`), declare a differently named field and map it with `Field(alias="CACHED_TTL")`.
+
 ### Forward-Reference Annotation Resolution
 
 Forward-reference annotations on real config fields — whether from `from __future__ import annotations` (PEP 563), explicitly quoted strings, or Python 3.14+ lazy annotations — are resolved per field at class-definition time against the defining module's globals, the enclosing function's locals (for locally defined classes), and class-body definitions (such as nested `Enum`s or inner classes).

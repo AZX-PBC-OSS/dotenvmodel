@@ -708,11 +708,16 @@ class TestIsolatedEnvRestoration:
             assert Settings.peek_cached() is root_before
             assert Database.peek_cached() is section_before
 
-    def test_restores_exact_root_and_nested_cache_entries(self) -> None:
+    def test_restores_exact_root_and_nested_cache_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("dotenvmodel.caching._monotonic", lambda: 100.0)
         root_entry = _CacheEntry(instance=Settings.load_from_dict({}), expires_at=123.0)
         section_entry = _CacheEntry(instance=Database.load_from_dict({}), expires_at=456.0)
         Settings._cached_entry = root_entry
         Database._cached_entry = section_entry
+        assert Settings.is_cached() is True
+        assert Database.is_cached() is True
 
         with isolated_env(Settings):
             assert Settings.is_cached() is False

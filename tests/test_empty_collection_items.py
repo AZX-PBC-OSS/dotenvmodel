@@ -428,7 +428,7 @@ class TestJsonArrayLookalikeWarning:
 
         assert [record for record in caplog.records if "Json[list]" in record.getMessage()] == []
 
-    def test_json_recursion_failure_does_not_break_collection_coercion(
+    def test_deeply_nested_brackets_do_not_break_collection_coercion(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
         raw = "[" * 10_000 + "]" * 10_000
@@ -440,6 +440,26 @@ class TestJsonArrayLookalikeWarning:
             config = Config.load_from_dict({"NAMES": raw})
 
         assert config.names == [raw]
+        # Older CPython JSON decoders hit RecursionError and skip the warning,
+        # while iterative decoders (Python 3.15+) parse the array and warn once.
+        warnings = [record for record in caplog.records if "Json[list]" in record.getMessage()]
+        assert len(warnings) <= 1
+
+    def test_json_recursion_failure_does_not_break_collection_coercion(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Config(DotEnvConfig):
+            names: list[str] = Field(default_factory=list)
+
+        def fail_with_recursion(_raw: str) -> object:
+            raise RecursionError("maximum recursion depth exceeded")
+
+        monkeypatch.setattr("dotenvmodel.coercion.json.loads", fail_with_recursion)
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            config = Config.load_from_dict({"NAMES": "[[]]"})
+
+        assert config.names == ["[[]]"]
         assert [record for record in caplog.records if "Json[list]" in record.getMessage()] == []
 
     def test_a_coercion_failure_emits_no_warning(self, caplog: pytest.LogCaptureFixture) -> None:
@@ -466,3 +486,96 @@ class TestJsonArrayLookalikeWarning:
         assert (
             len([record for record in caplog.records if "Json[list]" in record.getMessage()]) == 1
         )
+
+    def test_fixed_tuple_warns_once_without_echoing_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LOOKALIKE_"
+            pair: tuple[str, str] = Field()
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            config = Config.load_from_dict({"LOOKALIKE_PAIR": '["admin", "user"]'})
+
+        assert config.pair == ('["admin"', '"user"]')
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and "Json[list]" in record.getMessage()
+        ]
+        assert messages == [
+            "Field 'pair' (env var 'LOOKALIKE_PAIR') looks like a JSON array, but tuple "
+            "parses delimited items (separator=','); use Json[list] to parse JSON arrays."
+        ]
+        assert "admin" not in caplog.text
+        assert "user" not in caplog.text
+
+    def test_dict_warns_once_without_echoing_values(self, caplog: pytest.LogCaptureFixture) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LOOKALIKE_"
+            mapping: dict[str, str] = Field(default_factory=dict)
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            config = Config.load_from_dict({"LOOKALIKE_MAPPING": '["a=1", "b=2"]'})
+
+        assert config.mapping == {'["a': '1"', '"b': '2"]'}
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and "Json[list]" in record.getMessage()
+        ]
+        assert messages == [
+            "Field 'mapping' (env var 'LOOKALIKE_MAPPING') looks like a JSON array, but dict "
+            "parses delimited items (separator=','); use Json[list] to parse JSON arrays."
+        ]
+        assert "a=1" not in caplog.text
+        assert "b=2" not in caplog.text
+
+    def test_failed_fixed_tuple_and_dict_coercions_emit_no_warning(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class FixedTupleConfig(DotEnvConfig):
+            pair: tuple[str, str] = Field()
+
+        class DictConfig(DotEnvConfig):
+            mapping: dict[str, str] = Field(default_factory=dict)
+
+        with (
+            caplog.at_level(logging.WARNING, logger="dotenvmodel"),
+            pytest.raises(TypeCoercionError),
+        ):
+            FixedTupleConfig.load_from_dict({"PAIR": '["only-one"]'})
+
+        with (
+            caplog.at_level(logging.WARNING, logger="dotenvmodel"),
+            pytest.raises(TypeCoercionError),
+        ):
+            DictConfig.load_from_dict({"MAPPING": '["no-equals", "still-none"]'})
+
+        assert [record for record in caplog.records if "Json[list]" in record.getMessage()] == []
+
+    def test_sensitive_fixed_tuple_and_dict_warnings_never_leak_values(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Config(DotEnvConfig):
+            secret_pair: tuple[SecretStr, SecretStr] = Field()
+            secret_mapping: dict[str, SecretStr] = Field(default_factory=dict)
+
+        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+            Config.load_from_dict(
+                {
+                    "SECRET_PAIR": '["hunter2-first", "hunter2-second"]',
+                    "SECRET_MAPPING": '["k1=hunter2-dict-one", "k2=hunter2-dict-two"]',
+                }
+            )
+
+        messages = [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING and "Json[list]" in record.getMessage()
+        ]
+        assert len(messages) == 2
+        assert any("but tuple parses delimited items" in message for message in messages)
+        assert any("but dict parses delimited items" in message for message in messages)
+        for secret in ("hunter2-first", "hunter2-second", "hunter2-dict-one", "hunter2-dict-two"):
+            assert secret not in caplog.text

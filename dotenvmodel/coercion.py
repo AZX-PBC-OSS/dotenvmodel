@@ -2691,6 +2691,7 @@ def _coerce_tuple(
 
         result.append(coerced)
 
+    _warn_if_json_array_lookalike(field_name, value, env_var_name, tuple, separator)
     return tuple(result)
 
 
@@ -2773,4 +2774,5 @@ def _coerce_dict(
         # For values, we allow None if value_type is Optional
         result[coerced_key] = coerced_val
 
+    _warn_if_json_array_lookalike(field_name, value, env_var_name, dict, separator)
     return result
