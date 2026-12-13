@@ -748,6 +748,16 @@ class TestUnknownFieldErrorSuggestions:
             error
         )
 
+    def test_suggestions_are_snapshotted_as_a_tuple(self) -> None:
+        suggestions = ["APP_PORT"]
+
+        error = UnknownFieldError("APP_PROT", suggestions=suggestions)
+        suggestions.append("APP_POST")
+
+        assert error.suggestions == ("APP_PORT",)
+        assert "APP_POST" not in error.error_msg
+        assert "APP_POST" not in str(error)
+
     def test_multiple_validation_errors_surface_the_suggestion(self) -> None:
         error = UnknownFieldError("APP_PROT", suggestions=("APP_PORT",))
 

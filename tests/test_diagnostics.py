@@ -2138,6 +2138,57 @@ class TestReusedLoadParams:
         with pytest.raises(ValueError, match="Invalid environment name"):
             find_unknown_env_vars([_UnprefixedConfig], params=params)
 
+    def test_unresolved_record_env_is_rejected_without_reading_ambient_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        params = LoadParams(
+            env=None,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # A hand-built record can be unresolved.
+            override=False,
+            env_dir=tmp_path,
+            read_dotfiles=False,
+            read_environ=False,
+            load_local=False,
+        )
+        ambient_reads: list[str] = []
+
+        def read_ambient(name: str, default: str | None = None) -> str | None:
+            ambient_reads.append(name)
+            return "prod"
+
+        monkeypatch.setattr("dotenvmodel.loading.os.getenv", read_ambient)
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            find_unknown_env_vars([_AppConfig], params=params)
+
+        assert ambient_reads == []
+
+    @pytest.mark.parametrize(
+        "field_name",
+        ["env_dir", "override", "read_dotfiles", "read_environ", "load_local"],
+    )
+    def test_unresolved_record_knob_is_rejected_without_reading_ambient_env(
+        self,
+        field_name: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        params = dataclasses.replace(
+            _load_params(tmp_path, read_dotfiles=field_name != "env_dir"),
+            **{field_name: None},
+        )
+        ambient_reads: list[str] = []
+
+        def read_ambient(name: str, default: str | None = None) -> str | None:
+            ambient_reads.append(name)
+            return "prod"
+
+        monkeypatch.setattr("dotenvmodel.loading.os.getenv", read_ambient)
+
+        with pytest.raises(ValueError, match=f"LoadParams.{field_name}"):
+            find_unknown_env_vars([_AppConfig], params=params)
+
+        assert ambient_reads == []
+
     def test_explicit_env_overrides_an_invalid_recorded_env(self, tmp_path: Path) -> None:
         (tmp_path / ".env.prod").write_text("APP_PROT=1\n")
 

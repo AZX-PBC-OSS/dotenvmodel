@@ -364,6 +364,12 @@ def inspect_env_vars(
         # never consulted and cannot emit a malformed-knob warning. An explicit
         # non-None keyword still wins over the recorded value.
         effective_env = params.env if env is None else env
+        if effective_env is None:
+            # `resolve_env_name(None)` means "consult the ambient tiers", which
+            # is never valid for a record that must already be resolved.
+            raise ValueError(
+                "Invalid environment name: a supplied LoadParams.env must be a resolved string"
+            )
         effective_env_dir = params.env_dir if env_dir is None else env_dir
         effective_override = params.override if override is None else override
         effective_read_dotfiles = params.read_dotfiles if read_dotfiles is None else read_dotfiles
@@ -380,6 +386,21 @@ def inspect_env_vars(
             # included), so it beats a recorded `read_environ=False` and never
             # falls back to the process environment.
             effective_read_environ = True
+        for field_name, value in (
+            ("env_dir", effective_env_dir),
+            ("override", effective_override),
+            ("read_dotfiles", effective_read_dotfiles),
+            ("read_environ", effective_read_environ),
+            ("load_local", effective_load_local),
+        ):
+            if value is None:
+                # A record must stay resolved after overlays and promotions:
+                # unresolved fields either alter scanning silently or let
+                # read_env_files() reopen an ambient DOTENV_* tier.
+                raise ValueError(
+                    f"Invalid LoadParams.{field_name}: a supplied record must contain "
+                    "resolved values"
+                )
         resolved = LoadParams(
             env=resolve_env_name(effective_env),
             override=effective_override,
