@@ -28,6 +28,7 @@ from uuid import UUID
 
 from typing_extensions import TypeForm
 
+from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._declared_members import (
     DisjointLiteralUnion,
@@ -262,6 +263,39 @@ def is_date_type(field_type: TypeForm[Any]) -> bool:
     return unwrap_optional(resolved) is date
 
 
+def is_strip_applicable_type(field_type: TypeForm[Any]) -> bool:
+    """Check whether the configured ``strip`` can rewrite a value of this type.
+
+    String-like fields and calendar dates strip as standalone declarations. A
+    ``DisjointLiteralUnion`` strips value by value: its plain-``str`` ``Literal``
+    members are compared after stripping, and a scalar arm of ``date`` or a
+    string-like ``Enum`` (``StrEnum`` / ``str``-mixing) receives the stripped
+    text too. Every other scalar arm (``int``, ``datetime``, ``UUID``, ...) is
+    loadable with its whitespace untouched, so stripping never applies to it.
+
+    Discovered ``.env.example`` output uses this to decide whether a ``strip``
+    entry documents a rule that can actually change a load.
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        True when stripping can change a value loaded from this declaration
+    """
+    try:
+        resolved = resolve_type_aliases(field_type)
+    except TypeAliasResolutionError:
+        return False
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return (
+            bool(plain_str_members(union.literal_values))
+            or is_string_like_type(union.scalar_type)
+            or is_date_type(union.scalar_type)
+        )
+    return is_string_like_type(resolved) or is_date_type(resolved)
+
+
 def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
     """Check whether a field type can hold a non-finite numeric value.
 
@@ -417,6 +451,46 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
     if isinstance(mode, str):
         return value.strip(mode)
     return mode.sub("", value)
+
+
+def _strip_external_value(
+    raw_value: str,
+    field_type: TypeForm[Any],
+    union: DisjointLiteralUnion,
+    strip_mode: bool | str | re.Pattern[str],
+    *,
+    case_sensitive: bool,
+) -> str:
+    """Strip one external string according to the union arm it can reach.
+
+    A disjoint union pairs sentinel members with a scalar arm, so ``strip`` is
+    decided per value rather than per field:
+
+    1. a spelling the declaration names verbatim (a ``Literal`` or ``Enum``
+       member, whitespace included) is that member and is never rewritten;
+    2. the stripped spelling is used when it selects a plain-``str`` ``Literal``
+       member, respecting the field's ``case_sensitive`` matching;
+    3. it is also used for a scalar arm that strips standalone — exact ``date``
+       and string-like scalars (``StrEnum`` / ``str``-mixing ``Enum``).
+
+    Every other scalar arm receives the caller's text untouched, exactly as it
+    would as a standalone field: stripping ``int``, ``datetime``, or ``UUID``
+    input is not this library's contract for those types.
+    """
+    if matches_declared_member(field_type, raw_value):
+        return raw_value
+    stripped = apply_strip(raw_value, strip_mode)
+    if stripped == raw_value:
+        return raw_value
+    plain_members = plain_str_members(union.literal_values)
+    selects_member = (
+        stripped in plain_members
+        if case_sensitive
+        else canonical_spelling(plain_members, stripped) is not None
+    )
+    if selects_member or is_string_like_type(union.scalar_type) or is_date_type(union.scalar_type):
+        return stripped
+    return raw_value
 
 
 def _is_unusable_json(field_type: TypeForm[Any]) -> bool:

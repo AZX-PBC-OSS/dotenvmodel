@@ -8,6 +8,7 @@ defect in the typing surface, not in this file.
 """
 
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Literal, assert_type
@@ -43,6 +44,8 @@ from dotenvmodel import (
 from dotenvmodel.diagnostics import EnvVarSource
 from dotenvmodel.testing import DOTENV_KNOB_VARS, isolated_env
 
+type WorkerCount = int | Literal["auto"]
+
 
 class Database(DotEnvConfig):
     """A nested section with its own prefix."""
@@ -61,6 +64,48 @@ class Settings(DotEnvConfig):
     base_url: HttpUrl = Field(default="https://example.test")
     feature_flags: Json[dict[str, bool]] = Field(default="{}")
     database: Database = Field(default_factory=Database)
+
+
+class UnionSettings(DotEnvConfig):
+    """Disjoint ``Literal | Scalar`` unions keep their precise public types."""
+
+    env_prefix = "UNION_"
+    workers: WorkerCount = Field(default="auto", ge=1)
+    timeout: timedelta | Literal["never"] | None = Field(default=None)
+
+
+def load_union_settings() -> UnionSettings:
+    """An aliased disjoint union declaration loads through the public entry point."""
+    return UnionSettings.load(read_dotfiles=False)
+
+
+def union_field_values(
+    config: UnionSettings,
+) -> tuple[int | Literal["auto"], timedelta | Literal["never"] | None]:
+    """Typed reads keep the declared union spelling on both arms."""
+    assert_type(config.workers, int | Literal["auto"])
+    assert_type(config.timeout, timedelta | Literal["never"] | None)
+    return config.workers, config.timeout
+
+
+def resolved_worker_count(config: UnionSettings) -> int:
+    """A consumer narrows the bounded union before doing arithmetic."""
+    workers = config.workers
+    if isinstance(workers, int):
+        return workers + 1
+    assert_type(workers, Literal["auto"])
+    return 4
+
+
+def resolved_timeout_seconds(config: UnionSettings) -> float:
+    """A consumer narrows an optional union before calling its methods."""
+    timeout = config.timeout
+    if timeout is None:
+        return 0.0
+    if isinstance(timeout, timedelta):
+        return timeout.total_seconds()
+    assert_type(timeout, Literal["never"])
+    return -1.0
 
 
 class RuntimePaths(DotEnvConfig):

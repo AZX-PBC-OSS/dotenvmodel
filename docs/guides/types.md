@@ -779,8 +779,8 @@ assert config.optional_name is None
 assert config.optional_with_default == "custom"
 ```
 
-!!! warning "Non-optional unions not supported"
-    Types like `str | int` or `Union[str, int]` (without `None`) are **not** supported. Only optional unions work. Use a single type (typically `str`) and handle conversion in your application code.
+!!! warning "Other non-optional unions not supported"
+    Unions with more than one non-`Literal` type, such as `str | int` or `Union[str, int]`, are **not** supported. A single scalar type paired with `Literal` sentinels is supported — see [Disjoint Literal Unions](#disjoint-literal-unions). For any other combination, use a single type (typically `str`) and handle conversion in your application code.
 
 ---
 
@@ -879,6 +879,50 @@ A value matching no member raises `TypeCoercionError` as well — including `""`
     A **defaulted, non-`Optional`** `Literal` field treats a blank value (`MODE=` or `MODE="   "`) as unset and resolves its default, which is then validated like any other value. A **required** non-`Optional` `Literal` field raises `TypeCoercionError`. An `Optional` `Literal` maps `MODE=` to `None` when not explicitly required — an explicitly required `Optional` (`Field(...)`, `Required`, or bare `...`) raises `MissingFieldError` on `""`, and unmatched whitespace (`MODE="   "`) raises `TypeCoercionError` on any `Optional` `Literal` (unless stripping reduces it to `""` or the whitespace string is a declared member).
 
 `Literal` works inside collections too — `list[Literal[2, 3]]` with `REPLICAS=2,3` → `[2, 3]`.
+
+---
+
+## Disjoint Literal Unions
+
+A union that pairs `Literal` sentinels with exactly one scalar type is supported. `int | Literal["auto"]` accepts either a declared member or a value the scalar arm parses; arm order does not matter.
+
+```python
+from datetime import timedelta
+from typing import Literal
+
+
+class Config(DotEnvConfig):
+    env_prefix = "APP_"
+    workers: int | Literal["auto"] = Field(default="auto", ge=1)
+    timeout: timedelta | Literal["never"] | None = Field(default=None)
+    tier: Literal["free"] | int = Field(default=1)
+```
+
+```bash
+# .env — either arm may supply the value
+APP_WORKERS=auto       # the Literal sentinel
+APP_TIER=3             # a value for the scalar arm
+APP_TIMEOUT=PT30S      # a timedelta in its wire form
+# APP_TIMEOUT=never    # alternatively, the sentinel
+```
+
+```python
+config = Config.load()
+assert config.workers == "auto"
+assert config.tier == 3
+assert config.timeout == timedelta(seconds=30)
+```
+
+- **Supported scalar arms:** `int`, `float`, `Decimal`, `bool`, `date`, `datetime`, `timedelta`, `UUID`, and non-sensitive `Enum` subclasses (`Enum`, `StrEnum`, `IntEnum`, `Flag`, `IntFlag`).
+- **Sentinel members:** `str`, `int`, `bool`, `bytes`, or a non-sensitive `Enum` member, matched exactly as in [Literal Types](#literal-types). The `Literal` members may be split across several arms of one union (`Literal["a"] | Literal["b"] | int`).
+- **`None`** is a separate union arm (`Scalar | Literal[...] | None`) meaning the field is optional; it is not a `Literal` member.
+- **Unambiguous by construction.** A declaration in which a sentinel's value or wire spelling would also be parsed by the scalar arm is rejected at class definition with `TypeError` and again at load with `TypeCoercionError`: `int | Literal["123"]`, `bool | Literal["yes"]`, `float | Literal["nan"]`, `timedelta | Literal["10s"]`, and `Enum | Literal["red"]` are all ambiguous.
+- **Not supported:** `str` and `Path` scalar arms (their wire grammar is unconstrained), annotation-sensitive types (`SecretStr`, DSNs, sensitive enums or literals), collections, `Json`, nested configs, and unions with more than one non-`Literal` scalar. Collections of a valid union work — `list[int | Literal["auto"]]` splits and coerces each element.
+- **Constraints follow the scalar arm:** numeric bounds use the scalar's family, `finite` applies when the scalar is `float`/`Decimal`, `uuid_version` when it is `UUID`, and string constraints (`min_length`, `max_length`, `regex`, `starts_with`, `ends_with`) only when the scalar is a `StrEnum` or `str`-mixing `Enum`. Collection-size constraints and Path existence checks are rejected at class definition; `choices` applies to both arms.
+- **Arm-aware stripping:** a value that already is a declared member is taken verbatim; otherwise [string stripping](fields.md#string-stripping) applies when it selects a plain-`str` member, or to a `date` or string-like `Enum` scalar. Other scalar arms (`int`, `datetime`, `UUID`, …) receive the text untouched, exactly as a standalone field of that type would.
+- **Blanks and defaults:** a blank value follows the scalar arm for non-string scalars (`APP_WORKERS=` resolves the default, or raises `MissingFieldError` when required), a `bool` arm keeps its own blank-value contract, and an optional union maps `""` to `None`. On a non-optional union, a blank declared as a `Literal` member still wins.
+- **Sensitivity:** `Field(sensitive=True)` masks the default, the `Literal` members in `describe()`, and the `choices:` line. Sentinels cannot come from a sensitive type, and a sensitive field's `TypeCoercionError` never echoes a member value.
+- **Describe and templates:** `describe()` renders the scalar arm plus one flattened `Literal[...]` with `| None` last (`int | Literal[auto] | None`), lists the sentinels in `choices:` for an `Enum` scalar, and `.env.example` writes a line proven to load back to the exact default — or `<<set per environment>>` when the renderer cannot prove that round trip (including when external-only before-hooks make the generated value's behaviour unpredictable).
 
 ---
 

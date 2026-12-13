@@ -1286,3 +1286,143 @@ class TestSharedVariableReconciliation:
         assert values["DATABASE_URL"] == "postgresql://localhost/app"
         assert values["PORT"] == "8000"
         assert values["WORKERS"] == "4"
+
+
+class TestDisjointLiteralUnionReconciliation:
+    """Equivalent ``Literal | Scalar`` spellings merge; genuinely different ones fail."""
+
+    @pytest.mark.parametrize(
+        "optional_first", [True, False], ids=["optional-first", "required-first"]
+    )
+    def test_optional_arm_promotes_to_one_required_non_optional_entry(
+        self, optional_first: bool
+    ) -> None:
+        class Defaulted(DotEnvConfig):
+            workers: int | Literal["auto"] = Field(default="auto", alias="SHARED_WORKERS")
+
+        class RequiredOptional(DotEnvConfig):
+            workers: int | Literal["auto"] | None = Field(..., alias="SHARED_WORKERS")
+
+        configs = [RequiredOptional, Defaulted] if optional_first else [Defaulted, RequiredOptional]
+        output = generate_env_example(configs, line_ending="\n")
+
+        assert output.count("SHARED_WORKERS=") == 1
+        assert "\nSHARED_WORKERS=\n" in output
+        assert "# Type: int | Literal[auto]\n" in output
+        assert "| None" not in output
+        note = "Defaulted" if optional_first else "RequiredOptional (required)"
+        assert f"# Also used by: {note}" in output
+
+    def test_optional_arm_is_ignored_when_optionality_matches(self) -> None:
+        class Defaulted(DotEnvConfig):
+            workers: int | Literal["auto"] = Field(default="auto", alias="SHARED_WORKERS")
+
+        class OptionalDefaulted(DotEnvConfig):
+            workers: int | Literal["auto"] | None = Field(default="auto", alias="SHARED_WORKERS")
+
+        output = generate_env_example([Defaulted, OptionalDefaulted], line_ending="\n")
+
+        assert output.count("SHARED_WORKERS=") == 1
+        assert generated_value(output, "SHARED_WORKERS") == "auto"
+
+    @pytest.mark.parametrize(
+        "split_type",
+        [
+            Literal["b"] | int | Literal["a"],
+            Literal["a"] | Literal["b"] | int,
+        ],
+        ids=["split-arms", "arm-order"],
+    )
+    def test_split_and_combined_scalar_literal_unions_reconcile(self, split_type: Any) -> None:
+        combined = _make_single_field_config(
+            "CombinedScalar",
+            Literal["a", "b"] | int,
+            Field(default=1, alias="SHARED_LEVEL"),
+        )
+        split = _make_single_field_config(
+            "SplitScalar", split_type, Field(default=1, alias="SHARED_LEVEL")
+        )
+
+        output = generate_env_example([combined, split], line_ending="\n")
+
+        assert output.count("SHARED_LEVEL=") == 1
+        assert generated_value(output, "SHARED_LEVEL") == "1"
+
+    @pytest.mark.parametrize(
+        "split_type",
+        [
+            Literal["b"] | Literal["a"],
+            Literal["a"] | Literal["b"],
+        ],
+        ids=["split-arms", "arm-order"],
+    )
+    def test_combined_and_split_literal_only_fields_reconcile(self, split_type: Any) -> None:
+        combined = _make_single_field_config(
+            "CombinedTier",
+            Literal["a", "b"],
+            Field(default="a", alias="SHARED_TIER"),
+        )
+        split = _make_single_field_config(
+            "SplitTier", split_type, Field(default="a", alias="SHARED_TIER")
+        )
+
+        output = generate_env_example([combined, split], line_ending="\n")
+
+        assert output.count("SHARED_TIER=") == 1
+        assert generated_value(output, "SHARED_TIER") == '"a"'
+
+    def test_enum_scalar_union_reconciliation_ignores_literal_arm_order(self) -> None:
+        combined = _make_single_field_config(
+            "CombinedEnum",
+            _Color | Literal["a", "b"],
+            Field(default=_Color.RED, alias="SHARED_MODE"),
+        )
+        split = _make_single_field_config(
+            "SplitEnum",
+            Literal["b"] | _Color | Literal["a"],
+            Field(default=_Color.RED, alias="SHARED_MODE"),
+        )
+
+        output = generate_env_example([combined, split], line_ending="\n")
+
+        assert output.count("SHARED_MODE=") == 1
+        assert generated_value(output, "SHARED_MODE") == "red"
+
+    def test_sensitivity_tightening_masks_union_defaults_types_and_choices(self) -> None:
+        class Plain(DotEnvConfig):
+            mode: _Color | Literal["hunter2-auto"] = Field(
+                default="hunter2-auto", alias="SHARED_MODE"
+            )
+
+        class Sensitive(DotEnvConfig):
+            mode: _Color | Literal["hunter2-auto"] = Field(
+                default="hunter2-auto", alias="SHARED_MODE", sensitive=True
+            )
+
+        output = generate_env_example([Plain, Sensitive], line_ending="\n")
+
+        assert output.count("SHARED_MODE=") == 1
+        assert "# SHARED_MODE=your_secret_here" in output
+        assert "hunter2" not in output
+        assert "Literal[<secret>]" in output
+        assert "choices: <secret>, <secret>, <secret>, sensitive" in output
+
+    def test_genuinely_different_scalar_arms_fail_closed(self) -> None:
+        class IntegerArm(DotEnvConfig):
+            budget: int | Literal["auto"] = Field(default="auto", alias="SHARED_BUDGET")
+
+        class FloatArm(DotEnvConfig):
+            budget: float | Literal["auto"] = Field(default="auto", alias="SHARED_BUDGET")
+
+        with pytest.raises(ValueError, match=r"SHARED_BUDGET.*differ in type"):
+            generate_env_example([IntegerArm, FloatArm], line_ending="\n")
+
+    def test_different_literal_member_sets_fail_closed(self) -> None:
+        class First(DotEnvConfig):
+            level: Literal["a", "b"] | int = Field(default=1, alias="SHARED_LEVEL")
+
+        class Second(DotEnvConfig):
+            level: Literal["a"] | int = Field(default=1, alias="SHARED_LEVEL")
+
+        with pytest.raises(ValueError, match=r"SHARED_LEVEL.*differ in type"):
+            generate_env_example([First, Second], line_ending="\n")

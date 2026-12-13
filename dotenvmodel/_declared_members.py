@@ -263,26 +263,32 @@ def _validate_collection_literal_unions(
             resolve_literal_union(arg, case_sensitive=case_sensitive, sensitive=sensitive)
 
 
-def _flatten_unique(literal_arms: Iterable[tuple[Any, ...]]) -> tuple[Any, ...]:
-    """Concatenate ``Literal`` arms in declaration order, deduplicated by type and value."""
+def dedupe_literal_members(members: Iterable[Any]) -> tuple[Any, ...]:
+    """Return ``Literal`` members in order, deduplicated by exact type and value.
+
+    Split arms may repeat a member (``Literal["a", 1] | Literal[1]``), and the
+    grammar's matching, runtime analysis, and describe output must all treat it
+    as one declaration. Unhashable runtime members are retained for the caller's
+    normal validation instead of leaking a hashing error.
+    """
     values: list[Any] = []
     seen: set[tuple[type[Any], Any]] = set()
-    for arm in literal_arms:
-        for member in arm:
-            key = (type(member), member)
-            try:
-                duplicate = key in seen
-            except TypeError:
-                # Runtime typing accepts unhashable members even though they
-                # are not valid Literal values. Retain them for the caller's
-                # normal validation/matching instead of leaking a hashing error.
-                values.append(member)
-                continue
-            if duplicate:
+    for member in members:
+        key = (type(member), member)
+        try:
+            if key in seen:
                 continue
             seen.add(key)
+        except TypeError:
             values.append(member)
+            continue
+        values.append(member)
     return tuple(values)
+
+
+def _flatten_unique(literal_arms: Iterable[tuple[Any, ...]]) -> tuple[Any, ...]:
+    """Concatenate ``Literal`` arms in declaration order, deduplicated by type and value."""
+    return dedupe_literal_members(member for arm in literal_arms for member in arm)
 
 
 def match_exact_members(allowed_values: tuple[Any, ...], value: Any) -> list[Any]:

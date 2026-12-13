@@ -15,6 +15,7 @@ empty collection renders as an empty value; a callable repr like
 import html
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from uuid import UUID
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, generate_env_example
+from dotenvmodel import DotEnvConfig, Field, ValidationError, field_validator, generate_env_example
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import format_default
 from dotenvmodel.loading import read_env_files
@@ -2471,3 +2472,357 @@ class TestMultiConfigExampleAndTypeFeatureIntegration:
         )
         assert "\n# INT_REQ_ENDPOINT=\n" in commented
         assert "\nINT_REQ_ENDPOINT=\n" not in commented
+
+
+class TestDisjointLiteralUnionExampleRendering:
+    """A ``Literal | Scalar`` default renders as a line that reloads as itself.
+
+    Every scalar family takes its dotenv wire form, literal sentinels render
+    their declared spelling, a string default on the scalar arm renders the
+    value its coercion produces, and a default that cannot reload uses the
+    placeholder instead of a plausible wrong line.
+    """
+
+    def test_every_scalar_and_literal_default_round_trips_through_a_real_env_file(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            count: int | Literal["auto"] = Field(default=8)
+            ratio: float | Literal["auto"] = Field(default=1.5)
+            price: Decimal | Literal["auto"] = Field(default=Decimal("19.99"))
+            enabled: bool | Literal["auto"] = Field(default=True)
+            released: date | Literal["never"] = Field(default=date(2025, 1, 15))
+            moment: datetime | Literal["never"] = Field(
+                default=datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+            )
+            ttl: timedelta | Literal["never"] = Field(default=timedelta(minutes=30))
+            ident: UUID | Literal["auto"] = Field(
+                default=UUID("12345678-1234-5678-1234-567812345678")
+            )
+            mode: Color | Literal["auto"] = Field(default=Color.RED)
+            count_literal: int | Literal["auto"] = Field(default="auto")
+            ttl_literal: timedelta | Literal["never"] = Field(default="never")
+            history: list[date | Literal["never"]] = Field(
+                default_factory=lambda: [date(2025, 1, 1), "never"]
+            )
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "COUNT") == "8"
+        assert _generated_value(example, "RATIO") == "1.5"
+        assert _generated_value(example, "PRICE") == "19.99"
+        assert _generated_value(example, "ENABLED") == "True"
+        assert _generated_value(example, "RELEASED") == "2025-01-15"
+        assert _generated_value(example, "MOMENT") == "2025-01-15T10:30:00+00:00"
+        assert _generated_value(example, "TTL") == "PT30M"
+        assert _generated_value(example, "IDENT") == "12345678-1234-5678-1234-567812345678"
+        assert _generated_value(example, "MODE") == "red"
+        assert _generated_value(example, "COUNT_LITERAL") == "auto"
+        assert _generated_value(example, "TTL_LITERAL") == "never"
+        assert _generated_value(example, "HISTORY") == "2025-01-01,never"
+
+        _write_generated_env_file(tmp_path, example)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.count == 8
+        assert type(loaded.count) is int
+        assert loaded.ratio == 1.5
+        assert loaded.price == Decimal("19.99")
+        assert loaded.enabled is True
+        assert loaded.released == date(2025, 1, 15)
+        assert loaded.moment == datetime(2025, 1, 15, 10, 30, tzinfo=UTC)
+        assert loaded.ttl == timedelta(minutes=30)
+        assert loaded.ident == UUID("12345678-1234-5678-1234-567812345678")
+        assert loaded.mode is Color.RED
+        assert loaded.count_literal == "auto"
+        assert loaded.ttl_literal == "never"
+        assert loaded.history == [date(2025, 1, 1), "never"]
+
+    def test_string_default_on_the_scalar_arm_renders_the_coerced_wire_value(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            count: int | Literal["auto"] = Field(default="8")
+            ttl: timedelta | Literal["never"] = Field(default="10s")
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "COUNT") == "8"
+        assert _generated_value(example, "TTL") == "10s"
+
+        _write_generated_env_file(tmp_path, example)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.count == 8
+        assert type(loaded.count) is int
+        assert loaded.ttl == timedelta(seconds=10)
+
+    def test_nan_and_signaling_nan_defaults_round_trip_without_raising(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        class Config(DotEnvConfig):
+            ratio: float | Literal["auto"] = Field(default=float("nan"))
+            price: Decimal | Literal["auto"] = Field(default=Decimal("sNaN"))
+
+        with caplog.at_level("WARNING", logger="dotenvmodel"):
+            example = Config.generate_env_example()
+
+        assert _generated_value(example, "RATIO") == "nan"
+        assert _generated_value(example, "PRICE") == "sNaN"
+        assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+
+        _write_generated_env_file(tmp_path, example)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert isinstance(loaded.ratio, float)
+        assert math.isnan(loaded.ratio)
+        assert isinstance(loaded.price, Decimal)
+        assert loaded.price.is_nan()
+
+    def test_case_insensitive_literal_default_reloads_as_its_canonical_member(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            workers: int | Literal["AUTO"] = Field(default="auto", case_sensitive=False)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "WORKERS") == "auto"
+        _write_generated_env_file(tmp_path, example)
+        loaded = Config.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.workers == Config.load_from_dict({}).workers == "AUTO"
+
+    def test_a_default_the_scalar_arm_cannot_reload_uses_the_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            # Typed defaults the loader accepts verbatim must not acquire a
+            # different runtime type when their generated lines are reloaded.
+            count: int | Literal["auto"] = Field(default=1.5)
+            enabled: bool | Literal["auto"] = Field(default=1)
+            ratio: float | Literal["auto"] = Field(default=Decimal("1.5"))
+            payload: int | Literal["auto"] = Field(default=object())
+
+        example = Config.generate_env_example()
+
+        for env_var in ("COUNT", "ENABLED", "RATIO", "PAYLOAD"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_typed_collection_items_keep_their_declared_runtime_type(self) -> None:
+        class Config(DotEnvConfig):
+            history: list[int | Literal["auto"]] = Field(default=["8"])
+            ratios: list[float | Literal["auto"]] = Field(default=[1])
+
+        defaults = Config.load_from_dict({})
+        assert defaults.history == ["8"]
+        assert type(defaults.ratios[0]) is int
+        example = Config.generate_env_example()
+        for env_var in ("HISTORY", "RATIOS"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_mismatched_collection_default_shapes_use_the_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            tuple_default: list[int | Literal["auto"]] = Field(default=(1, "auto"))
+            none_default: list[int | Literal["auto"]] = Field(default=None)
+            collection_default: int | Literal["auto"] = Field(default=[1, "auto"])
+            path_default: int | Literal["auto"] = Field(default=Path("var/logs"))
+
+        defaults = Config.load_from_dict({})
+        assert defaults.tuple_default == (1, "auto")
+        assert defaults.none_default is None
+        assert defaults.collection_default == [1, "auto"]
+        assert defaults.path_default == Path("var/logs")
+        example = Config.generate_env_example()
+
+        for env_var in ("TUPLE_DEFAULT", "NONE_DEFAULT", "COLLECTION_DEFAULT", "PATH_DEFAULT"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_typed_numeric_defaults_keep_their_declared_runtime_type(self) -> None:
+        class Config(DotEnvConfig):
+            ratio: float | Literal["auto"] = Field(default=1)
+            price: Decimal | Literal["auto"] = Field(default=1)
+
+        defaults = Config.load_from_dict({})
+        assert type(defaults.ratio) is int
+        assert type(defaults.price) is int
+        example = Config.generate_env_example()
+
+        for env_var in ("RATIO", "PRICE"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_fixed_tuple_items_use_their_positional_union_type(self, tmp_path: Path) -> None:
+        class MismatchedConfig(DotEnvConfig):
+            mismatched: tuple[str, int | Literal["auto"]] = Field(default=("count", "8"))
+
+        class ValidConfig(DotEnvConfig):
+            valid: tuple[str, int | Literal["auto"]] = Field(default=("count", "auto"))
+
+        assert MismatchedConfig.load_from_dict({}).mismatched == ("count", "8")
+        mismatched_example = MismatchedConfig.generate_env_example()
+        valid_example = ValidConfig.generate_env_example()
+
+        assert _generated_value(mismatched_example, "MISMATCHED") == "<<set per environment>>"
+        assert _generated_value(valid_example, "VALID") == "count,auto"
+        _write_generated_env_file(tmp_path, valid_example)
+        loaded = ValidConfig.load(env_dir=tmp_path, read_environ=False, load_local=False)
+        assert loaded.valid == ("count", "auto")
+
+    def test_fixed_tuple_arity_mismatch_only_uses_the_dotenv_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            mismatched: tuple[str, int | Literal["auto"]] = Field(default=("count",))
+
+        assert Config.load_from_dict({}).mismatched == ("count",)
+        assert Config.describe_fields(truncate=False)[0].default == "count"
+        assert _generated_value(Config.generate_env_example(), "MISMATCHED") == (
+            "<<set per environment>>"
+        )
+
+    def test_empty_fixed_tuple_default_uses_the_dotenv_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            mismatched: tuple[str, int | Literal["auto"]] = Field(default=())
+
+        assert Config.load_from_dict({}).mismatched == ()
+        assert Config.describe_fields(truncate=False)[0].default == ""
+        assert _generated_value(Config.generate_env_example(), "MISMATCHED") == (
+            "<<set per environment>>"
+        )
+
+    def test_non_whitespace_strip_is_part_of_default_round_trip(self) -> None:
+        class Config(DotEnvConfig):
+            released: date | Literal["never"] = Field(default=date(2025, 1, 15), strip="2")
+
+        assert Config.load_from_dict({}).released == date(2025, 1, 15)
+        with pytest.raises(ValidationError):
+            Config.load_from_dict({"RELEASED": "2025-01-15"})
+        assert _generated_value(Config.generate_env_example(), "RELEASED") == (
+            "<<set per environment>>"
+        )
+
+    def test_before_hook_that_changes_the_default_uses_the_placeholder(self) -> None:
+        class Config(DotEnvConfig):
+            workers: int | Literal["auto"] = Field(default="auto")
+
+            @field_validator("workers", mode="before")
+            def _resolve_auto(self, value: object, _context: object) -> object:
+                return 4 if value == "auto" else value
+
+        assert Config.load_from_dict({}).workers == "auto"
+        assert _generated_value(Config.generate_env_example(), "WORKERS") == (
+            "<<set per environment>>"
+        )
+
+    def test_before_hooks_cover_scalar_and_flattened_literal_defaults(self) -> None:
+        class Config(DotEnvConfig):
+            count: int = Field(default=1)
+            level: Literal["a"] | Literal["b"] = Field(default="a")
+
+            @field_validator("count", mode="before")
+            def _resolve_count(self, value: object, _context: object) -> object:
+                return 2 if value == "1" else value
+
+            @field_validator("level", mode="before")
+            def _resolve_level(self, value: object, _context: object) -> object:
+                return "b" if value == "a" else value
+
+        defaults = Config.load_from_dict({})
+        assert (defaults.count, defaults.level) == (1, "a")
+        external = Config.load_from_dict({"COUNT": "1", "LEVEL": "a"})
+        assert (external.count, external.level) == (2, "b")
+        example = Config.generate_env_example()
+        for env_var in ("COUNT", "LEVEL"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_before_hooks_cover_none_and_empty_collection_defaults(self) -> None:
+        class Config(DotEnvConfig):
+            optional_workers: int | Literal["auto"] | None = Field(default=None)
+            worker_history: list[int | Literal["auto"]] = Field(default_factory=list)
+
+            @field_validator("optional_workers", mode="before")
+            def _resolve_optional(self, value: object, _context: object) -> object:
+                return 4 if value == "" else value
+
+            @field_validator("worker_history", mode="before")
+            def _resolve_history(self, value: object, _context: object) -> object:
+                return [4] if value == "" else value
+
+        example = Config.generate_env_example()
+
+        for env_var in ("OPTIONAL_WORKERS", "WORKER_HISTORY"):
+            assert _generated_value(example, env_var) == "<<set per environment>>"
+
+    def test_sensitive_disjoint_union_default_and_members_never_render(
+        self, tmp_path: Path
+    ) -> None:
+        class Config(DotEnvConfig):
+            count: int | Literal["hunter2-auto"] = Field(default=8, sensitive=True)
+
+        example = Config.generate_env_example()
+
+        assert "# COUNT=your_secret_here" in example
+        assert "hunter2" not in example
+        assert "8" not in example
+
+
+class _LimitsSection(DotEnvConfig):
+    """A shared section whose fields are disjoint ``Literal | Scalar`` unions."""
+
+    env_prefix = "APP_LIMITS_"
+    workers: int | Literal["auto"] = Field(default=4, ge=1, le=64)
+    timeout: timedelta | Literal["never"] | None = Field(default=None)
+
+
+class _FirstService(DotEnvConfig):
+    env_prefix = "APP_"
+    workers: int | Literal["auto"] = Field(default=8, ge=1)
+    released: date | Literal["never"] = Field(default=date(2025, 1, 15))
+    limits: _LimitsSection = Field(default_factory=_LimitsSection)
+
+    @field_validator("workers", mode="after")
+    def _reject_oversized_fleet(self, value: object, _context: object) -> object:
+        if isinstance(value, int) and value > 64:
+            raise ValueError("workers must be at most 64")
+        return value
+
+
+class _SecondService(DotEnvConfig):
+    env_prefix = "APP_"
+    ratio: float | Literal["auto"] = Field(default=0.5, ge=0.0, le=1.0)
+    limits: _LimitsSection = Field(default_factory=_LimitsSection)
+
+
+class TestAssembledDisjointUnionPipeline:
+    """Declaration -> template -> `.env` -> load -> hooks -> describe -> reconcile.
+
+    One end-to-end proof that the pieces agree: the generated template of two
+    roots sharing a nested section writes the shared disjoint-union variable
+    once, every value reloads to its typed default, the after-validator runs,
+    and ``describe()`` reports the same type and constraint surface.
+    """
+
+    def test_template_reloads_describes_and_reconciles_as_one_system(self, tmp_path: Path) -> None:
+        example = generate_env_example([_FirstService, _SecondService], line_ending="\n")
+
+        assert example.count("APP_LIMITS_WORKERS=") == 1
+        assert "# Also used by: _SecondService" in example
+        assert _generated_value(example, "APP_WORKERS") == "8"
+        assert _generated_value(example, "APP_RELEASED") == "2025-01-15"
+        assert _generated_value(example, "APP_RATIO") == "0.5"
+        assert _generated_value(example, "APP_LIMITS_WORKERS") == "4"
+        assert "# Type: int | Literal[auto] | Constraints: ge=1, le=64" in example
+        assert "# Type: timedelta | Literal[never] | None" in example
+
+        _write_generated_env_file(tmp_path, example)
+        loaded = _FirstService.load(env_dir=tmp_path, read_environ=False, load_local=False)
+
+        assert loaded.workers == 8
+        assert loaded.released == date(2025, 1, 15)
+        assert loaded.limits.workers == 4
+        assert loaded.limits.timeout is None
+
+        with pytest.raises(ValidationError, match="workers must be at most 64"):
+            _FirstService.load_from_dict({"APP_WORKERS": "128"})
+
+        rows = {row.field_name: row for row in _FirstService.describe_fields(truncate=False)}
+        assert rows["workers"].type_name == "int | Literal[auto]"
+        assert rows["workers"].constraints == "ge=1"
+        assert rows["released"].type_name == "date | Literal[never]"
+        assert rows["limits.workers"].type_name == "int | Literal[auto]"
+        assert rows["limits.workers"].constraints == "ge=1, le=64"

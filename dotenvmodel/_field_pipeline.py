@@ -47,7 +47,6 @@ from __future__ import annotations
 import inspect
 import logging
 import os
-import re
 from collections import ChainMap
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
@@ -56,10 +55,8 @@ from typing import TYPE_CHECKING, Any, cast, get_args, get_origin
 
 from typing_extensions import TypeForm
 
-from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import LOGGER_NAME, SENSITIVE_MASK
 from dotenvmodel._declared_members import (
-    DisjointLiteralUnion,
     InvalidLiteralUnionError,
     declared_disjoint_union,
     resolve_literal_union,
@@ -98,13 +95,13 @@ from dotenvmodel.coercion import (
     _is_unusable_json,
     _masked_report_value,
     _raise_literal_union_rejection,
+    _strip_external_value,
     apply_strip,
     coerce_value,
     is_bool_scalar_type,
-    is_date_type,
     is_literal_or_enum_type,
     is_non_string_scalar_type,
-    is_string_like_type,
+    is_strip_applicable_type,
     matches_declared_member,
 )
 from dotenvmodel.exceptions import (
@@ -267,46 +264,6 @@ def _reject_unloadable_literal_union(
             ),
             sensitive=sensitive,
         )
-
-
-def _strip_external_value(
-    raw_value: str,
-    field_type: TypeForm[Any],
-    union: DisjointLiteralUnion,
-    strip_mode: bool | str | re.Pattern[str],
-    *,
-    case_sensitive: bool,
-) -> str:
-    """Strip one external string according to the union arm it can reach.
-
-    A disjoint union pairs sentinel members with a scalar arm, so ``strip`` is
-    decided per value rather than per field:
-
-    1. a spelling the declaration names verbatim (a ``Literal`` or ``Enum``
-       member, whitespace included) is that member and is never rewritten;
-    2. the stripped spelling is used when it selects a plain-``str`` ``Literal``
-       member, respecting the field's ``case_sensitive`` matching;
-    3. it is also used for a scalar arm that strips standalone — exact ``date``
-       and string-like scalars (``StrEnum`` / ``str``-mixing ``Enum``).
-
-    Every other scalar arm receives the caller's text untouched, exactly as it
-    would as a standalone field: stripping ``int``, ``datetime``, or ``UUID``
-    input is not this library's contract for those types.
-    """
-    if matches_declared_member(field_type, raw_value):
-        return raw_value
-    stripped = apply_strip(raw_value, strip_mode)
-    if stripped == raw_value:
-        return raw_value
-    plain_members = plain_str_members(union.literal_values)
-    selects_member = (
-        stripped in plain_members
-        if case_sensitive
-        else canonical_spelling(plain_members, stripped) is not None
-    )
-    if selects_member or is_string_like_type(union.scalar_type) or is_date_type(union.scalar_type):
-        return stripped
-    return raw_value
 
 
 @dataclass(frozen=True, slots=True)
@@ -1269,14 +1226,12 @@ def _process_field(
             elif (
                 # Strip string-like raw values before coercion. This is value
                 # processing, not validation — it runs regardless of the
-                # validate flag, so min_length etc. see the final string. A
-                # `date` joins the string-like branch explicitly: temporal
-                # scalars are not string-like, and a calendar date string is
-                # the only temporal field whose declared stripping applies.
-                # A value the declaration names verbatim is that member:
-                # member matching outranks normalization, so stripping
-                # never rewrites it.
-                (is_string_like_type(field_type) or is_date_type(field_type))
+                # validate flag, so min_length etc. see the final string.
+                # `is_strip_applicable_type` also covers a calendar `date`,
+                # which is not string-like: only that temporal field takes
+                # declared stripping. A value the declaration names verbatim is
+                # that member, so stripping never rewrites it.
+                is_strip_applicable_type(field_type)
                 and not matches_declared_member(field_type, raw_value)
             ):
                 raw_value = apply_strip(raw_value, strip_mode)

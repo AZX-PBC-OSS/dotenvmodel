@@ -8,6 +8,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import re
 import sys
 import types
@@ -23,7 +24,12 @@ from dotenv import dotenv_values
 from typing_extensions import TypeForm
 
 from dotenvmodel._constants import LOGGER_NAME
-from dotenvmodel._declared_members import _match_enum_member, _match_literal_members
+from dotenvmodel._declared_members import (
+    _match_enum_member,
+    _match_literal_members,
+    declared_disjoint_union,
+    dedupe_literal_members,
+)
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import FieldSpec, leaf_fields, resolve_nested_section
 from dotenvmodel._typing import (
@@ -33,13 +39,15 @@ from dotenvmodel._typing import (
     unwrap_type_alias,
 )
 from dotenvmodel.coercion import (
+    _strip_external_value,
+    coerce_value,
     contains_path_type,
-    is_date_type,
     is_non_finite_capable_type,
     is_string_like_type,
+    is_strip_applicable_type,
     matches_declared_member,
 )
-from dotenvmodel.exceptions import TypeAliasResolutionError
+from dotenvmodel.exceptions import TypeAliasResolutionError, TypeCoercionError
 from dotenvmodel.fields import _MISSING, FieldInfo, _format_bound, _validator_name
 from dotenvmodel.loading import _escape_interpolation, interpolate_value
 from dotenvmodel.types import (
@@ -204,6 +212,62 @@ def format_type_name(
     )
 
 
+def _format_literal_type(
+    values: collections.abc.Iterable[Any],
+    *,
+    mask_sensitive_values: bool,
+    mask_plain_values: bool,
+) -> str:
+    """Render one flattened ``Literal[...]`` arm for a union display."""
+    rendered = [
+        _render_literal_member(
+            value,
+            mask_sensitive_values=mask_sensitive_values,
+            mask_plain_values=mask_plain_values,
+        )
+        for value in dedupe_literal_members(values)
+    ]
+    return f"Literal[{', '.join(rendered)}]"
+
+
+def _literal_member_is_masked(
+    member: object, *, mask_sensitive_values: bool, mask_plain_values: bool
+) -> bool:
+    """Whether a ``Literal`` member is replaced by the masked sentinel.
+
+    ``mask_plain_values`` masks plain strings only, leaving a DSN member to its
+    established password-redacted rendering, exactly as the single-``Literal``
+    display does. Taking ``object`` keeps the value-type/formatter-type boundary
+    explicit instead of narrowing the value being rendered.
+    """
+    return mask_sensitive_values or (
+        mask_plain_values and isinstance(member, str) and not isinstance(member, BaseDsn)
+    )
+
+
+def _render_literal_member(
+    member: TypeForm[Any],
+    *,
+    mask_sensitive_values: bool,
+    mask_plain_values: bool,
+) -> str:
+    """Render one ``Literal`` member, masking it when the surface is sensitive."""
+    if _literal_member_is_masked(
+        member,
+        mask_sensitive_values=mask_sensitive_values,
+        mask_plain_values=mask_plain_values,
+    ):
+        return "<secret>"
+    # A Literal member is a value, not an annotation; rendering it through the
+    # type formatter is how describe has always shown its spelling.
+    return _format_type_name(
+        member,
+        expand_aliases=False,
+        mask_sensitive_values=mask_sensitive_values,
+        mask_plain_values=mask_plain_values,
+    )
+
+
 def _format_type_name(
     field_type: TypeForm[Any],
     *,
@@ -233,21 +297,44 @@ def _format_type_name(
     origin = get_origin(field_type)
 
     if origin is types.UnionType or origin is Union:
+        # A union may split its ``Literal`` sentinels across several arms
+        # (``Literal["a"] | Literal["b"] | int``) and list ``None`` anywhere.
+        # Render them as one scalar arm plus one flattened ``Literal[...]``, with
+        # ``| None`` last, so describe output reads like the declaration's
+        # normalised form.
         args = get_args(field_type)
-        formatted_args = [
-            _format_type_name(
-                arg,
-                expand_aliases=expand_aliases,
-                mask_sensitive_values=mask_sensitive_values,
-                mask_plain_values=mask_plain_values,
+        rendered_arms: list[str] = []
+        literal_values: list[Any] = []
+        literal_slot = 0
+        for arg in args:
+            if arg is type(None):
+                continue
+            if get_origin(arg) is Literal:
+                if not literal_values:
+                    literal_slot = len(rendered_arms)
+                literal_values.extend(get_args(arg))
+                continue
+            rendered_arms.append(
+                _format_type_name(
+                    arg,
+                    expand_aliases=expand_aliases,
+                    mask_sensitive_values=mask_sensitive_values,
+                    mask_plain_values=mask_plain_values,
+                )
             )
-            for arg in args
-        ]
+        parts = list(rendered_arms)
+        if literal_values:
+            parts.insert(
+                literal_slot,
+                _format_literal_type(
+                    literal_values,
+                    mask_sensitive_values=mask_sensitive_values,
+                    mask_plain_values=mask_plain_values,
+                ),
+            )
         if type(None) in args:
-            non_none = [a for a in formatted_args if a != "None"]
-            if len(non_none) == 1:
-                return f"{non_none[0]} | None"
-        return " | ".join(formatted_args)
+            parts.append("None")
+        return " | ".join(parts)
 
     if origin is collections.abc.Callable:
         args = get_args(field_type)
@@ -510,6 +597,7 @@ def _format_constraint_entries(
 
     enum_type = _extract_enum_from_type(field_type) if field_type is not None else None
     effective_sensitive = is_field_sensitive(sensitive=mask_sensitive, field_type=field_type)
+    disjoint_union = declared_disjoint_union(field_type) if field_type is not None else None
     if enum_type is not None:
         values = [
             _format_enum_member_value(
@@ -519,6 +607,13 @@ def _format_constraint_entries(
             )
             for member in enum_type
         ]
+        # An Enum scalar arm also accepts the union's Literal sentinels, so the
+        # choices list has to name them or it documents fewer values than load().
+        if disjoint_union is not None and disjoint_union.scalar_type is enum_type:
+            values.extend(
+                _format_choice_value(member, field_type, mask=mask_sensitive)
+                for member in disjoint_union.literal_values
+            )
         choices_str = ", ".join(values)
         if truncate and len(choices_str) > TRUNCATE_THRESHOLD_MEDIUM:
             choices_str = choices_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
@@ -562,7 +657,12 @@ def _format_constraint_entries(
     # String-only constraints: only render for string-like types (or when
     # field_type is unknown, i.e. direct calls without field_type — preserves
     # backward compatibility for unit tests that call format_constraints directly).
+    # A disjoint union follows its scalar arm here, matching the metaclass guard:
+    # a StrEnum/str-mixing Enum scalar accepts these affixes, while
+    # ``is_string_like_type(DisjointLiteralUnion)`` itself stays False.
     is_string_like = field_type is None or is_string_like_type(field_type)
+    if not is_string_like and disjoint_union is not None:
+        is_string_like = is_string_like_type(disjoint_union.scalar_type)
 
     if is_string_like:
         if field_info.starts_with is not None:
@@ -606,7 +706,7 @@ def _format_constraint_entries(
     # Effective strip mode: field-level overrides class-level inheritance.
     # strip=None inherits class_strip_strings; strip=False explicitly disables.
     effective_strip = field_info.strip if field_info.strip is not None else class_strip_strings
-    strip_applies = is_string_like or (field_type is not None and is_date_type(field_type))
+    strip_applies = field_type is None or is_strip_applicable_type(field_type)
 
     if strip_applies:
         if effective_strip is True:
@@ -774,6 +874,7 @@ def _render_collection_item(
     dotenv: bool = False,
     interpolate: bool,
     field_type: TypeForm[Any] | None = None,
+    field_info: FieldInfo,
     separator: str | None = None,
     is_dict_key: bool = False,
 ) -> str:
@@ -796,7 +897,9 @@ def _render_collection_item(
     ``dotenv`` selects the wire form for scalar items (``timedelta``,
     ``datetime``, ``date``, ``Decimal``, ``UUID``) and UTF-8-decodes Literal bytes so
     the joined value parses back; ``interpolate`` controls reference escaping
-    for those bytes. Display rendering keeps ``str(item)``.
+    for those bytes. Display rendering keeps ``str(item)``. ``field_info``
+    supplies the element type's matching and interpolation rules to the
+    round-trip check, so an item of a disjoint union is judged as on load.
     """
     if isinstance(item, Enum):
         rendered = _format_enum_member_value(item.value)
@@ -817,7 +920,9 @@ def _render_collection_item(
         and _has_literal_or_enum_type(field_type)
         and not isinstance(item, (SecretStr, BaseDsn))
         and (
-            _member_default_needs_placeholder(field_type, rendered, item, collection_item=True)
+            _default_needs_placeholder(
+                field_type, rendered, item, field_info=field_info, collection_item=True
+            )
             or (separator is not None and separator in rendered)
             or (is_dict_key and "=" in rendered)
             or rendered != rendered.strip()
@@ -832,10 +937,43 @@ def _render_collection_item(
     return rendered
 
 
+def _collection_arguments(field_type: TypeForm[Any]) -> tuple[Any, ...]:
+    """Return the element/key/value annotations from an optionally wrapped collection."""
+    members = _union_members(field_type)
+    return get_args(members[0]) if len(members) == 1 else ()
+
+
+def _typed_default_shape_mismatch(field_type: TypeForm[Any], value: object) -> bool:
+    """Whether a typed default's shape cannot belong to its declaration.
+
+    A scalar disjoint union cannot hold a collection, Path, or sensitive-wrapper
+    default. Conversely, a collection with Literal/Enum elements must receive
+    that container type, not a tuple-for-list or None default that its generated
+    line would reload as another shape. String defaults are excluded because an
+    ordinary load coerces them into the declared type before validation.
+    """
+    if declared_disjoint_union(field_type) is not None and isinstance(
+        value, (list, set, frozenset, tuple, dict, Path, SecretStr, BaseDsn)
+    ):
+        return True
+    if isinstance(value, str):
+        return False
+    members = _union_members(field_type)
+    if len(members) != 1:
+        return False
+    declared = members[0]
+    container = get_origin(declared) or declared
+    if container not in (list, set, frozenset, tuple, dict) or type(value) is container:
+        return False
+    return any(
+        arg is not Ellipsis and _has_literal_or_enum_type(arg)
+        for arg in _collection_arguments(field_type)
+    )
+
+
 def _collection_argument(field_type: TypeForm[Any], index: int) -> Any:
     """Return one element/key/value annotation from an optionally wrapped collection."""
-    members = _union_members(field_type)
-    args = get_args(members[0]) if len(members) == 1 else ()
+    args = _collection_arguments(field_type)
     return args[index] if len(args) > index else None
 
 
@@ -903,45 +1041,178 @@ def _member_default_needs_placeholder(
     collection item has no top-level blank-default fallback, an empty rendered
     item collapses into an empty collection before item coercion, and an
     ``Optional`` field maps an empty string to ``None`` before member matching.
+
+    A ``DisjointLiteralUnion``'s rendered value that matches no declared member
+    belongs to its scalar arm, so it is left for
+    `_scalar_default_needs_placeholder` to verify rather than reported here. A
+    union's ``Literal`` arms are flattened into one member list first, so
+    ``Literal["a"] | Literal["b"]`` matches like the combined declaration.
     """
+    scalar_arm_owns_unmatched = declared_disjoint_union(field_type) is not None
+    literal_values: list[Any] = []
+    enum_types: list[type[Enum]] = []
     for union_member in _union_members(field_type):
         if get_origin(union_member) is Literal:
-            if (collection_item or is_optional_type(field_type)) and rendered == "":
-                # A wholly empty line means an empty collection or Optional None.
+            literal_values.extend(get_args(union_member))
+        elif inspect.isclass(union_member) and issubclass(union_member, Enum):
+            enum_types.append(union_member)
+
+    if literal_values:
+        if (collection_item or is_optional_type(field_type)) and rendered == "":
+            # A wholly empty line means an empty collection or Optional None.
+            return True
+        if not dotenv_quoted and _unquoted_dotenv_value_is_lossy(rendered):
+            return True
+        matches = _match_literal_members(
+            tuple(literal_values), rendered, case_sensitive=case_sensitive
+        )
+        if len(matches) > 1:
+            return True
+        if not matches:
+            if not scalar_arm_owns_unmatched:
                 return True
-            if not dotenv_quoted and _unquoted_dotenv_value_is_lossy(rendered):
-                return True
-            matches = _match_literal_members(
-                get_args(union_member), rendered, case_sensitive=case_sensitive
-            )
-            if len(matches) != 1:
-                return True
+        else:
             matched = matches[0]
             same_value = matched == value
             if not case_sensitive and type(matched) is str and type(value) is str:
                 same_value = matched.casefold() == value.casefold()
             if type(matched) is not type(value) or not same_value:
                 return True
-        elif inspect.isclass(union_member) and issubclass(union_member, Enum):
-            if (collection_item or is_optional_type(field_type)) and rendered == "":
-                return True
-            if not dotenv_quoted and _unquoted_dotenv_value_is_lossy(rendered):
-                return True
-            matched = _match_enum_member(union_member, rendered)
-            if isinstance(value, union_member):
-                expected: Enum | None = value
-            elif isinstance(value, str):
-                expected = _match_enum_member(union_member, value)
-            else:
-                return True
-            if (
-                matched is None
-                or expected is None
-                or type(matched) is not type(expected)
-                or matched != expected
-            ):
-                return True
+
+    for enum_type in enum_types:
+        if (collection_item or is_optional_type(field_type)) and rendered == "":
+            return True
+        if not dotenv_quoted and _unquoted_dotenv_value_is_lossy(rendered):
+            return True
+        matched = _match_enum_member(enum_type, rendered)
+        if matched is None and scalar_arm_owns_unmatched:
+            continue
+        if isinstance(value, enum_type):
+            expected: Enum | None = value
+        elif isinstance(value, str):
+            expected = _match_enum_member(enum_type, value)
+        else:
+            return True
+        if (
+            matched is None
+            or expected is None
+            or type(matched) is not type(expected)
+            or matched != expected
+        ):
+            return True
     return False
+
+
+def _loaded_value_matches(loaded: object, expected: object) -> bool:
+    """Compare a reloaded default with the value the declaration resolves to.
+
+    ``float``/``Decimal`` NaN spellings compare equal to themselves so a NaN
+    default round-trips instead of becoming a placeholder, and the NaN test runs
+    before ``==`` because ``Decimal``'s equality raises ``InvalidOperation`` for
+    a signaling NaN. Typed defaults stay verbatim on an ordinary load, so the
+    runtime types must match too: numeric equality alone would hide a real type
+    change (``True == 1``, ``1 == 1.0``, ``Decimal("1.5") == 1.5``).
+    """
+    if type(loaded) is not type(expected):
+        return False
+    if (
+        isinstance(loaded, float)
+        and isinstance(expected, float)
+        and (math.isnan(loaded) or math.isnan(expected))
+    ):
+        return math.isnan(loaded) and math.isnan(expected)
+    if (
+        isinstance(loaded, Decimal)
+        and isinstance(expected, Decimal)
+        and (loaded.is_nan() or expected.is_nan())
+    ):
+        return loaded.is_nan() and expected.is_nan()
+    return loaded == expected
+
+
+def _scalar_default_needs_placeholder(
+    field_type: TypeForm[Any],
+    rendered: str,
+    value: object,
+    *,
+    field_info: FieldInfo,
+    collection_item: bool = False,
+    dotenv_quoted: bool = False,
+) -> bool:
+    """Whether a ``DisjointLiteralUnion`` scalar default reloads as something else.
+
+    A scalar arm's rendered wire form is not a declared member, so the only
+    honest check is the loader's own: parse the value line the way
+    ``read_env_files()`` does and coerce it with the same ``coerce_value()`` the
+    field pipeline uses, then compare it with the declaration's resolved default
+    (a top-level string default is resolved through the literal-first path first;
+    typed collection items stay verbatim). ``field_info`` supplies the matching
+    mode (``case_sensitive``), effective arm-aware stripping, and interpolation,
+    so the verdict cannot disagree with a real load. A quoted literal default
+    has already been verified by its JSON quoting and is skipped.
+    """
+    union = declared_disjoint_union(field_type)
+    if union is None or dotenv_quoted:
+        return False
+    if collection_item and rendered == "":
+        return True
+    parsed = _dotenv_roundtrip_value(rendered, interpolate=field_info.interpolate)
+    if parsed is None:
+        return True
+    if not collection_item:
+        strip_mode = field_info.strip if field_info.strip is not None else False
+        parsed = _strip_external_value(
+            parsed,
+            field_type,
+            union,
+            strip_mode,
+            case_sensitive=field_info.case_sensitive,
+        )
+    try:
+        loaded = coerce_value("default", parsed, field_type, "DEFAULT", field_info)
+        expected = (
+            coerce_value("default", value, field_type, "DEFAULT", field_info)
+            if isinstance(value, str) and not collection_item
+            else value
+        )
+    except TypeCoercionError:
+        return True
+    return not _loaded_value_matches(loaded, expected)
+
+
+def _default_needs_placeholder(
+    field_type: TypeForm[Any],
+    rendered: str,
+    value: object,
+    *,
+    field_info: FieldInfo,
+    collection_item: bool = False,
+    dotenv_quoted: bool = False,
+) -> bool:
+    """Whether a rendered dotenv default would reload as a different value.
+
+    Member identity is checked first for ``Literal``/``Enum`` declarations; a
+    ``DisjointLiteralUnion`` value that matches no member is then verified
+    against its scalar arm by round-tripping the rendered line through the
+    loader's coercion. Plain annotations have neither and always answer False.
+    """
+    if _member_default_needs_placeholder(
+        field_type,
+        rendered,
+        value,
+        collection_item=collection_item,
+        dotenv_quoted=dotenv_quoted,
+        case_sensitive=field_info.case_sensitive,
+    ):
+        return True
+    return _scalar_default_needs_placeholder(
+        field_type,
+        rendered,
+        value,
+        field_info=field_info,
+        collection_item=collection_item,
+        dotenv_quoted=dotenv_quoted,
+    )
 
 
 def _render_quoted_dotenv_literal(
@@ -959,12 +1230,12 @@ def _render_quoted_dotenv_literal(
     if (
         reloaded is None
         or reloaded != rendered
-        or _member_default_needs_placeholder(
+        or _default_needs_placeholder(
             field_type,
             reloaded,
             value,
+            field_info=field_info,
             dotenv_quoted=True,
-            case_sensitive=field_info.case_sensitive,
         )
     ):
         return SET_PER_ENVIRONMENT
@@ -1043,6 +1314,14 @@ def _render_default_value(
     a ``Literal`` default uses the placeholder when its finished rendering
     would not round-trip to the same loaded value.
     """
+    # Before-hooks transform generated external values but never declared
+    # defaults. Rendering cannot run arbitrary hooks to predict that transform,
+    # so no default on a before-hook-bearing field is safely reusable.
+    if dotenv and field_info.before_validators:
+        return SET_PER_ENVIRONMENT
+    if dotenv and _typed_default_shape_mismatch(field_type, value):
+        return SET_PER_ENVIRONMENT
+
     if value is None:
         # render_dotenv turns a None default into an empty value. A declared
         # blank member would capture that line instead of reaching the default.
@@ -1076,7 +1355,9 @@ def _render_default_value(
             # whichever plain member the instance holds.
             return "<secret>"
         rendered = str(member_value)
-        if dotenv and _member_default_needs_placeholder(field_type, rendered, value):
+        if dotenv and _default_needs_placeholder(
+            field_type, rendered, value, field_info=field_info
+        ):
             return SET_PER_ENVIRONMENT
         return _bounded(rendered, truncate)
 
@@ -1104,6 +1385,10 @@ def _render_default_value(
     # collection) must win over the sensitive-collection mask below. This
     # sits after the Json branch so an empty Json default keeps its "[]".
     if isinstance(value, (list, set, frozenset, tuple, dict)) and not value:
+        if dotenv and isinstance(value, tuple):
+            args = _collection_arguments(field_type)
+            if args and args[-1] is not Ellipsis:
+                return SET_PER_ENVIRONMENT
         return ""
 
     # Sensitive collections (list[SecretStr], set[BaseDsn],
@@ -1138,9 +1423,7 @@ def _render_default_value(
         # A str default for a non-str field is coerced at load (e.g.
         # list[str] splits it on the separator); quoting it would corrupt
         # the round trip (['"a', 'b"']), so render it unquoted.
-        if dotenv and _member_default_needs_placeholder(
-            field_type, value, value, case_sensitive=field_info.case_sensitive
-        ):
+        if dotenv and _default_needs_placeholder(field_type, value, value, field_info=field_info):
             return SET_PER_ENVIRONMENT
         if truncate and len(value) > TRUNCATE_THRESHOLD_SHORT:
             return value[: TRUNCATE_THRESHOLD_SHORT - 3] + "..."
@@ -1148,13 +1431,17 @@ def _render_default_value(
 
     if isinstance(value, bool):
         rendered = str(value)
-        if dotenv and _member_default_needs_placeholder(field_type, rendered, value):
+        if dotenv and _default_needs_placeholder(
+            field_type, rendered, value, field_info=field_info
+        ):
             return SET_PER_ENVIRONMENT
         return rendered
 
     if isinstance(value, (int, float)):
         rendered = str(value)
-        if dotenv and _member_default_needs_placeholder(field_type, rendered, value):
+        if dotenv and _default_needs_placeholder(
+            field_type, rendered, value, field_info=field_info
+        ):
             return SET_PER_ENVIRONMENT
         return rendered
 
@@ -1166,7 +1453,10 @@ def _render_default_value(
         and not _is_json_typed(field_type)
         and (formatted := _format_dotenv_scalar(value)) is not None
     ):
-        return _bounded(formatted, truncate)
+        rendered = _bounded(formatted, truncate)
+        if _default_needs_placeholder(field_type, rendered, value, field_info=field_info):
+            return SET_PER_ENVIRONMENT
+        return rendered
 
     if isinstance(value, timedelta):
         return str(value)
@@ -1194,15 +1484,24 @@ def _render_default_value(
     # unwrap to their values so the joined output parses back.
     if isinstance(value, (list, tuple)):
         item_type = _collection_argument(field_type, 0)
+        item_types = (item_type,) * len(value)
+        if isinstance(value, tuple):
+            args = _collection_arguments(field_type)
+            if args and args[-1] is not Ellipsis:
+                if len(args) == len(value):
+                    item_types = args
+                elif dotenv:
+                    return SET_PER_ENVIRONMENT
         joined = field_info.separator.join(
             _render_collection_item(
                 item,
                 dotenv=dotenv,
                 interpolate=field_info.interpolate,
                 field_type=item_type,
+                field_info=field_info,
                 separator=field_info.separator,
             )
-            for item in value
+            for item, item_type in zip(value, item_types, strict=True)
         )
         if dotenv and _unquoted_dotenv_value_is_lossy(joined):
             return SET_PER_ENVIRONMENT
@@ -1218,6 +1517,7 @@ def _render_default_value(
                 dotenv=dotenv,
                 interpolate=field_info.interpolate,
                 field_type=item_type,
+                field_info=field_info,
                 separator=field_info.separator,
             )
             for item in value
@@ -1234,8 +1534,8 @@ def _render_default_value(
         key_type = _collection_argument(field_type, 0)
         value_type = _collection_argument(field_type, 1)
         joined = field_info.separator.join(
-            f"{_render_collection_item(k, dotenv=dotenv, interpolate=field_info.interpolate, field_type=key_type, separator=field_info.separator, is_dict_key=True)}"
-            f"={_render_collection_item(v, dotenv=dotenv, interpolate=field_info.interpolate, field_type=value_type, separator=field_info.separator)}"
+            f"{_render_collection_item(k, dotenv=dotenv, interpolate=field_info.interpolate, field_type=key_type, field_info=field_info, separator=field_info.separator, is_dict_key=True)}"
+            f"={_render_collection_item(v, dotenv=dotenv, interpolate=field_info.interpolate, field_type=value_type, field_info=field_info, separator=field_info.separator)}"
             for k, v in value.items()
         )
         if dotenv and _unquoted_dotenv_value_is_lossy(joined):
@@ -1243,6 +1543,8 @@ def _render_default_value(
         return _bounded(joined, truncate)
 
     repr_str = repr(value)
+    if dotenv and _default_needs_placeholder(field_type, repr_str, value, field_info=field_info):
+        return SET_PER_ENVIRONMENT
     if truncate and len(repr_str) > TRUNCATE_THRESHOLD_MEDIUM:
         return repr_str[: TRUNCATE_THRESHOLD_MEDIUM - 3] + "..."
     return repr_str
@@ -1384,10 +1686,16 @@ def _format_leaf_default(
 
     *field_info* may carry a reconciled sensitivity override; *spec* keeps the
     declaration identity the cache is keyed by (the declaring owner class plus
-    field name). Two config roots that nest the same section or inherit the
-    same base field therefore share one factory result instead of running a
-    nondeterministic factory twice and conflicting over the two values.
+    field name) and supplies the section's effective strip policy to the
+    round-trip check. Two config roots that nest the same section or inherit
+    the same base field therefore share one factory result instead of running
+    a nondeterministic factory twice and conflicting over the two values.
     """
+    resolved = copy.copy(field_info)
+    if resolved.strip is None:
+        resolved.strip = spec.strip_strings
+    field_info = resolved
+
     factory = field_info.default_factory
     if factory is None:
         return format_default(field_info, spec.field_type, truncate=truncate, dotenv=dotenv)
