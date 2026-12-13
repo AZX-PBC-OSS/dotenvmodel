@@ -4,6 +4,7 @@ import builtins
 import logging
 from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
@@ -97,12 +98,7 @@ def _layer_for(params: LoadParams, environ: Mapping[str, str] | None = None) -> 
     layer = read_env_files(params=params, interpolate=False)
     if not layer.raw_values:
         return layer
-    return DotenvLayer(
-        values=_interpolate(layer.raw_values, environ=environ),
-        base_dir=layer.base_dir,
-        files=layer.files,
-        raw_values=layer.raw_values,
-    )
+    return replace(layer, values=_interpolate(layer.raw_values, environ=environ))
 
 
 class DotEnvConfig(metaclass=ConfigMeta):
@@ -1127,6 +1123,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         errors: list[ValidationError] = []
         try:
             _clone_nested_sections(clone, clones, cloned_bindings, config_base=DotEnvConfig)
+            # Capture every pre-hook parent->child clone edge while strong
+            # references in `clones` / `cloned_bindings` keep every `id` live
+            # for the whole call, so no hook can redirect a nested target.
+            expected_children: dict[tuple[int, str], DotEnvConfig] = {
+                (id(parent), field_name): child for parent, field_name, child in cloned_bindings
+            }
             _apply_overrides(
                 clone,
                 merged,
@@ -1134,6 +1136,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 read_environ=self._read_environ,
                 parent_policies=_resolve_parent_policies(clone._parent_section_chain),
                 errors=errors,
+                expected_children=expected_children,
                 is_root=True,
             )
             # The single boundary for every collected failure: one error keeps

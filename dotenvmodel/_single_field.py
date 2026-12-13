@@ -40,7 +40,7 @@ from dotenvmodel._schema import (
     _resolve_parent_policies,
     resolve_section_policies,
 )
-from dotenvmodel.exceptions import ValidationError
+from dotenvmodel.exceptions import MultipleValidationErrors, ValidationError
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
@@ -338,6 +338,10 @@ def _load_field(
         # _raise_collected always raises for a non-empty list; this is the
         # terminal statement the type checker needs to see.
         raise  # pragma: no cover
+    except MultipleValidationErrors as error:
+        if error.errors:
+            _raise_collected(error.errors)
+        raise
     # `_leaf_spec()` only ever returns a leaf, and a leaf always records its
     # source; the `None` case belongs to section containers.
     if processed.source is None:  # pragma: no cover - leaf invariant

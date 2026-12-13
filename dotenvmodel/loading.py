@@ -1093,8 +1093,10 @@ def read_env_files(
     = False` or `Field(interpolate=False)` does this per field).
     `interpolate=False` is the whole-layer escape hatch: `values` then holds
     the same literal text and no pass runs, so a field that would otherwise
-    interpolate also receives the file text as written — the reader never
-    records the reference base, so nothing can re-interpolate later.
+    interpolate also receives the file text as written. The layer records no
+    reference base of its own, so later re-resolution requires a
+    caller-supplied base, and a supplied `DotenvLayer` passed to `load_field()`
+    is consumed verbatim.
 
     Probing order:
         1. `.env` (base configuration)

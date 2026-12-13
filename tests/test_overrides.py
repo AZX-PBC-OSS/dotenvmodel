@@ -2397,6 +2397,185 @@ class TestErrorAggregation:
 
         assert config.section.port == 8080
 
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param(
+                {"swap": True, "outer": {"inner": {"port": 3333}}},
+                id="valid-sibling",
+            ),
+            pytest.param(
+                {"swap": True, "other": 0, "outer": {"inner": {"port": 2222}}},
+                id="failing-sibling",
+            ),
+        ],
+    )
+    def test_grandchild_redirected_to_live_source_by_ancestor_hook_fails_structurally(
+        self, overrides: dict[str, object]
+    ) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REDIRECT_INNER_"
+            port: int = Field(default=8080, ge=1)
+
+        class Outer(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REDIRECT_OUTER_"
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REDIRECT_ROOT_"
+            swap: bool = Field(default=False)
+            other: int = Field(default=1, ge=1)
+            outer: Outer = Field(default_factory=Outer)
+
+            @field_validator("swap")
+            def redirect_grandchild(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer.inner = live[0].outer.inner
+                return value
+
+        source = Root.load_from_dict({})
+        live: list[Root] = [source]
+
+        with pytest.raises(ValueError, match=r"nested section 'outer\.inner'.*replaced"):
+            source.with_overrides(overrides)
+
+        assert source.outer.inner.port == 8080
+        assert source.outer.inner._load_overrides is None
+        assert dict(source.outer.inner.field_sources) == {"port": "default"}
+
+    def test_leaf_validator_raising_multiple_validation_errors_keeps_later_failures(
+        self,
+    ) -> None:
+        class LeafAggregate(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_LEAF_MVE_"
+            first: int = Field(default=1, ge=1)
+            second: int = Field(default=6, ge=5)
+
+            @field_validator("first")
+            def report_several(self, value: int, ctx: ValidatorContext) -> int:
+                if value == 2:
+                    raise MultipleValidationErrors(
+                        [
+                            ValidationError(field_name="first", value=value, error_msg="one"),
+                            ValidationError(field_name="first", value=value, error_msg="two"),
+                        ]
+                    )
+                return value
+
+        config = LeafAggregate.load_from_dict({})
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            config.with_overrides({"first": 2, "second": 0})
+
+        assert [error.field_name for error in exc_info.value.errors] == [
+            "first",
+            "first",
+            "second",
+        ]
+        assert config.first == 1
+        assert config.second == 6
+
+    def test_sibling_and_cousin_staged_clone_swaps_fail_structurally(self) -> None:
+        class LeafSection(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_LEAF_"
+            port: int = Field(default=8080, ge=1)
+
+        class OuterSection(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_OUTER_"
+            inner: LeafSection = Field(default_factory=LeafSection)
+
+        class SiblingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_SIBLING_"
+            swap: bool = Field(default=False)
+            a: LeafSection = Field(default_factory=LeafSection)
+            b: LeafSection = Field(default_factory=LeafSection)
+
+            @field_validator("swap")
+            def swap_siblings(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.a = self.b
+                return value
+
+        class CousinRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_SWAP_COUSIN_"
+            swap: bool = Field(default=False)
+            outer_a: OuterSection = Field(default_factory=OuterSection)
+            outer_b: OuterSection = Field(default_factory=OuterSection)
+
+            @field_validator("swap")
+            def swap_cousins(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer_a.inner = self.outer_b.inner
+                return value
+
+        sibling_source = SiblingRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'a'.*replaced"):
+            sibling_source.with_overrides({"swap": True, "a": {"port": 9001}})
+        assert sibling_source.a.port == 8080
+        assert sibling_source.b.port == 8080
+
+        cousin_source = CousinRoot.load_from_dict({})
+        with pytest.raises(ValueError, match=r"nested section 'outer_a\.inner'.*replaced"):
+            cousin_source.with_overrides({"swap": True, "outer_a": {"inner": {"port": 9002}}})
+        assert cousin_source.outer_a.inner.port == 8080
+        assert cousin_source.outer_b.inner.port == 8080
+
+    def test_active_optional_grandchild_cleared_by_ancestor_hook_fails_structurally(self) -> None:
+        class Outer(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_CLEAR_OUTER_"
+            pool: OptionalPool | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_CLEAR_ROOT_"
+            clear: bool = Field(default=False)
+            outer: Outer = Field(default_factory=Outer)
+
+            @field_validator("clear")
+            def clear_grandchild(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer.pool = None
+                return value
+
+        config = Root.load_from_dict({"OVR_ERRORS_POOL_SIZE": "4"})
+        assert config.outer.pool is not None
+
+        with pytest.raises(ValueError, match=r"nested section 'outer\.pool'.*NoneType"):
+            config.with_overrides({"clear": True, "outer": {"pool": {"size": 8}}})
+
+        assert config.outer.pool is not None
+        assert config.outer.pool.size == 4
+
+    @pytest.mark.parametrize("source_kind", ["staged", "fresh"])
+    def test_inactive_optional_grandchild_assigned_section_by_ancestor_hook_fails_structurally(
+        self, source_kind: str
+    ) -> None:
+        class Outer(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_ASSIGN_OUTER_"
+            pool: OptionalPool | None = Field(default=None)
+
+        class Root(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_OPT_ASSIGN_ROOT_"
+            assign: bool = Field(default=False)
+            other: OptionalPool = Field(default_factory=OptionalPool)
+            outer: Outer = Field(default_factory=Outer)
+
+            @field_validator("assign")
+            def assign_grandchild(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.outer.pool = (
+                        self.other if source_kind == "staged" else OptionalPool.load_from_dict({})
+                    )
+                return value
+
+        config = Root.load_from_dict({})
+        assert config.outer.pool is None
+
+        with pytest.raises(ValueError, match=r"nested section 'outer\.pool'.*replaced"):
+            config.with_overrides({"assign": True, "outer": {"pool": {"size": 8}}})
+
+        assert config.outer.pool is None
+        assert config.other.size == 4
+
 
 class TestLayeredLoadOverrides:
     """`load(overrides=...)` layers above the environment/dotfile cascade."""

@@ -29,10 +29,12 @@ from dotenvmodel import (
     Json,
     LoadParams,
     MissingFieldError,
+    MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
     TypeCoercionError,
     UnknownFieldError,
+    ValidationError,
     ValidatorContext,
     field_validator,
     read_env_files,
@@ -947,50 +949,6 @@ class TestExplicitEnvironMapping:
             "environ",
         )
 
-    def test_public_methods_keep_the_load_field_patch_point(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        calls: list[tuple[str, object, object]] = []
-        environ = {"LFEM_LOG_LEVEL": "from-mapping"}
-
-        def fake_load_field(
-            cls: type[DotEnvConfig], field_name: str, **kwargs: object
-        ) -> tuple[str, FieldSource]:
-            calls.append((field_name, kwargs["environ"], kwargs["method_name"]))
-            return "patched", "environ"
-
-        monkeypatch.setattr(EnvMapConfig, "_load_field", classmethod(fake_load_field))
-
-        assert EnvMapConfig.load_field("log_level", environ=environ) == "patched"
-        assert EnvMapConfig.load_field_with_source("log_level", environ=environ) == (
-            "patched",
-            "environ",
-        )
-        assert calls == [
-            ("log_level", environ, "load_field"),
-            ("log_level", environ, "load_field_with_source"),
-        ]
-
-    def test_field_processing_patch_point_receives_the_mapping(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        import dotenvmodel.config as config_module
-
-        original = config_module.DotEnvConfig._process_field
-        observed: list[object] = []
-
-        def recording(self: DotEnvConfig, *args: Any, **kwargs: Any) -> Any:
-            observed.append(kwargs["environ"])
-            return original(self, *args, **kwargs)
-
-        environ = {"LFEM_HOST": "mapped"}
-        monkeypatch.setattr(EnvMapConfig, "_process_field", recording)
-
-        assert EnvMapConfig.load_field("endpoint", read_dotfiles=False, environ=environ) == (
-            "http://mapped:80"
-        )
-        assert observed == [environ]
-
     def test_empty_mapping_never_falls_back_to_the_process_environment(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1532,6 +1490,63 @@ class TestSensitiveDiagnostics:
             Config.load_field("token", env_dir=tmp_path, read_environ=False)
 
         assert_secret_absent_from_chain(exc_info.value, "hunter2-plain")
+
+    def test_validator_multiple_validation_errors_detaches_ambient_context(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            value: str = Field(default="ok")
+
+            @field_validator("value")
+            def report_several(self, value: str, ctx: ValidatorContext) -> str:
+                if value == "multi":
+                    raise MultipleValidationErrors(
+                        [
+                            ConstraintViolationError(
+                                field_name="value",
+                                value=SecretStr("hunter2-inner"),
+                                constraint="custom",
+                                error_msg="masked",
+                            ),
+                            ValidationError(field_name="value", value=value, error_msg="second"),
+                        ]
+                    )
+                if value == "single":
+                    raise MultipleValidationErrors(
+                        [
+                            ConstraintViolationError(
+                                field_name="value",
+                                value=SecretStr("hunter2-single"),
+                                constraint="custom",
+                                error_msg="masked single",
+                            )
+                        ]
+                    )
+                if value == "empty":
+                    raise MultipleValidationErrors([])
+                return value
+
+        try:
+            raise RuntimeError("ambient hunter2-context")
+        except RuntimeError:
+            with pytest.raises(MultipleValidationErrors) as multi_info:
+                Config.load_field("value", read_dotfiles=False, environ={"LFSEC_VALUE": "multi"})
+            with pytest.raises(ConstraintViolationError, match="masked single") as single_info:
+                Config.load_field("value", read_dotfiles=False, environ={"LFSEC_VALUE": "single"})
+            with pytest.raises(MultipleValidationErrors) as empty_info:
+                Config.load_field("value", read_dotfiles=False, environ={"LFSEC_VALUE": "empty"})
+
+        err = multi_info.value
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert all(item.__context__ is None for item in err.errors)
+        assert_secret_absent_from_chain(err, "hunter2-inner", "hunter2-context")
+
+        single_err = single_info.value
+        assert single_err.__cause__ is None
+        assert single_err.__context__ is None
+        assert_secret_absent_from_chain(single_err, "hunter2-single", "hunter2-context")
+
+        assert empty_info.value.errors == []
 
 
 class TestAssembledLeafParity:

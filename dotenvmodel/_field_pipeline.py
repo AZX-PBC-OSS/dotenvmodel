@@ -1320,36 +1320,53 @@ def _load_fields(
     _raise_collected(instance.post_load())
 
 
-def _require_loaded_section_target(
+def _resolve_nested_override_target(
     parent: DotEnvConfig,
     field_name: str,
-    child: object,
     child_cls: type[DotEnvConfig],
     *,
-    path_prefix: str,
-) -> DotEnvConfig:
-    """Return the nested section *field_name* names, or reject the override target.
+    optional: bool,
+    section_path: str,
+    expected_children: Mapping[tuple[int, str], DotEnvConfig] | None = None,
+) -> DotEnvConfig | None:
+    """Resolve a nested override target, or return ``None`` for optional activation.
 
-    Shared by the structural preflight and the override walk, so a section a
-    hook deleted or replaced between the two is reported exactly like one that
-    was already unusable when `with_overrides()` was called.
+    Shared by the structural preflight and the override walk, so deleted,
+    replaced, unloaded, or hook-mutated sections are reported consistently at
+    every depth.
 
     Args:
         parent: The section instance the overridden field belongs to.
         field_name: The nested-section field the override targets.
-        child: The field's current value, read without ``__getattr__``.
         child_cls: The section class the field's annotation names.
-        path_prefix: Dotted path of the ancestors leading to *parent*.
+        optional: Whether the field's annotation permits ``None``.
+        section_path: Dotted field path to *field_name* from the root.
+        expected_children: Pre-hook ``(id(parent), field_name) -> child_clone``
+            bindings captured right after staging clones were built, or
+            ``None`` during preflight before cloning.
 
     Returns:
-        The loaded nested section to recurse into.
+        The loaded nested section to recurse into, or ``None`` when
+        *field_name* names an inactive optional section that should be
+        activated fresh.
 
     Raises:
-        ValueError: If the value is not a *child_cls* instance, or is one no
-            load has populated. The message names the value's type only, never
-            its contents, so a replaced sensitive value stays masked.
+        ValueError: If the value is not a loaded *child_cls* instance, or if
+            *expected_children* is supplied and the binding no longer refers
+            to the pre-hook staged clone. Messages name types only, never
+            contents, so a replaced sensitive value stays masked.
     """
-    section_path = f"{path_prefix}{field_name}"
+    child = _bound_field_value(parent, field_name)
+    if (
+        optional
+        and child is None
+        and field_name in vars(parent)
+        and (expected_children is None or expected_children.get((id(parent), field_name)) is None)
+    ):
+        # An explicit None binding on an initially inactive optional section
+        # activates a fresh instance. A deleted binding or an active section
+        # overwritten with None by a hook falls through to the structural error.
+        return None
     if not isinstance(child, child_cls):
         raise ValueError(
             f"cannot apply overrides to nested section {section_path!r} on "
@@ -1360,6 +1377,13 @@ def _require_loaded_section_target(
         raise ValueError(
             f"cannot apply overrides to nested section {section_path!r} on "
             f"{type(parent).__name__}: section is not loaded"
+        )
+    if expected_children is not None and child is not expected_children.get(
+        (id(parent), field_name)
+    ):
+        raise ValueError(
+            f"cannot apply overrides to nested section {section_path!r} on "
+            f"{type(parent).__name__}: section was replaced while applying overrides"
         )
     return child
 
@@ -1402,18 +1426,17 @@ def _validate_override_targets(
         if child_overrides is None:
             # Partitioning permits None only for an optional nested section.
             continue
-        child = _bound_field_value(instance, key)
-        if optional and child is None and key in vars(instance):
-            # An explicit None binding is an inactive optional section, which
-            # the walk materialises. A missing binding is a deleted target,
-            # not an inactive one, and must take the structural error path.
+        section_path = f"{_path_prefix}{key}"
+        loaded_child = _resolve_nested_override_target(
+            instance,
+            key,
+            child_cls,
+            optional=optional,
+            section_path=section_path,
+        )
+        if loaded_child is None:
             continue
-        loaded_child = _require_loaded_section_target(
-            instance, key, child, child_cls, path_prefix=_path_prefix
-        )
-        _validate_override_targets(
-            loaded_child, child_overrides, _path_prefix=f"{_path_prefix}{key}."
-        )
+        _validate_override_targets(loaded_child, child_overrides, _path_prefix=f"{section_path}.")
 
 
 def _apply_overrides(
@@ -1424,6 +1447,7 @@ def _apply_overrides(
     read_environ: bool,
     parent_policies: SectionPolicies | None,
     errors: list[ValidationError],
+    expected_children: Mapping[tuple[int, str], DotEnvConfig],
     is_root: bool = False,
     _path_prefix: str = "",
 ) -> bool:
@@ -1454,6 +1478,9 @@ def _apply_overrides(
         errors: The caller's shared failure list. Entries are appended in
             deterministic traversal order: leaves in mapping order, then each
             nested section depth first.
+        expected_children: Pre-hook ``(id(parent), field_name) -> child_clone``
+            bindings captured right after staging clones were built, enforced
+            before recursing into any nested section.
         is_root: Whether *instance* is the section `with_overrides()` was called
             on. The root runs `post_load()` even when no override changed
             anything, which is what `with_overrides({})` guarantees; a nested
@@ -1468,16 +1495,13 @@ def _apply_overrides(
     Raises:
         ValueError: If a key names no field of this section, or if a
             targeted nested section attribute was deleted, replaced with a
-            non-section object, or is unloaded.
+            non-section object, replaced with a different section, or is
+            unloaded.
         TypeError: If a nested section is overridden with a non-mapping.
     """
     cls = type(instance)
     fields = cls._fields
     leaf_keys, nested = partition_override_mapping(cls, overrides)
-    # Leaf hooks run before nested targets. Keep their original bindings so a
-    # hook cannot turn a replacement into activation or redirect recursion into
-    # another loaded section.
-    original_nested_values = {key: _bound_field_value(instance, key) for key in nested}
 
     policies = resolve_section_policies(cls, parent_policies)
     sources: dict[str, FieldSource] = dict(instance._field_sources or {})
@@ -1513,6 +1537,8 @@ def _apply_overrides(
             )
         except ValidationError as err:
             errors.append(err)
+        except MultipleValidationErrors as err:
+            errors.extend(err.errors)
         else:
             setattr(instance, key, processed.value)
             # Only a nested section container processes to a None source, and
@@ -1534,22 +1560,21 @@ def _apply_overrides(
         if section is None:  # pragma: no cover - invariant guaranteed by partitioning
             continue
         child_cls, optional = section
-        child = _bound_field_value(instance, key)
-        section_path = f"{_path_prefix}{key}"
         if child_overrides is None:
             # Partitioning permits None only for an optional nested section.
             setattr(instance, key, None)
             changed = True
             continue
-        if (
-            optional
-            and child is None
-            and key in vars(instance)
-            and original_nested_values[key] is None
-        ):
-            # Only a section that was inactive before this walk may activate.
-            # If an earlier leaf hook deleted or replaced the attribute, fall
-            # through to the structural check rather than silently recreating it.
+        section_path = f"{_path_prefix}{key}"
+        loaded_child = _resolve_nested_override_target(
+            instance,
+            key,
+            child_cls,
+            optional=optional,
+            section_path=section_path,
+            expected_children=expected_children,
+        )
+        if loaded_child is None:
             # Activating an inactive optional section materialises a fresh
             # loaded instance from its inherited policies, defaults, and
             # supplied overrides, without touching the source config. Its
@@ -1578,16 +1603,6 @@ def _apply_overrides(
                 setattr(instance, key, activated)
                 changed = True
             continue
-        # Re-checked per section, not only in the preflight: a leaf hook that
-        # already ran in this walk may have deleted or replaced this section.
-        loaded_child = _require_loaded_section_target(
-            instance, key, child, child_cls, path_prefix=_path_prefix
-        )
-        if loaded_child is not original_nested_values[key]:
-            raise ValueError(
-                f"cannot apply overrides to nested section {section_path!r} on "
-                f"{cls.__name__}: section was replaced while applying overrides"
-            )
         if _apply_overrides(
             loaded_child,
             child_overrides,
@@ -1595,6 +1610,7 @@ def _apply_overrides(
             read_environ=read_environ,
             parent_policies=policies,
             errors=errors,
+            expected_children=expected_children,
             _path_prefix=f"{section_path}.",
         ):
             changed = True

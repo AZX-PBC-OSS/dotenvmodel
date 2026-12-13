@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum, StrEnum
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 from urllib.parse import ParseResult
 from uuid import UUID
 
@@ -994,7 +994,7 @@ class TestSensitiveValues:
         config = _IndirectCycleRoot()
 
         with pytest.raises(TypeError, match="include_dsn_credentials must be bool, got str"):
-            config.iter_sensitive_values(include_dsn_credentials=cast(Any, "false"))
+            config.iter_sensitive_values(include_dsn_credentials="false")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Deliberately bad argument.
 
     def test_invalid_include_dsn_credentials_error_does_not_echo_the_value(self) -> None:
         class Config(DotEnvConfig):
