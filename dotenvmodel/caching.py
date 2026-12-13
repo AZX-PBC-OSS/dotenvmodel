@@ -43,8 +43,8 @@ Thread safety:
 
     Same-class operations from within that class's own in-flight load
     remain invalid: ``cached()`` cannot return an instance that does not
-    exist yet (the nested call would see a cold cache and recurse into
-    ``load()`` without bound), and ``reset_cached()`` /
+    exist yet (the nested call would see a cold or expired cache and recurse
+    into ``load()`` without bound), and ``reset_cached()`` /
     ``cached_override()`` / an isolation snapshot would be silently
     overwritten when the in-flight load installs its instance. A
     ``threading.local`` set tracks classes currently loading on each

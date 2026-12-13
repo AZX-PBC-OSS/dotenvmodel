@@ -1785,7 +1785,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         When to use:
             - In application code to obtain a single shared config instance
             - When you want lazy initialization that reads the environment only
-              on first access
+              when a cache is cold or expired
             - When you need thread-safe singleton initialization without
               hand-rolling your own lock
 
@@ -1852,7 +1852,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             RuntimeError: If `cached()` is called reentrantly for the same
                 class from within that class's own `load()` / `post_load()` /
                 field `validator` hooks. The internal lock is reentrant, so
-                the nested call would not deadlock — it would see a cold
+                the nested call would not deadlock — it would see a cold or expired
                 cache and recurse into `load()` without bound; it is rejected
                 instead. A circular cross-class hook chain (A's hook loads B,
                 B's hook loads A) collapses back onto the first class and
