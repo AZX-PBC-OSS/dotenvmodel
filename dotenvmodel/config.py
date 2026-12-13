@@ -1564,7 +1564,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `resolve_load_params(..., env_selector_var=cls.env_selector_var)`.
             dotenv_layer: Same as `load_field()` — pair with `params` via
                 `read_env_files(params=params)`; consumed verbatim.
-            environ: Same as `load_field()` — a value from the mapping reports
+            environ: Same as `load_field()`: a value from the mapping reports
                 `"environ"`, exactly as a process-environment value does.
             validate: Same as `load_field()`.
             require_explicit: Same as `load_field()` — guarantee the value does

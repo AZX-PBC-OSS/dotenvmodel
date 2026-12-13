@@ -1474,9 +1474,9 @@ def _apply_overrides(
     cls = type(instance)
     fields = cls._fields
     leaf_keys, nested = partition_override_mapping(cls, overrides)
-    # Leaf hooks run before nested targets. Keep the original optional-section
-    # state so a hook that replaces an active section with None cannot make the
-    # nested walk mistake that structural replacement for inactive activation.
+    # Leaf hooks run before nested targets. Keep their original bindings so a
+    # hook cannot turn a replacement into activation or redirect recursion into
+    # another loaded section.
     original_nested_values = {key: _bound_field_value(instance, key) for key in nested}
 
     policies = resolve_section_policies(cls, parent_policies)
@@ -1583,6 +1583,11 @@ def _apply_overrides(
         loaded_child = _require_loaded_section_target(
             instance, key, child, child_cls, path_prefix=_path_prefix
         )
+        if loaded_child is not original_nested_values[key]:
+            raise ValueError(
+                f"cannot apply overrides to nested section {section_path!r} on "
+                f"{cls.__name__}: section was replaced while applying overrides"
+            )
         if _apply_overrides(
             loaded_child,
             child_overrides,

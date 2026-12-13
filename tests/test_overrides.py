@@ -2357,6 +2357,27 @@ class TestErrorAggregation:
         assert config.pool is not None
         assert config.pool.size == 4
 
+    def test_section_replaced_with_loaded_section_by_an_earlier_hook_fails_structurally(
+        self,
+    ) -> None:
+        class MutatingRoot(DotEnvConfig):
+            env_prefix = "OVR_ERRORS_REPLACING_LOADED_"
+            replace: bool = Field(default=False)
+            section: ConstrainedSection = Field(default_factory=ConstrainedSection)
+
+            @field_validator("replace")
+            def replace_the_section(self, value: bool, ctx: ValidatorContext) -> bool:
+                if value:
+                    self.section = config.section
+                return value
+
+        config = MutatingRoot.load_from_dict({})
+
+        with pytest.raises(ValueError, match=r"nested section 'section'.*replaced"):
+            config.with_overrides({"replace": True, "section": {"port": 9000}})
+
+        assert config.section.port == 8080
+
     def test_section_deleted_by_an_earlier_override_hook_fails_structurally(self) -> None:
         class MutatingRoot(DotEnvConfig):
             env_prefix = "OVR_ERRORS_MUTATING_"
