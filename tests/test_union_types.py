@@ -30,7 +30,17 @@ from dotenvmodel.coercion import (
     matches_declared_member,
 )
 from dotenvmodel.exceptions import TypeCoercionError
-from dotenvmodel.types import HttpUrl, Json, SecretStr
+from dotenvmodel.fields import FieldInfo
+from dotenvmodel.types import HttpUrl, Json, PostgresDsn, RedisDsn, SecretStr
+
+
+def _declaring_config(field_type: Any, field_info: FieldInfo) -> type[DotEnvConfig]:
+    """Declare one field with *field_type* on a fresh config class."""
+    return type(
+        "Config",
+        (DotEnvConfig,),
+        {"__annotations__": {"value": field_type}, "value": field_info},
+    )
 
 
 def _type_form(field_type: object) -> TypeForm[Any]:
@@ -60,6 +70,7 @@ class _Priority(IntEnum):
 _NEVER_UUID = UUID("12345678-1234-5678-1234-567812345678")
 
 type _WorkerCount = int | Literal["auto"]
+type _OverlappingWorkerCount = int | Literal["1"]
 
 
 class TestUnionTypes:
@@ -137,6 +148,115 @@ class TestUnionTypes:
         assert config.name == "Alice"
         assert config.age == 30
         assert config.active is None
+
+
+class TestDisjointLiteralUnionDeclaration:
+    """A Literal-bearing union is rejected once, at class definition."""
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(int | Literal["1"], id="wire-overlap"),
+            pytest.param(bool | Literal["yes"], id="bool-wire-overlap"),
+            pytest.param(int | Literal[1], id="runtime-overlap"),
+            pytest.param(str | Literal["a"], id="str-scalar"),
+            pytest.param(Path | Literal["a"], id="path-scalar"),
+            pytest.param(SecretStr | Literal["a"], id="secret-scalar"),
+            pytest.param(HttpUrl | Literal["a"], id="dsn-scalar"),
+            pytest.param(list[int] | Literal["a"], id="list-scalar"),
+            pytest.param(int | float | Literal["a"], id="two-scalars"),
+            pytest.param(int | Literal[None], id="none-inside-literal"),
+            pytest.param(int | Literal["1"] | None, id="optional-overlap"),
+        ],
+    )
+    def test_a_union_the_loader_cannot_honour_fails_class_definition(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="Literal union that is not loadable"):
+            _declaring_config(field_type, Field())
+
+    def test_a_resolvable_alias_is_validated_like_the_annotation_it_stands_for(self) -> None:
+        with pytest.raises(TypeError, match="not loadable"):
+            _declaring_config(_OverlappingWorkerCount, Field())
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(list[int | Literal["1"]], id="list-element"),
+            pytest.param(dict[str, int | Literal["1"]], id="dict-value"),
+            pytest.param(list[int | Literal["1"]] | None, id="optional-list-element"),
+        ],
+    )
+    def test_a_union_nested_in_a_collection_is_also_rejected(self, field_type: Any) -> None:
+        with pytest.raises(TypeError, match="not loadable"):
+            _declaring_config(field_type, Field())
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(Json[int | Literal["1"]], id="json-payload"),
+            pytest.param(Callable[[int | Literal["1"]], None], id="callable-signature"),
+        ],
+    )
+    def test_opaque_payloads_keep_their_own_union_handling(self, field_type: Any) -> None:
+        """A Json payload or callable signature is not an external string field."""
+
+        assert _declaring_config(field_type, Field()).get_fields()["value"][0] == field_type
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            pytest.param(str | int, id="str-or-int"),
+            pytest.param(int | float, id="int-or-float"),
+            pytest.param(PostgresDsn | RedisDsn | None, id="multi-dsn"),
+        ],
+    )
+    def test_legacy_unions_without_a_literal_arm_stay_tolerated(self, field_type: Any) -> None:
+        """A union with no Literal arm keeps its existing load-time rejection."""
+
+        assert _declaring_config(field_type, Field(default=None)).get_fields()["value"][0] == (
+            field_type
+        )
+
+    def test_a_sensitive_declaration_never_renders_its_member_values(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _declaring_config(int | Literal[123456], Field(sensitive=True))
+
+        assert "123456" not in str(exc_info.value)
+        assert "<literal>" in str(exc_info.value)
+
+    def test_a_type_derived_sensitive_declaration_never_renders_member_values(self) -> None:
+        class Credential(Enum):
+            TOKEN = SecretStr("hunter2")
+
+        with pytest.raises(TypeError) as exc_info:
+            _declaring_config(int | Literal[Credential.TOKEN], Field())
+
+        assert "hunter2" not in str(exc_info.value)
+
+    def test_an_unresolvable_alias_defers_its_failure_to_load(self) -> None:
+        """There is no live type to analyse, so load owns the alias failure."""
+        alias_namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", alias_namespace)  # the cycle needs lazy alias source
+
+        config_cls = _declaring_config(alias_namespace["Loop"], Field())
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            config_cls.load_from_dict({})
+
+    def test_a_forward_reference_union_is_checked_after_resolution(self) -> None:
+        with pytest.raises(TypeError, match="not loadable"):
+
+            class Config(DotEnvConfig):
+                value: "int | Literal[123456]" = Field()
+
+    def test_an_unresolved_sensitive_union_does_not_render_literal_members(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _declaring_config("MissingScalar | Literal['hunter2-secret']", Field(sensitive=True))
+
+        message = str(exc_info.value)
+        assert "<sensitive>" in message
+        assert "hunter2-secret" not in message
+        assert isinstance(exc_info.value.__cause__, NameError)
+        assert "MissingScalar" in str(exc_info.value.__cause__)
 
 
 class TestDisjointLiteralUnionCoercion:
@@ -663,24 +783,6 @@ class TestDisjointLiteralUnionOverrideAdoption:
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 
-    def test_invalid_union_is_rejected_even_for_a_none_override(self) -> None:
-        class Config(DotEnvConfig):
-            value: int | Literal["1"] | None = Field(default=None)
-
-        config = Config.load_from_dict({})
-
-        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
-            config.with_overrides(value=None)
-
-    def test_empty_collection_override_does_not_hide_an_invalid_element_union(self) -> None:
-        class Config(DotEnvConfig):
-            items: list[int | Literal["1"]] = Field(default_factory=list)
-
-        config = Config.load_from_dict({})
-
-        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
-            config.with_overrides(items=[])
-
     @pytest.mark.parametrize("value", [True, 1.5], ids=["bool", "float"])
     def test_sensitive_union_override_error_is_masked(self, value: object) -> None:
         class Config(DotEnvConfig):
@@ -810,10 +912,3 @@ class TestDisjointLiteralUnionLoading:
             items: list[int | Literal["auto"]] = Field()
 
         assert Config.load_from_dict({"ITEMS": "1,auto,3"}).items == [1, "auto", 3]
-
-    def test_invalid_union_rejects_the_load(self) -> None:
-        class Config(DotEnvConfig):
-            value: int | Literal["1"] = Field()
-
-        with pytest.raises(TypeCoercionError, match="cannot be loaded unambiguously"):
-            Config.load_from_dict({"VALUE": "1"})

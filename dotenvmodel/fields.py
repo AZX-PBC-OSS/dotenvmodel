@@ -1536,12 +1536,13 @@ def Field(
             `$` text must survive byte-for-byte. Values from the process
             environment and `load_from_dict()` are never interpolated.
         finite: Whether to reject `NaN`, `+inf`, and `-inf` on this `float` or
-            `Decimal` field (including their `Optional` forms). `None` (default)
-            inherits the class-level `allow_non_finite` policy; `True` requires
-            a finite value; `False` accepts non-finite values. Declaring
+            `Decimal` field (including their `Optional` forms and disjoint
+            `Literal` unions with a `float`/`Decimal` scalar arm). `None`
+            (default) inherits the class-level `allow_non_finite` policy; `True`
+            requires a finite value; `False` accepts non-finite values. Declaring
             `finite=False` together with any `ge`/`le`/`gt`/`lt` bound raises
-            `ValueError`, and an explicit `finite` on any other field type
-            raises `TypeError` when the class is defined.
+            `ValueError`, and an explicit `finite` on an annotation without a
+            `float`/`Decimal` scalar arm raises `TypeError` when the class is defined.
         resolve_path: Whether to resolve Path values (expanduser + resolve).
             Default True. Set to False to keep paths raw.
         require_exists: Whether a Path field must point to an existing path.

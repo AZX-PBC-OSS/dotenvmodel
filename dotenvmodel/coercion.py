@@ -35,6 +35,7 @@ from dotenvmodel._declared_members import (
     _match_enum_member,
     _match_literal_members,
     _parse_bool_value,
+    declared_disjoint_union,
     flatten_literal_union,
     resolve_literal_union,
 )
@@ -192,7 +193,7 @@ def is_non_string_scalar_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
-    union = _disjoint_literal_union(resolved)
+    union = declared_disjoint_union(resolved)
     if union is not None:
         return is_non_string_scalar_type(union.scalar_type)
     unwrapped = unwrap_optional(resolved)
@@ -223,7 +224,7 @@ def is_date_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
-    union = _disjoint_literal_union(resolved)
+    union = declared_disjoint_union(resolved)
     if union is not None:
         return union.scalar_type is date
     return unwrap_optional(resolved) is date
@@ -252,7 +253,7 @@ def is_non_finite_capable_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
-    union = _disjoint_literal_union(resolved)
+    union = declared_disjoint_union(resolved)
     if union is not None:
         return union.scalar_type in (float, Decimal)
     origin = get_origin(resolved)
@@ -285,7 +286,7 @@ def is_literal_or_enum_type(field_type: TypeForm[Any]) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
-    union = _disjoint_literal_union(resolved)
+    union = declared_disjoint_union(resolved)
     if union is not None:
         return inspect.isclass(union.scalar_type) and issubclass(union.scalar_type, Enum)
     flattened = flatten_literal_union(resolved)
@@ -324,7 +325,7 @@ def matches_declared_member(field_type: TypeForm[Any], value: str) -> bool:
         resolved = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
         return False
-    union = _disjoint_literal_union(resolved)
+    union = declared_disjoint_union(resolved)
     if union is not None:
         if _match_literal_members(union.literal_values, value):
             return True
@@ -360,24 +361,10 @@ def is_disjoint_union_literal_value(value: Any, field_type: TypeForm[Any]) -> bo
     Returns:
         True when *value* is exactly one of the union's declared members
     """
-    union = _disjoint_literal_union(field_type)
+    union = declared_disjoint_union(field_type)
     return union is not None and any(
         type(value) is type(member) and value == member for member in union.literal_values
     )
-
-
-def _disjoint_literal_union(field_type: TypeForm[Any]) -> DisjointLiteralUnion | None:
-    """The valid disjoint literal union *field_type* declares, else ``None``.
-
-    Predicates are total: an invalid union is reported as "not this shape"
-    rather than raising, so a caller that asks a question about an annotation
-    never crashes before the load reports the real declaration error.
-    """
-    try:
-        union = resolve_literal_union(field_type)
-    except (TypeAliasResolutionError, InvalidLiteralUnionError):
-        return None
-    return union if isinstance(union, DisjointLiteralUnion) else None
 
 
 def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:

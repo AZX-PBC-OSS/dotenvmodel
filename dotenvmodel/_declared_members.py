@@ -35,6 +35,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._casefold import canonical_spelling, casefold_collision, plain_str_members
 from dotenvmodel._typing import resolve_type_aliases
+from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.types import contains_sensitive_type, parse_timedelta
 
 # Boolean spellings shared by plain ``bool`` coercion and ``Literal[True, False]``
@@ -122,6 +123,28 @@ def flatten_literal_union(field_type: TypeForm[Any]) -> FlattenedLiteralUnion | 
         return None
     values = _flatten_unique(literal_arms)
     return FlattenedLiteralUnion(values, optional) if values else None
+
+
+def declared_disjoint_union(field_type: TypeForm[Any]) -> DisjointLiteralUnion | None:
+    """Normalise *field_type* to its disjoint literal union, or ``None``.
+
+    Total by design: an annotation outside the grammar, and one whose aliases
+    cannot be expanded, both answer "not a disjoint literal union" instead of
+    raising. Callers ask this to decide how to treat a declaration or a value;
+    the path that owns the declaration defect reports it with its own error
+    type (``TypeError`` at class definition, ``TypeCoercionError`` at load).
+
+    Args:
+        field_type: The field's type annotation
+
+    Returns:
+        The normalised union, or ``None`` for any other annotation
+    """
+    try:
+        union = resolve_literal_union(field_type)
+    except (TypeAliasResolutionError, InvalidLiteralUnionError):
+        return None
+    return union if isinstance(union, DisjointLiteralUnion) else None
 
 
 def resolve_literal_union(

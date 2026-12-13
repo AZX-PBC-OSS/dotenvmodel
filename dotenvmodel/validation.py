@@ -11,6 +11,7 @@ from typing_extensions import TypeForm
 
 from dotenvmodel._casefold import canonical_spelling, plain_str_members
 from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel.coercion import is_disjoint_union_literal_value
 from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import BoundValue, FieldInfo, _format_bound
 from dotenvmodel.types import (
@@ -79,6 +80,14 @@ def validate_field(
         - Collection size: `min_items`, `max_items` (for list, set, tuple, dict)
         - UUID version: `uuid_version` (for UUID)
 
+    A value that is one of a `Literal | Scalar` union's declared sentinel
+    members skips every check above that describes a runtime value shape
+    (`finite`, bounds, string constraints, collection size, `uuid_version`): a
+    sentinel is a declared constant, not a value those constraints describe.
+    `choices` is still enforced for both arms, and any value that is not a
+    declared sentinel — including a wrong-type default — runs the full scalar
+    validation, so a mismatched default fails closed.
+
     Args:
         field_name: Name of the field being validated (for error messages)
         value: Value to validate (already type-coerced)
@@ -105,32 +114,14 @@ def validate_field(
 
     reported = _reported_value(value, field_info, sensitive=sensitive, field_type=field_type)
 
-    # Finiteness policy (class allow_non_finite / Field(finite=...)) applies
-    # independently of any declared bound; the bound path below enforces it
-    # again for a bounded numeric field so 1.x behaviour is unchanged.
-    _validate_finite(field_name, value, field_info, env_var_name, report_value=reported)
+    # A declared sentinel of a ``Literal | Scalar`` union is a constant the
+    # author wrote, not a value of the scalar arm's shape: a numeric or string
+    # constraint describes the arm, and applying it to the sentinel would
+    # reject the declaration itself. Any other value takes the full path.
+    if field_type is None or not is_disjoint_union_literal_value(value, field_type):
+        _validate_typed_constraints(field_name, value, field_info, env_var_name, reported)
 
-    # Bound validation (ge, le, gt, lt) runs for every value: a numeric value
-    # is also checked for finiteness, and a value whose type contradicts the
-    # declared bounds fails closed instead of silently skipping them.
-    _validate_bounds(field_name, value, field_info, env_var_name, report_value=reported)
-
-    # String validation (including SecretStr)
-    if isinstance(value, str):
-        _validate_string(field_name, value, field_info, env_var_name, report_value=reported)
-    elif isinstance(value, SecretStr):
-        # Check the plaintext for length/regex, but report the masked SecretStr.
-        # No plaintext-bearing exception is ever constructed, so nothing can
-        # leak via the exception chain (__cause__/__context__).
-        _validate_string(
-            field_name,
-            value.get_secret_value(),
-            field_info,
-            env_var_name,
-            report_value=reported,
-        )
-
-    # Choice validation (works for any type)
+    # Choice validation (works for any type, and for both union arms)
     if field_info.choices is not None:
         _validate_choices(
             field_name,
@@ -142,15 +133,65 @@ def validate_field(
             field_type=field_type,
         )
 
+
+def _validate_typed_constraints(
+    field_name: str,
+    value: Any,
+    field_info: FieldInfo,
+    env_var_name: str,
+    report_value: object,
+) -> None:
+    """Validate the constraints that describe the value's own runtime shape.
+
+    Finiteness and bounds describe a numeric or temporal value, length/regex
+    constraints describe a string, and collection size and `uuid_version`
+    describe those shapes. `validate_field` runs this only for a value that is
+    not a declared sentinel of the field's `Literal | Scalar` union; `choices`
+    is checked separately so it applies to both arms.
+
+    Args:
+        field_name: Name of the field being validated (for error messages)
+        value: Value to validate (already type-coerced)
+        field_info: Field metadata containing validation constraints
+        env_var_name: Name of the environment variable (for error messages)
+        report_value: The value to expose in a raised error
+    """
+    # Finiteness policy (class allow_non_finite / Field(finite=...)) applies
+    # independently of any declared bound; the bound path below enforces it
+    # again for a bounded numeric field so 1.x behaviour is unchanged.
+    _validate_finite(field_name, value, field_info, env_var_name, report_value=report_value)
+
+    # Bound validation (ge, le, gt, lt) runs for every value: a numeric value
+    # is also checked for finiteness, and a value whose type contradicts the
+    # declared bounds fails closed instead of silently skipping them.
+    _validate_bounds(field_name, value, field_info, env_var_name, report_value=report_value)
+
+    # String validation (including SecretStr)
+    if isinstance(value, str):
+        _validate_string(field_name, value, field_info, env_var_name, report_value=report_value)
+    elif isinstance(value, SecretStr):
+        # Check the plaintext for length/regex, but report the masked SecretStr.
+        # No plaintext-bearing exception is ever constructed, so nothing can
+        # leak via the exception chain (__cause__/__context__).
+        _validate_string(
+            field_name,
+            value.get_secret_value(),
+            field_info,
+            env_var_name,
+            report_value=report_value,
+        )
+
     # Collection size validation (for list, set, tuple, dict)
     if isinstance(value, (list, set, tuple, dict)):
         _validate_collection_size(
-            field_name, value, field_info, env_var_name, report_value=reported
+            field_name, value, field_info, env_var_name, report_value=report_value
         )
 
     # UUID version validation
     if isinstance(value, UUID):
-        _validate_uuid_version(field_name, value, field_info, env_var_name, report_value=reported)
+        _validate_uuid_version(
+            field_name, value, field_info, env_var_name, report_value=report_value
+        )
 
 
 def _is_non_finite(value: int | float | Decimal) -> bool:

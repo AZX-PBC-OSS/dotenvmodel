@@ -25,11 +25,23 @@ from typing import (
     get_origin,
     get_type_hints,
 )
+from uuid import UUID
 
 from dotenvmodel._casefold import casefold_collision, plain_str_members
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases, unwrap_optional
-from dotenvmodel.coercion import _is_unusable_json, contains_path_type, is_non_finite_capable_type
+from dotenvmodel.coercion import (
+    DisjointLiteralUnion,
+    InvalidLiteralUnionError,
+    _declared_type_name,
+    _is_unusable_json,
+    contains_path_type,
+    declared_disjoint_union,
+    flatten_literal_union,
+    is_non_finite_capable_type,
+    is_string_like_type,
+    resolve_literal_union,
+)
 from dotenvmodel.exceptions import TypeAliasResolutionError
 from dotenvmodel.fields import (
     _MISSING,
@@ -279,6 +291,49 @@ _BOUND_FAMILY_FIELD_TYPES: Final[Mapping[str, str]] = {
 }
 
 
+def _reject_invalid_literal_unions(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition for a ``Literal``-bearing union no load can honour.
+
+    A ``Literal | Scalar`` union is loadable only when its arms share no
+    external value: otherwise an environment string could silently become a
+    sentinel or a scalar depending on declaration order. The verdict — allowed
+    scalar families and members, runtime-value overlap, and external-spelling
+    overlap — is the analysis the loader itself runs, so class definition and
+    load cannot disagree. A union with no ``Literal`` arm keeps its existing
+    tolerance and is reported at load time instead.
+
+    Runs before every other field guard, so the annotations those guards see
+    are known to be loadable in shape. An alias that cannot be expanded is
+    skipped: class definition has no live type to judge and load reports the
+    problem.
+
+    Raises:
+        TypeError: If a field declares a ``Literal`` union that cannot be
+            resolved unambiguously. A sensitive declaration never renders its
+            member values.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to analyse.
+            continue
+        sensitive = field_info.sensitive or contains_sensitive_type(resolved_type)
+        try:
+            resolve_literal_union(resolved_type, sensitive=sensitive)
+        except InvalidLiteralUnionError as exc:
+            raise TypeError(
+                f"{class_name}.{field_name} declares a Literal union that is not loadable: {exc}"
+            ) from exc
+
+
 def _field_bound_family(field_type: Any) -> str | None:
     """The bound family an alias-resolved field annotation can carry.
 
@@ -289,7 +344,9 @@ def _field_bound_family(field_type: Any) -> str | None:
     runtime family's bounds — an `IntEnum` field, an integer `Literal`, or a
     numeric scalar `Json[T]`, for example, is bounded numerically. `datetime`
     is checked before `date` because a timestamp is also a date; a type outside
-    these families (`str`, a collection, a nested section) returns None.
+    these families (`str`, a collection, a nested section) returns None. A
+    ``DisjointLiteralUnion`` inherits the family of its scalar arm: its
+    sentinels are not bounded values, and the values that arm loads are.
     """
     resolved = unwrap_optional(field_type)
     json_inner = _json_inner_type(resolved)
@@ -297,10 +354,16 @@ def _field_bound_family(field_type: Any) -> str | None:
         # JSON decoding produces Python numeric values for a numeric declared
         # payload, and those values received numeric bounds before this check.
         # It never produces datetime/date/timedelta objects, so temporal bounds
-        # remain invalid on Json annotations.
-        if json_inner is None:
+        # remain invalid on Json annotations. A ``Literal | Scalar`` payload is
+        # opaque to the disjoint-union grammar (coercion never analyses a JSON
+        # payload), so its arms are not classified here: a bound accepted for
+        # one arm would fail validation on the other.
+        if json_inner is None or declared_disjoint_union(json_inner) is not None:
             return None
         return "numeric" if _field_bound_family(json_inner) == "numeric" else None
+    union = declared_disjoint_union(resolved)
+    if union is not None:
+        return _field_bound_family(union.scalar_type)
     if get_origin(resolved) is Literal:
         # Literal members are runtime values, so classify them with the same
         # helper as declared bounds. This covers numeric members and temporal
@@ -375,12 +438,27 @@ def _reject_mismatched_bound_families(
             )
             if bound is not None
         )
-        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
         raise TypeError(
             f"{class_name}.{field_name} declares {declared_bounds}, but its type "
             f"{rendered_type} cannot carry {family} bounds (which require "
             f"{_BOUND_FAMILY_FIELD_TYPES[family]} fields)"
         )
+
+
+def _render_declared_type(field_type: Any, resolved_type: Any, field_info: FieldInfo) -> str:
+    """Render a declaration error's field type without echoing authored values.
+
+    ``Literal`` members are data the author wrote, and on a sensitive field
+    they are secret like any other value. A typing form renders value-free, but
+    a runtime generic such as ``Json[...]`` has no typing origin and reaches
+    its parameters through ``str()``, so its members cannot be redacted one by
+    one. A sensitive declaration is therefore masked as a whole — the same
+    contract ``_reject_path_options_on_non_path_types`` already applies.
+    """
+    if field_info.sensitive or contains_sensitive_type(resolved_type):
+        return "<sensitive>"
+    return _declared_type_name(field_type)
 
 
 def _is_enum_field(field_type: Any) -> bool:
@@ -400,11 +478,20 @@ def _casefoldable_members(field_type: Any, field_info: FieldInfo) -> tuple[str, 
 
     A plain ``str`` field takes its spellings from ``choices``; a
     ``Literal[...]`` field from its plain-string members (including mixed forms
-    such as ``Literal[1, "auto"]``). Every other annotation has nothing a
-    casefolded match could return a canonical spelling for. The annotation is
-    alias-resolved by the caller; ``Optional[...]`` is unwrapped here.
+    such as ``Literal[1, "auto"]``); a ``Literal``-bearing union — disjoint
+    (``int | Literal["auto"]``) or flattened (``Literal["a"] | Literal["b"]``)
+    — from the plain-string members of all its ``Literal`` arms. Every other
+    annotation has nothing a casefolded match could return a canonical spelling
+    for. The annotation is alias-resolved by the caller; ``Optional[...]`` is
+    unwrapped here.
     """
     unwrapped = unwrap_optional(field_type)
+    union = declared_disjoint_union(unwrapped)
+    if union is not None:
+        return plain_str_members(union.literal_values)
+    flattened = flatten_literal_union(unwrapped)
+    if flattened is not None:
+        return plain_str_members(flattened.literal_values)
     if get_origin(unwrapped) is Literal:
         return plain_str_members(get_args(unwrapped))
     if unwrapped is str and field_info.choices is not None:
@@ -428,23 +515,31 @@ def _reject_unsupported_case_insensitive_fields(
 
     Case-insensitive matching normalizes a plain-string input to one declared
     spelling, so the flag is only meaningful for a plain ``str`` field with
-    ``choices`` or a ``Literal[...]`` carrying at least one plain-string
-    member. Declaring it on a sensitive type (``SecretStr``, a DSN, a
-    collection holding either), on an ``Enum``, or on a field with no
-    plain-string member to match would silently never apply, so the
-    declaration fails at class definition instead. Runs after forward
-    references resolve and PEP 695 aliases are expanded, so the annotation
-    checked is the live type ``load()`` uses; inherited fields were already
-    checked against the annotation they were declared with.
+    ``choices`` or a ``Literal``-bearing field carrying at least one
+    plain-string member. Declaring it on a sensitive type (``SecretStr``, a DSN,
+    a collection holding either), on an ``Enum``, or on a field with no
+    plain-string member to match would silently never apply, so the declaration
+    fails at class definition instead. Runs after forward references resolve and
+    PEP 695 aliases are expanded, so the annotation checked is the live type
+    ``load()`` uses; inherited fields were already checked against the
+    annotation they were declared with.
 
     ``choices`` collisions are rejected at ``Field()`` construction, where no
     annotation is available; ``Literal[...]`` collisions need the resolved
     annotation, so they are rejected here. Sensitive member values are
     redacted before they can reach the error text.
 
+    A case-insensitive declaration is also the only way the two arms of a
+    ``Literal | Scalar`` union can start colliding: casefolding widens the
+    spellings the field accepts, so a sentinel can fold onto an ``Enum``
+    member's value or name. The union analysis is re-run with the field's
+    case-insensitive matching to reject that at class definition rather than
+    leaving an ambiguous load.
+
     Raises:
         TypeError: If ``case_sensitive=False`` is declared where a
-            case-insensitive match cannot apply.
+            case-insensitive match cannot apply, or where it makes the union's
+            arms indistinguishable.
         ValueError: If two plain-string ``Literal`` members collide under
             ``str.casefold()``.
     """
@@ -457,11 +552,11 @@ def _reject_unsupported_case_insensitive_fields(
             # Class definition tolerates an alias it cannot expand and load
             # reports the real problem; there is no live type to judge.
             continue
-        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
         if contains_sensitive_type(resolved_type):
             raise TypeError(
-                f"{class_name}.{field_name} declares case_sensitive=False, but its type "
-                f"{rendered_type} is sensitive and always matches exactly; "
+                f"{class_name}.{field_name} declares case_sensitive=False, but its "
+                "declared type is sensitive and always matches exactly; "
                 "case-insensitive matching applies to plain str choices and Literal "
                 "string members"
             )
@@ -490,6 +585,15 @@ def _reject_unsupported_case_insensitive_fields(
                 f"Literal members {first!r} and {second!r} have the same casefolded "
                 "spelling"
             )
+        union = declared_disjoint_union(resolved_type)
+        if union is not None:
+            sensitive = field_info.sensitive or contains_sensitive_type(resolved_type)
+            try:
+                resolve_literal_union(resolved_type, case_sensitive=False, sensitive=sensitive)
+            except InvalidLiteralUnionError as exc:
+                raise TypeError(
+                    f"{class_name}.{field_name} declares case_sensitive=False, but {exc}"
+                ) from exc
 
 
 def _reject_finite_on_unsupported_types(
@@ -499,9 +603,10 @@ def _reject_finite_on_unsupported_types(
 ) -> None:
     """Fail class definition when explicit `Field(finite=...)` is declared on an unsupported type.
 
-    Explicit per-field `Field(finite=True/False)` is limited to direct `float`,
-    `Decimal`, and their `Optional` forms (after forward-reference and PEP 695
-    alias resolution). Other annotations — `int`, `str`, collections, `Json[T]`,
+    Explicit per-field `Field(finite=True/False)` is limited to `float`,
+    `Decimal`, their `Optional` forms, and disjoint literal unions with one of
+    those scalar arms (after forward-reference and PEP 695 alias resolution).
+    Other annotations — `int`, `str`, collections, `Json[T]`,
     temporal scalars, and nested sections — cannot carry an explicit `finite`
     override. Class-level `allow_non_finite = False` still validates any decoded
     `float`/`Decimal` root value at runtime (including a scalar root produced by
@@ -510,24 +615,26 @@ def _reject_finite_on_unsupported_types(
 
     Raises:
         TypeError: If a field declares explicit `Field(finite=...)` on an
-            annotation other than `float`, `Decimal`, or their `Optional` forms.
+            annotation other than `float`, `Decimal`, their `Optional` forms,
+            or a disjoint literal union with a `float`/`Decimal` scalar arm.
     """
     for field_name, (field_type, field_info) in fields.items():
         if field_name not in own_fields or field_info.finite is None:
             continue
         try:
-            resolve_type_aliases(field_type)
+            resolved_type = resolve_type_aliases(field_type)
         except TypeAliasResolutionError:
             # Class definition tolerates an alias it cannot expand and load
             # reports the real problem; there is no live type to judge.
             continue
         if is_non_finite_capable_type(field_type):
             continue
-        rendered_type = field_type.__name__ if inspect.isclass(field_type) else str(field_type)
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
         raise TypeError(
             f"{class_name}.{field_name} declares finite={field_info.finite!r}, which is "
             f"not supported for type {rendered_type}; explicit Field(finite=...) applies "
-            "only to float, Decimal, and their Optional forms"
+            "only to float, Decimal, and their Optional forms, and to disjoint Literal "
+            "unions with a float or Decimal scalar arm"
         )
 
 
@@ -545,9 +652,10 @@ def _reject_path_options_on_non_path_types(
     the loader uses to decide which annotations it finalizes. Runs after
     forward references resolve, so the annotation checked is the live type
     ``load()`` uses; inherited fields were already checked against the
-    annotation they were declared with. The original path options
-    (``resolve_path``, ``require_exists``) predate this rule and stay
-    declaration-compatible on every type.
+    annotation they were declared with. Legacy ``resolve_path`` stays
+    declaration-compatible on every type. ``require_exists`` remains compatible
+    with ordinary non-Path annotations, but the disjoint-union guard below
+    rejects it where neither arm can carry a Path check.
 
     Raises:
         TypeError: If a field declares one of those options on an annotation
@@ -581,15 +689,115 @@ def _reject_path_options_on_non_path_types(
         # An annotation can carry Literal values, including through a runtime
         # Json[...] class name. Never stringify one on a sensitive field: those
         # values are declaration data, but they are still secrets to redact.
-        rendered_type = (
-            "<sensitive>"
-            if field_info.sensitive or contains_sensitive_type(resolved_type)
-            else (field_type.__name__ if inspect.isclass(field_type) else str(field_type))
-        )
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
         raise TypeError(
             f"{class_name}.{field_name} declares {declared}, but its type "
             f"{rendered_type} is not a supported Path-containing annotation; "
             "these options apply only to Path, Optional[Path], and collections of Path"
+        )
+
+
+# The string constraints whose meaning depends on the value being a string.
+_STRING_CONSTRAINT_OPTIONS: Final[tuple[str, ...]] = (
+    "min_length",
+    "max_length",
+    "regex",
+    "starts_with",
+    "ends_with",
+)
+
+
+def _literal_union_constraint_conflicts(
+    union: DisjointLiteralUnion, field_info: FieldInfo
+) -> list[tuple[str, str]]:
+    """The declared constraints *union* cannot carry, as ``(declaration, reason)``.
+
+    A disjoint union loads two kinds of value: a declared sentinel, and a value
+    from the scalar arm. Runtime validation skips scalar-only checks on a
+    sentinel, so only a constraint that describes the scalar arm's shape
+    constrains the values that arm loads. Everything listed here describes a
+    shape neither arm has: a string constraint on a non-string arm governs
+    neither the sentinels nor the scalar values, while a collection size, a UUID
+    version on another scalar, and ``require_exists`` likewise apply to neither.
+    """
+    scalar_type = union.scalar_type
+    conflicts: list[tuple[str, str]] = []
+    if not is_string_like_type(scalar_type):
+        for option in _STRING_CONSTRAINT_OPTIONS:
+            value = getattr(field_info, option)
+            if value is not None:
+                conflicts.append(
+                    (
+                        f"{option}={value!r}",
+                        "string constraints apply only to a str-like scalar arm",
+                    )
+                )
+    for option in ("min_items", "max_items"):
+        value = getattr(field_info, option)
+        if value is not None:
+            conflicts.append(
+                (
+                    f"{option}={value}",
+                    "collection constraints apply only to collection fields",
+                )
+            )
+    if field_info.uuid_version is not None and scalar_type is not UUID:
+        conflicts.append(
+            (
+                f"uuid_version={field_info.uuid_version}",
+                "uuid_version applies only to a UUID scalar arm",
+            )
+        )
+    if field_info.require_exists:
+        conflicts.append(("require_exists=True", "require_exists applies only to Path fields"))
+    return conflicts
+
+
+def _reject_incompatible_literal_union_constraints(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when a constraint cannot apply to a union's arms.
+
+    A ``Literal | Scalar`` field holds either a declared sentinel or a value
+    from the scalar arm, and runtime validation skips scalar-only checks on a
+    sentinel by design. A constraint describing a shape neither arm has
+    therefore cannot govern the values the field holds: a string constraint on
+    a non-string arm governs neither sentinels nor scalar values, while a
+    collection size, a UUID version on a non-UUID arm, and ``require_exists``
+    would never apply at all. Rejecting the declaration at class definition
+    keeps the constraint contract and the loaded values aligned.
+
+    Bounds and ``finite`` are handled by their own guards, which already follow
+    the scalar arm. Inherited fields were checked against the annotation they
+    were declared with; an alias that cannot be expanded is left to load.
+
+    Raises:
+        TypeError: If a field declares a string, collection, ``uuid_version``,
+            or ``require_exists`` constraint its union's arms cannot carry.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        union = declared_disjoint_union(resolved_type)
+        if union is None:
+            continue
+        conflicts = _literal_union_constraint_conflicts(union, field_info)
+        if not conflicts:
+            continue
+        declaration, reason = conflicts[0]
+        raise TypeError(
+            f"{class_name}.{field_name} declares {declaration}, but its type "
+            f"{_render_declared_type(field_type, resolved_type, field_info)} is a "
+            f"disjoint Literal union whose {_declared_type_name(union.scalar_type)} arm "
+            f"cannot carry it; {reason}"
         )
 
 
@@ -881,16 +1089,17 @@ def _resolve_own_field_hints(
                 "__type_params__": getattr(cls, "__type_params__", ()),
             },
         )
+        field_info = cls._fields[field_name][1]
         try:
             hints = get_type_hints(holder, globalns=module_globals, localns=effective_localns)
         except (NameError, AttributeError, SyntaxError, TypeError) as exc:
+            rendered_annotation = "<sensitive>" if field_info.sensitive else repr(annotation)
             raise TypeError(
-                f"cannot resolve annotation {annotation!r} for {cls.__name__}.{field_name}; "
+                f"cannot resolve annotation {rendered_annotation} for {cls.__name__}.{field_name}; "
                 "ensure the type is importable at runtime rather than only under "
                 "TYPE_CHECKING"
             ) from exc
         resolved = hints[field_name]
-        field_info = cls._fields[field_name][1]
         _apply_optional_default(field_info, resolved)
         cls._fields[field_name] = (resolved, field_info)
 
@@ -1050,8 +1259,10 @@ class ConfigMeta(type):
     inherits fields from parent classes, skips `ClassVar` class state, handles
     Optional defaults, resolves forward-reference annotations once per
     field, failing class creation when a field's type is unavailable at
-    runtime, and rejects a `ge`/`le`/`gt`/`lt` bound whose value family the
-    field's resolved type cannot constrain.
+    runtime, rejects a `Literal | Scalar` union the loader cannot resolve
+    unambiguously, and rejects a declared constraint — a `ge`/`le`/`gt`/`lt`
+    bound, `finite`, `case_sensitive=False`, a Path option, or a value-shape
+    constraint — that the field's resolved type cannot carry.
     """
 
     # Declared here so classes using this metaclass expose these attributes to
@@ -1189,9 +1400,11 @@ class ConfigMeta(type):
                 )
 
         _resolve_own_field_hints(cls, own_fields, module_globals, localns)
+        _reject_invalid_literal_unions(name, fields, own_fields)
         _reject_mismatched_bound_families(name, fields, own_fields)
         _reject_finite_on_unsupported_types(name, fields, own_fields)
         _reject_unsupported_case_insensitive_fields(name, fields, own_fields)
         _reject_path_options_on_non_path_types(name, fields, own_fields)
+        _reject_incompatible_literal_union_constraints(name, fields, own_fields)
 
         return cls
