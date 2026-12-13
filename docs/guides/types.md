@@ -479,6 +479,33 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     constructed. Multi-host endpoints, Unix socket query endpoints, `str(dsn)`,
     and password redaction behave exactly as for a plain PostgreSQL scheme.
 
+    The implicit `postgresql+<driver>` grammar is controlled by the class knob
+    `allow_driver`, a `bool` that defaults to `True`. An explicit
+    `allowed_schemes` entry is always accepted, so `allow_driver = False`
+    restricts a subclass to its explicit allowlist (by default the two libpq
+    schemes), and pairing it with one driver entry pins that driver:
+
+    ```python
+    from typing import ClassVar
+
+    from dotenvmodel import PostgresDsn
+
+
+    class LibpqDsn(PostgresDsn):
+        # Plain postgresql:// and postgres:// only.
+        allow_driver: ClassVar[bool] = False
+
+
+    class AsyncpgDsn(PostgresDsn):
+        # Only postgresql+asyncpg:// is accepted.
+        allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql+asyncpg",)
+        allow_driver: ClassVar[bool] = False
+    ```
+
+    `allow_driver` must be a real `bool`: `1`, `0`, `"false"`, and `None`
+    raise `TypeError` naming only the type, both when the subclass is defined
+    and, for a later attribute assignment, when the next DSN is constructed.
+
     libpq's comma-separated multi-host form is accepted too, including IPv6
     literals. Every endpoint is validated when the DSN is constructed, `hosts`
     exposes all of them, and `host`/`port` report the primary (first) one:
@@ -500,6 +527,8 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     `urllib.parse.ParseResult`, whose `.port` is single-host-oriented and on a
     multi-host DSN can raise, return `None`, or report another endpoint's port;
     `.hostname` can likewise be the combined host list. Use `hosts` for endpoints.
+    A `;` in a libpq host is data, matching `PQconninfoParse`, so
+    `postgresql://host;params/db` reports the host `host;params`.
 
     libpq's URI query parameters are accepted too: `host=` supplies Unix socket
     directories or TCP hosts, `hostaddr=` IP addresses, and `port=` ports, each
@@ -554,7 +583,9 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     ```
 
 !!! info "Available properties"
-    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters — and `driver`, the SQLAlchemy driver name or `None`.
+    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `fragment`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts`, the ordered `(host, port)` pairs of every endpoint resolved from the authority and any libpq query parameters, plus `driver`, the SQLAlchemy driver name or `None`.
+
+    `fragment` is the raw text after the first `#`, without the `#` itself and without percent-decoding, so `https://host/path#section%201` reads as `section%201`. It is `""` when the URL has no fragment or ends with a bare `#`.
 
     `query_params` is a read-only mapping of the decoded query string: percent escapes are decoded, `+` reads as a space, repeated keys collect into a tuple, and blank values are kept. `?pool=5&tag=a&tag=b` becomes `{"pool": ("5",), "tag": ("a", "b")}`, and neither the mapping nor its tuples can be mutated. A parameter without `=` such as `?flag` is kept with an empty value. For `PostgresDsn`, connection endpoints are resolved per libpq in `hosts` rather than through this generic view.
 
@@ -562,10 +593,14 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     `password` distinguishes an absent password (`None`, e.g. `postgresql://user@localhost/db`) from an explicitly empty one (`""`, e.g. `postgresql://user:@localhost/db`), mirroring `urllib.parse`. An empty password is not a secret: it never appears in `iter_sensitive_values()` and `redact_url_password()` leaves `user:@host` unmasked rather than fabricating `***`.
 
+    `username`, `password`, and the `PostgresDsn.database` name are percent-decoded with `urllib.parse.unquote`: `%40` reads as `@`, `+` stays literal (it only means space in form encoding), double escapes decode once (`%2540` reads as `%40`), malformed escapes such as `%ZZ` are kept as-is, and valid hex escapes representing invalid UTF-8 bytes such as `%FF` are replaced with `U+FFFD` under `urllib.parse.unquote`. `username` likewise distinguishes an absent username (`None`) from an explicitly empty one (`""`, e.g. `postgresql://:@localhost/db`). The wire-level forms are untouched: `.parsed.username` and `str(dsn)` keep the raw percent-encoded form, while `repr(dsn)` preserves that encoding and masks the password. `PostgresDsn.database` strips the leading `/` from the path before decoding, so `postgresql://host/%2Fslashdb` reads as `/slashdb`.
+
+    `.parsed` is the raw `urllib.parse.ParseResult`. `urllib.parse` treats a `;` in the last path segment as that segment's parameters for `http`, `https`, and the other schemes in `urllib.parse.uses_params`, so for those `.parsed.params` holds the parameters while `.path` stops at the segment: `https://host/v1;a=1` has `.path == "/v1"` and `.parsed.params == "a=1"`. A trailing bare `;` leaves `.parsed.params` empty and is dropped from `.path` as well. For every other scheme, `;` stays in `.path` and `.parsed.params` is `""`. `BaseDsn` exposes no `params` property of its own; read `.parsed.params` when that view matters.
+
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
-    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`). They do not read query endpoint parameters, so `http:///path?host=example.com` and `redis:///0?host=localhost` are rejected as hostless.
+    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. A literal `;` in the host and port segment is rejected as well (`http://host;params`, `http://host;other:80`, `http://host:80;other`), because a driver or intermediary can read it as an extra endpoint or parameter. `;` remains legal in the userinfo, path, query, and fragment (`http://u:p;w@host/v1;a=1?q=a;b#f;g`), and the percent-encoded `%3B` remains a valid host character. `PostgresDsn` is the exception: libpq reads `;` in a host as data, so it keeps accepting `postgresql://host;params/db`, and only a `;` in the port position is an invalid port. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`). They do not read query endpoint parameters, so `http:///path?host=example.com` and `redis:///0?host=localhost` are rejected as hostless.
 
     All DSN types reject surrounding whitespace (ASCII or Unicode) and ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw value before parsing: stdlib parsing silently strips some of them while the string passed to a driver or HTTP client keeps them. A `scheme://` authority also rejects any whitespace in its host and port segment (`http://exa mple.test`, `http://example.test: 80`), while spaces inside userinfo (such as a password, e.g. `http://user:my pass@example.test`) remain accepted. If environment variables or secret-manager values may contain leading or trailing whitespace, opt into trimming before DSN validation with `Field(strip=True)` or `strip_strings = True` (see [String Stripping](fields.md#string-stripping)).
 
@@ -578,17 +613,27 @@ its own schemes and parsed components; it works as a `DotEnvConfig` field type
 like the built-in ones:
 
 ```python
+from typing import ClassVar
+
 from dotenvmodel import BaseDsn, DotEnvConfig, Field
 
 
 class GrpcDsn(BaseDsn):
-    allowed_schemes = ("grpc", "grpcs")
-    default_port = 443
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("grpc", "grpcs")
+    require_host: ClassVar[bool] = True
+    default_port: ClassVar[int | None] = 443
 
 
 class Config(DotEnvConfig):
     grpc_endpoint: GrpcDsn = Field()
 ```
+
+The three knobs are class-level configuration declared as `ClassVar[...]`. A
+subclass may override them with a plain assignment or repeat the parent
+annotation; both type-check, and `default_port` stays `int | None` so a
+`default_port = None` override remains valid (on `PostgresDsn` and `RedisDsn`,
+whose `port` property is typed `int`, setting `default_port = None` falls back
+at runtime to `5432` and `6379` respectively).
 
 Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
 `_validate_authority` for scheme or authority rules beyond the built-ins. A

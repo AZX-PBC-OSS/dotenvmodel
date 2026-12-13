@@ -1,25 +1,15 @@
-"""Tests for URL and DSN types (HttpUrl, PostgresDsn, RedisDsn)."""
+"""Tests for URL/DSN DotEnvConfig coercion, parsed-property views, and static typing."""
 
 from typing import assert_type
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, TypeCoercionError
+from dotenvmodel import DotEnvConfig, Field
 from dotenvmodel.types import HttpUrl, PostgresDsn, RedisDsn
 
 
-class TestHttpUrl:
-    """Test HttpUrl type."""
-
-    def test_http_url(self) -> None:
-        """Test HTTP URL."""
-
-        class Config(DotEnvConfig):
-            api_url: HttpUrl = Field()
-
-        config = Config.load_from_dict({"API_URL": "http://api.example.com/v1"})
-        assert isinstance(config.api_url, HttpUrl)
-        assert str(config.api_url) == "http://api.example.com/v1"
+class TestUrlConfigCoercion:
+    """Test DotEnvConfig coercion for built-in URL and DSN types."""
 
     def test_https_url(self) -> None:
         """Test HTTPS URL."""
@@ -42,75 +32,6 @@ class TestHttpUrl:
         assert config.api_url.host == "localhost"
         assert config.api_url.port == 8080
         assert config.api_url.path == "/api"
-
-    def test_http_url_with_query(self) -> None:
-        """Test HTTP URL with query parameters."""
-
-        class Config(DotEnvConfig):
-            api_url: HttpUrl = Field()
-
-        config = Config.load_from_dict({"API_URL": "https://api.example.com/search?q=test"})
-        assert config.api_url.query == "q=test"
-
-    def test_http_url_invalid_scheme(self) -> None:
-        """Test HTTP URL with invalid scheme."""
-
-        class Config(DotEnvConfig):
-            api_url: HttpUrl = Field()
-
-        with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"API_URL": "ftp://example.com"})
-
-        assert "http or https" in str(exc_info.value).lower()
-
-    def test_http_url_no_scheme(self) -> None:
-        """Test HTTP URL without scheme."""
-
-        class Config(DotEnvConfig):
-            api_url: HttpUrl = Field()
-
-        with pytest.raises(TypeCoercionError):
-            Config.load_from_dict({"API_URL": "example.com"})
-
-    def test_http_url_no_host(self) -> None:
-        """Test HTTP URL without host."""
-
-        class Config(DotEnvConfig):
-            api_url: HttpUrl = Field()
-
-        with pytest.raises(TypeCoercionError):
-            Config.load_from_dict({"API_URL": "http://"})
-
-
-class TestPostgresDsn:
-    """Test PostgresDsn type."""
-
-    def test_postgres_dsn(self) -> None:
-        """Test PostgreSQL DSN."""
-
-        class Config(DotEnvConfig):
-            database_url: PostgresDsn = Field()
-
-        config = Config.load_from_dict(
-            {"DATABASE_URL": "postgresql://user:pass@localhost:5432/mydb"}
-        )
-        assert isinstance(config.database_url, PostgresDsn)
-        assert config.database_url.scheme == "postgresql"
-        assert config.database_url.host == "localhost"
-        assert config.database_url.port == 5432
-        assert config.database_url.database == "mydb"
-        assert config.database_url.username == "user"
-        assert config.database_url.password == "pass"
-
-    def test_postgres_dsn_short_scheme(self) -> None:
-        """Test PostgreSQL DSN with 'postgres' scheme."""
-
-        class Config(DotEnvConfig):
-            database_url: PostgresDsn = Field()
-
-        config = Config.load_from_dict({"DATABASE_URL": "postgres://localhost/mydb"})
-        assert config.database_url.scheme == "postgres"
-        assert config.database_url.database == "mydb"
 
     def test_postgres_dsn_default_port(self) -> None:
         """Test PostgreSQL DSN default port."""
@@ -141,34 +62,6 @@ class TestPostgresDsn:
         )
         assert config.database_url.query == "sslmode=require"
 
-    def test_postgres_dsn_invalid_scheme(self) -> None:
-        """Test PostgreSQL DSN with invalid scheme."""
-
-        class Config(DotEnvConfig):
-            database_url: PostgresDsn = Field()
-
-        with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"DATABASE_URL": "mysql://localhost/mydb"})
-
-        assert "postgresql or postgres" in str(exc_info.value).lower()
-
-
-class TestRedisDsn:
-    """Test RedisDsn type."""
-
-    def test_redis_dsn(self) -> None:
-        """Test Redis DSN."""
-
-        class Config(DotEnvConfig):
-            redis_url: RedisDsn = Field()
-
-        config = Config.load_from_dict({"REDIS_URL": "redis://localhost:6379/0"})
-        assert isinstance(config.redis_url, RedisDsn)
-        assert config.redis_url.scheme == "redis"
-        assert config.redis_url.host == "localhost"
-        assert config.redis_url.port == 6379
-        assert config.redis_url.database == 0
-
     def test_redis_dsn_with_auth(self) -> None:
         """Test Redis DSN with authentication."""
 
@@ -177,15 +70,6 @@ class TestRedisDsn:
 
         config = Config.load_from_dict({"REDIS_URL": "redis://:password@localhost:6379/0"})
         assert config.redis_url.password == "password"
-
-    def test_redis_dsn_ssl(self) -> None:
-        """Test Redis DSN with SSL (rediss://)."""
-
-        class Config(DotEnvConfig):
-            redis_url: RedisDsn = Field()
-
-        config = Config.load_from_dict({"REDIS_URL": "rediss://localhost:6380/0"})
-        assert config.redis_url.scheme == "rediss"
 
     def test_redis_dsn_default_port(self) -> None:
         """Test Redis DSN default port."""
@@ -196,15 +80,6 @@ class TestRedisDsn:
         config = Config.load_from_dict({"REDIS_URL": "redis://localhost"})
         assert config.redis_url.port == 6379  # Default Redis port
 
-    def test_redis_dsn_no_database(self) -> None:
-        """Test Redis DSN without database number."""
-
-        class Config(DotEnvConfig):
-            redis_url: RedisDsn = Field()
-
-        config = Config.load_from_dict({"REDIS_URL": "redis://localhost:6379"})
-        assert config.redis_url.database == 0  # Default to database 0
-
     def test_redis_dsn_database_number(self) -> None:
         """Test Redis DSN with different database numbers."""
 
@@ -213,17 +88,6 @@ class TestRedisDsn:
 
         config = Config.load_from_dict({"REDIS_URL": "redis://localhost:6379/5"})
         assert config.redis_url.database == 5
-
-    def test_redis_dsn_invalid_scheme(self) -> None:
-        """Test Redis DSN with invalid scheme."""
-
-        class Config(DotEnvConfig):
-            redis_url: RedisDsn = Field()
-
-        with pytest.raises(TypeCoercionError) as exc_info:
-            Config.load_from_dict({"REDIS_URL": "http://localhost:6379"})
-
-        assert "redis or rediss" in str(exc_info.value).lower()
 
 
 class TestUrlProperties:
@@ -262,6 +126,16 @@ class TestUrlProperties:
         config = Config.load_from_dict({"URL": "https://example.com"})
         assert config.url.username is None
         assert config.url.password is None
+
+    def test_fragment_property_from_loaded_config(self) -> None:
+        """A DSN loaded into a config exposes its raw fragment."""
+
+        class Config(DotEnvConfig):
+            url: HttpUrl = Field()
+
+        config = Config.load_from_dict({"URL": "https://example.com/path?q=1#section"})
+        assert config.url.query == "q=1"
+        assert config.url.fragment == "section"
 
     def test_multi_host_parsed_exposes_url_components(self) -> None:
         """.parsed works on a multi-host DSN, including the IPv6 recovery form."""
@@ -321,3 +195,28 @@ class TestDsnConstructorTyping:
         assert_type(http.port, int | None)
         assert_type(postgres.port, int)
         assert_type(redis.port, int)
+
+    def test_username_and_database_types_match_declarations(self) -> None:
+        """`username` stays `str | None` and `PostgresDsn.database` stays `str`."""
+        http: HttpUrl = HttpUrl("https://user@api.example.com")
+        postgres: PostgresDsn = PostgresDsn("postgresql://user@localhost:5432/db")
+
+        assert_type(http.username, str | None)
+        assert_type(postgres.username, str | None)
+        assert_type(postgres.database, str)
+
+    def test_fragment_type_is_str_on_every_dsn_type(self) -> None:
+        """`fragment` is declared `str` on each built-in DSN type."""
+        http: HttpUrl = HttpUrl("https://api.example.com/v1#section")
+        postgres: PostgresDsn = PostgresDsn("postgresql://localhost:5432/db#section")
+        redis: RedisDsn = RedisDsn("redis://localhost:6379/0#section")
+
+        assert_type(http.fragment, str)
+        assert_type(postgres.fragment, str)
+        assert_type(redis.fragment, str)
+
+        assert (http.fragment, postgres.fragment, redis.fragment) == (
+            "section",
+            "section",
+            "section",
+        )

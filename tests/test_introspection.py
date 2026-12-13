@@ -800,11 +800,13 @@ class TestSensitiveValues:
 
         assert list(Config.load_from_dict({}).iter_sensitive_values()) == []
 
-    def test_dsn_yields_raw_and_decoded_password_but_never_the_url(self) -> None:
+    def test_dsn_yields_only_raw_and_decoded_password(self) -> None:
         class Config(DotEnvConfig):
             dsn: PostgresDsn = Field()
 
-        config = Config.load_from_dict({"DSN": "postgresql://user:p%40ss@localhost:5432/app"})
+        config = Config.load_from_dict(
+            {"DSN": "postgresql://user%40x:p%40ss@localhost:5432/my%20db"}
+        )
 
         assert list(config.iter_sensitive_values()) == ["p%40ss", "p@ss"]
 

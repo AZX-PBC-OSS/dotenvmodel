@@ -10,11 +10,12 @@ defect in the typing surface, not in this file.
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal
+from typing import ClassVar, Literal, assert_type
 
 import dotenvmodel
 import dotenvmodel.config
 from dotenvmodel import (
+    BaseDsn,
     DotEnvConfig,
     DotenvLayer,
     EnvScanReport,
@@ -25,6 +26,8 @@ from dotenvmodel import (
     HttpUrl,
     Json,
     LoadParams,
+    PostgresDsn,
+    RedisDsn,
     SecretStr,
     UnknownEnvVar,
     describe_configs,
@@ -55,6 +58,37 @@ class Settings(DotEnvConfig):
     base_url: HttpUrl = Field(default="https://example.test")
     feature_flags: Json[dict[str, bool]] = Field(default="{}")
     database: Database = Field(default_factory=Database)
+
+
+class GrpcDsn(BaseDsn):
+    """A custom DSN with unannotated class knobs."""
+
+    allowed_schemes = ("grpc", "grpcs")
+    require_host = True
+    default_port = 443
+
+
+class AnnotatedGrpcDsn(BaseDsn):
+    """A custom DSN repeating the exact ClassVar annotation on every knob."""
+
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("grpc",)
+    require_host: ClassVar[bool] = True
+    default_port: ClassVar[int | None] = 443
+
+
+class PinnedPostgresDsn(PostgresDsn):
+    """A PostgreSQL DSN pinned to one driver, with the default port unset."""
+
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql+asyncpg",)
+    default_port: ClassVar[int | None] = None
+    allow_driver: ClassVar[bool] = False
+
+
+class UnannotatedPostgresDsn(PostgresDsn):
+    """A PostgreSQL DSN overriding the knobs without annotations."""
+
+    allow_driver = False
+    default_port = None
 
 
 def knob_names() -> frozenset[str]:
@@ -161,3 +195,32 @@ def loaded_values(config: Settings) -> tuple[str, str, dict[str, bool], str]:
         config.feature_flags,
         dotenvmodel.__version__,
     )
+
+
+def class_knob_types() -> None:
+    """Every DSN knob keeps its exact declared type on built-ins and subclasses."""
+    assert_type(BaseDsn.allowed_schemes, tuple[str, ...])
+    assert_type(BaseDsn.require_host, bool)
+    assert_type(BaseDsn.default_port, int | None)
+    assert_type(HttpUrl.allowed_schemes, tuple[str, ...])
+    assert_type(PostgresDsn.default_port, int | None)
+    assert_type(PostgresDsn.allow_driver, bool)
+    assert_type(RedisDsn.allowed_schemes, tuple[str, ...])
+    assert_type(RedisDsn.default_port, int | None)
+    assert_type(GrpcDsn.default_port, int | None)
+    assert_type(AnnotatedGrpcDsn.default_port, int | None)
+    assert_type(PinnedPostgresDsn.allow_driver, bool)
+    assert_type(PinnedPostgresDsn.default_port, int | None)
+    assert_type(UnannotatedPostgresDsn.allow_driver, bool)
+
+
+def pinned_postgres_components() -> tuple[str | None, str | None, str, str, str]:
+    """Typed reads of the decoded DSN components a strict consumer uses."""
+    dsn = PinnedPostgresDsn("postgresql+asyncpg://user%40team@host/db%20name#primary")
+    return dsn.username, dsn.driver, dsn.database, dsn.fragment, dsn.parsed.params
+
+
+def custom_base_components(dsn: AnnotatedGrpcDsn) -> tuple[str | None, str]:
+    """A custom DSN subclass exposes the inherited decoded component properties."""
+    assert_type(dsn.port, int | None)
+    return dsn.username, dsn.fragment

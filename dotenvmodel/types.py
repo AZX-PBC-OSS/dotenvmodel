@@ -14,6 +14,7 @@ from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
+    ClassVar,
     ForwardRef,
     Literal,
     Self,
@@ -290,21 +291,36 @@ class BaseDsn(str):
     segment; spaces inside userinfo (such as a password) remain accepted.
 
     Class Attributes:
-        allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https"))
-        require_host: Whether the URL must have a host/netloc component (default True)
-        default_port: Default port number when not specified in the URL
+        allowed_schemes: Tuple of allowed URL schemes (e.g., ("http", "https")),
+            declared `ClassVar[tuple[str, ...]]`. A subclass may override it
+            either as a plain assignment or with the same annotation.
+        require_host: Whether the URL must have a host/netloc component
+            (default True), declared `ClassVar[bool]`.
+        default_port: Default port number when not specified in the URL,
+            declared `ClassVar[int | None]` so a `default_port = None`
+            override stays type-safe.
+
+    These knobs are class-level configuration rather than per-instance state.
+    The built-in subclasses repeat the exact parent `ClassVar[...]` annotation
+    on the knobs they override.
 
     Properties:
-        parsed: The `urllib.parse.ParseResult` for the URL
+        parsed: The `urllib.parse.ParseResult` for the URL. `parsed.params`
+            holds the last path segment's `;`-separated parameters for schemes
+            stdlib treats as parameterized (`http`, `https`, and the other
+            members of `urllib.parse.uses_params`); for other schemes it is
+            `""` and `parsed.path` keeps the `;`.
         scheme: URL scheme (e.g., "https")
         host: URL hostname (the primary host for a multi-host `PostgresDsn`)
         port: URL port number (or `default_port` if not specified; the primary
             endpoint's port for a multi-host `PostgresDsn`)
         path: URL path
         query: URL query string
+        fragment: Raw URL fragment, without the leading `#`
         query_params: Parsed query parameters as an immutable mapping of
             repeated values
-        username: URL username (or None)
+        username: URL username, URL-decoded (or None; an explicitly empty
+            username, e.g. `:@host`, is `""` rather than None)
         password: URL password, URL-decoded (or None; an explicitly empty
             password, e.g. `user:@host`, is `""` rather than None)
 
@@ -315,9 +331,9 @@ class BaseDsn(str):
     """
 
     # Class attributes that subclasses should override
-    allowed_schemes: tuple[str, ...] = ()
-    require_host: bool = True
-    default_port: int | None = None
+    allowed_schemes: ClassVar[tuple[str, ...]] = ()
+    require_host: ClassVar[bool] = True
+    default_port: ClassVar[int | None] = None
 
     def __new__(cls, value: str) -> Self:
         """Validate and create DSN instance."""
@@ -406,16 +422,23 @@ class BaseDsn(str):
         """Validate the authority of a single-host URL.
 
         Rejects an empty hostname (`http://user:pass@/`, `redis://:6379/0`), a
-        host and port segment containing a comma or whitespace, and a port that
-        is not an integer in 0-65535. Commas and spaces remain legal in the
-        userinfo, so `http://u,1:p,w@example.com/path` and
-        `http://user:my pass@example.com` are still accepted.
+        host and port segment containing a comma, a semicolon, or whitespace,
+        and a port that is not an integer in 0-65535. A comma or semicolon in
+        that segment is authority confusion for a single-host DSN: a driver or
+        intermediary can read it as an extra endpoint or a parameter. Rejecting
+        it here fails consistently as a malformed authority instead of later as
+        a port error. Semicolon is a legal RFC 3986 `reg-name` character, so
+        this is a DSN-level rule rather than a URL grammar violation.
+
+        Commas, semicolons, and spaces remain legal in the userinfo, so
+        `http://u,1:p,w@example.com/path` and `http://user:my pass@example.com`
+        are still accepted, as they are in the path, query, and fragment.
         """
         if cls.require_host and not parsed.hostname:
             raise ValueError(_MISSING_HOST)
 
         hostlist = parsed.netloc.rpartition("@")[2]
-        if "," in hostlist or any(char.isspace() for char in hostlist):
+        if "," in hostlist or ";" in hostlist or any(char.isspace() for char in hostlist):
             raise ValueError(_MALFORMED_URL)
 
         # urlparse validates the port lazily through `.port`, whose ValueError
@@ -473,13 +496,35 @@ class BaseDsn(str):
 
     @property
     def path(self) -> str:
-        """Get the URL path."""
+        """Get the URL path.
+
+        This is `urllib.parse`'s view of the path. For a scheme stdlib treats
+        as parameterized (`http`, `https`, and the other members of
+        `urllib.parse.uses_params`), a `;` in the last path segment starts that
+        segment's parameters, so `http://host/path;a=1` reports `/path` and
+        keeps `a=1` in `.parsed.params`. A trailing bare `;` leaves
+        `.parsed.params` empty and is dropped from `.path` too. For any other
+        scheme, `;` stays part of `.path` and `.parsed.params` is always `""`.
+        """
         return self.parsed.path
 
     @property
     def query(self) -> str:
-        """Get the URL query string."""
+        """Get the URL query string, without the leading `?`.
+
+        The query ends at the first `#`, which starts the fragment.
+        """
         return self.parsed.query
+
+    @property
+    def fragment(self) -> str:
+        """Get the raw URL fragment, without the leading `#`.
+
+        This is `""` when the URL has no fragment or ends with a bare `#`, and
+        it is never percent-decoded: the wire-level text is returned as-is, in
+        line with `.parsed`, `str(dsn)`, and `.path`.
+        """
+        return self.parsed.fragment
 
     @property
     def query_params(self) -> Mapping[str, tuple[str, ...]]:
@@ -504,8 +549,15 @@ class BaseDsn(str):
 
     @property
     def username(self) -> str | None:
-        """Get the URL username."""
-        return self.parsed.username
+        """Get the URL username (decoded from percent-encoding).
+
+        Distinguishes an absent username (``None``, e.g. ``localhost/db``)
+        from an explicitly empty one (``""``, e.g. ``:@localhost``). Lenient
+        like `password`: `+` stays literal, ``%2540`` decodes once to
+        ``%40``, and malformed escapes such as ``%ZZ`` are kept as-is.
+        """
+        raw_username = self.parsed.username
+        return None if raw_username is None else unquote(raw_username)
 
     @property
     def password(self) -> str | None:
@@ -531,8 +583,8 @@ class HttpUrl(BaseDsn):
 
     Allowed schemes: `http`, `https`
     Default port: None (uses port from URL or protocol default)
-    Hosts: exactly one; a comma-separated host list or an empty hostname is
-        rejected at construction.
+    Hosts: exactly one; a comma-separated host list, a semicolon in the host
+        and port segment, or an empty hostname is rejected at construction.
 
     Example:
         ```python
@@ -553,7 +605,7 @@ class HttpUrl(BaseDsn):
         - [`RedisDsn`][dotenvmodel.types.RedisDsn]: For Redis DSNs.
     """
 
-    allowed_schemes = ("http", "https")
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("http", "https")
 
 
 # The built-in PostgreSQL endpoint port and the fallback when a subclass sets
@@ -564,11 +616,22 @@ _POSTGRES_DEFAULT_PORT = 5432
 # (`postgresql+asyncpg`); `urllib.parse` lowercases it like any other scheme.
 _POSTGRES_DRIVER_SCHEME_PREFIX = "postgresql+"
 
+# The wildcard form named in scheme diagnostics.
+_POSTGRES_DRIVER_SCHEME_FORM = f"{_POSTGRES_DRIVER_SCHEME_PREFIX}<driver>"
+
 # SQLAlchemy 2.x splits the dialect on `+` and then on `-`, so a driver is a
 # single lowercase alphanumeric word starting with a letter (`asyncpg`,
 # `psycopg2`, `psycopg2cffi`). Underscores are outside the URL scheme grammar
 # and dashes would be read as a second dialect separator.
 _POSTGRES_DRIVER_NAME = re.compile(r"[a-z][a-z0-9]*")
+
+
+def _is_postgres_driver_scheme(scheme: str) -> bool:
+    """True when `scheme` is SQLAlchemy's `postgresql+<driver>` form."""
+    if not scheme.startswith(_POSTGRES_DRIVER_SCHEME_PREFIX):
+        return False
+    driver = scheme[len(_POSTGRES_DRIVER_SCHEME_PREFIX) :]
+    return _POSTGRES_DRIVER_NAME.fullmatch(driver) is not None
 
 
 def _recover_libpq_multi_host(value: str) -> ParseResult | None:
@@ -921,6 +984,20 @@ class PostgresDsn(BaseDsn):
         be empty, contain a second `+`, `-`, `_`, or start with a digit.
     Default port: 5432
 
+    Class Attributes:
+        allowed_schemes: The explicit scheme allowlist, declared
+            `ClassVar[tuple[str, ...]]`. An entry is always accepted, so it can
+            also name one driver form (`("postgresql+asyncpg",)`).
+        allow_driver: Whether the implicit `postgresql+<driver>` wildcard
+            grammar is accepted, declared `ClassVar[bool]` and defaulting to
+            `True`. Set it to `False` on a subclass to accept only its explicit
+            `allowed_schemes`, which pins a single driver cleanly. A non-`bool`
+            value raises `TypeError` when the subclass is defined or when a
+            DSN is constructed, so a mutated knob fails closed. Explicit
+            `allowed_schemes` entries always win over this knob.
+        default_port: Default port for every endpoint that omits one, declared
+            `ClassVar[int | None]`; a `None` override falls back to 5432.
+
     Query endpoint parameters (libpq §34.1.1.2):
         `host=` supplies the host list, `hostaddr=` an IP-address list, and
         `port=` a port list. Each one replaces its authority counterpart
@@ -934,7 +1011,8 @@ class PostgresDsn(BaseDsn):
         as UTF-8.
 
     Additional Properties:
-        database: Database name extracted from the URL path
+        database: Database name extracted from the URL path, URL-decoded (the
+            leading `/` is stripped before decoding)
         driver: SQLAlchemy driver name (`"asyncpg"`), or `None` for a plain
             `postgresql://` / `postgres://` DSN
         hosts: Every endpoint as an ordered tuple of `(host, port)` pairs, one
@@ -971,36 +1049,75 @@ class PostgresDsn(BaseDsn):
         - [`HttpUrl`][dotenvmodel.types.HttpUrl]: For HTTP/HTTPS URLs.
     """
 
-    allowed_schemes = ("postgresql", "postgres")
-    default_port = _POSTGRES_DEFAULT_PORT
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("postgresql", "postgres")
+    default_port: ClassVar[int | None] = _POSTGRES_DEFAULT_PORT
+    allow_driver: ClassVar[bool] = True
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Reject a non-`bool` `allow_driver` as soon as a subclass is defined."""
+        super().__init_subclass__(**kwargs)
+        cls._allows_driver()
+
+    @classmethod
+    def _allows_driver(cls) -> bool:
+        """Return `allow_driver`, raising `TypeError` for any non-`bool` value.
+
+        The annotation says `bool`, but a subclass body or a later attribute
+        assignment is untrusted at runtime. The knob is read through `Any` so
+        the runtime check is the authority; the value is narrowed to `bool`
+        before it is returned. The message names only the type: the value may
+        be a credential-shaped string and must never be echoed.
+
+        Raises:
+            TypeError: when `allow_driver` is not a `bool`, including `1`, `0`,
+                `"false"`, and `None`.
+        """
+        allow_driver: Any = cls.allow_driver
+        if not isinstance(allow_driver, bool):
+            raise TypeError(f"allow_driver must be a bool, got {type(allow_driver).__name__}")
+        return allow_driver
 
     @classmethod
     @override
     def _is_allowed_scheme(cls, scheme: str) -> bool:
-        """Accept the libpq schemes and SQLAlchemy's `postgresql+<driver>` form."""
+        """Accept an explicit allowlist entry or, while enabled, a driver scheme.
+
+        `allowed_schemes` is authoritative: a pinned entry such as
+        `("postgresql+asyncpg",)` is accepted even with `allow_driver = False`.
+        The bool guard runs first so a mutated `allow_driver` fails closed even
+        for a plain `postgresql://` scheme.
+        """
+        allow_driver = cls._allows_driver()
         if scheme in cls.allowed_schemes:
             return True
-        return (
-            scheme.startswith(_POSTGRES_DRIVER_SCHEME_PREFIX)
-            and _POSTGRES_DRIVER_NAME.fullmatch(scheme[len(_POSTGRES_DRIVER_SCHEME_PREFIX) :])
-            is not None
-        )
+        return allow_driver and _is_postgres_driver_scheme(scheme)
 
     @classmethod
     @override
     def _validate_scheme(cls, scheme: str) -> None:
-        """Reject schemes outside the libpq and SQLAlchemy driver forms.
+        """Reject schemes outside the allowlist and enabled driver grammar.
 
-        The message keeps the libpq scheme names first so existing callers and
-        documentation that match on them keep working, and names the accepted
-        driver form so a `postgres+asyncpg://` typo points at the fix.
+        The message echoes only the scheme, never the rest of the value. With
+        the default policy and a non-empty `allowed_schemes` it names the
+        libpq schemes first and the accepted driver form second. Disabling
+        `allow_driver` drops the driver clause (accurate even when the
+        allowlist pins one driver), and an empty allowlist is reported on its
+        own rather than as an empty "must be" list.
         """
         if cls._is_allowed_scheme(scheme):
             return
         schemes_str = " or ".join(cls.allowed_schemes)
-        raise ValueError(
-            f"URL scheme must be {schemes_str} (or postgresql+<driver>), got: {scheme}"
-        )
+        if cls._allows_driver():
+            accepted = (
+                f"{schemes_str} (or {_POSTGRES_DRIVER_SCHEME_FORM})"
+                if schemes_str
+                else _POSTGRES_DRIVER_SCHEME_FORM
+            )
+        elif schemes_str:
+            accepted = schemes_str
+        else:
+            raise ValueError(f"URL scheme is not allowed: {scheme}")
+        raise ValueError(f"URL scheme must be {accepted}, got: {scheme}")
 
     @classmethod
     @override
@@ -1051,7 +1168,12 @@ class PostgresDsn(BaseDsn):
     @classmethod
     @override
     def _validate_authority(cls, parsed: ParseResult) -> None:
-        """Validate every authority and query-parameter endpoint."""
+        """Validate every authority and query-parameter endpoint.
+
+        `;` stays data in a libpq host, as `PQconninfoParse` reads it, so this
+        override never inherits the single-host semicolon rejection. A `;` in
+        the port position is still an invalid port.
+        """
         _resolve_postgres_endpoints(
             parsed, cls._effective_default_port(), require_host=cls.require_host
         )
@@ -1102,8 +1224,17 @@ class PostgresDsn(BaseDsn):
 
     @property
     def database(self) -> str:
-        """Get the database name from the path."""
-        return self.path.lstrip("/") if self.path else ""
+        """Get the database name from the path (decoded from percent-encoding).
+
+        The leading ``/`` is stripped before decoding, so a leading ``%2F``
+        (``postgresql://host/%2Fslashdb``) reads as ``/slashdb`` instead of
+        being stripped. An empty path or a bare ``/`` is ``""``. Lenient like
+        `username` and `password`: `+` stays literal and malformed escapes
+        such as ``%ZZ`` are kept as-is.
+        """
+        if not self.path:
+            return ""
+        return unquote(self.path.lstrip("/"))
 
 
 # The built-in Redis endpoint port and the fallback when a subclass sets
@@ -1125,8 +1256,8 @@ class RedisDsn(BaseDsn):
 
     Allowed schemes: `redis`, `rediss` (SSL)
     Default port: 6379
-    Hosts: exactly one; a comma-separated host list or an empty hostname is
-        rejected at construction.
+    Hosts: exactly one; a comma-separated host list, a semicolon in the host
+        and port segment, or an empty hostname is rejected at construction.
 
     Additional Properties:
         port: The URL's port as an `int` (default 6379 when the URL omits one)
@@ -1149,8 +1280,8 @@ class RedisDsn(BaseDsn):
         - [`PostgresDsn`][dotenvmodel.types.PostgresDsn]: For PostgreSQL DSNs.
     """
 
-    allowed_schemes = ("redis", "rediss")
-    default_port = _REDIS_DEFAULT_PORT
+    allowed_schemes: ClassVar[tuple[str, ...]] = ("redis", "rediss")
+    default_port: ClassVar[int | None] = _REDIS_DEFAULT_PORT
 
     @property
     @override
