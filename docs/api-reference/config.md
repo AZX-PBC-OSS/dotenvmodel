@@ -5,7 +5,9 @@ The `DotEnvConfig` class is the base class for all configuration definitions. Su
 Besides rendering with `describe()` and `generate_env_example()`, the class exposes
 its schema as data through the `describe_fields()`, `iter_fields()`,
 `env_var_names()`, and `env_prefixes()` classmethods, and an instance exposes the
-plaintext secrets it holds through `iter_sensitive_values()`.
+plaintext secrets it holds through `iter_sensitive_values()`. Pass
+`include_dsn_credentials=False` to skip credential extraction from runtime
+`BaseDsn` instances; a `sensitive=True` DSN then yields only its whole URL.
 
 `describe_fields()` returns the formatted, redacted `FieldDescription` rows
 `describe()` renders for the same options; `iter_fields()` returns raw typed

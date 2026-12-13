@@ -321,6 +321,8 @@ Each value is yielded once, in first-seen order (element order for `set`/`frozen
 
 The walk is schema-driven and pure: it reads only declared fields (never `post_load()`-computed attributes), logs nothing, coerces nothing, and is safe on a bare or partially populated instance. Pass `recursive=False` to stay at this class's own fields.
 
+If your scrubber should only see `SecretStr` values and `sensitive=True` fields, pass `include_dsn_credentials=False`. The flag governs credential extraction from runtime `BaseDsn` instances: a plain DSN field then contributes nothing, while a `sensitive=True` DSN still yields its whole URL (so a credential hiding in the URL path stays covered) but never its password, `;`-param, query, or fragment substrings. `SecretStr` and `sensitive=True` values of every other type are unaffected, and the default (`True`) keeps the full extraction shown above.
+
 !!! warning "Handle the result like the secret it is"
     The yielded strings are plaintext. Feed them straight into your scrubber and never log, persist, or embed them in an error message. Scrubber ordering and length policy are yours: values are not sorted by length, so sort them yourself if your scrubber replaces longer secrets first.
 

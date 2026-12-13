@@ -2166,7 +2166,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
         return frozenset(env_schema(cls).owned_prefixes)
 
-    def iter_sensitive_values(self, *, recursive: bool = True) -> Iterator[str]:
+    def iter_sensitive_values(
+        self, *, recursive: bool = True, include_dsn_credentials: bool = True
+    ) -> Iterator[str]:
         """Yield the plaintext secret values this instance currently holds.
 
         Walks the schema `iter_fields()` reports and extracts the actual secret
@@ -2180,6 +2182,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         through `str()`, and mapping keys are ignored unless their declared or
         runtime type is itself secret — a sensitive `dict[str, str]` yields its
         values without leaking ordinary key names.
+
+        Set `include_dsn_credentials=False` to seed a scrubber from `SecretStr`
+        and `sensitive=True` fields alone: runtime `BaseDsn` instances then
+        contribute nothing unless the field is `sensitive=True`, in which case
+        only the whole URL is yielded, never its credential substrings. The
+        flag governs credential extraction from runtime `BaseDsn` instances
+        only; `SecretStr` and plain `sensitive=True` values are unaffected.
 
         Each value is yielded once, in first-seen traversal order (for `set`
         and `frozenset` fields, element order follows Python iteration order).
@@ -2201,12 +2210,18 @@ class DotEnvConfig(metaclass=ConfigMeta):
             recursive: Whether to descend into nested `DotEnvConfig` sections
                 (default `True`). With `False`, only this class's own leaf
                 values are inspected.
+            include_dsn_credentials: Whether to extract credential substrings
+                (userinfo password, `;`-params, query, fragment values) from
+                runtime `BaseDsn` values (default `True`). With `False`, a DSN
+                yields only its whole URL when its field is `sensitive=True`.
 
         Yields:
             Each distinct non-empty plaintext secret string, in first-seen
             traversal order.
 
         Raises:
+            TypeError: If `include_dsn_credentials` is not a `bool`. The
+                argument is validated eagerly, before iteration starts.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2216,12 +2231,26 @@ class DotEnvConfig(metaclass=ConfigMeta):
             config = AppConfig.load()
             secrets = list(config.iter_sensitive_values())
             # Hand `secrets` to your scrubber; never log the list itself.
+            # Or seed it from SecretStr/sensitive fields only:
+            secrets = list(config.iter_sensitive_values(include_dsn_credentials=False))
             ```
 
         See Also:
             - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]: The
               schema this walk is driven by.
         """
+        if not isinstance(include_dsn_credentials, bool):
+            raise TypeError(
+                f"include_dsn_credentials must be bool, got {type(include_dsn_credentials).__name__}"
+            )
+        return self._iter_sensitive_values(
+            recursive=recursive, include_dsn_credentials=include_dsn_credentials
+        )
+
+    def _iter_sensitive_values(
+        self, *, recursive: bool, include_dsn_credentials: bool
+    ) -> Iterator[str]:
+        """Run the sensitive-value walk behind the eager `iter_sensitive_values()` check."""
         seen: set[str] = set()
         for spec in type(self).iter_fields(recursive=recursive):
             # A bare instance, or a partially populated one, has no attribute
@@ -2236,6 +2265,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 value,
                 spec.field_type,
                 in_sensitive_field=spec.field_info.sensitive,
+                include_dsn_credentials=include_dsn_credentials,
             ):
                 if secret not in seen:
                     seen.add(secret)

@@ -7,7 +7,7 @@ strict-mode consumer does. A construct that needs a suppression here is a
 defect in the typing surface, not in this file.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar, Literal, assert_type
@@ -224,3 +224,10 @@ def custom_base_components(dsn: AnnotatedGrpcDsn) -> tuple[str | None, str]:
     """A custom DSN subclass exposes the inherited decoded component properties."""
     assert_type(dsn.port, int | None)
     return dsn.username, dsn.fragment
+
+
+def scrubber_secrets(config: Settings, include_dsn_credentials: bool) -> Iterator[str]:
+    """The scrubber seed honours the documented DSN credential flag."""
+    if include_dsn_credentials:
+        return config.iter_sensitive_values()
+    return config.iter_sensitive_values(include_dsn_credentials=False)
