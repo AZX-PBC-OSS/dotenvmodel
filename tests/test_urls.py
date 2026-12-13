@@ -263,6 +263,16 @@ class TestUrlProperties:
         assert config.url.username is None
         assert config.url.password is None
 
+    def test_fragment_property_from_loaded_config(self) -> None:
+        """A DSN loaded into a config exposes its raw fragment."""
+
+        class Config(DotEnvConfig):
+            url: HttpUrl = Field()
+
+        config = Config.load_from_dict({"URL": "https://example.com/path?q=1#section"})
+        assert config.url.query == "q=1"
+        assert config.url.fragment == "section"
+
     def test_multi_host_parsed_exposes_url_components(self) -> None:
         """.parsed works on a multi-host DSN, including the IPv6 recovery form."""
         dsn = PostgresDsn("postgresql://user:pw@[::1],[2001:db8::1]/appdb?sslmode=require")
@@ -330,3 +340,19 @@ class TestDsnConstructorTyping:
         assert_type(http.username, str | None)
         assert_type(postgres.username, str | None)
         assert_type(postgres.database, str)
+
+    def test_fragment_type_is_str_on_every_dsn_type(self) -> None:
+        """`fragment` is declared `str` on each built-in DSN type."""
+        http: HttpUrl = HttpUrl("https://api.example.com/v1#section")
+        postgres: PostgresDsn = PostgresDsn("postgresql://localhost:5432/db#section")
+        redis: RedisDsn = RedisDsn("redis://localhost:6379/0#section")
+
+        assert_type(http.fragment, str)
+        assert_type(postgres.fragment, str)
+        assert_type(redis.fragment, str)
+
+        assert (http.fragment, postgres.fragment, redis.fragment) == (
+            "section",
+            "section",
+            "section",
+        )

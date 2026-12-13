@@ -500,6 +500,8 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     `urllib.parse.ParseResult`, whose `.port` is single-host-oriented and on a
     multi-host DSN can raise, return `None`, or report another endpoint's port;
     `.hostname` can likewise be the combined host list. Use `hosts` for endpoints.
+    A `;` in a libpq host is data, matching `PQconninfoParse`, so
+    `postgresql://host;params/db` reports the host `host;params`.
 
     libpq's URI query parameters are accepted too: `host=` supplies Unix socket
     directories or TCP hosts, `hostaddr=` IP addresses, and `port=` ports, each
@@ -554,7 +556,9 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     ```
 
 !!! info "Available properties"
-    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts` — the ordered `(host, port)` pairs of every endpoint, resolved from the authority and any libpq query parameters — and `driver`, the SQLAlchemy driver name or `None`.
+    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `fragment`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts`, the ordered `(host, port)` pairs of every endpoint resolved from the authority and any libpq query parameters, plus `driver`, the SQLAlchemy driver name or `None`.
+
+    `fragment` is the raw text after the first `#`, without the `#` itself and without percent-decoding, so `https://host/path#section%201` reads as `section%201`. It is `""` when the URL has no fragment or ends with a bare `#`.
 
     `query_params` is a read-only mapping of the decoded query string: percent escapes are decoded, `+` reads as a space, repeated keys collect into a tuple, and blank values are kept. `?pool=5&tag=a&tag=b` becomes `{"pool": ("5",), "tag": ("a", "b")}`, and neither the mapping nor its tuples can be mutated. A parameter without `=` such as `?flag` is kept with an empty value. For `PostgresDsn`, connection endpoints are resolved per libpq in `hosts` rather than through this generic view.
 
@@ -564,10 +568,12 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     `username`, `password`, and the `PostgresDsn.database` name are percent-decoded with `urllib.parse.unquote`: `%40` reads as `@`, `+` stays literal (it only means space in form encoding), double escapes decode once (`%2540` reads as `%40`), and malformed escapes such as `%ZZ` are kept as-is. `username` likewise distinguishes an absent username (`None`) from an explicitly empty one (`""`, e.g. `postgresql://:@localhost/db`). The wire-level forms are untouched: `.parsed.username`, `str(dsn)`, and `repr(dsn)` still show the raw percent-encoded URL, and `PostgresDsn.database` strips the leading `/` from the path before decoding, so `postgresql://host/%2Fslashdb` reads as `/slashdb`.
 
+    `.parsed` is the raw `urllib.parse.ParseResult`. `urllib.parse` treats a `;` in the last path segment as that segment's parameters for `http`, `https`, and the other schemes in `urllib.parse.uses_params`, so for those `.parsed.params` holds the parameters while `.path` stops at the segment: `https://host/v1;a=1` has `.path == "/v1"` and `.parsed.params == "a=1"`. A trailing bare `;` leaves `.parsed.params` empty and is dropped from `.path` as well. For every other scheme, `;` stays in `.path` and `.parsed.params` is `""`. `BaseDsn` exposes no `params` property of its own; read `.parsed.params` when that view matters.
+
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
 
-    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`). They do not read query endpoint parameters, so `http:///path?host=example.com` and `redis:///0?host=localhost` are rejected as hostless.
+    `HttpUrl` and `RedisDsn` accept exactly one host: a comma-separated host list (`http://h1,h2/path`, `redis://h1:6379,h2:6380/0`) or an empty hostname (`http://user:pass@/`, `redis://:6379/0`) is rejected. A literal `;` in the host and port segment is rejected as well (`http://host;params`, `http://host;other:80`, `http://host:80;other`), because a driver or intermediary can read it as an extra endpoint or parameter. `;` remains legal in the userinfo, path, query, and fragment (`http://u:p;w@host/v1;a=1?q=a;b#f;g`), and the percent-encoded `%3B` remains a valid host character. `PostgresDsn` is the exception: libpq reads `;` in a host as data, so it keeps accepting `postgresql://host;params/db`, and only a `;` in the port position is an invalid port. Commas remain legal inside the userinfo (`http://u,1:p,w@example.com/path`). They do not read query endpoint parameters, so `http:///path?host=example.com` and `redis:///0?host=localhost` are rejected as hostless.
 
     All DSN types reject surrounding whitespace (ASCII or Unicode) and ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw value before parsing: stdlib parsing silently strips some of them while the string passed to a driver or HTTP client keeps them. A `scheme://` authority also rejects any whitespace in its host and port segment (`http://exa mple.test`, `http://example.test: 80`), while spaces inside userinfo (such as a password, e.g. `http://user:my pass@example.test`) remain accepted. If environment variables or secret-manager values may contain leading or trailing whitespace, opt into trimming before DSN validation with `Field(strip=True)` or `strip_strings = True` (see [String Stripping](fields.md#string-stripping)).
 

@@ -295,13 +295,18 @@ class BaseDsn(str):
         default_port: Default port number when not specified in the URL
 
     Properties:
-        parsed: The `urllib.parse.ParseResult` for the URL
+        parsed: The `urllib.parse.ParseResult` for the URL. `parsed.params`
+            holds the last path segment's `;`-separated parameters for schemes
+            stdlib treats as parameterized (`http`, `https`, and the other
+            members of `urllib.parse.uses_params`); for other schemes it is
+            `""` and `parsed.path` keeps the `;`.
         scheme: URL scheme (e.g., "https")
         host: URL hostname (the primary host for a multi-host `PostgresDsn`)
         port: URL port number (or `default_port` if not specified; the primary
             endpoint's port for a multi-host `PostgresDsn`)
         path: URL path
         query: URL query string
+        fragment: Raw URL fragment, without the leading `#`
         query_params: Parsed query parameters as an immutable mapping of
             repeated values
         username: URL username, URL-decoded (or None; an explicitly empty
@@ -407,16 +412,23 @@ class BaseDsn(str):
         """Validate the authority of a single-host URL.
 
         Rejects an empty hostname (`http://user:pass@/`, `redis://:6379/0`), a
-        host and port segment containing a comma or whitespace, and a port that
-        is not an integer in 0-65535. Commas and spaces remain legal in the
-        userinfo, so `http://u,1:p,w@example.com/path` and
-        `http://user:my pass@example.com` are still accepted.
+        host and port segment containing a comma, a semicolon, or whitespace,
+        and a port that is not an integer in 0-65535. A comma or semicolon in
+        that segment is authority confusion for a single-host DSN: a driver or
+        intermediary can read it as an extra endpoint or a parameter. Rejecting
+        it here fails consistently as a malformed authority instead of later as
+        a port error. Semicolon is a legal RFC 3986 `reg-name` character, so
+        this is a DSN-level rule rather than a URL grammar violation.
+
+        Commas, semicolons, and spaces remain legal in the userinfo, so
+        `http://u,1:p,w@example.com/path` and `http://user:my pass@example.com`
+        are still accepted, as they are in the path, query, and fragment.
         """
         if cls.require_host and not parsed.hostname:
             raise ValueError(_MISSING_HOST)
 
         hostlist = parsed.netloc.rpartition("@")[2]
-        if "," in hostlist or any(char.isspace() for char in hostlist):
+        if "," in hostlist or ";" in hostlist or any(char.isspace() for char in hostlist):
             raise ValueError(_MALFORMED_URL)
 
         # urlparse validates the port lazily through `.port`, whose ValueError
@@ -474,13 +486,35 @@ class BaseDsn(str):
 
     @property
     def path(self) -> str:
-        """Get the URL path."""
+        """Get the URL path.
+
+        This is `urllib.parse`'s view of the path. For a scheme stdlib treats
+        as parameterized (`http`, `https`, and the other members of
+        `urllib.parse.uses_params`), a `;` in the last path segment starts that
+        segment's parameters, so `http://host/path;a=1` reports `/path` and
+        keeps `a=1` in `.parsed.params`. A trailing bare `;` leaves
+        `.parsed.params` empty and is dropped from `.path` too. For any other
+        scheme, `;` stays part of `.path` and `.parsed.params` is always `""`.
+        """
         return self.parsed.path
 
     @property
     def query(self) -> str:
-        """Get the URL query string."""
+        """Get the URL query string, without the leading `?`.
+
+        The query ends at the first `#`, which starts the fragment.
+        """
         return self.parsed.query
+
+    @property
+    def fragment(self) -> str:
+        """Get the raw URL fragment, without the leading `#`.
+
+        This is `""` when the URL has no fragment or ends with a bare `#`, and
+        it is never percent-decoded: the wire-level text is returned as-is, in
+        line with `.parsed`, `str(dsn)`, and `.path`.
+        """
+        return self.parsed.fragment
 
     @property
     def query_params(self) -> Mapping[str, tuple[str, ...]]:
@@ -539,8 +573,8 @@ class HttpUrl(BaseDsn):
 
     Allowed schemes: `http`, `https`
     Default port: None (uses port from URL or protocol default)
-    Hosts: exactly one; a comma-separated host list or an empty hostname is
-        rejected at construction.
+    Hosts: exactly one; a comma-separated host list, a semicolon in the host
+        and port segment, or an empty hostname is rejected at construction.
 
     Example:
         ```python
@@ -1060,7 +1094,12 @@ class PostgresDsn(BaseDsn):
     @classmethod
     @override
     def _validate_authority(cls, parsed: ParseResult) -> None:
-        """Validate every authority and query-parameter endpoint."""
+        """Validate every authority and query-parameter endpoint.
+
+        `;` stays data in a libpq host, as `PQconninfoParse` reads it, so this
+        override never inherits the single-host semicolon rejection. A `;` in
+        the port position is still an invalid port.
+        """
         _resolve_postgres_endpoints(
             parsed, cls._effective_default_port(), require_host=cls.require_host
         )
@@ -1143,8 +1182,8 @@ class RedisDsn(BaseDsn):
 
     Allowed schemes: `redis`, `rediss` (SSL)
     Default port: 6379
-    Hosts: exactly one; a comma-separated host list or an empty hostname is
-        rejected at construction.
+    Hosts: exactly one; a comma-separated host list, a semicolon in the host
+        and port segment, or an empty hostname is rejected at construction.
 
     Additional Properties:
         port: The URL's port as an `int` (default 6379 when the URL omits one)

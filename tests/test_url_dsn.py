@@ -523,6 +523,30 @@ class TestPostgresDsn:
         assert dsn.username == "user"
         assert dsn.password == "p@ss,word"
 
+    def test_semicolon_in_host_is_data_per_libpq(self) -> None:
+        """`PQconninfoParse` reads `;` in a libpq host as data, so it is accepted."""
+        dsn = PostgresDsn("postgresql://user:pw@host;params:5432/db")
+
+        assert dsn.host == "host;params"
+        assert dsn.hosts == (("host;params", 5432),)
+        assert dsn.username == "user"
+        assert dsn.password == "pw"
+        assert dsn.database == "db"
+
+    def test_multi_host_entries_keep_semicolon_as_data(self) -> None:
+        """The single-host semicolon rule does not apply to libpq host lists."""
+        dsn = PostgresDsn("postgresql://user:pw@h1;x,h2:5433/db")
+
+        assert dsn.hosts == (("h1;x", 5432), ("h2", 5433))
+
+    def test_semicolon_in_port_position_is_an_invalid_port(self) -> None:
+        """A `;` after the colon is not host data, so it stays a port error."""
+        with pytest.raises(ValueError, match="invalid port") as exc_info:
+            PostgresDsn("postgresql://host:5432;other/db")
+
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
     @pytest.mark.parametrize(
         ("url", "message"),
         [
@@ -1387,6 +1411,60 @@ class TestUrlDsnProperties:
         assert config.redis2.database == 0
         assert config.redis3.database == 0
 
+    @pytest.mark.parametrize(
+        ("dsn_type", "url", "expected"),
+        [
+            (HttpUrl, "https://api.example.com/v1#section-1", "section-1"),
+            (HttpUrl, "https://api.example.com/v1", ""),
+            (HttpUrl, "https://api.example.com/v1#", ""),
+            (HttpUrl, "https://api.example.com/v1#a;b=c", "a;b=c"),
+            (HttpUrl, "https://api.example.com/v1#a%3Bb", "a%3Bb"),
+            (PostgresDsn, "postgresql://localhost:5432/db#section-1", "section-1"),
+            (PostgresDsn, "postgresql://localhost:5432/db", ""),
+            (PostgresDsn, "postgresql://localhost:5432/db#", ""),
+            (RedisDsn, "redis://localhost:6379/0#section-1", "section-1"),
+            (RedisDsn, "redis://localhost:6379/0", ""),
+            (RedisDsn, "redis://localhost:6379/0#", ""),
+            (CustomDsn, "custom://host/path#section-1", "section-1"),
+            (CustomDsn, "custom://host/path", ""),
+            (CustomDsn, "custom://host/path#", ""),
+        ],
+        ids=[
+            "http-fragment",
+            "http-absent",
+            "http-bare-hash",
+            "http-semicolon",
+            "http-percent-encoded",
+            "postgres-fragment",
+            "postgres-absent",
+            "postgres-bare-hash",
+            "redis-fragment",
+            "redis-absent",
+            "redis-bare-hash",
+            "base-subclass-fragment",
+            "base-subclass-absent",
+            "base-subclass-bare-hash",
+        ],
+    )
+    def test_fragment_is_the_raw_fragment_without_hash(
+        self, dsn_type: type[BaseDsn], url: str, expected: str
+    ) -> None:
+        """`.fragment` is the wire-level fragment, `""` when absent or bare `#`."""
+        dsn = dsn_type(url)
+
+        assert dsn.fragment == expected
+
+    def test_fragment_is_read_only(self) -> None:
+        """The property has no setter, so a DSN's fragment cannot be reassigned."""
+        dsn = HttpUrl("https://api.example.com/v1#section")
+
+        with pytest.raises(AttributeError):
+            # Bypasses a static "cannot assign to read-only property" error so the
+            # test exercises the runtime descriptor contract other code sees.
+            object.__setattr__(dsn, "fragment", "other")
+
+        assert dsn.fragment == "section"
+
 
 class TestSingleHostEnforcement:
     """HttpUrl and RedisDsn stay single-host while PostgresDsn accepts a list."""
@@ -1426,6 +1504,89 @@ class TestSingleHostEnforcement:
     def test_comma_in_userinfo_is_not_a_host_list(self) -> None:
         """Commas are legal in the userinfo, so only the host part is checked."""
         assert HttpUrl("http://u,1:p,w@example.com/path").host == "example.com"
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "url"),
+        [
+            (HttpUrl, "http://host;params"),
+            (HttpUrl, "http://host;other:80/path"),
+            (HttpUrl, "http://host:80;other/path"),
+            (RedisDsn, "redis://host;params/0"),
+            (RedisDsn, "redis://host;other:6379/0"),
+            (RedisDsn, "redis://host:6379;other/0"),
+            (CustomDsn, "custom://host;params/path"),
+            (CustomDsn, "custom://host;other:80/path"),
+            (CustomDsn, "custom://host:80;other/path"),
+            (HttpUrl, "http://user:s3cr3t-pw@host;params/path"),
+            (RedisDsn, "redis://user:s3cr3t-pw@host;other:6379/0"),
+            (CustomDsn, "custom://user:s3cr3t-pw@host:80;other/path"),
+        ],
+        ids=[
+            "http-params",
+            "http-params-then-port",
+            "http-port-then-params",
+            "redis-params",
+            "redis-params-then-port",
+            "redis-port-then-params",
+            "base-subclass-params",
+            "base-subclass-params-then-port",
+            "base-subclass-port-then-params",
+            "http-credentials",
+            "redis-credentials",
+            "base-subclass-credentials",
+        ],
+    )
+    def test_semicolon_in_authority_hostlist_rejected(
+        self, dsn_type: type[BaseDsn], url: str
+    ) -> None:
+        """A `;` in the host and port segment is authority confusion, not data."""
+        with pytest.raises(ValueError) as exc_info:
+            dsn_type(url)
+
+        assert str(exc_info.value) == "URL is malformed"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
+
+    def test_semicolon_outside_authority_is_data(self) -> None:
+        """`;` stays data in userinfo, path, query, fragment, and an encoded host."""
+        http = HttpUrl("http://u:p;w@host/v1;a=1?q=a;b#f;g")
+        assert (http.username, http.password) == ("u", "p;w")
+        assert http.host == "host"
+        assert http.path == "/v1"
+        assert http.parsed.params == "a=1"
+        assert http.query == "q=a;b"
+        assert http.fragment == "f;g"
+
+        encoded_host = HttpUrl("http://host%3Bparams/v1")
+        assert encoded_host.host == "host%3Bparams"
+
+        redis = RedisDsn("redis://:p;w@host:6379/0?q=a;b#f;g")
+        assert redis.password == "p;w"
+        assert redis.host == "host"
+        assert redis.query == "q=a;b"
+        assert redis.fragment == "f;g"
+
+        custom = CustomDsn("custom://u:p;w@host:80/path;a=1?q=a;b#f;g")
+        assert custom.password == "p;w"
+        assert custom.host == "host"
+        assert custom.path == "/path;a=1"
+        assert custom.query == "q=a;b"
+        assert custom.fragment == "f;g"
+
+    def test_semicolon_authority_rejected_through_load(self) -> None:
+        """A semicolon authority fails coercion with the password masked."""
+
+        class Config(DotEnvConfig):
+            api_url: HttpUrl = Field()
+
+        with pytest.raises(TypeCoercionError, match="malformed") as exc_info:
+            Config.load_from_dict({"API_URL": "http://user:s3cr3t-pw@host;params/path"})
+
+        assert exc_info.value.error_msg == "URL is malformed"
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+        assert_secret_absent_from_chain(exc_info.value, "s3cr3t-pw")
 
     def test_multi_host_value_rejected_through_load(self) -> None:
         """A multi-host HTTP value fails coercion, not just direct construction."""
