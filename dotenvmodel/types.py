@@ -576,15 +576,19 @@ class BaseDsn(str):
     def params(self) -> str:
         """Get the last path segment's `;`-separated parameters, without the `;`.
 
-        This is `urllib.parse`'s view, available when parsing goes through the
-        default `_parse_url` (`urllib.parse.urlparse`). For a scheme stdlib
-        treats as parameterized (`http`, `https`, `ftp`, and the other members
-        of `urllib.parse.uses_params`), this is the raw wire-level text after
-        the first `;` of the final path segment: not percent-decoded, `+` kept
-        literal, and any later `;` preserved, so `http://host/v1;k=a%20b+c`
-        reports `k=a%20b+c`. It is `""` when there is no final-segment `;`,
-        when the `;` is present but empty (`/;`, `/;?q=1`), or for any scheme
-        outside `urllib.parse.uses_params` (`postgresql`, `redis`, and custom
+        These are path `;`-parameters rather than the query string (use
+        `query_params` or `query` for `?`-delimited query parameters).
+
+        This property delegates to `self.parsed.params`, which uses
+        `urllib.parse.urlparse` under the default `_parse_url` hook. Under
+        `urlparse`, for a scheme stdlib treats as parameterized (`http`,
+        `https`, `ftp`, and the other members of `urllib.parse.uses_params`),
+        this is the raw wire-level text after the first `;` of the final path
+        segment: not percent-decoded, `+` kept literal, and any later `;`
+        preserved, so `http://host/v1;k=a%20b+c` reports `k=a%20b+c`. It is
+        `""` when there is no final-segment `;`, when the `;` is present but
+        empty (`/;`, `/;?q=1`), or for any scheme outside
+        `urllib.parse.uses_params` (`postgresql`, `redis`, and custom
         schemes), where `;` stays part of `.path`.
 
         An empty `.params` therefore does not prove that no `;` delimiter was

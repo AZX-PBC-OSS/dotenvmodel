@@ -1514,14 +1514,14 @@ class TestUrlDsnProperties:
         assert dsn.parsed.params == expected_params
 
     @pytest.mark.parametrize(
-        ("url", "expected_query", "expected_fragment"),
+        ("url", "expected_query", "expected_fragment", "expected_geturl"),
         [
-            ("https://example.invalid/;", "", ""),
-            ("https://example.invalid/?", "", ""),
-            ("https://example.invalid/#", "", ""),
-            ("https://example.invalid/;?#", "", ""),
-            ("https://example.invalid/;?q=1", "q=1", ""),
-            ("https://example.invalid/;#f", "", "f"),
+            ("https://example.invalid/;", "", "", "https://example.invalid/"),
+            ("https://example.invalid/?", "", "", "https://example.invalid/"),
+            ("https://example.invalid/#", "", "", "https://example.invalid/"),
+            ("https://example.invalid/;?#", "", "", "https://example.invalid/"),
+            ("https://example.invalid/;?q=1", "q=1", "", "https://example.invalid/?q=1"),
+            ("https://example.invalid/;#f", "", "f", "https://example.invalid/#f"),
         ],
         ids=[
             "trailing-semicolon",
@@ -1533,42 +1533,19 @@ class TestUrlDsnProperties:
         ],
     )
     def test_present_but_empty_delimiters_report_empty_components(
-        self, url: str, expected_query: str, expected_fragment: str
+        self,
+        url: str,
+        expected_query: str,
+        expected_fragment: str,
+        expected_geturl: str,
     ) -> None:
-        """A bare `;`, `?`, or `#` reads as an empty component but stays in `str(dsn)`."""
+        """A bare `;`, `?`, or `#` reads empty, stays in `str(dsn)`, and drops in `geturl()`."""
         dsn = HttpUrl(url)
 
         assert dsn.path == "/"
         assert dsn.params == ""
         assert dsn.query == expected_query
         assert dsn.fragment == expected_fragment
-        assert str(dsn) == url
-
-    @pytest.mark.parametrize(
-        ("url", "expected_geturl"),
-        [
-            ("https://example.invalid/;", "https://example.invalid/"),
-            ("https://example.invalid/?", "https://example.invalid/"),
-            ("https://example.invalid/#", "https://example.invalid/"),
-            ("https://example.invalid/;?#", "https://example.invalid/"),
-            ("https://example.invalid/;?q=1", "https://example.invalid/?q=1"),
-            ("https://example.invalid/;#f", "https://example.invalid/#f"),
-        ],
-        ids=[
-            "trailing-semicolon",
-            "trailing-question",
-            "trailing-hash",
-            "all-three-empty",
-            "empty-params-with-query",
-            "empty-params-with-fragment",
-        ],
-    )
-    def test_empty_delimiters_survive_in_str_but_not_in_geturl(
-        self, url: str, expected_geturl: str
-    ) -> None:
-        """`str(dsn)` keeps empty delimiters that `.parsed.geturl()` drops."""
-        dsn = HttpUrl(url)
-
         assert str(dsn) == url
         assert dsn.parsed.geturl() == expected_geturl
 
