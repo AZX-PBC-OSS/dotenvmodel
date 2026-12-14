@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.10.0...v1.11.0) (2026-12-14)
+
+
+### Features
+
+* **fields:** add Field(reject_blank=True) option for str and SecretStr fields ([#223](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/223)) ([3096586](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/309658652cf8664d4ea8febe2b9c48f6a9985273))
+* **types:** expose BaseDsn.params and document delimiter handling for origin checks ([#224](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/224)) ([72c4331](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/72c433146c3cb52f5e38261a0279910b35125e8d))
+
+
+### Bug Fixes
+
+* **coercion:** preserve built-in ValueError diagnostics for declarative BaseDsn subclasses ([#222](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/222)) ([9a7ae97](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/9a7ae970d746dcf2bffda1414d1025bd847789e3))
+* **loading:** skip ambient DOTENV_* and ENV resolution in hermetic load_field() ([#220](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/220)) ([ea6d6f3](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/ea6d6f395092ee4fff28c339fb00ce58e13ba4d2))
+
 ## [1.10.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.9.0...v1.10.0) (2026-12-13)
 
 
