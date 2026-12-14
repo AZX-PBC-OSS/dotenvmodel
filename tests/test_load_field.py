@@ -1360,6 +1360,83 @@ class TestHermeticEnvironLookup:
             )
         ]
 
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "INFO"),
+            ("load_field_with_source", ("INFO", "default")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_valid_ambient_knobs_cannot_steer_the_hermetic_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        observed_reader_params: list[LoadParams],
+        method_name: str,
+        expected: Any,
+    ) -> None:
+        monkeypatch.setenv("LFH_SELECTOR", "prod")
+        monkeypatch.setenv("ENV", "staging")
+        monkeypatch.setenv("DOTENV_DIR", str(tmp_path / "ambient"))
+        monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+        monkeypatch.setenv("DOTENV_READ_ENVIRON", "false")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "false")
+
+        result = getattr(SelectorConfig, method_name)("log_level", read_dotfiles=False, environ={})
+
+        assert result == expected
+        assert observed_reader_params == [
+            LoadParams(
+                env="dev",
+                env_dir=Path.cwd(),
+                override=False,
+                read_dotfiles=False,
+                read_environ=True,
+                load_local=True,
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "INFO"),
+            ("load_field_with_source", ("INFO", "default")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_explicit_false_knobs_and_a_relative_env_dir_are_preserved(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        observed_reader_params: list[LoadParams],
+        method_name: str,
+        expected: Any,
+    ) -> None:
+        monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "true")
+
+        result = getattr(SelectorConfig, method_name)(
+            "log_level",
+            env_dir="config",
+            override=False,
+            load_local=False,
+            read_dotfiles=False,
+            environ={},
+        )
+
+        assert result == expected
+        assert observed_reader_params == [
+            LoadParams(
+                env="dev",
+                env_dir=Path.cwd() / "config",
+                override=False,
+                read_dotfiles=False,
+                read_environ=True,
+                load_local=False,
+            )
+        ]
+
     def test_the_reader_patch_point_records_explicit_knobs(
         self,
         tmp_path: Path,

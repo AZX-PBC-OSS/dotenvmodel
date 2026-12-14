@@ -1400,14 +1400,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Args:
             field_name: The leaf's Python field path — a top-level field name,
                 or the exact dotted path to a nested section's field.
-            env: Environment name (e.g., "dev", "prod", "test"). If None,
-                reads the class's `env_selector_var` (when set) and then the
-                `ENV` environment variable, defaulting to "dev".
+            env: Environment name (e.g., "dev", "prod", "test"). Outside the
+                hermetic combination described under *environ*, if None, reads
+                the class's `env_selector_var` (when set) and then the `ENV`
+                environment variable, defaulting to "dev".
             override: If True, .env file values take precedence over existing
-                environment variables. If None, `DOTENV_OVERRIDE` applies, else
-                False.
+                environment variables. Outside the hermetic combination
+                described under *environ*, if None, `DOTENV_OVERRIDE` applies,
+                else False.
             env_dir: Custom base directory for .env files — a `str` is
-                accepted and converted to a `Path`. If None, uses the
+                accepted and converted to a `Path`. Outside the hermetic
+                combination described under *environ*, if None, uses the
                 `DOTENV_DIR` environment variable or current working directory.
             read_dotfiles: If False, skip the .env cascade entirely — no files
                 are probed and a missing `env_dir` does not raise. Paired with
@@ -1417,7 +1420,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             read_environ: If False, `os.environ` is excluded as a value source,
                 leaving the merged dotfile cascade and field defaults.
             load_local: Whether `.env.local` and `.env.{env}.local` are read.
-                If None, `DOTENV_LOAD_LOCAL` applies, else the default: skip
+                Outside the hermetic combination described under *environ*, if
+                None, `DOTENV_LOAD_LOCAL` applies, else the default: skip
                 `.local` files only when the resolved env is "test".
             params: A resolved `LoadParams` record — either
                 `config.loaded_with()` or

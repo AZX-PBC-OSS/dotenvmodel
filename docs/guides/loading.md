@@ -594,7 +594,7 @@ The environment name has one class-level tier above `ENV`: when `env` is `None` 
 
 The resolved values are recorded on the instance as a `LoadParams` (returned by `loaded_with()`), and they are exactly what a bare `reload()` repeats. The record is installed before `post_load()` runs, so the hook sees the parameters of the load that is running; on `reload()` it sees the new record, and the previous one stays on your instance if the reload fails.
 
-Two paths deliberately deviate from the full tier walk: `reload()` on an instance that has recorded parameters substitutes the recorded values for the env-var tier (see [Reusing Original Parameters](#reusing-original-parameters)), and a warm `cached()` ignores its arguments entirely — it only warns when they resolve differently from the recorded `LoadParams`.
+Beyond the hermetic single-field combination described under [Loading a Single Field](#loading-a-single-field), two paths deliberately deviate from the full tier walk: `reload()` on an instance that has recorded parameters substitutes the recorded values for the env-var tier (see [Reusing Original Parameters](#reusing-original-parameters)), and a warm `cached()` ignores its arguments entirely — it only warns when they resolve differently from the recorded `LoadParams`.
 
 ## Loading from a Dictionary
 
