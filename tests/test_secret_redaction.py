@@ -1408,6 +1408,38 @@ class TestSecretStrExceptionChain:
         assert_secret_absent_from_chain(self._raise(), "super-secret-value-that-is-long")
 
 
+class TestRejectBlankRedaction:
+    """A blank-value rejection reports the mask, never the blank plaintext."""
+
+    def test_secretstr_blank_error_masks_the_blank_plaintext(self) -> None:
+        blank_plaintext = " " * 12
+
+        class Config(DotEnvConfig):
+            token: SecretStr = Field(strip=False, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": blank_plaintext})
+
+        error = exc_info.value
+        assert error.constraint == "reject_blank=True"
+        assert isinstance(error.value, SecretStr)
+        assert repr(error.value) == "SecretStr('**********')"
+        assert_secret_absent_from_chain(error, blank_plaintext)
+
+    def test_a_sensitive_plain_str_blank_error_reports_the_mask(self) -> None:
+        blank_plaintext = " " * 12
+
+        class Config(DotEnvConfig):
+            token: str = Field(sensitive=True, strip=False, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": blank_plaintext})
+
+        error = exc_info.value
+        assert error.value == "**********"
+        assert_secret_absent_from_chain(error, blank_plaintext)
+
+
 class TestSecretChainAssertionHelper:
     """Positive controls proving the shared chain helper checks values, notes, aggregates, and links."""
 

@@ -16,6 +16,7 @@ from dotenvmodel.exceptions import ConstraintViolationError
 from dotenvmodel.fields import BoundValue, FieldInfo, MultipleOfValue, _format_bound
 from dotenvmodel.types import (
     SecretStr,
+    _is_blank_string,
     _redact_choice_value,
     is_field_sensitive,
     is_sensitive_value,
@@ -77,7 +78,7 @@ def validate_field(
           also be finite
         - Exact divisibility: `multiple_of` for numeric fields; a value
           constrained to a step must be finite
-        - String constraints: `min_length`, `max_length`, `regex` (for str, SecretStr)
+        - String constraints: `reject_blank`, `min_length`, `max_length`, `regex` (for str, SecretStr)
         - Choice validation: `choices` (for any type)
         - Collection size: `min_items`, `max_items` (for list, set, tuple, dict)
         - UUID version: `uuid_version` (for UUID)
@@ -537,13 +538,25 @@ def _validate_string(
     env_var_name: str,
     report_value: object | None = None,
 ) -> None:
-    """Validate string constraints (min_length, max_length, regex, starts_with, ends_with).
+    """Validate string constraints (reject_blank, min_length, max_length, regex, starts_with, ends_with).
 
     ``value`` is the plaintext used for the checks; ``report_value`` (when given,
     e.g. the masking ``SecretStr`` wrapper) is what appears in any raised error,
     so the plaintext never enters an exception.
     """
     reported = value if report_value is None else report_value
+
+    # Runs first because a blank value cannot satisfy any other string
+    # constraint meaningfully: reporting min_length for " " * 16 would suggest
+    # adding characters rather than supplying a real value.
+    if field_info.reject_blank and _is_blank_string(value):
+        raise ConstraintViolationError(
+            field_name=field_name,
+            value=reported,
+            constraint="reject_blank=True",
+            error_msg="String must not be empty or whitespace-only",
+            env_var_name=env_var_name,
+        )
 
     if field_info.min_length is not None and len(value) < field_info.min_length:
         raise ConstraintViolationError(

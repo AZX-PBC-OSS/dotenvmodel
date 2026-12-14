@@ -54,6 +54,25 @@ _HOST_HOSTADDR_COUNT_MISMATCH = "URL host and hostaddr parameter counts must mat
 _HOST_PORT_COUNT_MISMATCH = "URL port count must be 1 or match the number of hosts"
 
 
+def _is_blank_string(value: str) -> bool:
+    """True when *value* is empty or contains only Unicode whitespace.
+
+    The single definition of "blank" shared by `SecretStr.is_blank()` and
+    `reject_blank` validation, so a secret's own answer and the loader's
+    answer can never drift. `str.isspace()` matches the same Unicode
+    whitespace `str.strip()` removes (U+00A0 NO-BREAK SPACE is whitespace;
+    U+200B ZERO WIDTH SPACE is not), and testing it directly avoids
+    allocating a stripped copy of the value.
+
+    Args:
+        value: The string to inspect.
+
+    Returns:
+        True for the empty string and for a value made only of whitespace.
+    """
+    return not value or value.isspace()
+
+
 class SecretStr:
     """A string type that hides its value in logs and repr output.
 
@@ -127,9 +146,7 @@ class SecretStr:
         secret is truthy (it is non-empty) but blank, so ``bool(secret)``
         alone cannot tell you whether a secret is usable.
         """
-        # Equivalent to ``not self.__secret.strip()`` but without allocating
-        # a stripped copy of the plaintext.
-        return not self.__secret or self.__secret.isspace()
+        return _is_blank_string(self.__secret)
 
     def __str__(self) -> str:
         return SENSITIVE_MASK
