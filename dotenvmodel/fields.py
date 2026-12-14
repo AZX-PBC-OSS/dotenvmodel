@@ -721,7 +721,9 @@ class FieldInfo:
             the process working directory (default) or the load's resolved
             `env_dir`
         sensitive: Whether the field's value is masked in errors, ``repr()``,
-            ``describe()``, and generated `.env.example` output (default False)
+            ``describe()``, and generated `.env.example` output (default False).
+            On the resolved snapshot a schema walk yields, this also reflects
+            an enclosing nested section declared ``sensitive=True``.
         required: Whether the field is required (computed from default)
 
     See Also:
@@ -1228,6 +1230,7 @@ class FieldInfo:
         url_unquote: bool,
         interpolate: bool,
         allow_non_finite: bool = True,
+        inherited_sensitive: bool = False,
         always_copy: bool = False,
     ) -> "FieldInfo":
         """Resolve inherited field options against the section's effective settings.
@@ -1241,12 +1244,21 @@ class FieldInfo:
         `url_unquote`, `interpolate`, and `finite` already hold their effective
         values.
 
+        Sensitivity is resolved the same way, but monotonically: a leaf inside
+        a section declared `Field(sensitive=True)` is sensitive even when its
+        own declaration is not, because the enclosing section can never be
+        displayed or reported in plaintext. This snapshot is therefore the
+        single source of truth every schema-driven surface reads.
+
         Args:
             url_unquote: The section's effective `url_unquote_secrets` policy.
             interpolate: The section's effective `interpolate_values` policy.
             allow_non_finite: The section's effective `allow_non_finite`
                 policy; an unset `finite` resolves to its negation. Defaults
                 to the backward-compatible permissive policy.
+            inherited_sensitive: Whether an enclosing nested section is
+                declared `sensitive=True`. The resolved snapshot is sensitive
+                when either the enclosing section or this field is.
             always_copy: When True, always return an independent shallow
                 snapshot (with copied `choices` and validator-hook lists) so
                 public introspection callers cannot mutate the class's live
@@ -1260,11 +1272,13 @@ class FieldInfo:
         effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
         effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
         effective_finite = self.finite if self.finite is not None else not allow_non_finite
+        effective_sensitive = self.sensitive or inherited_sensitive
         if (
             not always_copy
             and self.url_unquote == effective_url_unquote
             and self.interpolate == effective_interpolate
             and self.finite == effective_finite
+            and self.sensitive == effective_sensitive
         ):
             return self
         resolved = copy.copy(self)
@@ -1273,6 +1287,7 @@ class FieldInfo:
         resolved._url_unquote_inherited = False
         resolved._interpolate_inherited = False
         resolved.finite = effective_finite
+        resolved.sensitive = effective_sensitive
         if always_copy:
             if resolved.choices is not None:
                 resolved.choices = list(resolved.choices)

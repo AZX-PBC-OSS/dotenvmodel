@@ -546,6 +546,85 @@ class TestDescribeFields:
         assert "validator=" not in without_validators.constraints
 
 
+class _NestedCreds(DotEnvConfig):
+    env_prefix = "NESTED_CREDS_"
+    token: str = Field(default="plain-token")
+    labels: list[str] = Field(default_factory=lambda: ["first"])
+
+
+type _NestedCredsAlias = _NestedCreds
+type _MaybeNestedCreds = _NestedCreds | None
+
+
+class _PlainSensitiveNestedRoot(DotEnvConfig):
+    env_prefix = "NESTED_PLAIN_"
+    creds: _NestedCreds = Field(default_factory=_NestedCreds, sensitive=True)
+
+
+class _AliasedSensitiveNestedRoot(DotEnvConfig):
+    env_prefix = "NESTED_ALIASED_"
+    creds: _NestedCredsAlias = Field(default_factory=_NestedCreds, sensitive=True)
+
+
+class _OptionalSensitiveNestedRoot(DotEnvConfig):
+    env_prefix = "NESTED_OPTIONAL_"
+    creds: _MaybeNestedCreds = Field(default=None, sensitive=True)
+
+
+class _NestedInner(DotEnvConfig):
+    env_prefix = "NESTED_INNER_"
+    token: str = Field(default="inner-token")
+
+
+class _NestedMiddle(DotEnvConfig):
+    env_prefix = "NESTED_MIDDLE_"
+    inner: _NestedInner = Field(default_factory=_NestedInner)
+
+
+class _DeepSensitiveNestedRoot(DotEnvConfig):
+    env_prefix = "NESTED_DEEP_"
+    middle: _NestedMiddle = Field(default_factory=_NestedMiddle, sensitive=True)
+
+
+class TestNestedSensitiveSectionIntrospection:
+    """A section declared `sensitive=True` covers every leaf inside it."""
+
+    @pytest.mark.parametrize(
+        "root",
+        [
+            _PlainSensitiveNestedRoot,
+            _AliasedSensitiveNestedRoot,
+            _OptionalSensitiveNestedRoot,
+            _DeepSensitiveNestedRoot,
+        ],
+        ids=["plain", "pep695-aliased", "optional", "multi-level"],
+    )
+    def test_every_leaf_inherits_the_container_sensitivity(self, root: type[DotEnvConfig]) -> None:
+        specs = list(root.iter_fields())
+
+        assert specs
+        assert all(spec.sensitive for spec in specs)
+        assert all(spec.field_info.sensitive for spec in specs)
+
+    def test_public_sibling_and_standalone_class_stay_unmasked(self) -> None:
+        class Root(DotEnvConfig):
+            env_prefix = "NESTED_SIBLING_"
+            public_creds: _NestedCreds = Field(default_factory=_NestedCreds)
+            secret_creds: _NestedCreds = Field(default_factory=_NestedCreds, sensitive=True)
+
+        sensitivity = {spec.dotted_name: spec.sensitive for spec in Root.iter_fields()}
+
+        assert sensitivity == {
+            "public_creds.token": False,
+            "public_creds.labels": False,
+            "secret_creds.token": True,
+            "secret_creds.labels": True,
+        }
+        # The shared class declaration itself is untouched by the sensitive mount.
+        assert all(spec.sensitive is False for spec in _NestedCreds.iter_fields())
+        assert _NestedCreds.get_fields()["token"][1].sensitive is False
+
+
 def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
     """Build a config class whose single `payload` field holds *default*.
 
@@ -565,6 +644,88 @@ def _config_with_payload(annotation: Any, default: Any) -> type[DotEnvConfig]:
 
 class TestSensitiveValues:
     """`iter_sensitive_values()` yields the plaintext secrets a config holds."""
+
+    def test_values_inside_a_sensitive_section_are_yielded(self) -> None:
+        class Credential(StrEnum):
+            PROD = "enum-secret"
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSV_CREDS_"
+            token: str = Field()
+            labels: list[str] = Field(default_factory=list)
+            mode: Credential = Field(default=Credential.PROD)
+
+        class Root(DotEnvConfig):
+            env_prefix = "NSV_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        config = Root.load_from_dict(
+            {"NSV_CREDS_TOKEN": "token-secret", "NSV_CREDS_LABELS": "first,second"}
+        )
+
+        assert list(config.iter_sensitive_values()) == [
+            "token-secret",
+            "first",
+            "second",
+            "enum-secret",
+        ]
+
+    def test_a_sensitive_section_yields_its_dsn_whole_url_without_credentials(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSV_DSN_CREDS_"
+            endpoint: HttpUrl = Field()
+
+        class Root(DotEnvConfig):
+            env_prefix = "NSV_DSN_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        config = Root.load_from_dict(
+            {"NSV_DSN_CREDS_ENDPOINT": "https://user:p%40ss@hooks.example.com/services/T00/token"}
+        )
+
+        assert list(config.iter_sensitive_values(include_dsn_credentials=False)) == [
+            "https://user:p%40ss@hooks.example.com/services/T00/token"
+        ]
+
+    def test_optional_sensitive_section_values_follow_activation(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSV_OPT_CREDS_"
+            token: str = Field(default="optional-secret")
+
+        class Root(DotEnvConfig):
+            env_prefix = "NSV_OPT_"
+            creds: Creds | None = Field(default=None, sensitive=True)
+
+        assert list(Root.load_from_dict({}).iter_sensitive_values()) == []
+        assert list(
+            Root.load_from_dict({"NSV_OPT_CREDS_TOKEN": "optional-secret"}).iter_sensitive_values()
+        ) == ["optional-secret"]
+
+    def test_a_multi_level_sensitive_section_yields_its_deepest_values(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NSV_DEEP_INNER_"
+            token: str = Field(default="deep-secret")
+
+        class Middle(DotEnvConfig):
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            middle: Middle = Field(default_factory=Middle, sensitive=True)
+
+        assert list(Root.load_from_dict({}).iter_sensitive_values()) == ["deep-secret"]
+
+    def test_recursive_false_stays_leaf_local(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSV_LOCAL_CREDS_"
+            token: str = Field(default="nested-secret")
+
+        class Root(DotEnvConfig):
+            top: str = Field(default="top-secret", sensitive=True)
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        assert list(Root.load_from_dict({}).iter_sensitive_values(recursive=False)) == [
+            "top-secret"
+        ]
 
     def test_secrets_inside_an_active_optional_section_are_yielded(self) -> None:
         class OptionalSection(DotEnvConfig):

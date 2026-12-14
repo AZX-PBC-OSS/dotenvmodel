@@ -236,26 +236,43 @@ def _explicitly_sensitive_env_vars(
     expansion failures. Unresolvable section aliases simply do not lead
     anywhere in this tolerant walk; the real schema walk still owns their
     diagnostic.
+
+    Sensitivity is monotonic, so a section declared `sensitive=True` makes
+    every descendant leaf sensitive: in recursive mode this records those
+    leaves' own primary variables, never the section's non-existent container
+    variable. A class is memoized by the sensitivity it was reached under, so
+    mounting the same section both publicly and sensitively in different roots
+    records both states instead of whichever came first.
     """
     sensitive: set[str] = set()
-    seen: set[type[DotEnvConfig]] = set()
+    seen: set[tuple[type[DotEnvConfig], bool]] = set()
 
-    def visit(config_cls: type[DotEnvConfig]) -> None:
-        if config_cls in seen:
+    def visit(
+        config_cls: type[DotEnvConfig],
+        *,
+        inherited_sensitive: bool,
+        ancestors: tuple[type[DotEnvConfig], ...],
+    ) -> None:
+        if config_cls in ancestors or (config_cls, inherited_sensitive) in seen:
             return
-        seen.add(config_cls)
+        seen.add((config_cls, inherited_sensitive))
         for field_name, (field_type, field_info) in config_cls._fields.items():
-            if field_info.sensitive:
+            effective_sensitive = inherited_sensitive or field_info.sensitive
+            section = resolve_nested_section(field_type) if recursive else None
+            if section is not None:
+                visit(
+                    section[0],
+                    inherited_sensitive=effective_sensitive,
+                    ancestors=(*ancestors, config_cls),
+                )
+                continue
+            if effective_sensitive:
                 sensitive.add(
                     get_field_env_var_names(field_name, field_info, config_cls.env_prefix)[0]
                 )
-            if recursive:
-                section = resolve_nested_section(field_type)
-                if section is not None:
-                    visit(section[0])
 
     for config_cls in config_classes:
-        visit(config_cls)
+        visit(config_cls, inherited_sensitive=False, ancestors=())
     return frozenset(sensitive)
 
 

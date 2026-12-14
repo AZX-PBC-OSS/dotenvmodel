@@ -177,8 +177,10 @@ class FieldSpec:
             expanded so it can be inspected directly.
         field_info: A snapshot of the field's metadata, with `url_unquote`,
             `interpolate`, and `finite` already resolved against the owning
-            section's policies. Mutating it does not affect the class's
-            declared schema.
+            section's policies, and `sensitive` resolved against the field's
+            own declaration or any enclosing nested section declared
+            `sensitive=True`. Mutating it does not affect the class's declared
+            schema.
         section_cls: The class that declares the field — the root class for a
             top-level leaf, or the nested section that owns it.
         strip_strings: The effective `strip_strings` policy of the owning
@@ -243,11 +245,12 @@ class FieldSpec:
     def sensitive(self) -> bool:
         """Whether the field is masked on display/docs and runtime error surfaces.
 
-        True when the field is declared `sensitive=True` or its type holds a
-        `SecretStr`/DSN value at any nesting depth. This describes the field's
+        True when the field or an enclosing nested section is declared
+        `sensitive=True`, or its type holds a `SecretStr`/DSN value at any
+        nesting depth. This describes the field's
         value and supported display, documentation, and runtime error surfaces;
-        `repr(spec.field_info)` only masks based on the explicit
-        `sensitive=True` flag because `FieldInfo` carries no declared type.
+        `repr(spec.field_info)` only masks based on the resolved `sensitive`
+        flag because `FieldInfo` carries no declared type.
         """
         return is_field_sensitive(sensitive=self.field_info.sensitive, field_type=self.field_type)
 
@@ -709,6 +712,7 @@ def leaf_fields(
     include_nested_sections: bool = True,
     parent_policies: SectionPolicies | None = None,
     redact_alias_env_vars: Container[str] = frozenset(),
+    inherited_sensitive: bool = False,
 ) -> Iterator[FieldSpec]:
     """Yield the leaf fields of *config_cls* in declaration order.
 
@@ -723,6 +727,24 @@ def leaf_fields(
     shared predicate runtime loading uses (`resolve_nested_section`), so the
     walk, `describe()`, `extra_policy`, and `load()` never disagree about
     which fields are sections.
+
+    Args:
+        config_cls: The class whose leaves are yielded.
+        recursive: Whether to descend into nested config sections.
+        include_nested_sections: Whether a nested section field is yielded as
+            an opaque leaf when not recursing.
+        parent_policies: The enclosing section's resolved policies, inherited
+            by a nested section exactly as runtime loading inherits them.
+        redact_alias_env_vars: Primary env var names whose declarations must
+            redact type-alias resolution failures. Used by `.env.example`
+            reconciliation to tighten a variable another root declares
+            sensitively.
+        inherited_sensitive: Whether an enclosing nested section is declared
+            `sensitive=True`; every yielded spec then carries the effective,
+            monotonic sensitivity.
+
+    Yields:
+        One `FieldSpec` per leaf, in declaration order.
 
     Raises:
         ValueError: If recursion reaches a class already on the current path
@@ -741,6 +763,7 @@ def leaf_fields(
         include_nested_sections=include_nested_sections,
         parent_policies=parent_policies,
         redact_alias_env_vars=redact_alias_env_vars,
+        inherited_sensitive=inherited_sensitive,
     )
 
 
@@ -814,12 +837,22 @@ def _walk_sections(
     *,
     ancestors: tuple[type[DotEnvConfig], ...],
     seen: set[type[DotEnvConfig]],
+    inherited_sensitive: bool = False,
 ) -> Iterator[type[DotEnvConfig]]:
-    """Yield *config_cls* and its unseen nested sections, depth-first."""
+    """Yield *config_cls* and its unseen nested sections, depth-first.
+
+    Section classes are yielded once each even when several fields reuse one
+    (class-only *seen* deduplication). Type-alias resolution failures on a
+    path that already inherited `sensitive=True` are redacted like every other
+    schema walk, so walking the class list never echoes a secret.
+    """
     seen.add(config_cls)
     yield config_cls
     for field_type, field_info in config_cls._fields.values():
-        resolved_type = _resolve_schema_field_type(field_type, field_info)
+        edge_sensitive = inherited_sensitive or field_info.sensitive
+        resolved_type = _resolve_schema_field_type(
+            field_type, field_info, reconciled_sensitive=inherited_sensitive
+        )
         section = resolve_nested_section(resolved_type)
         if section is None:
             continue
@@ -832,6 +865,7 @@ def _walk_sections(
             section_cls,
             ancestors=(*ancestors, section_cls),
             seen=seen,
+            inherited_sensitive=edge_sensitive,
         )
 
 
@@ -928,6 +962,7 @@ def _walk(
     optional_sections: tuple[str, ...] = (),
     parent_policies: SectionPolicies | None = None,
     redact_alias_env_vars: Container[str] = frozenset(),
+    inherited_sensitive: bool = False,
 ) -> Iterator[FieldSpec]:
     """Yield leaves, descending into nested config sections when recursing."""
     # Read the metaclass-assembled `_fields` registry directly — the same
@@ -945,10 +980,11 @@ def _walk(
         reconciled_sensitive = bool(redact_alias_env_vars) and (
             get_field_env_var_names(field_name, field_info, prefix)[0] in redact_alias_env_vars
         )
+        edge_sensitive = inherited_sensitive or field_info.sensitive
         resolved_type = _resolve_schema_field_type(
             field_type,
             field_info,
-            reconciled_sensitive=reconciled_sensitive,
+            reconciled_sensitive=inherited_sensitive or reconciled_sensitive,
         )
         section = resolve_nested_section(resolved_type)
         if section is not None and recursive:
@@ -977,6 +1013,7 @@ def _walk(
                 optional_sections=next_optional_sections,
                 parent_policies=policies,
                 redact_alias_env_vars=redact_alias_env_vars,
+                inherited_sensitive=edge_sensitive,
             )
             if optional and field_info.required and not optional_sections:
                 sub_leaves = list(sub_walk)
@@ -1013,6 +1050,7 @@ def _walk(
                 url_unquote=policies.url_unquote_secrets,
                 interpolate=policies.interpolate_values,
                 allow_non_finite=policies.allow_non_finite,
+                inherited_sensitive=inherited_sensitive,
                 always_copy=True,
             ),
             section_cls=config_cls,

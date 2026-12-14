@@ -760,6 +760,51 @@ class TestSensitiveAliases:
         assert "hunter2" not in str(exc_info.value)
 
 
+class TestNestedSensitiveSectionAliases:
+    """A sensitively mounted section redacts its leaves' unresolved aliases."""
+
+    def _roots(self) -> dict[str, Any]:
+        namespace: dict[str, Any] = {}
+        exec(
+            "from dotenvmodel import DotEnvConfig, Field\n"
+            "type Worker = \"int | Literal['hunter2-secret']\"\n"
+            "class Section(DotEnvConfig):\n"
+            "    worker: Worker = Field(default=7)\n"
+            "class Root(DotEnvConfig):\n"
+            "    section: Section = Field(default_factory=Section, sensitive=True)\n"
+            "class OptionalRoot(DotEnvConfig):\n"
+            "    section: Section | None = Field(default=None, sensitive=True)\n",
+            namespace,
+        )
+        return namespace
+
+    @pytest.mark.parametrize("root_name", ["Root", "OptionalRoot"])
+    @pytest.mark.parametrize(
+        "surface", ["iter_fields", "describe", "describe_fields", "env_example", "sections"]
+    )
+    def test_unresolved_alias_under_a_sensitive_section_is_redacted(
+        self, root_name: str, surface: str
+    ) -> None:
+        root = self._roots()[root_name]
+
+        with pytest.raises(TypeAliasResolutionError) as exc_info:
+            if surface == "iter_fields":
+                list(root.iter_fields())
+            elif surface == "describe":
+                root.describe()
+            elif surface == "describe_fields":
+                root.describe_fields()
+            elif surface == "env_example":
+                root.generate_env_example()
+            else:
+                list(iter_section_classes(root))
+
+        assert "hunter2-secret" not in str(exc_info.value)
+        assert "details were redacted because the field is sensitive" in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+
 class TestJsonAliases:
     """``Json[...]`` keeps its shape check when its payload type is aliased."""
 

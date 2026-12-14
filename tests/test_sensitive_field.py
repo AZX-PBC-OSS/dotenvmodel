@@ -571,6 +571,35 @@ class TestSensitiveCoercionErrors:
         assert_secret_absent_from_chain(err, secret)
 
 
+class TestSensitiveClassDefaultResolution:
+    """Class-default resolution preserves and reuses effective sensitivity."""
+
+    def test_sensitive_flag_survives_class_default_resolution(self) -> None:
+        """`FieldInfo.with_class_defaults()` preserves `sensitive=True` on copied fields."""
+
+        class Config(DotEnvConfig):
+            interpolate_values = False
+            token: str = Field(min_length=20, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"TOKEN": "${RAW_SECRET}"})
+
+        err = exc_info.value
+        assert err.value == "**********"
+        assert "RAW_SECRET" not in str(err)
+
+    def test_class_default_resolution_reuses_an_already_sensitive_field(self) -> None:
+        field = Field(sensitive=True, finite=False)
+
+        resolved = field.with_class_defaults(
+            url_unquote=True,
+            interpolate=True,
+            inherited_sensitive=True,
+        )
+
+        assert resolved is field
+
+
 class TestSensitiveDsnCarveOut:
     """DSN types keep their own redaction on runtime and error surfaces.
 
@@ -658,20 +687,6 @@ class TestSensitiveDsnCarveOut:
         assert err.constraint == "finite"
         assert err.value == "**********"
         assert "nan" not in str(err).lower()
-
-    def test_sensitive_flag_survives_class_default_resolution(self) -> None:
-        """`FieldInfo.with_class_defaults()` preserves `sensitive=True` on copied fields."""
-
-        class Config(DotEnvConfig):
-            interpolate_values = False
-            token: str = Field(min_length=20, sensitive=True)
-
-        with pytest.raises(ConstraintViolationError) as exc_info:
-            Config.load_from_dict({"TOKEN": "${RAW_SECRET}"})
-
-        err = exc_info.value
-        assert err.value == "**********"
-        assert "RAW_SECRET" not in str(err)
 
     def test_url_path_credentials_stay_visible(self) -> None:
         """Credentials in the URL path are outside the guarantee — use ``SecretStr``."""

@@ -18,7 +18,13 @@ from typing import Annotated, Any, Literal
 
 import pytest
 
-from dotenvmodel import DotEnvConfig, Field, field_validator, generate_env_example
+from dotenvmodel import (
+    DotEnvConfig,
+    Field,
+    TypeAliasResolutionError,
+    field_validator,
+    generate_env_example,
+)
 from dotenvmodel.types import Json, PostgresDsn, RedisDsn, SecretStr
 from tests.conftest import generated_value, write_generated_env_file
 
@@ -1349,6 +1355,103 @@ class TestSharedVariableReconciliation:
         assert values["DATABASE_URL"] == "postgresql://localhost/app"
         assert values["PORT"] == "8000"
         assert values["WORKERS"] == "4"
+
+
+class _ReconciledNestedCreds(DotEnvConfig):
+    env_prefix = "NREC_CREDS_"
+    token: str = Field(default="nested-default")
+
+
+class _ReconciledPublicRoot(DotEnvConfig):
+    env_prefix = "NREC_PUBLIC_"
+    creds: _ReconciledNestedCreds = Field(default_factory=_ReconciledNestedCreds)
+
+
+class _ReconciledSecretRoot(DotEnvConfig):
+    env_prefix = "NREC_SECRET_"
+    creds: _ReconciledNestedCreds = Field(default_factory=_ReconciledNestedCreds, sensitive=True)
+
+
+class TestNestedSensitiveSectionReconciliation:
+    """A section mounted sensitively tightens every leaf across roots."""
+
+    @pytest.mark.parametrize("reverse", [False, True], ids=["public-first", "sensitive-first"])
+    def test_shared_section_sensitivity_tightens_in_both_orders(self, reverse: bool) -> None:
+        configs = (
+            [_ReconciledSecretRoot, _ReconciledPublicRoot]
+            if reverse
+            else [_ReconciledPublicRoot, _ReconciledSecretRoot]
+        )
+
+        output = generate_env_example(configs, line_ending="\n")
+
+        assert generated_value(output, "NREC_CREDS_TOKEN") == "your_secret_here"
+        assert "nested-default" not in output
+        assert "# Type: str | Constraints: sensitive" in output
+        # A section is not an environment variable: no phantom container key.
+        assert "NREC_PUBLIC_CREDS" not in output
+        assert "NREC_SECRET_CREDS" not in output
+
+    @pytest.mark.parametrize("reverse", [False, True], ids=["public-first", "sensitive-first"])
+    def test_unresolved_alias_in_a_sensitively_mounted_section_is_redacted(
+        self, reverse: bool
+    ) -> None:
+        namespace: dict[str, Any] = {}
+        exec(
+            "from dotenvmodel import DotEnvConfig, Field\n"
+            "type Worker = \"int | Literal['hunter2-secret']\"\n"
+            "class Creds(DotEnvConfig):\n"
+            "    env_prefix = 'NREC_ALIAS_CREDS_'\n"
+            "    worker: Worker = Field(default=7)\n"
+            "class PublicRoot(DotEnvConfig):\n"
+            "    creds: Creds = Field(default_factory=Creds)\n"
+            "class SecretRoot(DotEnvConfig):\n"
+            "    creds: Creds = Field(default_factory=Creds, sensitive=True)\n",
+            namespace,
+        )
+        configs = (
+            [namespace["SecretRoot"], namespace["PublicRoot"]]
+            if reverse
+            else [namespace["PublicRoot"], namespace["SecretRoot"]]
+        )
+
+        with pytest.raises(TypeAliasResolutionError) as exc_info:
+            generate_env_example(configs, line_ending="\n")
+
+        assert "hunter2-secret" not in str(exc_info.value)
+        assert "details were redacted because the field is sensitive" in str(exc_info.value)
+
+    @pytest.mark.parametrize("recursive", [True, False], ids=["recursive", "shallow"])
+    @pytest.mark.parametrize("reverse", [False, True], ids=["public-first", "sensitive-first"])
+    def test_unresolved_section_alias_is_redacted_across_roots(
+        self, recursive: bool, reverse: bool
+    ) -> None:
+        namespace: dict[str, Any] = {}
+        exec(
+            "from typing import Literal\n"
+            "from dotenvmodel import DotEnvConfig, Field\n"
+            "type Section = \"MissingSection | Literal['hunter2-section-secret']\"\n"
+            "class PublicRoot(DotEnvConfig):\n"
+            "    env_prefix = 'NREC_ALIAS_SECTION_'\n"
+            "    section: Section = Field(default=None)\n"
+            "class SecretRoot(DotEnvConfig):\n"
+            "    env_prefix = 'NREC_ALIAS_SECTION_'\n"
+            "    section: Section = Field(default=None, sensitive=True)\n",
+            namespace,
+        )
+        configs = (
+            [namespace["SecretRoot"], namespace["PublicRoot"]]
+            if reverse
+            else [namespace["PublicRoot"], namespace["SecretRoot"]]
+        )
+
+        with pytest.raises(TypeAliasResolutionError) as exc_info:
+            generate_env_example(configs, recursive=recursive, line_ending="\n")
+
+        assert "hunter2-section-secret" not in str(exc_info.value)
+        assert "details were redacted because the field is sensitive" in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
 
 
 class TestDisjointLiteralUnionReconciliation:

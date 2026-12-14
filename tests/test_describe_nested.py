@@ -402,6 +402,16 @@ class TestRecursiveDescribe:
         ):
             describe_class(_CyclicRoot)
 
+    def test_env_example_cycle_raises_instead_of_recursing(self) -> None:
+        with pytest.raises(
+            ValueError,
+            match=(
+                r"cyclic nested configuration: "
+                r"_CyclicRoot -> _CyclicSection -> _CyclicRoot"
+            ),
+        ):
+            _CyclicRoot.generate_env_example()
+
     def test_describe_does_not_emit_get_fields_only_unloadable_rows(self) -> None:
         """Describe must agree with runtime loading and never emit get_fields()-only rows."""
 
@@ -491,6 +501,102 @@ class TestRecursiveDescribe:
             "ci",
             "tok-1",
         )
+
+
+class _DescribeColor(Enum):
+    RED = "red"
+    GREEN = "green"
+
+
+class _DescribeSecretSection(DotEnvConfig):
+    env_prefix = "DES_CREDS_"
+    token: str = Field(default="nested-plaintext")
+    mode: Literal["dev", "prod"] = Field(default="dev")
+    level: str = Field(default="debug", choices=["debug", "info"])
+    color: _DescribeColor = Field(default=_DescribeColor.RED)
+
+
+class _DescribePublicSection(DotEnvConfig):
+    env_prefix = "DES_PUBLIC_"
+    token: str = Field(default="public-plaintext")
+
+
+class _DescribeSensitiveRoot(DotEnvConfig):
+    env_prefix = "DES_"
+    creds: _DescribeSecretSection = Field(default_factory=_DescribeSecretSection, sensitive=True)
+    public_creds: _DescribePublicSection = Field(default_factory=_DescribePublicSection)
+
+
+class TestNestedSensitiveSectionDescribe:
+    """A section declared sensitive renders every leaf it owns as sensitive."""
+
+    def test_recursive_describe_fields_mask_every_leaf(self) -> None:
+        rows = {row.field_name: row for row in _DescribeSensitiveRoot.describe_fields()}
+
+        assert rows["creds.token"].default == "<secret>"
+        assert rows["creds.token"].constraints == "sensitive"
+        assert rows["creds.mode"].type_name == "Literal[<secret>, <secret>]"
+        assert rows["creds.mode"].default == "<secret>"
+        assert "choices=[<secret>, <secret>]" in rows["creds.level"].constraints
+        assert "sensitive" in rows["creds.level"].constraints
+        assert rows["creds.color"].type_name == "_DescribeColor (<secret>, <secret>)"
+        assert "choices: <secret>, <secret>" in rows["creds.color"].constraints
+        # A public sibling and the section class on its own stay readable.
+        assert rows["public_creds.token"].default == '"public-plaintext"'
+        standalone = {row.field_name: row for row in _DescribeSecretSection.describe_fields()}
+        assert standalone["token"].default == '"nested-plaintext"'
+
+    def test_describe_output_never_echoes_the_sensitive_leaves(self) -> None:
+        output = _DescribeSensitiveRoot.describe(truncate=False, line_ending="\n")
+
+        for secret in ("nested-plaintext", '"dev"', '"prod"', "debug", "info", "green"):
+            assert secret not in output
+        assert "public-plaintext" in output
+        assert output.count("<secret>") >= 3
+
+    def test_shallow_describe_masks_the_section_row(self) -> None:
+        rows = {
+            row.field_name: row
+            for row in describe_class(_DescribeSensitiveRoot, recursive=False)[2]
+        }
+
+        assert rows["creds"].default == "<secret>"
+        assert rows["creds"].constraints == "sensitive"
+        assert rows["public_creds"].default != "<secret>"
+
+    def test_optional_and_multi_level_sections_mask_at_every_depth(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "DES_DEEP_INNER_"
+            token: str = Field(default="deep-plaintext")
+
+        class Middle(DotEnvConfig):
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "DES_DEEP_"
+            middle: Middle | None = Field(default=None, sensitive=True)
+
+        rows = {row.field_name: row for row in describe_class(Root)[2]}
+
+        assert rows["middle.inner.token"].default == "<secret>"
+        assert "sensitive" in rows["middle.inner.token"].constraints
+        assert "deep-plaintext" not in Root.describe(truncate=False)
+
+    def test_generate_env_example_masks_and_marks_every_leaf(self) -> None:
+        example = _DescribeSensitiveRoot.generate_env_example(line_ending="\n")
+
+        assert "# DES_CREDS_TOKEN=your_secret_here" in example
+        assert "Literal[<secret>, <secret>]" in example
+        assert "_DescribeColor (<secret>, <secret>)" in example
+        assert "choices=[<secret>, <secret>], sensitive" in example
+        assert "nested-plaintext" not in example
+        assert '# DES_PUBLIC_TOKEN="public-plaintext"' in example
+
+    def test_generate_env_example_recursive_false_masks_the_container_row(self) -> None:
+        example = _DescribeSensitiveRoot.generate_env_example(recursive=False, line_ending="\n")
+
+        assert "# DES_CREDS=your_secret_here" in example
+        assert "DES_CREDS_TOKEN" not in example
 
 
 class TestGroupedSectionMarkdown:
