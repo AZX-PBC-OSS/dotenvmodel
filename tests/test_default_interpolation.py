@@ -20,6 +20,7 @@ import pytest
 import dotenvmodel.config as config_module
 import dotenvmodel.loading as loading_module
 from dotenvmodel import (
+    BaseDsn,
     ConstraintViolationError,
     DotEnvConfig,
     Field,
@@ -467,6 +468,45 @@ class TestResolvedDefaultsFlowThroughExistingMachinery:
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
         assert_secret_absent_from_chain(exc_info.value, secret)
+
+    @pytest.mark.parametrize("dsn_kind", ["declarative-postgres", "declarative-base"])
+    def test_declarative_dsn_template_failure_masks_resolved_secret(
+        self, monkeypatch: pytest.MonkeyPatch, dsn_kind: str
+    ) -> None:
+        """A declarative DSN subclass keeps the outer redacted template failure."""
+        secret = "postgresql+asyncpg://dbuser:template-s3cr3t@localhost/db"
+        monkeypatch.setenv("DB_URL", secret)
+
+        class LibpqOnlyDsn(PostgresDsn):
+            allow_driver = False
+
+        class GrpcDsn(BaseDsn):
+            allowed_schemes = ("grpc",)
+
+        class PostgresConfig(DotEnvConfig):
+            db: LibpqOnlyDsn = Field(default="${DB_URL}")
+
+        class BaseDsnConfig(DotEnvConfig):
+            db: GrpcDsn = Field(default="${DB_URL}")
+
+        config_cls: type[DotEnvConfig] = {
+            "declarative-postgres": PostgresConfig,
+            "declarative-base": BaseDsnConfig,
+        }[dsn_kind]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({})
+
+        error = exc_info.value
+        assert error.value == "${DB_URL}"
+        assert "${DB_URL}" in str(error)
+        assert "redacted" in error.error_msg
+        assert "template-s3cr3t" not in str(error)
+        assert "template-s3cr3t" not in error.error_msg
+        assert "template-s3cr3t" not in "".join(traceback.format_exception(error))
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert_secret_absent_from_chain(error, "template-s3cr3t")
 
     @pytest.mark.parametrize(
         ("case", "env_value", "leaked_fragment", "expected_template"),

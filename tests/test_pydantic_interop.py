@@ -62,6 +62,24 @@ class CustomDsn(BaseDsn):
     allowed_schemes = ("custom",)
 
 
+class LibpqOnlyDsn(PostgresDsn):
+    """A declarative PostgreSQL DSN without the driver wildcard."""
+
+    allow_driver = False
+
+
+class HttpsOnlyUrl(HttpUrl):
+    """A declarative HTTP URL type accepting only https."""
+
+    allowed_schemes = ("https",)
+
+
+class GrpcDsn(BaseDsn):
+    """A declarative ``BaseDsn`` subclass with its own schemes."""
+
+    allowed_schemes = ("grpc", "grpcs")
+
+
 class Credential(Enum):
     """An enum whose member values are themselves secret material."""
 
@@ -454,6 +472,148 @@ class TestDsnInterop:
         assert isinstance(context_error, ValueError)
         assert context_error.__cause__ is None
         assert context_error.__context__ is None
+
+    @pytest.mark.parametrize(
+        ("dsn_type", "bad", "expected_message"),
+        [
+            pytest.param(
+                LibpqOnlyDsn,
+                "postgresql+asyncpg://dbuser:supersecret@example.com/db",
+                "URL scheme must be postgresql or postgres, got: postgresql+asyncpg",
+                id="postgres-driver-disabled",
+            ),
+            pytest.param(
+                HttpsOnlyUrl,
+                "http://dbuser:supersecret@example.com/v1",
+                "URL scheme must be https, got: http",
+                id="https-only",
+            ),
+            pytest.param(
+                GrpcDsn,
+                "https://dbuser:supersecret@example.com/svc",
+                "URL scheme must be grpc or grpcs, got: https",
+                id="base-dsn-custom-schemes",
+            ),
+        ],
+    )
+    def test_declarative_subclass_preserves_built_in_diagnostic(
+        self, dsn_type: type[BaseDsn], bad: str, expected_message: str
+    ) -> None:
+        """A declarative subclass keeps its credential-free construction message."""
+        model_cls = create_model("DsnModel", dsn=(dsn_type, ...))
+
+        with pytest.raises(ValidationError) as exc_info:
+            model_cls.model_validate({"dsn": bad})
+
+        error = exc_info.value.errors()[0]
+        assert error["msg"] == f"Value error, {expected_message}"
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    @pytest.mark.parametrize("as_json", [False, True], ids=["mapping", "json"])
+    def test_declarative_collection_elements_preserve_built_in_diagnostic(
+        self, as_json: bool
+    ) -> None:
+        """Collection normalization keeps the element's built-in diagnostic."""
+
+        class Config(DotEnvConfig):
+            endpoints: list[LibpqOnlyDsn] = Field(default_factory=list)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        expected_message = "URL scheme must be postgresql or postgres, got: postgresql+asyncpg"
+        bad = "postgresql+asyncpg://dbuser:collection-s3cr3t@example.com/db"
+        payload: dict[str, object] = {"cfg": {"endpoints": [bad]}}
+
+        with pytest.raises(ValidationError) as exc_info:
+            if as_json:
+                Model.model_validate_json(json.dumps(payload))
+            else:
+                Model.model_validate(payload)
+
+        assert_secret_absent_from_chain(exc_info.value, "collection-s3cr3t")
+        error = exc_info.value.errors()[0]
+        assert error["msg"] == f"Value error, {expected_message}"
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    @pytest.mark.parametrize(
+        "dsn_type",
+        [
+            pytest.param(HttpUrl, id="builtin-http"),
+            pytest.param(PostgresDsn, id="builtin-postgres"),
+            pytest.param(LibpqOnlyDsn, id="declarative-postgres"),
+        ],
+    )
+    def test_str_subclass_failure_uses_generic_diagnostic(self, dsn_type: type[BaseDsn]) -> None:
+        """Pydantic does not trust construction diagnostics for a string subclass."""
+
+        class ConnectionString(str):
+            def __str__(self) -> str:
+                return f"rewritten {str.__str__(self)}"
+
+        model_cls = create_model("DsnModel", dsn=(dsn_type, ...))
+        scheme = "postgresql" if issubclass(dsn_type, PostgresDsn) else "http"
+        bad = ConnectionString(f"{scheme}://dbuser:supersecret@example.com:notaport/db")
+
+        with pytest.raises(ValidationError) as exc_info:
+            model_cls.model_validate({"dsn": bad})
+
+        error = exc_info.value.errors()[0]
+        assert error["msg"] == f"Value error, Invalid {dsn_type.__name__} value"
+        assert not hasattr(error["input"], "raw")
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
+        context = error.get("ctx")
+        assert isinstance(context, dict)
+        context_error = context.get("error")
+        assert isinstance(context_error, ValueError)
+        assert context_error.__cause__ is None
+        assert context_error.__context__ is None
+
+    def test_plain_str_subclass_input_is_validated_normally(self) -> None:
+        """Distrusting a string subclass's failures does not reject valid input."""
+
+        class ConnectionString(str):
+            pass
+
+        model_cls = create_model("DsnModel", dsn=(HttpsOnlyUrl, ...))
+        value = ConnectionString("https://dbuser:supersecret@example.com/v1")
+
+        model = model_cls.model_validate({"dsn": value})
+        dsn = model.model_dump(mode="python")["dsn"]
+
+        assert isinstance(dsn, HttpsOnlyUrl)
+        assert str.__str__(dsn) == value
+
+    def test_self_deleting_hook_is_classified_before_construction(self) -> None:
+        """A hook that deletes itself cannot retroactively unlock its own prose."""
+
+        class SelfDeletingDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+            @classmethod
+            def _parse_url(cls, value: str) -> NoReturn:
+                delattr(cls, "_parse_url")
+                raise ValueError(f"rejected connection string: {value}")
+
+        model_cls = create_model("DsnModel", dsn=(SelfDeletingDsn, ...))
+
+        with pytest.raises(ValidationError) as exc_info:
+            model_cls.model_validate({"dsn": "custom://user:supersecret@example.com/db"})
+
+        error = exc_info.value.errors()[0]
+        assert error["msg"] == "Value error, Invalid SelfDeletingDsn value"
+        assert_secret_absent_from_chain(exc_info.value, "supersecret")
 
     def test_custom_subclass_type_error_is_redacted_and_reported_as_validation(self) -> None:
         class RejectingDsn(BaseDsn):

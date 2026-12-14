@@ -169,9 +169,11 @@ def _coerce_field_value(
     ``__context__`` and no plaintext survives in the chain.
 
     DSN fields are excluded: coercion already masks their reported value with
-    a redacted ``SecretStr``, keeps credential-free scheme/host diagnostics for
-    built-in DSN types, and uses a generic ``Invalid <Type> value`` diagnostic
-    for custom ``BaseDsn`` subclasses.
+    a redacted ``SecretStr``, keeps the built-in credential-free scheme/host
+    diagnostics for a ``BaseDsn`` subclass that only sets declarative class
+    knobs, and uses a generic ``Invalid <Type> value`` diagnostic for a
+    subclass that overrides a construction, parsing, or validation hook (or
+    otherwise fails).
 
     Args:
         field_name: Name of the field

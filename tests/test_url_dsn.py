@@ -1286,7 +1286,7 @@ class TestCustomDsnSubclass:
             Config.load_from_dict({"ENDPOINT": "https://user:hunter2-dsn@example.test/app"})
 
         err = exc_info.value
-        assert err.error_msg == "Invalid CustomDsn value"
+        assert err.error_msg == "URL scheme must be custom, got: https"
         assert err.value == SecretStr("**********")
         assert err.__cause__ is None
         assert err.__context__ is None

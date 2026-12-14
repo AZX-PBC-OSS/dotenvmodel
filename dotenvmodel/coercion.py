@@ -67,11 +67,9 @@ from dotenvmodel.fields import smart_deepcopy
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
-    HttpUrl,
-    PostgresDsn,
-    RedisDsn,
     SecretStr,
     _json_inner_type,
+    _uses_builtin_dsn_validation,
     coerce_date,
     coerce_datetime,
     coerce_decimal,
@@ -89,11 +87,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(LOGGER_NAME)
 _REDACTED_VALUE = SecretStr(SENSITIVE_MASK)
-
-# Built-in DSN types raise fixed, credential-free construction messages. A
-# user-defined BaseDsn subclass is arbitrary code whose exception prose may
-# embed the rejected value, so it gets a generic diagnostic instead.
-_BUILTIN_DSN_TYPES: Final[frozenset[type[Any]]] = frozenset((HttpUrl, PostgresDsn, RedisDsn))
 
 # Scalar types whose empty external value ("") means "unset" rather than a
 # value. Exact-type membership is deliberate: an Enum/IntEnum subclass (an
@@ -1882,14 +1875,21 @@ def _coerce_resolved_value(
             # attached to the caller's error. `BaseDsn` rejects with
             # `ValueError`, but a subclass hook is arbitrary code, so a
             # `TypeError` from it is a rejection too: its prose must not carry
-            # the value out through a traceback.
+            # the value out through a traceback. Only a subclass that leaves
+            # the built-in validation path untouched keeps its fixed,
+            # credential-free scheme/host diagnostic, and only for an exact
+            # `str` input and an exact `ValueError`; classifying before
+            # construction means a hook that deletes itself before raising
+            # cannot change the answer.
+            preserve_diagnostic = type(value) is str and _uses_builtin_dsn_validation(field_type)
             error_msg = f"Invalid {field_type.__name__} value"
             try:
                 return field_type(value)
             except (TypeError, ValueError) as e:
-                if field_type in _BUILTIN_DSN_TYPES and isinstance(e, ValueError):
-                    # Built-ins never quote the value; redaction is defence in
-                    # depth for their scheme/host diagnostics.
+                if preserve_diagnostic and type(e) is ValueError:
+                    # The built-in messages name only a scheme or a fixed
+                    # validation rule; redaction is defence in depth for
+                    # their scheme/host diagnostics.
                     error_msg = redact_url_password(str(e))
             _raise_without_context(
                 TypeCoercionError(
