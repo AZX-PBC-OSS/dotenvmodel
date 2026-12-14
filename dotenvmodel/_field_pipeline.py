@@ -1745,20 +1745,24 @@ def _propagate_loaded_section_sensitivity(
     instance: DotEnvConfig,
     *,
     inherited_sensitive: bool,
-    _seen: set[int] | None = None,
+    _seen: set[tuple[int, bool]] | None = None,
 ) -> None:
     """Reapply mount provenance after hooks replace or graft nested sections.
 
     ``post_load()`` may replace a section with an independently loaded instance.
     That instance carries its own mount's provenance, not the destination's, so
     the completed tree needs one monotonic pass before it becomes observable.
+    Public intermediate sections must be walked too: a root hook can replace a
+    sensitive mount below them. Visits are keyed by effective sensitivity as
+    well as identity so a shared instance first seen publicly is revisited when
+    a sensitive mount reaches it later.
     """
     seen = set() if _seen is None else _seen
-    instance_id = id(instance)
-    if instance_id in seen:
-        return
-    seen.add(instance_id)
     effective_sensitive = inherited_sensitive or instance._inherited_sensitive
+    state = (id(instance), effective_sensitive)
+    if state in seen:
+        return
+    seen.add(state)
     instance._inherited_sensitive = effective_sensitive
     for field_name, (field_type, field_info) in type(instance)._fields.items():
         section = resolve_nested_section(field_type)
@@ -1767,8 +1771,11 @@ def _propagate_loaded_section_sensitivity(
         child = _bound_field_value(instance, field_name)
         if not isinstance(child, section[0]):
             continue
-        if effective_sensitive or field_info.sensitive or child._inherited_sensitive:
-            _propagate_loaded_section_sensitivity(child, inherited_sensitive=True, _seen=seen)
+        _propagate_loaded_section_sensitivity(
+            child,
+            inherited_sensitive=effective_sensitive or field_info.sensitive,
+            _seen=seen,
+        )
 
 
 def _load_fields(

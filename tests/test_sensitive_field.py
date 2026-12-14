@@ -9,7 +9,9 @@ assert both that the secret is absent and that the runtime value is unchanged.
 import gc
 import json
 import logging
+import re
 import threading
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -35,7 +37,7 @@ from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import format_constraints, format_default
 from dotenvmodel.fields import FieldInfo
-from tests.conftest import assert_secret_absent_from_chain
+from tests.conftest import assert_secret_absent_from_chain, generated_value
 
 
 class _CredEnum(Enum):
@@ -1650,3 +1652,323 @@ class TestSensitiveOptIn:
         assert "plain-value" in str(exc_info.value)
         assert "plain-value" in repr(FieldInfo(default="plain-value"))
         assert "plain-value" in Config.describe(output_format="table")
+
+
+class _JourneyCredentials(DotEnvConfig):
+    """The credential section the journey mounts both publicly and sensitively."""
+
+    env_prefix = "ANS_CREDS_"
+    api_token: str = Field(default="unset-api-token", min_length=8)
+    role: Literal["reader", "writer"] = Field(default="reader")
+
+
+class _JourneyAudit(DotEnvConfig):
+    """An optional audit section whose factory hands back a shared singleton."""
+
+    env_prefix = "ANS_AUDIT_"
+    sink_url: str = Field(default="http://127.0.0.1:9090/sink")
+
+
+type _JourneyAuditAlias = _JourneyAudit
+
+
+class _JourneyService(DotEnvConfig):
+    """The deepest section of the journey's multi-level mount."""
+
+    env_prefix = "ANS_STACK_SERVICE_"
+    healthcheck_token: str = Field(default="unset-healthcheck-token")
+
+
+class _JourneyStack(DotEnvConfig):
+    """The middle section of the journey's multi-level mount."""
+
+    env_prefix = "ANS_STACK_"
+    region: str = Field(default="unset-region")
+    service: _JourneyService = Field(default_factory=_JourneyService)
+
+
+# The audit factory's singleton: pre-populated, so the sensitive mount must
+# mark an owned copy instead of mutating the shared object in place.
+_SHARED_AUDIT = _JourneyAudit.load_from_dict(
+    {"ANS_AUDIT_SINK_URL": "https://audit-shared.internal/sink"}
+)
+
+
+def _shared_audit() -> _JourneyAudit:
+    return _SHARED_AUDIT
+
+
+class _JourneyApp(DotEnvConfig):
+    """One deployment combining every nested sensitive-mount shape."""
+
+    env_prefix = "ANS_"
+    env_name: str = Field(default="local")
+    creds: _JourneyCredentials = Field(default_factory=_JourneyCredentials, sensitive=True)
+    public_creds: _JourneyCredentials = Field(default_factory=_JourneyCredentials)
+    audit: _JourneyAuditAlias | None = Field(default_factory=_shared_audit, sensitive=True)
+    stack: _JourneyStack = Field(default_factory=_JourneyStack, sensitive=True)
+
+
+JOURNEY_LIVE_SECRETS = frozenset(
+    {
+        "live-api-token-4c2f",
+        "live-healthcheck-token-9b7",
+        "https://audit-shared.internal/sink",
+    }
+)
+
+# What the deployment writes into its `.env`. The audit section stays unset,
+# so it resolves the shared factory singleton on the sensitive copy.
+JOURNEY_DEPLOYMENT = {
+    "ANS_ENV_NAME": "prod",
+    "ANS_CREDS_API_TOKEN": "live-api-token-4c2f",
+    "ANS_CREDS_ROLE": "writer",
+    "ANS_STACK_REGION": "eu-west-1",
+    "ANS_STACK_SERVICE_HEALTHCHECK_TOKEN": "live-healthcheck-token-9b7",
+}
+
+
+# What a sensitive-mount child instance renders like, wherever it is asserted.
+_MASKED_CREDS_REPR = "_JourneyCredentials(api_token='**********', role='**********')"
+
+# A value line the template publishes: commented (a default or masked
+# placeholder) or active (a required variable), anchored at line start so a
+# description or constraint that merely contains "=" cannot pose as one.
+_TEMPLATE_VALUE_LINE = re.compile(r"#? ?(?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)")
+
+
+def _write_deployment(tmp_path: Path, **extra: str) -> Path:
+    """Write the deployment's `.env`, plus any extra variable overrides."""
+    values = {**JOURNEY_DEPLOYMENT, **extra}
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "\n".join(f"{name}={value}" for name, value in values.items()) + "\n",
+        encoding="utf-8",
+    )
+    return env_file
+
+
+@dataclass(frozen=True)
+class _JourneyDeployment:
+    """What one assembled deployment produced: its template and loaded app."""
+
+    template: str
+    app: _JourneyApp
+
+
+@pytest.fixture
+def journey(tmp_path: Path) -> _JourneyDeployment:
+    """Document, deploy, and load the assembled application end to end.
+
+    The shared act behind the assembled tests: generate the `.env.example`
+    template, write the deployment's `.env`, and load the app through the real
+    `load()` entry point with its recorded `env_dir`, so `reload()` replays the
+    same deployment.
+    """
+    template = _JourneyApp.generate_env_example(line_ending="\n")
+    _write_deployment(tmp_path)
+    return _JourneyDeployment(template, _JourneyApp.load(env_dir=tmp_path))
+
+
+class TestAssembledNestedSensitiveSections:
+    """One deployment proves every surface agrees on the same sensitive mounts.
+
+    The `journey` fixture loads one config graph that combines all five mount
+    shapes — a plain sensitive mount, its public sibling reusing the same
+    section class, a PEP 695-aliased optional mount with a shared
+    `default_factory`, and a multi-level mount — through the real `load()`
+    entry point. Each test then checks one surface's view of that same loaded
+    graph against the schema, so a cross-surface mismatch fails here even when
+    every per-surface suite stays green.
+    """
+
+    def test_the_template_publishes_exactly_the_schema_variables(
+        self, journey: _JourneyDeployment
+    ) -> None:
+        published = {
+            match["key"]
+            for line in journey.template.splitlines()
+            if (match := _TEMPLATE_VALUE_LINE.fullmatch(line)) is not None
+        }
+        schema_vars = {spec.env_var for spec in _JourneyApp.iter_fields()}
+
+        assert published == schema_vars
+        assert set(JOURNEY_DEPLOYMENT) <= published
+
+    def test_the_template_tightens_the_shared_variable_and_masks_the_mounts(
+        self, journey: _JourneyDeployment
+    ) -> None:
+        # The public sibling shares the sensitive mount's env vars, so the
+        # template renders one tightened entry rather than a readable copy.
+        assert generated_value(journey.template, "ANS_CREDS_API_TOKEN") == "your_secret_here"
+        assert generated_value(journey.template, "ANS_CREDS_ROLE") == "your_secret_here"
+        assert "Literal[<secret>, <secret>]" in journey.template
+        assert "min_length=8, sensitive" in journey.template
+        # The plain root leaf stays readable.
+        assert generated_value(journey.template, "ANS_ENV_NAME") == '"local"'
+
+    def test_describe_and_the_schema_agree_on_every_leaf(self, journey: _JourneyDeployment) -> None:
+        rows = {row.field_name: row for row in _JourneyApp.describe_fields()}
+        sensitivity = {spec.dotted_name: spec.sensitive for spec in _JourneyApp.iter_fields()}
+
+        assert set(rows) == set(sensitivity)
+        for name, sensitive in sensitivity.items():
+            constraints = rows[name].constraints.split(", ")
+            assert ("sensitive" in constraints) is sensitive, name
+
+        # The sensitive mounts mask their defaults and members; the public
+        # sibling and the section class on its own stay readable.
+        assert rows["creds.api_token"].default == "<secret>"
+        assert rows["creds.role"].type_name == "Literal[<secret>, <secret>]"
+        assert rows["audit.sink_url"].default == "<secret>"
+        assert rows["stack.service.healthcheck_token"].default == "<secret>"
+        assert rows["public_creds.api_token"].default == '"unset-api-token"'
+        assert rows["public_creds.role"].type_name == "Literal[reader, writer]"
+        standalone = {row.field_name: row for row in _JourneyCredentials.describe_fields()}
+        assert standalone["api_token"].default == '"unset-api-token"'
+
+        rendered = _JourneyApp.describe(output_format="markdown", line_ending="\n")
+        for secret in JOURNEY_LIVE_SECRETS:
+            assert secret not in rendered
+
+    def test_loading_keeps_values_live_and_masks_sensitive_mount_errors(
+        self, journey: _JourneyDeployment
+    ) -> None:
+        app = journey.app
+
+        # The deployment's values landed, including the shared variable the
+        # public sibling reads.
+        assert app.env_name == "prod"
+        assert app.creds.api_token == "live-api-token-4c2f"
+        assert app.creds.role == "writer"
+        assert app.public_creds.api_token == "live-api-token-4c2f"
+        assert app.stack.region == "eu-west-1"
+        assert app.stack.service.healthcheck_token == "live-healthcheck-token-9b7"
+        # The inactive audit section hydrated the shared singleton's value onto
+        # an owned, masked copy.
+        assert app.audit is not None
+        assert app.audit.sink_url == "https://audit-shared.internal/sink"
+
+        # One bad value on a shared variable fails both mounts: the sensitive
+        # one redacted, the public one naming the value.
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            _JourneyApp.load_from_dict({**JOURNEY_DEPLOYMENT, "ANS_CREDS_ROLE": "escalate"})
+
+        masked = [error for error in exc_info.value.errors if error.value == SENSITIVE_MASK]
+        readable = [error for error in exc_info.value.errors if error.value == "escalate"]
+        assert len(masked) == 1
+        assert len(readable) == 1
+        assert_secret_absent_from_chain(masked[0], "escalate")
+
+    def test_load_field_agrees_with_the_mount_it_names(self) -> None:
+        environ = {"ANS_CREDS_ROLE": "escalate", "ANS_CREDS_API_TOKEN": "live-api-token-4c2f"}
+
+        token = _JourneyApp.load_field("creds.api_token", environ=environ, read_dotfiles=False)
+        assert token == "live-api-token-4c2f"
+
+        with pytest.raises(TypeCoercionError) as masked:
+            _JourneyApp.load_field("creds.role", environ=environ, read_dotfiles=False)
+        assert masked.value.value == SENSITIVE_MASK
+        assert_secret_absent_from_chain(masked.value, "escalate")
+
+        with pytest.raises(TypeCoercionError) as readable:
+            _JourneyApp.load_field("public_creds.role", environ=environ, read_dotfiles=False)
+        assert readable.value.value == "escalate"
+
+    def test_repr_and_the_scrubber_agree_with_the_mounts(self, journey: _JourneyDeployment) -> None:
+        app = journey.app
+
+        # repr masks every sensitive mount and keeps the public sibling and the
+        # plain root leaf readable. The shared token stays visible only through
+        # the public sibling that legitimately reads it.
+        assert "creds='**********'" in repr(app)
+        assert "audit='**********'" in repr(app)
+        assert "stack='**********'" in repr(app)
+        assert "live-healthcheck-token-9b7" not in repr(app)
+        assert "https://audit-shared.internal/sink" not in repr(app)
+        assert repr(app.creds) == _MASKED_CREDS_REPR
+        assert "live-api-token-4c2f" in repr(app.public_creds)
+
+        # The scrubber yields exactly the sensitive mounts' secrets, deduped
+        # across the two mounts that share them, and recursive=False stays
+        # leaf-local to the root.
+        yielded = list(app.iter_sensitive_values())
+        assert set(yielded) == JOURNEY_LIVE_SECRETS | {"writer", "eu-west-1"}
+        assert len(yielded) == len(set(yielded))
+        assert list(app.iter_sensitive_values(recursive=False)) == []
+
+        # The shared audit singleton itself was never marked or mutated.
+        assert "https://audit-shared.internal/sink" in repr(_SHARED_AUDIT)
+        assert list(_SHARED_AUDIT.iter_sensitive_values()) == []
+
+    def test_extraction_and_grafting_keep_the_mount_secrecy(
+        self, journey: _JourneyDeployment
+    ) -> None:
+        child = journey.app.creds
+
+        assert repr(child) == _MASKED_CREDS_REPR
+        assert set(child.iter_sensitive_values()) == {"live-api-token-4c2f", "writer"}
+
+        class _GraftReceiver(DotEnvConfig):
+            env_prefix = "ANS_GRAFT_"
+            borrowed: _JourneyCredentials | None = Field(default=None)
+
+        receiver = _GraftReceiver.load_from_dict({})
+        receiver.borrowed = child
+
+        assert "live-api-token-4c2f" not in repr(receiver)
+        assert {"live-api-token-4c2f", "writer"} <= set(receiver.iter_sensitive_values())
+
+        # A public copy derived by loading the section class directly stays
+        # readable: sensitivity belongs to the mount, not to the class.
+        standalone = _JourneyCredentials.load_from_dict(
+            {"ANS_CREDS_API_TOKEN": "standalone-token-1a"}
+        )
+        assert "standalone-token-1a" in repr(standalone)
+
+    def test_reload_masks_failures_rolls_back_and_keeps_the_mounts_sensitive(
+        self, journey: _JourneyDeployment, tmp_path: Path
+    ) -> None:
+        app = journey.app
+        before = dict(vars(app))
+
+        # An operator's bad edit: the deployment's role line becomes invalid.
+        # One bad value on a shared variable fails both mounts, redacted on the
+        # sensitive one and readable on the public one.
+        _write_deployment(tmp_path, ANS_CREDS_ROLE="escalate")
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            app.reload()
+        assert len([error for error in exc_info.value.errors if error.value == SENSITIVE_MASK]) == 1
+        assert len([error for error in exc_info.value.errors if error.value == "escalate"]) == 1
+        assert vars(app) == before
+
+        _write_deployment(tmp_path)
+        assert app.reload() is app
+        assert repr(app.creds) == _MASKED_CREDS_REPR
+        assert set(app.iter_sensitive_values()) == JOURNEY_LIVE_SECRETS | {"writer", "eu-west-1"}
+
+    def test_with_overrides_masks_errors_and_keeps_clones_sensitive(
+        self, journey: _JourneyDeployment
+    ) -> None:
+        app = journey.app
+
+        # One invalid override raises its specific error directly, redacted on
+        # the sensitive mount, and leaves the source untouched.
+        with pytest.raises(TypeCoercionError) as exc_info:
+            app.with_overrides({"creds": {"role": "escalate"}})
+        assert exc_info.value.value == SENSITIVE_MASK
+        assert_secret_absent_from_chain(exc_info.value, "escalate")
+        assert app.creds.api_token == "live-api-token-4c2f"
+
+        derived = app.with_overrides({"creds": {"api_token": "override-token-5d"}})
+        assert repr(derived.creds) == (
+            "_JourneyCredentials(api_token='**********', role='**********')"
+        )
+        assert "override-token-5d" in set(derived.iter_sensitive_values())
+        assert "override-token-5d" not in set(app.iter_sensitive_values())
+
+        # A deactivated optional section drops out of the scrubber cleanly.
+        deactivated = app.with_overrides({"audit": None})
+        assert deactivated.audit is None
+        assert "https://audit-shared.internal/sink" not in set(deactivated.iter_sensitive_values())
+        assert "https://audit-shared.internal/sink" in set(app.iter_sensitive_values())

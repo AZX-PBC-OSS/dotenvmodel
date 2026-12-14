@@ -1622,6 +1622,53 @@ class TestNestedSensitiveSectionInterop:
             with pytest.raises(PydanticSerializationError):
                 TypeAdapter(SectionSecrets).dump_json(child)
 
+    def test_post_load_replacement_below_a_public_section_fails_closed_when_extracted(
+        self,
+    ) -> None:
+        class Wrapper(DotEnvConfig):
+            secret: SectionSecrets = Field(default_factory=SectionSecrets, sensitive=True)
+
+        class App(DotEnvConfig):
+            wrapper: Wrapper = Field(default_factory=Wrapper)
+
+            def post_load(self) -> None:
+                self.wrapper.secret = SectionSecrets.load_from_dict({})
+
+        app = App.load_from_dict({})
+        children = [app.wrapper.secret, app.with_overrides({}).wrapper.secret]
+        app.reload(read_dotfiles=False, read_environ=False)
+        children.append(app.wrapper.secret)
+
+        for child in children:
+            with pytest.raises(PydanticSerializationError) as exc_info:
+                TypeAdapter(SectionSecrets).dump_json(child)
+            assert_secret_absent_from_chain(exc_info.value, "tier-secret", "deployment-secret")
+            assert repr(child) == (
+                "SectionSecrets(username='**********', deployment='**********', tier='**********')"
+            )
+            assert set(child.iter_sensitive_values()) == {
+                "admin",
+                "deployment-secret",
+                "tier-secret",
+            }
+
+    def test_post_load_shared_child_is_tightened_by_a_later_sensitive_mount(self) -> None:
+        class App(DotEnvConfig):
+            public: SectionSecrets = Field(default_factory=SectionSecrets)
+            secret: SectionSecrets = Field(default_factory=SectionSecrets, sensitive=True)
+
+            def post_load(self) -> None:
+                shared = SectionSecrets.load_from_dict({})
+                self.public = shared
+                self.secret = shared
+
+        app = App.load_from_dict({})
+
+        assert app.public is app.secret
+        with pytest.raises(PydanticSerializationError) as exc_info:
+            TypeAdapter(SectionSecrets).dump_json(app.public)
+        assert_secret_absent_from_chain(exc_info.value, "tier-secret", "deployment-secret")
+
     def test_standalone_and_public_sections_serialize_to_json_objects(self) -> None:
         standalone = SectionSecrets.load_from_dict({})
         public_child = SectionMounts.load_from_dict({}).public
@@ -2695,3 +2742,213 @@ class TestOptionalSectionsAndTypeFeaturesInterop:
         # Invalid case-insensitive choice -> ValidationError.
         with pytest.raises(ValidationError):
             Host.model_validate({"cfg": {"launch": "2025-07-04", "log_level": "TRACE"}})
+
+
+class _JourneyService(DotEnvConfig):
+    """The deepest section of the journey's multi-level sensitive mount."""
+
+    env_prefix = "PJ_STACK_SERVICE_"
+    healthcheck_token: str = Field(default="unset-healthcheck-token")
+
+
+class _JourneyStack(DotEnvConfig):
+    """The middle section of the journey's multi-level sensitive mount."""
+
+    env_prefix = "PJ_STACK_"
+    region: str = Field(default="unset-region")
+    service: _JourneyService = Field(default_factory=_JourneyService)
+
+
+type _MountedSecrets = SectionSecrets
+
+
+class _JourneyApp(DotEnvConfig):
+    """One deployment combining every nested sensitive-mount shape.
+
+    The same `SectionSecrets` class is mounted sensitively (plain, through a
+    PEP 695 alias, and inside the multi-level stack), publicly as a sibling,
+    and as the optional `watch` section, so every Pydantic surface must agree
+    on one loaded graph.
+    """
+
+    env_prefix = "PJ_"
+    secret: SectionSecrets = Field(default_factory=SectionSecrets, sensitive=True)
+    public: SectionSecrets = Field(default_factory=SectionSecrets)
+    aliased: _MountedSecrets = Field(default_factory=SectionSecrets, sensitive=True)
+    stack: _JourneyStack = Field(default_factory=_JourneyStack, sensitive=True)
+    watch: SectionSecrets | None = Field(default=None, sensitive=True)
+
+
+# What the deployment loads: the SectionSecrets mounts share their env vars,
+# so one USERNAME value feeds every mount, and the stack carries live values.
+JOURNEY_DEPLOYMENT = {
+    "USERNAME": "deploy-user",
+    "PJ_STACK_REGION": "eu-west-1",
+    "PJ_STACK_SERVICE_HEALTHCHECK_TOKEN": "live-healthcheck-token",
+}
+
+JOURNEY_PUBLIC_SECRETS_JSON = {
+    "username": "deploy-user",
+    "deployment": "deployment-secret",
+    "tier": "tier-secret",
+}
+
+SENSITIVE_BRANCHES = ("secret", "aliased", "stack", "watch")
+
+
+class _JourneyHost(BaseModel):
+    """The deployment's config root embedded as a Pydantic model field."""
+
+    app: _JourneyApp
+
+
+class _JourneyDirectHost(BaseModel):
+    """A host holding an extracted section instance directly."""
+
+    cfg: SectionSecrets
+
+
+class _JourneyGraftReceiver(DotEnvConfig):
+    """A receiver whose non-sensitive field accepts a grafted section."""
+
+    env_prefix = "PJ_GRAFT_"
+    borrowed: SectionSecrets | None = Field(default=None)
+
+
+class _JourneyGraftHost(BaseModel):
+    """A host holding a receiver config that grafted a sensitive section."""
+
+    cfg: _JourneyGraftReceiver
+
+
+class TestAssembledNestedSensitiveInterop:
+    """One loaded deployment proves the Pydantic surfaces agree with the mounts.
+
+    The same `load_from_dict()` instance is embedded, extracted, and grafted,
+    so a mismatch between the validation schema, the Python and JSON dumps,
+    and the dotenvmodel display surfaces fails here even when every
+    per-surface suite above stays green.
+    """
+
+    @pytest.fixture
+    def app(self) -> _JourneyApp:
+        return _JourneyApp.load_from_dict(JOURNEY_DEPLOYMENT)
+
+    def test_the_loaded_deployment_serializes_live_in_python_and_masked_in_json(
+        self, app: _JourneyApp
+    ) -> None:
+        host = _JourneyHost.model_validate({"app": app})
+
+        python_dump = host.model_dump(mode="python")
+        assert python_dump["app"]["secret"]["username"] == "deploy-user"
+        assert python_dump["app"]["stack"]["service"]["healthcheck_token"] == (
+            "live-healthcheck-token"
+        )
+        assert python_dump["app"]["watch"]["username"] == "deploy-user"
+
+        json_dump = host.model_dump(mode="json")
+        for branch in SENSITIVE_BRANCHES:
+            assert json_dump["app"][branch] == SENSITIVE_MASK, branch
+        assert json_dump["app"]["public"] == JOURNEY_PUBLIC_SECRETS_JSON
+        assert json.loads(host.model_dump_json())["app"]["secret"] == SENSITIVE_MASK
+
+        # The optional watch section serializes as null when it never resolved.
+        inactive = _JourneyHost.model_validate({"app": _JourneyApp.load_from_dict({})})
+        assert inactive.model_dump(mode="json")["app"]["watch"] is None
+
+        # The serialization schema stays honest: whole-section string masks on
+        # the sensitive mounts (anyOf-with-null on the optional one), the
+        # object shape on the public sibling.
+        properties = _JourneyHost.model_json_schema(mode="serialization")["properties"]["app"][
+            "properties"
+        ]
+        for branch in ("secret", "aliased", "stack"):
+            assert properties[branch] == {"title": properties[branch]["title"], "type": "string"}, (
+                branch
+            )
+        assert properties["watch"]["anyOf"] == [{"type": "string"}, {"type": "null"}]
+        assert properties["public"]["type"] == "object"
+
+    def test_the_validation_schema_suppresses_members_only_under_sensitive_mounts(
+        self, app: _JourneyApp
+    ) -> None:
+        schema = _JourneyHost.model_json_schema(mode="validation")
+        properties = schema["properties"]["app"]["properties"]
+
+        for branch in SENSITIVE_BRANCHES:
+            branch_json = json.dumps(properties[branch])
+            assert "$ref" not in branch_json, branch
+            assert "tier-secret" not in branch_json, branch
+            assert "deployment-secret" not in branch_json, branch
+
+        # The public sibling of the same class keeps its value-bearing schema.
+        assert properties["public"]["properties"]["tier"]["const"] == "tier-secret"
+
+    def test_extracted_and_grafted_sections_fail_closed_in_json_and_stay_live_in_python(
+        self, app: _JourneyApp
+    ) -> None:
+        direct = _JourneyDirectHost.model_validate({"cfg": app.secret})
+
+        python_dump = direct.model_dump(mode="python")
+        assert python_dump["cfg"]["username"] == "deploy-user"
+        assert python_dump["cfg"]["deployment"] == DeploymentTarget.PROD
+
+        dumps = (
+            lambda: direct.model_dump(mode="json"),
+            direct.model_dump_json,
+            lambda: TypeAdapter(SectionSecrets).dump_json(app.secret),
+        )
+        for dump in dumps:
+            with pytest.raises(PydanticSerializationError) as exc_info:
+                dump()
+            assert isinstance(exc_info.value, ValueError)
+            assert_secret_absent_from_chain(exc_info.value, "deploy-user", "tier-secret")
+            _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
+            assert "SectionSecrets" in str(exc_info.value)
+
+        # A section grafted under a non-sensitive field of another config fails
+        # closed the same way, while a plain config still serializes its own
+        # section to a JSON object: the guard keys on provenance, not class.
+        receiver = _JourneyGraftReceiver.load_from_dict({})
+        receiver.borrowed = app.secret
+        grafted = _JourneyGraftHost.model_validate({"cfg": receiver})
+
+        assert grafted.model_dump(mode="python")["cfg"]["borrowed"]["tier"] == "tier-secret"
+        with pytest.raises(PydanticSerializationError) as exc_info:
+            grafted.model_dump_json()
+        assert_secret_absent_from_chain(exc_info.value, "deploy-user", "tier-secret")
+        _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
+
+        standalone = SectionSecrets.load_from_dict({})
+        assert json.loads(TypeAdapter(SectionSecrets).dump_json(standalone)) == dict(
+            SECTION_SECRETS_JSON
+        )
+
+    def test_the_embedded_instance_agrees_with_the_dotenvmodel_surfaces(
+        self, app: _JourneyApp
+    ) -> None:
+        # repr masks every sensitive mount and keeps the public sibling
+        # readable; the multi-level child keeps its own masked repr.
+        assert "live-healthcheck-token" not in repr(app)
+        assert "secret='**********'" in repr(app)
+        assert "stack='**********'" in repr(app)
+        assert "watch='**********'" in repr(app)
+        assert "deploy-user" in repr(app.public)
+        assert repr(app.stack) == ("_JourneyStack(region='**********', service='**********')")
+
+        # The scrubber yields exactly the mounted secrets once, deduped across
+        # the four mounts that share them.
+        yielded = list(app.iter_sensitive_values())
+        assert set(yielded) == {
+            "deploy-user",
+            "deployment-secret",
+            "tier-secret",
+            "eu-west-1",
+            "live-healthcheck-token",
+        }
+        assert len(yielded) == len(set(yielded))
+
+        # A public child of the same class serializes to a JSON object as usual.
+        assert json.loads(TypeAdapter(SectionSecrets).dump_json(app.public)) == (
+            JOURNEY_PUBLIC_SECRETS_JSON
+        )

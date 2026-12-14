@@ -48,6 +48,26 @@ from dotenvmodel.testing import DOTENV_KNOB_VARS, isolated_env
 type WorkerCount = int | Literal["auto"]
 
 
+class Vault(DotEnvConfig):
+    """A credential section a consumer mounts with ``Field(sensitive=True)``."""
+
+    env_prefix = "CONSUMER_VAULT_"
+    token: str = Field(min_length=8)
+    role: Literal["reader", "writer"] = Field(default="reader")
+
+
+type VaultAlias = Vault
+
+
+class VaultedSettings(DotEnvConfig):
+    """One section class mounted plainly, optionally, and through a PEP 695 alias."""
+
+    env_prefix = "CONSUMER_VAULTED_"
+    creds: Vault = Field(default_factory=Vault, sensitive=True)
+    maybe_creds: Vault | None = Field(default=None, sensitive=True)
+    aliased_creds: VaultAlias = Field(default_factory=Vault, sensitive=True)
+
+
 class Database(DotEnvConfig):
     """A nested section with its own prefix."""
 
@@ -434,6 +454,31 @@ def secret_blankness(config: Settings) -> tuple[bool, bool]:
     """Typed reads of SecretStr truthiness and blankness."""
     assert_type(config.api_key.is_blank(), bool)
     return bool(config.api_key), config.api_key.is_blank()
+
+
+def load_vaulted_settings() -> VaultedSettings:
+    """Sensitive nested sections are accepted by the declaration surface."""
+    return VaultedSettings.load(read_dotfiles=False)
+
+
+def vault_values(config: VaultedSettings) -> tuple[str, Literal["reader", "writer"], Vault | None]:
+    """Typed reads keep the section's declared leaf types under every mount."""
+    assert_type(config.creds.token, str)
+    assert_type(config.creds.role, Literal["reader", "writer"])
+    assert_type(config.maybe_creds, Vault | None)
+    assert_type(config.aliased_creds.token, str)
+    return config.creds.token, config.creds.role, config.maybe_creds
+
+
+def vault_scrubber_seed(config: VaultedSettings) -> Iterator[str]:
+    """The scrubber seed reaches a sensitive section's secrets."""
+    return config.iter_sensitive_values()
+
+
+def vault_field_lookup(environ: Mapping[str, str]) -> str:
+    """A sensitive-section leaf resolves through the single-field entry point."""
+    value = VaultedSettings.load_field("creds.token", environ=environ, read_dotfiles=False)
+    return str(value)
 
 
 def class_knob_types() -> None:
