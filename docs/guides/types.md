@@ -725,15 +725,22 @@ annotation; both type-check, and `default_port` stays `int | None` so a
 whose `port` property is typed `int`, setting `default_port = None` falls back
 at runtime to `5432` and `6379` respectively).
 
-A subclass that only sets the three knobs keeps the built-in validation and
-its diagnostics: a rejected value reports the same credential-free message as
-the built-in types — `URL scheme must be grpc or grpcs, got: https`,
-`URL must have a host`, or `URL contains an invalid port; expected an integer
-from 0 to 65535` — with the value masked. A declarative subclass of
-`HttpUrl`, `PostgresDsn` (such as one with `allow_driver = False` or an
-`allowed_schemes` entry pinning a driver), or `RedisDsn` behaves the same
-way. The scheme names in `allowed_schemes` are class metadata that those
-scheme diagnostics echo back, so keep credentials out of them.
+A subclass keeps the built-in validation and its credential-free `ValueError`
+diagnostics when it inherits a single built-in family's construction, parsing,
+and validation hooks unchanged (under the plain `type` metaclass) and sets its
+declarative knobs with valid plain shapes: an exact `tuple` of canonical
+lowercase RFC 3986 scheme names (`[a-z][a-z0-9+.-]*`) for `allowed_schemes`, a
+real `bool` for `require_host`, `int | None` for `default_port`, and (for
+`PostgresDsn`) a real `bool` for `allow_driver`. For such a subclass, a
+rejected value reports the same credential-free message as the built-in types
+(`URL scheme must be grpc or grpcs, got: https`, `URL must have a host`, or
+`URL contains an invalid port; expected an integer from 0 to 65535`) with the
+value masked. A declarative subclass of `HttpUrl`, `PostgresDsn` (such as one
+with `allow_driver = False` or an `allowed_schemes` entry pinning a driver), or
+`RedisDsn` behaves the same way. Non-canonical `allowed_schemes` entries (such
+as uppercase names or entries containing `:`, `/`, or `@`) fall back to the
+generic `Invalid <Type> value` message, while canonical lowercase scheme names
+are echoed in scheme diagnostics, so keep secrets out of them.
 
 Override `_parse_url`, `_is_allowed_scheme`/`_validate_scheme`, or
 `_validate_authority` for scheme or authority rules beyond the built-ins. Such
@@ -742,10 +749,12 @@ a subclass is arbitrary code, so a construction failure (`TypeError` or
 `Invalid <Type> value` diagnostic: its own error message is never surfaced,
 because it may quote the credential-bearing input. The generic diagnostic also
 covers a subclass that defines its own `__new__` or `__init__`, carries a
-custom metaclass, or declares a knob value the built-in validation does not
-expect (a non-`bool` `require_host`, a `default_port` that is neither an
-integer nor `None`, a non-canonical lowercase scheme name in `allowed_schemes`,
-or a non-`bool` `allow_driver`).
+custom metaclass, combines built-in families, or sets a knob outside the plain
+shapes above (a non-`tuple` or non-canonical `allowed_schemes`, a non-`bool`
+`require_host`, a `default_port` that is neither an `int` nor `None`, or a
+`PostgresDsn` subclass whose `allow_driver` is mutated to a non-`bool` after
+class definition; setting a non-`bool` `allow_driver` in the class body raises
+`TypeError` immediately at class definition).
 
 ---
 

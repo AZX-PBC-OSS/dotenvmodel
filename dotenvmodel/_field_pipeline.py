@@ -169,11 +169,17 @@ def _coerce_field_value(
     ``__context__`` and no plaintext survives in the chain.
 
     DSN fields are excluded: coercion already masks their reported value with
-    a redacted ``SecretStr``, keeps the built-in credential-free scheme/host
-    diagnostics for a ``BaseDsn`` subclass that only sets declarative class
-    knobs, and uses a generic ``Invalid <Type> value`` diagnostic for a
-    subclass that overrides a construction, parsing, or validation hook (or
-    otherwise fails).
+    a redacted ``SecretStr``, keeps the built-in credential-free ``ValueError``
+    diagnostics for a ``BaseDsn`` subclass that inherits a single built-in
+    family's construction, parsing, and validation hooks unchanged (under the
+    plain ``type`` metaclass) and sets declarative knobs with valid plain
+    shapes (an exact ``tuple`` of canonical lowercase RFC 3986 scheme names
+    ``[a-z][a-z0-9+.-]*``, a real ``bool`` for ``require_host``, ``int | None``
+    for ``default_port``, and for ``PostgresDsn`` a real ``bool`` for
+    ``allow_driver``), and uses a generic ``Invalid <Type> value`` diagnostic
+    for any other subclass or failure (including a post-definition non-``bool``
+    ``allow_driver`` mutation; setting a non-``bool`` ``allow_driver`` in a
+    ``PostgresDsn`` class body raises ``TypeError`` at class definition).
 
     Args:
         field_name: Name of the field

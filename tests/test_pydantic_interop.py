@@ -74,8 +74,8 @@ class HttpsOnlyUrl(HttpUrl):
     allowed_schemes = ("https",)
 
 
-class GrpcDsn(BaseDsn):
-    """A declarative ``BaseDsn`` subclass with its own schemes."""
+class GrpcOnlyDsn(BaseDsn):
+    """A declarative ``BaseDsn`` subclass declaring only ``allowed_schemes``."""
 
     allowed_schemes = ("grpc", "grpcs")
 
@@ -489,7 +489,7 @@ class TestDsnInterop:
                 id="https-only",
             ),
             pytest.param(
-                GrpcDsn,
+                GrpcOnlyDsn,
                 "https://dbuser:supersecret@example.com/svc",
                 "URL scheme must be grpc or grpcs, got: https",
                 id="base-dsn-custom-schemes",

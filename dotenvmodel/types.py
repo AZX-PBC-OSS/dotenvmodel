@@ -312,13 +312,21 @@ class BaseDsn(str):
         - `_validate_authority`: validate the parsed authority (default: one
           host when `require_host` is true, no host lists, and a valid port)
 
-    A subclass that only sets the class attributes below keeps the built-in
-    validation and its credential-free diagnostics. A subclass that overrides
-    one of these hooks, defines its own `__new__` or `__init__`, or carries a
-    custom metaclass is arbitrary code: config loading and Pydantic validation
-    report its construction failures with a generic `Invalid <Type> value`
-    message instead, because its exception prose may quote the
-    credential-bearing value.
+    A subclass keeps the built-in validation and its credential-free
+    `ValueError` diagnostics when it inherits a single built-in family's
+    construction, parsing, and validation hooks unchanged (under the plain
+    `type` metaclass) and sets its declarative class attributes with valid
+    plain shapes: an exact `tuple` of canonical lowercase RFC 3986 scheme names
+    (`[a-z][a-z0-9+.-]*`) for `allowed_schemes`, a real `bool` for
+    `require_host`, `int | None` for `default_port`, and (for `PostgresDsn`) a
+    real `bool` for `allow_driver`. A subclass that overrides a construction,
+    parsing, or validation hook, carries a custom metaclass, combines built-in
+    families, or sets a knob outside those plain shapes falls back to a generic
+    `Invalid <Type> value` diagnostic in config loading and Pydantic
+    validation, so custom exception prose never quotes a credential-bearing
+    value. On `PostgresDsn`, setting a non-`bool` `allow_driver` in the class
+    body raises `TypeError` at class definition, while mutating it afterward
+    fails closed with the generic diagnostic.
 
     Every DSN type rejects surrounding whitespace (ASCII or Unicode) and
     ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw

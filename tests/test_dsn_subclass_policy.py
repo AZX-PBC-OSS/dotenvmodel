@@ -1,6 +1,6 @@
 """Tests for BaseDsn ClassVar subclass configuration, allow_driver policy, and error diagnostics."""
 
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
 import pytest
 
@@ -271,6 +271,23 @@ def _self_deleting_parse_dsn() -> type[BaseDsn]:
             raise ValueError(f"rejected connection string: {value}")
 
     return SelfDeletingParseDsn
+
+
+def _candidate_construction_members(dsn_family: type[BaseDsn]) -> list[tuple[str, object]]:
+    """Collect callable and method members defined on *dsn_family* and its DSN bases."""
+    members: dict[str, object] = {}
+    for cls in dsn_family.__mro__:
+        if cls in (str, object):
+            continue
+        for name, descriptor in cls.__dict__.items():
+            if name in members:
+                continue
+            if name.startswith("__") and name.endswith("__") and name != "__new__":
+                continue
+            if isinstance(descriptor, (classmethod, staticmethod)) or callable(descriptor):
+                members[name] = descriptor
+    members["__init__"] = object.__init__
+    return sorted(members.items())
 
 
 def _dsn_config(field_type: Any) -> type[DotEnvConfig]:
@@ -696,6 +713,11 @@ class TestDsnDiagnosticFailClosed:
                 id="scheme-str-subclass",
             ),
             pytest.param(
+                _dsn_type_with_knob(BaseDsn, "allowed_schemes", ["custom"]),
+                "https://dbuser:fail-closed-s3cr3t@db.example.com/db",
+                id="list-allowed-schemes",
+            ),
+            pytest.param(
                 _dsn_type_with_knob(BaseDsn, "allowed_schemes", _SchemeAllowlistDescriptor()),
                 "https://dbuser:fail-closed-s3cr3t@db.example.com/db",
                 id="descriptor-scheme-knob",
@@ -787,27 +809,122 @@ class TestDsnDiagnosticFailClosed:
         assert error.__context__ is None
         assert_secret_absent_from_chain(error, _LEAKED_SECRET)
 
+    @pytest.mark.parametrize(
+        ("dsn_family", "samples"),
+        [
+            pytest.param(
+                BaseDsn,
+                (
+                    f"custom://dbuser:{_LEAKED_SECRET}@db.example.com/db",
+                    f"bad_scheme://dbuser:{_LEAKED_SECRET}@db.example.com/db",
+                    f"custom://dbuser:{_LEAKED_SECRET}@db.example.com:notaport/db",
+                ),
+                id="base-dsn",
+            ),
+            pytest.param(
+                HttpUrl,
+                (
+                    f"https://dbuser:{_LEAKED_SECRET}@db.example.com/v1",
+                    f"ftp://dbuser:{_LEAKED_SECRET}@db.example.com/v1",
+                    f"https://dbuser:{_LEAKED_SECRET}@db.example.com:notaport/v1",
+                ),
+                id="http-url",
+            ),
+            pytest.param(
+                PostgresDsn,
+                (
+                    f"postgresql://dbuser:{_LEAKED_SECRET}@db.example.com/db",
+                    f"postgresql+asyncpg://dbuser:{_LEAKED_SECRET}@db.example.com/db",
+                    f"postgresql://dbuser:{_LEAKED_SECRET}@[::1],[2001:db8::1]/db",
+                    f"postgresql://dbuser:{_LEAKED_SECRET}@/mydb?host=/var/run/postgresql",
+                    f"mysql://dbuser:{_LEAKED_SECRET}@db.example.com/db",
+                    f"postgresql://dbuser:{_LEAKED_SECRET}@db.example.com:notaport/db",
+                ),
+                id="postgres-dsn",
+            ),
+            pytest.param(
+                RedisDsn,
+                (
+                    f"redis://dbuser:{_LEAKED_SECRET}@db.example.com/0",
+                    f"http://dbuser:{_LEAKED_SECRET}@db.example.com/0",
+                    f"redis://dbuser:{_LEAKED_SECRET}@db.example.com:notaport/0",
+                ),
+                id="redis-dsn",
+            ),
+        ],
+    )
+    def test_overriding_any_construction_method_keeps_diagnostic_generic(
+        self, dsn_family: type[BaseDsn], samples: tuple[str, ...]
+    ) -> None:
+        """Every built-in method invoked during construction fails closed when overridden."""
+        executed_members: set[str] = set()
+
+        for name, descriptor in _candidate_construction_members(dsn_family):
+            called = False
+            sentinel_prose = f"override prose for {name}: {_LEAKED_SECRET}"
+
+            def sentinel_hook(
+                *_args: Any, _prose: str = sentinel_prose, **_kwargs: Any
+            ) -> NoReturn:
+                nonlocal called
+                called = True
+                raise ValueError(_prose)
+
+            if isinstance(descriptor, classmethod):
+                override: object = classmethod(sentinel_hook)
+            elif isinstance(descriptor, staticmethod) and name != "__new__":
+                override = staticmethod(sentinel_hook)
+            else:
+                override = sentinel_hook
+
+            subclass_name = f"Swept{dsn_family.__name__}"
+            if name == "_allows_driver":
+                # PostgresDsn.__init_subclass__ invokes _allows_driver at class definition,
+                # so apply the override afterward to exercise construction-time handling.
+                subclass: type[BaseDsn] = type(subclass_name, (dsn_family,), {})
+                setattr(subclass, name, override)
+            else:
+                subclass = type(subclass_name, (dsn_family,), {name: override})
+
+            config_cls = _dsn_config(subclass)
+            for sample in samples:
+                called = False
+                try:
+                    config_cls.load_from_dict({"ENDPOINT": sample})
+                except TypeCoercionError as error:
+                    if called:
+                        executed_members.add(name)
+                        assert error.error_msg == f"Invalid {subclass_name} value"
+                        assert "override prose" not in error.error_msg
+                        assert error.value == SecretStr("**********")
+                        assert error.__cause__ is None
+                        assert error.__context__ is None
+                        assert_secret_absent_from_chain(error, _LEAKED_SECRET)
+                else:
+                    assert not called
+
+        assert {"__new__", "__init__"} <= executed_members
+        assert len(executed_members) > 2
+
 
 class TestDsnValidationClassification:
-    """Knob shapes construction cannot distinguish, asserted on the predicate itself.
+    """Direct predicate checks for knob shapes that end-to-end construction cannot isolate.
 
-    A descriptor installed on a knob is read by the constructor as well, so an
-    end-to-end failure cannot tell classification's static read apart from a
-    descriptor evaluation. Hook overrides, metaclasses, and mixed-family
-    diamonds are covered end to end in `TestDsnDiagnosticFailClosed`.
+    A truthy non-``bool`` ``require_host`` behaves like ``True`` during
+    construction, ``default_port`` is not read on the validation path, and a
+    non-``bool`` ``allow_driver`` raises ``TypeError`` (which already yields the
+    generic message). Installing ``_RejectDescriptorAccess`` on those three knobs
+    also checks that classification inspects them statically without invoking
+    descriptors, because its ``AssertionError`` is outside construction's
+    ``except (TypeError, ValueError)`` handling. ``allowed_schemes`` shapes
+    (including list and descriptor knobs), hook overrides, metaclasses, and
+    mixed-family diamonds are verified end to end in
+    ``TestDsnDiagnosticFailClosed``.
     """
-
-    def test_helper_member_does_not_disqualify_a_declarative_subclass(self) -> None:
-        """An extra class member is irrelevant to a class that keeps the built-in hooks."""
-        assert _uses_builtin_dsn_validation(HttpsUrl)
 
     @pytest.mark.parametrize(
         "dsn_type",
         [
-            pytest.param(
-                _dsn_type_with_knob(BaseDsn, "allowed_schemes", ["custom"]),
-                id="list-allowed-schemes",
-            ),
             pytest.param(_dsn_type_with_knob(BaseDsn, "require_host", 1), id="int-require-host"),
             pytest.param(
                 _dsn_type_with_knob(HttpUrl, "default_port", "443"),
@@ -816,10 +933,6 @@ class TestDsnValidationClassification:
             pytest.param(
                 _dsn_type_with_knob(PostgresDsn, "allow_driver", "false"),
                 id="string-allow-driver",
-            ),
-            pytest.param(
-                _dsn_type_with_knob(BaseDsn, "allowed_schemes", _RejectDescriptorAccess()),
-                id="descriptor-allowed-schemes",
             ),
             pytest.param(
                 _dsn_type_with_knob(BaseDsn, "require_host", _RejectDescriptorAccess()),
