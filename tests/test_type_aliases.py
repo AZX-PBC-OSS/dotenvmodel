@@ -49,6 +49,7 @@ from dotenvmodel.describe import describe_class
 from dotenvmodel.describe.formatters import format_type_name
 from dotenvmodel.exceptions import TypeAliasResolutionError as ExceptionsTypeAliasResolutionError
 from dotenvmodel.types import coerce_json, contains_sensitive_type, is_sensitive_type
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class Region(StrEnum):
@@ -801,6 +802,84 @@ class TestNestedSensitiveSectionAliases:
 
         assert "hunter2-secret" not in str(exc_info.value)
         assert "details were redacted because the field is sensitive" in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+
+class TestNestedSensitiveSectionRuntimeAliases:
+    """Runtime loads inside a sensitively mounted section redact alias details."""
+
+    @staticmethod
+    def _unresolved_alias_roots() -> dict[str, Any]:
+        namespace: dict[str, Any] = {}
+        exec(
+            "from dotenvmodel import DotEnvConfig, Field\n"
+            "type Worker = \"int | Literal['hunter2-secret']\"\n"
+            "class Section(DotEnvConfig):\n"
+            "    worker: Worker = Field(default=7)\n"
+            "class Root(DotEnvConfig):\n"
+            "    env_prefix = 'NSRA_'\n"
+            "    section: Section = Field(default_factory=Section, sensitive=True)\n"
+            "class OptionalRoot(DotEnvConfig):\n"
+            "    env_prefix = 'NSRA_OPT_'\n"
+            "    section: Section | None = Field(default=None, sensitive=True)\n"
+            "class RequiredRoot(DotEnvConfig):\n"
+            "    env_prefix = 'NSRA_REQ_'\n"
+            "    section: Section | None = Field(..., sensitive=True)\n",
+            namespace,
+        )
+        return namespace
+
+    @pytest.mark.parametrize("root_name", ["Root", "OptionalRoot", "RequiredRoot"])
+    def test_an_unresolved_alias_at_load_time_is_redacted(self, root_name: str) -> None:
+        root = self._unresolved_alias_roots()[root_name]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            # A required optional section with no input must take the same
+            # redacted path rather than exposing the alias in its missing hint.
+            root.load_from_dict({} if root_name == "RequiredRoot" else {"WORKER": "7"})
+
+        assert "hunter2-secret" not in str(exc_info.value)
+        assert "details were redacted because the field is sensitive" in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    @staticmethod
+    def _deferred_guard_roots() -> dict[str, Any]:
+        namespace: dict[str, Any] = {"Literal": Literal}
+        exec(
+            "from dotenvmodel import DotEnvConfig, Field\n"
+            "type DeferredUnion = DeferredScalar | Literal['secret-member']\n"
+            "class Section(DotEnvConfig):\n"
+            "    value: DeferredUnion = Field(starts_with='secret-prefix')\n"
+            "DeferredScalar = int\n"
+            "class Root(DotEnvConfig):\n"
+            "    env_prefix = 'NSDG_'\n"
+            "    section: Section = Field(default_factory=Section, sensitive=True)\n"
+            "class OptionalRoot(DotEnvConfig):\n"
+            "    env_prefix = 'NSDG_OPT_'\n"
+            "    section: Section | None = Field(default=None, sensitive=True)\n",
+            namespace,
+        )
+        return namespace
+
+    @pytest.mark.parametrize("surface", ["active", "inactive-optional", "override-deactivated"])
+    def test_a_deferred_declaration_guard_never_leaks_its_secret(self, surface: str) -> None:
+        roots = self._deferred_guard_roots()
+        root_name = "Root" if surface == "active" else "OptionalRoot"
+        root = roots[root_name]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            if surface == "active":
+                root.load_from_dict({"VALUE": "5"})
+            elif surface == "inactive-optional":
+                root.load_from_dict({})
+            else:
+                root.load(read_dotfiles=False, read_environ=False, overrides={"section": None})
+
+        assert_secret_absent_from_chain(
+            exc_info.value, "secret-member", "secret-prefix", "starts_with='secret-prefix'"
+        )
         assert exc_info.value.__cause__ is None
         assert exc_info.value.__context__ is None
 

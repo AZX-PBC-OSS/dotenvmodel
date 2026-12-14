@@ -104,6 +104,34 @@ One declared type is deliberately outside automatic type-based masking: `Json[..
 
 To feed a log scrubber or redaction filter, `config.iter_sensitive_values()` yields the plaintext secrets a loaded instance actually holds — `SecretStr` values, DSN passwords (and whole URLs for `sensitive=True` DSNs), and the strings of `sensitive=True` fields, including inside typed containers — see [Extracting Secret Values for Log Scrubbing](configuration-docs.md#extracting-secret-values-for-log-scrubbing). Pass `include_dsn_credentials=False` to keep DSN-typed fields out of the scrubber: the flag governs credential extraction from runtime `BaseDsn` instances, so only `SecretStr` and `sensitive=True` values (plus the whole URL of a `sensitive=True` DSN) are yielded.
 
+### Nested Sections
+
+Declaring `Field(sensitive=True)` on a nested `DotEnvConfig` section marks every leaf it owns, at any depth, instead of the section container alone. Sensitivity only ever accumulates downward: a leaf inside a sensitive section is sensitive even when its own declaration is not, and a descendant cannot opt out.
+
+```python
+class Credentials(DotEnvConfig):
+    token: str = Field(min_length=32)
+
+
+class AppConfig(DotEnvConfig):
+    creds: Credentials = Field(default_factory=Credentials, sensitive=True)
+    public_creds: Credentials = Field(default_factory=Credentials)
+```
+
+With that declaration:
+
+- `load()`, `load_from_dict()`, `reload()`, `load_field()`, `load_field_with_source()`, `with_overrides()`, and a layered `load(overrides=...)` mask coercion, constraint, validator, `Path`, interpolated-default, `Json[...]`, and DSN errors on `creds` leaves, and detach the exception chain.
+- `repr(app)` masks the section as a whole, `repr(app.creds)` masks every field of the child instance, and `app.creds.iter_sensitive_values()` yields the section's own secrets. `iter_sensitive_values(recursive=False)` stays local to the section's own leaves and does not descend into grandchildren.
+- `iter_fields()`, `describe()`, `describe_fields()`, and `generate_env_example()` report or redact the same leaves, as described in [Nested Configurations](configuration-docs.md#nested-configurations).
+
+Sensitivity belongs to the mount, not to the class. The `public_creds` sibling above, a standalone `Credentials.load_from_dict(...)`, and `Credentials.iter_fields()` stay completely unmasked, and the shared class declaration is never modified.
+
+An extracted child instance keeps the secrecy of the mount it came from. `app.creds` stays masked on `repr()`, keeps yielding its secrets, and passes the sensitivity on through `reload()` and `with_overrides()`. Assigning it under a non-sensitive field of another config (`other.creds = app.creds`) keeps it masked there too, and the receiving config's `iter_sensitive_values()` yields its secrets. A child cannot lose the sensitivity it was loaded with, so derive a public copy by loading the section class directly rather than by clearing the flag.
+
+An inactive optional sensitive section (`creds: Credentials | None = Field(default=None, sensitive=True)`) still masks the instance it resolves from `default=` or `default_factory=`. That default may be a shared object, or the factory may return the same singleton to a public sibling, so the section returns an owned copy marked sensitive and leaves the shared instance untouched. Non-sensitive sections keep the exact behaviour they had, including a factory result being returned as the same object.
+
+The copy detaches declared field values and nested sections. Custom attributes outside the schema remain shallowly shared, as they are with `with_overrides()`; avoid attaching resources owned by `__del__` or `weakref.finalize` to shared factory instances used this way.
+
 !!! warning "Masking boundary"
     Masking is a display and error-path guarantee, not a container for secrets. `dict()` still returns the real value, `post_load()` values are not inspected, and traceback frame locals hold the plaintext. See [SECURITY.md](https://github.com/AZX-PBC-OSS/dotenvmodel/blob/main/SECURITY.md).
 

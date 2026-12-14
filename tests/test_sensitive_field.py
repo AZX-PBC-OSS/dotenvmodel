@@ -6,13 +6,15 @@ the field holds. These tests drive the real load/describe entry points and
 assert both that the secret is absent and that the runtime value is unchanged.
 """
 
+import gc
 import json
 import logging
+import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 import pytest
@@ -87,6 +89,16 @@ class TestSensitiveFlagDeclaration:
         with pytest.raises(TypeError, match="sensitive must be bool"):
             # Deliberately wrong type to prove FieldInfo enforces the same contract.
             FieldInfo(sensitive="yes")  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
+
+    def test_invalid_sensitive_union_declaration_masks_authored_values(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+
+            class Config(DotEnvConfig):
+                value: int | Literal["secret-member"] = Field(
+                    starts_with="secret-prefix", sensitive=True
+                )
+
+        assert_secret_absent_from_chain(exc_info.value, "secret-member", "secret-prefix")
 
 
 class TestSensitiveConstraintErrors:
@@ -1077,6 +1089,549 @@ class TestSensitiveEmptyDefaultDescribe:
 
         assert "default=<secret>" in repr(FieldInfo(default="", sensitive=True))
         assert "token='**********'" in repr(Config.load_from_dict({}))
+
+
+class TestNestedSensitiveSectionLoadErrors:
+    """A leaf failure inside a `Field(sensitive=True)` section stays masked.
+
+    The enclosing mount decides the visibility of every leaf below it, on the
+    same load paths a leaf-level `Field(sensitive=True)` already covers.
+    """
+
+    def test_coercion_error_is_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_COERCE_CREDS_"
+            token: int = Field()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_COERCE_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            App.load_from_dict({"NSS_COERCE_CREDS_TOKEN": "hunter2-coerce"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-coerce")
+        assert exc_info.value.value == SENSITIVE_MASK
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_constraint_error_is_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_CONSTRAINT_CREDS_"
+            token: str = Field(min_length=40)
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_CONSTRAINT_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            App.load_from_dict({"NSS_CONSTRAINT_CREDS_TOKEN": "hunter2-short"})
+
+        assert exc_info.value.constraint == "min_length=40"
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-short")
+
+    def test_inline_validator_error_is_masked(self) -> None:
+        def reject_with_value(value: str, ctx: ValidatorContext) -> str:
+            raise ValueError(f"bad token {value}")
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_INLINE_CREDS_"
+            token: str = Field(validator=reject_with_value)
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_INLINE_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            App.load_from_dict({"NSS_INLINE_CREDS_TOKEN": "hunter2-inline"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-inline")
+
+    def test_before_hook_error_is_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_BEFORE_CREDS_"
+            token: str = Field()
+
+            @field_validator("token", mode="before")
+            def reject_raw(self, value: str, ctx: ValidatorContext) -> str:
+                raise ValueError(f"bad raw {value}")
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_BEFORE_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            App.load_from_dict({"NSS_BEFORE_CREDS_TOKEN": "hunter2-before"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-before")
+
+    def test_after_hook_error_is_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_AFTER_CREDS_"
+            token: str = Field()
+
+            @field_validator("token")
+            def reject_resolved(self, value: str, ctx: ValidatorContext) -> str:
+                raise ValueError(f"bad value {value}")
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_AFTER_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            App.load_from_dict({"NSS_AFTER_CREDS_TOKEN": "hunter2-after"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-after")
+
+    def test_path_error_is_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_PATH_CREDS_"
+            key_file: Path = Field(require_exists=True)
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_PATH_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            App.load_from_dict({"NSS_PATH_CREDS_KEY_FILE": "/nonexistent/hunter2-dir/key.pem"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-dir")
+
+    def test_interpolated_default_error_is_masked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_TEMPLATE_CREDS_"
+            port: int = Field(default="${NSS_TEMPLATE_SEED}")
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_TEMPLATE_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        monkeypatch.setenv("NSS_TEMPLATE_SEED", "hunter2-template")
+        with pytest.raises(TypeCoercionError) as exc_info:
+            App.load_from_dict({})
+
+        # Without the mount's sensitivity the reported value is the unresolved
+        # template, so the mask here is what the propagation buys.
+        assert exc_info.value.value == SENSITIVE_MASK
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-template")
+
+    def test_optional_and_multi_level_sections_are_masked(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NSS_DEEP_INNER_"
+            token: int = Field()
+
+        class Middle(DotEnvConfig):
+            env_prefix = "NSS_DEEP_MIDDLE_"
+            inner: Inner = Field(default_factory=Inner)
+
+        class OptionalSection(DotEnvConfig):
+            env_prefix = "NSS_DEEP_OPTIONAL_"
+            token: int = Field()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_DEEP_"
+            middle: Middle = Field(default_factory=Middle, sensitive=True)
+
+        class OptionalApp(DotEnvConfig):
+            env_prefix = "NSS_DEEP_OPT_"
+            optional: OptionalSection | None = Field(default=None, sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            App.load_from_dict({"NSS_DEEP_INNER_TOKEN": "hunter2-deep"})
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-deep")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            OptionalApp.load_from_dict({"NSS_DEEP_OPTIONAL_TOKEN": "hunter2-optional"})
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-optional")
+
+    def test_public_sibling_and_standalone_loads_stay_unmasked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_VISIBLE_CREDS_"
+            token: int = Field()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_VISIBLE_"
+            creds: Creds = Field(default_factory=Creds)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            App.load_from_dict({"NSS_VISIBLE_CREDS_TOKEN": "visible-sibling"})
+        assert "visible-sibling" in str(exc_info.value)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Creds.load_from_dict({"NSS_VISIBLE_CREDS_TOKEN": "visible-standalone"})
+        assert "visible-standalone" in str(exc_info.value)
+
+
+class TestNestedSensitiveSectionRepr:
+    """A section instance keeps its mount's secrecy when rendered directly."""
+
+    def test_direct_child_repr_masks_every_field(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_REPR_CREDS_"
+            token: str = Field()
+            labels: list[str] = Field(default_factory=list)
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_REPR_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+            public_creds: Creds = Field(default_factory=Creds)
+
+        app = App.load_from_dict(
+            {"NSS_REPR_CREDS_TOKEN": "hunter2-child", "NSS_REPR_CREDS_LABELS": "a,b"}
+        )
+
+        assert (
+            repr(app)
+            == "App(creds='**********', public_creds=Creds(token='hunter2-child', labels=['a', 'b']))"
+        )
+        assert repr(app.creds) == "Creds(token='**********', labels='**********')"
+        # The runtime values are untouched.
+        assert app.creds.token == "hunter2-child"
+        assert app.creds.labels == ["a", "b"]
+        # A public sibling mount and a standalone instance stay readable.
+        assert "hunter2-child" in repr(app.public_creds)
+        assert "hunter2-child" in repr(
+            app.creds.__class__.load_from_dict({"NSS_REPR_CREDS_TOKEN": "hunter2-child"})
+        )
+
+    def test_a_self_masking_leaf_keeps_its_own_repr(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_REPR_SECRET_CREDS_"
+            token: SecretStr = Field()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_REPR_SECRET_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        app = App.load_from_dict({"NSS_REPR_SECRET_CREDS_TOKEN": "hunter2-secretstr"})
+
+        assert repr(app.creds) == "Creds(token=SecretStr('**********'))"
+        assert "hunter2-secretstr" not in repr(app.creds)
+
+    def test_a_grafted_child_stays_masked_in_its_new_parent(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_GRAFT_CREDS_"
+            token: str = Field(default="graft-secret")
+
+        class SecretRoot(DotEnvConfig):
+            env_prefix = "NSS_GRAFT_SECRET_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        class PublicRoot(DotEnvConfig):
+            env_prefix = "NSS_GRAFT_PUBLIC_"
+            creds: Creds | None = Field(default=None)
+
+        secret = SecretRoot.load_from_dict({})
+        public = PublicRoot.load_from_dict({})
+        public.creds = secret.creds
+
+        assert repr(public) == "PublicRoot(creds=Creds(token='**********'))"
+        assert "graft-secret" not in repr(public.creds)
+
+
+class TestInactiveOptionalSensitiveSectionDefaults:
+    """An inactive sensitive section masks the default instance it resolves.
+
+    Its `default` or `default_factory` may hand back an instance the config
+    does not own, so the section marks an owned copy instead of the shared
+    object.
+    """
+
+    def test_a_preloaded_literal_default_is_masked_without_mutating_it(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_DEFAULT_CREDS_"
+            token: str = Field(default="preloaded-secret")
+
+        preloaded = Creds.load_from_dict({})
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_DEFAULT_"
+            creds: Creds | None = Field(default=preloaded, sensitive=True)
+
+        app = App.load_from_dict({})
+        assert app.creds is not None
+
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert list(app.creds.iter_sensitive_values()) == ["preloaded-secret"]
+        assert "preloaded-secret" in repr(preloaded)
+        assert list(preloaded.iter_sensitive_values()) == []
+
+    def test_a_bare_factory_is_hydrated_from_defaults_and_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_BARE_CREDS_"
+            token: str = Field(default="factory-default")
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_BARE_"
+            creds: Creds | None = Field(default_factory=Creds, sensitive=True)
+
+        app = App.load_from_dict({})
+
+        assert app.creds is not None
+        assert app.creds.is_loaded is True
+        assert app.creds.token == "factory-default"
+        assert repr(app.creds) == "Creds(token='**********')"
+
+    def test_a_shared_bare_factory_is_hydrated_only_on_the_sensitive_copy(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_SHARED_BARE_CREDS_"
+            token: str = Field(default="shared-bare-secret")
+
+        shared = Creds()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_SHARED_BARE_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        app = App.load_from_dict({})
+
+        assert app.creds is not None
+        assert app.creds is not shared
+        assert app.creds.is_loaded is True
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert list(app.creds.iter_sensitive_values()) == ["shared-bare-secret"]
+        assert shared.is_loaded is False
+        assert shared.token is None
+        assert repr(shared) == "Creds(token=None)"
+
+    def test_a_shared_singleton_factory_is_cloned_and_left_untouched(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_SHARED_CREDS_"
+            token: str = Field(default="shared-secret")
+            labels: list[str] = Field(default_factory=lambda: ["shared-label"])
+
+        shared = Creds.load_from_dict({})
+        # A factory's instance may carry attributes the config cannot
+        # deep-copy; marking it sensitive must not require doing so.
+        cast(Any, shared).lock = threading.Lock()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_SHARED_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+            public_creds: Creds | None = Field(default_factory=lambda: shared)
+
+        app = App.load_from_dict({})
+
+        # A non-sensitive factory keeps returning its exact instance.
+        assert app.public_creds is shared
+        # The sensitive mount gets its own copy, so the shared instance and
+        # the public sibling that mounts it stay readable and unmarked.
+        assert app.creds is not None
+        assert app.creds is not shared
+        assert repr(app.creds) == "Creds(token='**********', labels='**********')"
+        assert list(app.creds.iter_sensitive_values()) == ["shared-secret", "shared-label"]
+        assert "shared-secret" in repr(shared)
+        assert list(shared.iter_sensitive_values()) == []
+        assert app.public_creds is not None
+        assert list(app.public_creds.iter_sensitive_values()) == []
+
+        # The owned copy keeps the mount's secrecy through direct operations.
+        assert repr(app.creds.reload(read_dotfiles=False, read_environ=False)) == (
+            "Creds(token='**********', labels='**********')"
+        )
+        overridden = app.creds.with_overrides(token="override-secret")
+        assert repr(overridden) == "Creds(token='**********', labels='**********')"
+        assert list(overridden.iter_sensitive_values()) == ["override-secret", "shared-label"]
+        assert "shared-secret" in repr(shared)
+
+    def test_a_failed_clone_does_not_finalize_a_shared_custom_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class UncopyableValue:
+            def __deepcopy__(self, memo: dict[int, Any]) -> None:
+                raise TypeError("value cannot be copied")
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_CLONE_CLEANUP_CREDS_"
+            payload: Any = Field(default_factory=UncopyableValue)
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_CLONE_CLEANUP_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        with pytest.raises(TypeError, match="value cannot be copied"):
+            App.load_from_dict({})
+        gc.collect()
+
+        assert resource.closed is False
+
+    def test_failed_hydration_does_not_finalize_a_shared_custom_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_HYDRATION_CLEANUP_CREDS_"
+            port: int = Field(default="not-an-int")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds()
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_HYDRATION_CLEANUP_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        with pytest.raises(TypeCoercionError):
+            App.load_from_dict({})
+        gc.collect()
+
+        assert resource.closed is False
+
+    def test_a_later_load_failure_does_not_finalize_a_shared_custom_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_SIBLING_CLEANUP_CREDS_"
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_SIBLING_CLEANUP_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+            port: int = Field()
+
+        with pytest.raises(TypeCoercionError):
+            App.load_from_dict({"NSS_SIBLING_CLEANUP_PORT": "not-an-int"})
+        gc.collect()
+
+        assert resource.closed is False
+
+    def test_a_detached_clone_does_not_finalize_a_shared_custom_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+            def post_load(self) -> None:
+                self.creds = None
+
+        app = App.load_from_dict({})
+        gc.collect()
+
+        assert app.creds is None
+        assert resource.closed is False
+
+    def test_a_shared_nested_tree_is_cloned_once_and_masked(self) -> None:
+        class Leaf(DotEnvConfig):
+            env_prefix = "NSS_TREE_LEAF_"
+            token: str = Field(default="leaf-secret")
+
+        class Tree(DotEnvConfig):
+            env_prefix = "NSS_TREE_"
+            first: Leaf | None = Field(default_factory=lambda: leaf)
+            second: Leaf | None = Field(default_factory=lambda: leaf)
+
+        leaf = Leaf.load_from_dict({})
+        tree = Tree.load_from_dict({})
+        assert tree.first is leaf
+        assert tree.second is leaf
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_TREE_APP_"
+            tree: Tree | None = Field(default_factory=lambda: tree, sensitive=True)
+
+        app = App.load_from_dict({})
+
+        assert app.tree is not tree
+        assert app.tree is not None
+        # The copy preserves the shared leaf as one object, so marking it
+        # sensitive covers both references without copying it twice.
+        assert app.tree.first is app.tree.second
+        assert app.tree.first is not leaf
+        assert app.tree.first is not None
+        assert repr(app.tree.first) == "Leaf(token='**********')"
+        assert "leaf-secret" in repr(leaf)
+        assert list(leaf.iter_sensitive_values()) == []
+
+    def test_a_factory_instance_with_a_hook_replaced_section_still_loads(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NSS_REPLACED_INNER_"
+            token: str = Field(default="inner-secret")
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_REPLACED_CREDS_"
+            token: str = Field(default="outer-secret")
+            inner: Inner | None = Field(default=None)
+
+        preloaded = Creds.load_from_dict({})
+        # A `post_load()` hook may replace a section attribute, so a factory's
+        # instance can hold a value the clone must not walk as a section.
+        preloaded.inner = cast(Any, "replaced-by-hook")
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_REPLACED_"
+            creds: Creds | None = Field(default_factory=lambda: preloaded, sensitive=True)
+
+        app = App.load_from_dict({})
+
+        assert app.creds is not None
+        assert repr(app.creds) == "Creds(token='**********', inner='**********')"
+        assert list(app.creds.iter_sensitive_values()) == ["outer-secret"]
 
 
 class TestSensitiveOptIn:

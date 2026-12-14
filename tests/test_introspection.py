@@ -727,6 +727,48 @@ class TestSensitiveValues:
             "top-secret"
         ]
 
+    def test_an_extracted_child_yields_its_own_secrets(self) -> None:
+        class Inner(DotEnvConfig):
+            env_prefix = "NSV_CHILD_INNER_"
+            token: str = Field(default="grandchild-secret")
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSV_CHILD_CREDS_"
+            token: str = Field(default="child-secret")
+            inner: Inner = Field(default_factory=Inner)
+
+        class Root(DotEnvConfig):
+            env_prefix = "NSV_CHILD_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        child = Root.load_from_dict({}).creds
+
+        assert list(child.iter_sensitive_values()) == ["child-secret", "grandchild-secret"]
+        # A direct child stays leaf-local with recursive=False, exactly like
+        # iter_fields(recursive=False) does.
+        assert list(child.iter_sensitive_values(recursive=False)) == ["child-secret"]
+
+    def test_a_grafted_child_contributes_its_secrets(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSV_GRAFT_CREDS_"
+            token: str = Field(default="graft-secret")
+
+        class SecretRoot(DotEnvConfig):
+            env_prefix = "NSV_GRAFT_SECRET_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        class PublicRoot(DotEnvConfig):
+            env_prefix = "NSV_GRAFT_PUBLIC_"
+            creds: Creds | None = Field(default=None)
+
+        public = PublicRoot.load_from_dict({})
+        assert list(public.iter_sensitive_values()) == []
+
+        public.creds = SecretRoot.load_from_dict({}).creds
+
+        assert list(public.iter_sensitive_values()) == ["graft-secret"]
+        assert list(public.creds.iter_sensitive_values()) == ["graft-secret"]
+
     def test_secrets_inside_an_active_optional_section_are_yielded(self) -> None:
         class OptionalSection(DotEnvConfig):
             env_prefix = "APP_OPTIONAL_"

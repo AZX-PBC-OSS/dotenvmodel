@@ -15,6 +15,10 @@ allocated without running ``__init__``. This module owns that machinery:
   per-section copy `with_overrides()` returns; `_NON_TRAVERSED_REFERENT_TYPES`
   bounds the `gc.get_referents` walk `_clear_detached_section_clones()` uses to
   clear only the clones a successful override hook actually detached.
+- `_clone_sensitive_section_tree()` owns the copy an inactive optional
+  `Field(sensitive=True)` section resolves from a `default` or
+  `default_factory`, so marking that copy sensitive never touches a shared
+  instance.
 
 `DotEnvConfig` is imported only under ``TYPE_CHECKING``; this module never
 imports `dotenvmodel.config` at runtime. `_clone_nested_sections()` takes the
@@ -197,12 +201,68 @@ def _clone_nested_sections(
         setattr(instance, field_name, clone)
 
 
+def _clone_sensitive_section_tree(
+    instance: DotEnvConfig, clones: list[DotEnvConfig]
+) -> DotEnvConfig:
+    """Clone a declared nested-section tree and mark every clone inherited-sensitive.
+
+    An inactive optional section declared `Field(sensitive=True)` resolves its
+    `default` or `default_factory` value without loading it, and that value may
+    be an instance the caller does not own: a module-level singleton a factory
+    hands back, or one a public sibling mounts too. Marking sensitivity on such
+    an object would leak this mount's secrecy into every other holder, so the
+    caller marks this copy instead.
+
+    The copy is built on `_clone_staging_instance()`, which copies `__dict__`
+    and slots shallowly, so an attribute the factory's instance carries is not
+    deep-copied and a non-deepcopyable one cannot break the load. Declared leaf
+    values get the same `smart_deepcopy` isolation the `with_overrides()` copy
+    receives, and a section instance reachable twice is cloned once, which also
+    bounds a cyclic section graph to a finite walk. *clones* records every
+    allocation so the enclosing operation can clear borrowed attributes on
+    failure or when a hook detaches a clone from the result.
+    """
+    return _clone_sensitive_section(instance, {}, clones)
+
+
+def _clone_sensitive_section(
+    instance: DotEnvConfig,
+    clones_by_id: dict[int, DotEnvConfig],
+    clones: list[DotEnvConfig],
+) -> DotEnvConfig:
+    """Clone one declared section, reusing the clone already made for *instance*."""
+    clone = _clone_staging_instance(instance)
+    clone._inherited_sensitive = True
+    clones_by_id[id(instance)] = clone
+    clones.append(clone)
+    for field_name, (field_type, _field_info) in type(instance)._fields.items():
+        value = _bound_field_value(instance, field_name)
+        if value is None:
+            continue
+        section = resolve_nested_section(field_type)
+        if section is None:
+            copied = smart_deepcopy(value)
+            if copied is not value:
+                setattr(clone, field_name, copied)
+            continue
+        section_cls, _optional = section
+        if not isinstance(value, section_cls):
+            # A hook may have replaced or deleted the section attribute, so
+            # there is no declared section state left to detach.
+            continue
+        child = clones_by_id.get(id(value))
+        if child is None:
+            child = _clone_sensitive_section(value, clones_by_id, clones)
+        setattr(clone, field_name, child)
+    return clone
+
+
 def _clear_detached_section_clones(
     instance: DotEnvConfig,
     clones: list[DotEnvConfig],
     cloned_bindings: list[tuple[DotEnvConfig, str, DotEnvConfig]],
 ) -> None:
-    """Clear nested clones a successful override hook detached from the result.
+    """Clear nested clones a successful load or override hook detached from the result.
 
     A clone still reachable from *instance* — through its declared fields,
     custom attributes, slots, closures, bound methods, built-in containers, or

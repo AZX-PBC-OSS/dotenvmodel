@@ -14,6 +14,16 @@ plaintext secrets it holds through `iter_sensitive_values()`. Pass
 `FieldSpec` leaves with the full `FieldInfo` for tooling that needs the
 declaration itself.
 
+Sensitivity declared on a nested section container applies to every leaf below
+it. A leaf inside a `Field(sensitive=True)` section masks its value on load,
+reload, and override errors, in `repr()`, and on the schema surfaces above, at
+any depth. Its plaintext is included in `iter_sensitive_values()` for log
+scrubbing. A section instance extracted from such a mount (`config.creds`)
+keeps that sensitivity: it masks its own `repr()`, yields its own secrets, and
+carries the sensitivity through `reload()` and `with_overrides()`, including
+after it is assigned under a non-sensitive field of another config. The same
+section class mounted publicly elsewhere, or used on its own, stays unmasked.
+
 Each instance also reports its load state through the read-only `is_loaded`
 boolean, its leaf-local `field_sources` mapping (each direct field's
 [`FieldSource`][dotenvmodel.config.FieldSource]), `field_env_vars` (the exact

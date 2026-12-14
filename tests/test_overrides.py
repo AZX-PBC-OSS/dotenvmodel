@@ -3681,3 +3681,171 @@ class TestTypedDateTemporalFiniteAndCaseInsensitiveOverrides:
         assert loaded.mode == "PROD"
         assert loaded.tier == "PRO"
         assert dict(loaded.field_sources) == {"mode": "override", "tier": "override"}
+
+
+class TestNestedSensitiveSectionOverrides:
+    """Overrides on a sensitive section keep it sensitive end to end.
+
+    A section mounted with `Field(sensitive=True)`, a direct child extracted
+    from one, and a section grafted under a non-sensitive field all resolve,
+    mask, and clone their values under the same rule.
+    """
+
+    def test_a_nested_override_error_is_masked_and_leaves_the_source_untouched(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "OVR_NS_CREDS_"
+            token: str = Field(min_length=40)
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_NS_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        app = App.load_from_dict({"OVR_NS_CREDS_TOKEN": "a" * 40})
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            app.with_overrides({"creds": {"token": "hunter2-override"}})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-override")
+        assert app.creds.token == "a" * 40
+
+    def test_a_layered_load_override_error_is_masked(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "OVR_NS_LAYERED_CREDS_"
+            token: int = Field()
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_NS_LAYERED_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            App.load(
+                read_dotfiles=False,
+                read_environ=False,
+                overrides={"creds": {"token": "hunter2-layered"}},
+            )
+
+        assert exc_info.value.value == "**********"
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-layered")
+
+    def test_an_overridden_section_copy_stays_sensitive(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "OVR_NS_COPY_CREDS_"
+            token: str = Field(default="source-secret")
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_NS_COPY_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        app = App.load_from_dict({})
+        copy = app.with_overrides({"creds": {"token": "override-secret"}})
+
+        assert repr(copy.creds) == "Creds(token='**********')"
+        assert list(copy.iter_sensitive_values()) == ["override-secret"]
+        assert list(copy.creds.iter_sensitive_values()) == ["override-secret"]
+        # A further override on the derived copy keeps masking too.
+        assert repr(copy.creds.with_overrides(token="next-secret")) == "Creds(token='**********')"
+
+    def test_a_direct_child_override_masks_and_preserves_sensitivity(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "OVR_NS_CHILD_CREDS_"
+            token: str = Field(min_length=40)
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_NS_CHILD_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        child = App.load_from_dict({"OVR_NS_CHILD_CREDS_TOKEN": "a" * 40}).creds
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            child.with_overrides(token="hunter2-child")
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-child")
+
+        copy = child.with_overrides(token="b" * 40)
+        assert repr(copy) == "Creds(token='**********')"
+        assert list(copy.iter_sensitive_values()) == ["b" * 40]
+
+    def test_activating_and_deactivating_an_optional_sensitive_section(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "OVR_NS_OPT_CREDS_"
+            token: str = Field(default="activated-secret")
+
+        class App(DotEnvConfig):
+            env_prefix = "OVR_NS_OPT_"
+            creds: Creds | None = Field(default=None, sensitive=True)
+
+        app = App.load_from_dict({})
+        activated = app.with_overrides({"creds": {"token": "activation-secret"}})
+
+        assert activated.creds is not None
+        assert repr(activated.creds) == "Creds(token='**********')"
+        assert list(activated.creds.iter_sensitive_values()) == ["activation-secret"]
+
+        deactivated = app.with_overrides({"creds": None})
+        assert deactivated.creds is None
+
+    def test_a_grafted_child_override_keeps_the_mount_it_came_from(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "OVR_NS_GRAFT_CREDS_"
+            token: str = Field(default="graft-source-secret")
+
+        class SecretRoot(DotEnvConfig):
+            env_prefix = "OVR_NS_GRAFT_SECRET_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        class PublicRoot(DotEnvConfig):
+            env_prefix = "OVR_NS_GRAFT_PUBLIC_"
+            creds: Creds | None = Field(default=None)
+
+        public = PublicRoot.load_from_dict({})
+        public.creds = SecretRoot.load_from_dict({}).creds
+
+        copy = public.with_overrides({"creds": {"token": "graft-override-secret"}})
+
+        assert copy.creds is not None
+        assert repr(copy.creds) == "Creds(token='**********')"
+        assert list(copy.iter_sensitive_values()) == ["graft-override-secret"]
+        assert list(copy.creds.iter_sensitive_values()) == ["graft-override-secret"]
+
+    def test_a_failed_activation_does_not_finalize_a_shared_default_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class Section(DotEnvConfig):
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+            port: int = Field()
+
+        class App(DotEnvConfig):
+            section: Section | None = Field(default=None)
+
+        app = App.load_from_dict({})
+        with pytest.raises(TypeCoercionError):
+            app.with_overrides({"section": {"port": "not-an-int"}})
+        gc.collect()
+
+        assert resource.closed is False
+
+        activated = app.with_overrides({"section": {"port": 1}})
+        assert activated.section is not None
+        assert activated.section.creds is not None
+        assert repr(activated.section.creds) == "Creds(token='**********')"
+        assert list(activated.section.creds.iter_sensitive_values()) == ["shared-secret"]
+        assert resource.closed is False
