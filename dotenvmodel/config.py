@@ -1321,7 +1321,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         `load()` uses: the same knobs (`env`, `override`, `env_dir`,
         `read_dotfiles`, `read_environ`, `load_local`, and the class's
         `env_selector_var`), the same inherited section policies, and the same
-        coercion, constraint, validator, and sensitive-value handling.
+        coercion, constraint, validator, and sensitive-value handling. One
+        combination is fully hermetic instead: `read_dotfiles=False` with an
+        *environ* mapping and no *params* record consults no load-control knob
+        from the process environment at all (see the *environ* argument).
 
         `field_name` is a **Python field path**, never an environment
         variable name: a top-level leaf is its own name (`"port"`) and a
@@ -1407,7 +1410,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 accepted and converted to a `Path`. If None, uses the
                 `DOTENV_DIR` environment variable or current working directory.
             read_dotfiles: If False, skip the .env cascade entirely — no files
-                are probed and a missing `env_dir` does not raise.
+                are probed and a missing `env_dir` does not raise. Paired with
+                an *environ* mapping and no *params* record, the whole lookup
+                is hermetic: no load-control knob is read from the process
+                environment.
             read_environ: If False, `os.environ` is excluded as a value source,
                 leaving the merged dotfile cascade and field defaults.
             load_local: Whether `.env.local` and `.env.{env}.local` are read.
@@ -1422,7 +1428,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 calling `resolve_load_params()` without an explicit `env` so
                 class-scoped environment selectors match `load()`. Each
                 explicit keyword still wins over the record, which wins over
-                the ambient `ENV` / `DOTENV_*` tier. Recorded `load()`
+                the ambient `ENV` / `DOTENV_*` tier. A fully resolved record
+                leaves no knob to the ambient tier, so a lookup driven by one
+                reads no ambient control knob. Recorded `load()`
                 overrides are never replayed.
             dotenv_layer: An already-read `DotenvLayer` snapshot — produced by
                 passing that same *params* record into
@@ -1456,12 +1464,18 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 load-control knobs (`ENV`, the class's `env_selector_var`,
                 `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
                 `DOTENV_LOAD_LOCAL`) still resolve through
-                `resolve_load_params()` from the process environment, so pass
-                explicit knobs or a resolved *params* record for a fully
-                hermetic lookup. A supplied
-                *dotenv_layer* is never re-interpolated, so with a snapshot
-                the mapping only supplies the field lookup and string-default
-                interpolation.
+                `resolve_load_params()` from the process environment — except
+                when the mapping is paired with an explicit
+                `read_dotfiles=False` and no *params* record: that lookup is
+                fully hermetic, consulting no control knob, with unset
+                arguments taking their documented defaults (`env="dev"`,
+                `env_dir` the current working directory, `override=False`,
+                `read_environ=True`, `load_local` off in the `"test"`
+                environment). Outside that shape, pass explicit knobs or a
+                resolved *params* record for a fully hermetic lookup. A
+                supplied *dotenv_layer* is never re-interpolated, so with a
+                snapshot the mapping only supplies the field lookup and
+                string-default interpolation.
             validate: Whether to enforce the field's built-in constraints
                 (default True). Custom hooks run either way, because they may
                 transform the value rather than only reject it.

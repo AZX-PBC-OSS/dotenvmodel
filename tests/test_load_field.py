@@ -90,6 +90,15 @@ class EnvMapConfig(DotEnvConfig):
     raw_endpoint: str = Field(default="", interpolate=False)
 
 
+class SelectorConfig(DotEnvConfig):
+    """Schema with a class-scoped selector, for ambient-selector tests."""
+
+    env_selector_var = "LFH_SELECTOR"
+    env_prefix = "LFH_"
+    log_level: str = Field(default="INFO")
+    data_dir: Path = Field(default="var/data", resolve_relative_to="env_dir")
+
+
 def _leaf_value(instance: DotEnvConfig, dotted_name: str) -> object:
     """Read a loaded value by its dotted field path (the path `load_field()` took)."""
     return reduce(getattr, dotted_name.split("."), instance)
@@ -1204,6 +1213,387 @@ class TestExplicitEnvironMapping:
         assert EnvMapConfig.load_field_with_source(
             "endpoint", dotenv_layer=layer, environ={"LFEM_HOST": "mapped"}
         ) == ("${LFEM_HOST}:9000", "dotenv")
+
+
+class TestHermeticEnvironLookup:
+    """`read_dotfiles=False` + `environ=` with no `params` reads no ambient control knob.
+
+    A caller who names every source — no dotfiles, one explicit mapping —
+    gets a lookup that never consults `ENV`, the class's `env_selector_var`,
+    or any `DOTENV_*` control variable, so a hostile or malformed ambient
+    value can neither break, warn on, nor steer the resolution. Every other
+    call shape keeps resolving its knobs from the process environment.
+    """
+
+    @pytest.fixture
+    def observed_reader_params(self, monkeypatch: pytest.MonkeyPatch) -> list[LoadParams]:
+        """Capture the params each lookup hands the dotfile reader patch point."""
+        import dotenvmodel.config as config_module
+
+        observed: list[LoadParams] = []
+
+        def reader(*, params: LoadParams, interpolate: bool = True) -> DotenvLayer:
+            observed.append(params)
+            return DotenvLayer(values={}, base_dir=params.env_dir, files=(), raw_values={})
+
+        monkeypatch.setattr(config_module, "read_env_files", reader)
+        return observed
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "from-mapping"),
+            ("load_field_with_source", ("from-mapping", "environ")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_an_invalid_ambient_selector_var_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, method_name: str, expected: Any
+    ) -> None:
+        monkeypatch.setenv("LFH_SELECTOR", "../bad")
+        monkeypatch.setenv("ENV", "dev")
+
+        assert (
+            getattr(SelectorConfig, method_name)(
+                "log_level", read_dotfiles=False, environ={"LFH_LOG_LEVEL": "from-mapping"}
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "from-mapping"),
+            ("load_field_with_source", ("from-mapping", "environ")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_an_invalid_ambient_env_is_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, method_name: str, expected: Any
+    ) -> None:
+        monkeypatch.setenv("ENV", "../bad")
+
+        assert (
+            getattr(EnvMapConfig, method_name)(
+                "log_level", read_dotfiles=False, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "from-mapping"),
+            ("load_field_with_source", ("from-mapping", "environ")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_malformed_ambient_boolean_knobs_never_warn(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        method_name: str,
+        expected: Any,
+    ) -> None:
+        monkeypatch.setenv("ENV", "dev")
+        monkeypatch.setenv("DOTENV_OVERRIDE", "not-a-bool")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "not-a-bool")
+
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            result = getattr(EnvMapConfig, method_name)(
+                "log_level", read_dotfiles=False, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+            )
+
+        assert result == expected
+        assert caplog.records == []
+
+    def test_a_hostile_ambient_dotenv_dir_cannot_move_the_path_anchor(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hostile = tmp_path / "hostile"
+        hostile.mkdir()
+        monkeypatch.setenv("DOTENV_DIR", str(hostile))
+
+        anchored_mapped = (Path.cwd() / "var/mapped").resolve()
+        anchored_default = (Path.cwd() / "var/data").resolve()
+
+        # A mapped value and the field default both anchor to the cwd, never
+        # to the ambient DOTENV_DIR.
+        assert (
+            SelectorConfig.load_field(
+                "data_dir", read_dotfiles=False, environ={"LFH_DATA_DIR": "var/mapped"}
+            )
+            == anchored_mapped
+        )
+        assert SelectorConfig.load_field_with_source(
+            "data_dir", read_dotfiles=False, environ={}
+        ) == (anchored_default, "default")
+
+        # An explicit env_dir wins over the hostile ambient one, and an
+        # explicit empty string is still spelled from the cwd.
+        assert (
+            SelectorConfig.load_field("data_dir", env_dir=tmp_path, read_dotfiles=False, environ={})
+            == (tmp_path / "var/data").resolve()
+        )
+        assert (
+            SelectorConfig.load_field("data_dir", env_dir="", read_dotfiles=False, environ={})
+            == anchored_default
+        )
+
+    def test_the_reader_patch_point_receives_the_hermetic_defaults(
+        self, observed_reader_params: list[LoadParams]
+    ) -> None:
+        assert EnvMapConfig.load_field_with_source(
+            "log_level", read_dotfiles=False, environ={}
+        ) == (
+            "INFO",
+            "default",
+        )
+        assert observed_reader_params == [
+            LoadParams(
+                env="dev",
+                env_dir=Path.cwd(),
+                override=False,
+                read_dotfiles=False,
+                read_environ=True,
+                load_local=True,
+            )
+        ]
+
+    def test_the_reader_patch_point_records_explicit_knobs(
+        self,
+        tmp_path: Path,
+        observed_reader_params: list[LoadParams],
+    ) -> None:
+        assert (
+            SelectorConfig.load_field(
+                "log_level",
+                env="test",
+                env_dir=tmp_path,
+                override=True,
+                load_local=True,
+                read_dotfiles=False,
+                environ={},
+            )
+            == "INFO"
+        )
+        assert observed_reader_params == [
+            LoadParams(
+                env="test",
+                env_dir=tmp_path,
+                override=True,
+                read_dotfiles=False,
+                read_environ=True,
+                load_local=True,
+            )
+        ]
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "INFO"),
+            ("load_field_with_source", ("INFO", "default")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_test_environment_defaults_load_local_off(
+        self, method_name: str, expected: Any, observed_reader_params: list[LoadParams]
+    ) -> None:
+        result = getattr(SelectorConfig, method_name)(
+            "log_level", env="TEST", read_dotfiles=False, environ={}
+        )
+
+        assert result == expected
+        assert observed_reader_params == [
+            LoadParams(
+                env="TEST",
+                env_dir=Path.cwd(),
+                override=False,
+                read_dotfiles=False,
+                read_environ=True,
+                load_local=False,
+            )
+        ]
+
+    @pytest.mark.parametrize("method_name", ["load_field", "load_field_with_source"])
+    @pytest.mark.parametrize("env", ["", "../bad"], ids=["empty", "traversal"])
+    def test_an_explicit_invalid_env_still_raises_in_hermetic_mode(
+        self, monkeypatch: pytest.MonkeyPatch, method_name: str, env: str
+    ) -> None:
+        # A valid ambient ENV must not mask an explicitly invalid argument.
+        monkeypatch.setenv("ENV", "dev")
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            getattr(SelectorConfig, method_name)(
+                "log_level", env=env, read_dotfiles=False, environ={"LFH_LOG_LEVEL": "x"}
+            )
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "INFO"),
+            ("load_field_with_source", ("INFO", "default")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_an_empty_mapping_activates_the_hermetic_branch(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        method_name: str,
+        expected: Any,
+    ) -> None:
+        # Hostile and malformed ambient knobs, plus a process value the empty
+        # mapping must not fall back to.
+        monkeypatch.setenv("ENV", "../bad")
+        monkeypatch.setenv("DOTENV_DIR", "/hostile-nonexistent")
+        monkeypatch.setenv("DOTENV_OVERRIDE", "not-a-bool")
+        monkeypatch.setenv("LFEM_LOG_LEVEL", "from-process")
+
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            result = getattr(EnvMapConfig, method_name)(
+                "log_level", read_dotfiles=False, environ={}
+            )
+
+        assert result == expected
+        assert caplog.records == []
+
+    def test_a_resolved_params_record_stays_hermetic(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        params = LoadParams(
+            env="dev",
+            env_dir=tmp_path,
+            override=False,
+            read_dotfiles=False,
+            read_environ=True,
+            load_local=True,
+        )
+        monkeypatch.setenv("ENV", "../bad")
+        monkeypatch.setenv("DOTENV_DIR", "/hostile-nonexistent")
+        monkeypatch.setenv("DOTENV_OVERRIDE", "not-a-bool")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "not-a-bool")
+
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            result = EnvMapConfig.load_field(
+                "log_level", params=params, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+            )
+
+        assert result == "from-mapping"
+        assert caplog.records == []
+
+    def test_read_dotfiles_false_without_environ_still_resolves_ambient_knobs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".env").write_text("LFH_DATA_DIR=var/dotfile\n")
+        monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+        monkeypatch.setenv("DOTENV_READ_ENVIRON", "false")
+        monkeypatch.setenv("LFH_DATA_DIR", "var/process")
+
+        # Ambient DOTENV_DIR anchors the resolved env_dir and ambient
+        # DOTENV_READ_ENVIRON=false excludes the process value, so the
+        # default anchors to the ambient directory.
+        assert SelectorConfig.load_field("data_dir", read_dotfiles=False) == (
+            (tmp_path / "var/data").resolve()
+        )
+
+        # The ambient ENV knob is still consulted: an invalid one still fails.
+        monkeypatch.setenv("ENV", "../bad")
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            SelectorConfig.load_field("data_dir", read_dotfiles=False)
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "from-dotfile"),
+            ("load_field_with_source", ("from-dotfile", "dotenv")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_environ_with_dotfiles_enabled_still_resolves_ambient_knobs(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        method_name: str,
+        expected: Any,
+    ) -> None:
+        (tmp_path / ".env").write_text("LFEM_LOG_LEVEL=from-dotfile\n")
+        monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+        monkeypatch.setenv("ENV", "dev")
+
+        # The mapping supplies nothing, so the cascade read from the ambient
+        # DOTENV_DIR wins — ambient knobs still steer this shape.
+        assert getattr(EnvMapConfig, method_name)("log_level", environ={}) == expected
+
+        # An ambient invalid ENV still fails: dotfiles enabled is not hermetic.
+        monkeypatch.setenv("ENV", "../bad")
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            getattr(EnvMapConfig, method_name)("log_level", environ={})
+
+    @pytest.mark.parametrize("read_dotfiles", [None, True], ids=["default", "explicit"])
+    def test_ambient_selector_still_chooses_the_cascade_with_dotfiles_enabled(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        read_dotfiles: bool | None,
+    ) -> None:
+        (tmp_path / ".env.dev").write_text("LFH_LOG_LEVEL=from-dev\n")
+        (tmp_path / ".env.prod").write_text("LFH_LOG_LEVEL=from-prod\n")
+        monkeypatch.setenv("LFH_SELECTOR", "prod")
+        monkeypatch.setenv("ENV", "dev")
+
+        assert SelectorConfig.load_field_with_source(
+            "log_level", env_dir=tmp_path, read_dotfiles=read_dotfiles, environ={}
+        ) == ("from-prod", "dotenv")
+
+    @pytest.mark.parametrize(
+        ("method_name", "expected"),
+        [
+            ("load_field", "from-dotfile"),
+            ("load_field_with_source", ("from-dotfile", "dotenv")),
+        ],
+        ids=["load_field", "load_field_with_source"],
+    )
+    def test_ambient_override_still_promotes_dotfiles_over_the_mapping(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        method_name: str,
+        expected: Any,
+    ) -> None:
+        (tmp_path / ".env").write_text("LFEM_LOG_LEVEL=from-dotfile\n")
+        monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+
+        result = getattr(EnvMapConfig, method_name)(
+            "log_level", env_dir=tmp_path, environ={"LFEM_LOG_LEVEL": "from-mapping"}
+        )
+
+        assert result == expected
+
+    def test_ambient_load_local_still_controls_the_cascade_with_dotfiles_enabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        (tmp_path / ".env").write_text("LFEM_LOG_LEVEL=from-base\n")
+        (tmp_path / ".env.local").write_text("LFEM_LOG_LEVEL=from-local\n")
+        monkeypatch.setenv("DOTENV_LOAD_LOCAL", "false")
+
+        assert EnvMapConfig.load_field_with_source("log_level", env_dir=tmp_path, environ={}) == (
+            "from-base",
+            "dotenv",
+        )
+
+    def test_an_ambient_dotfile_opt_out_does_not_activate_the_hermetic_branch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ambient `DOTENV_READ_DOTFILES=false` never counts as `read_dotfiles=False`."""
+        monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+        monkeypatch.setenv("ENV", "../bad")
+
+        with pytest.raises(ValueError, match="Invalid environment name"):
+            EnvMapConfig.load_field("log_level", environ={"LFEM_LOG_LEVEL": "from-mapping"})
 
 
 class TestValidation:
