@@ -302,7 +302,7 @@ class Config(DotEnvConfig):
 
 ```bash
 # .env
-SESSION_SECRET="   "
+SESSION_SECRET="                "
 ```
 
 ```python

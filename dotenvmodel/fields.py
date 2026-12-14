@@ -1763,9 +1763,10 @@ def Field(
             `drop_empty=True` is declared on an annotation other than
             `list[T]`, `set[T]`, `tuple[T, ...]`, or an unparameterized
             `typing.List`/`typing.Set`/`typing.Tuple` (including their
-            `Optional` forms), if `reject_blank=True` is declared on an
-            annotation other than `str`, `SecretStr`, or their `Optional`
-            forms, if `example` is neither a `str` nor `None`, or if
+            `Optional` forms), if `reject_blank=True` is declared on a
+            resolvable annotation other than `str`, `SecretStr`, their
+            `Optional` forms, or aliases resolving to them, if `example` is
+            neither a `str` nor `None`, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:

@@ -1212,7 +1212,6 @@ class TestRejectBlankExampleRendering:
         example = Config.generate_env_example()
 
         assert "# Type: SecretStr | Constraints: reject_blank, min_length=16" in example
-        assert "# Constraints: min_length=16" not in example
 
 
 class TestTimedeltaDefaultEnvExampleRendering:

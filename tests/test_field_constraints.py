@@ -1320,7 +1320,10 @@ class TestRejectBlankDeclaration:
     def test_other_annotations_are_rejected(self, field_type: Any) -> None:
         with pytest.raises(
             TypeError,
-            match=r"declares reject_blank=True, but its type .* cannot carry it",
+            match=(
+                r"declares reject_blank=True, which is not supported for type .*; "
+                r"reject_blank applies only to str, SecretStr, and their Optional forms"
+            ),
         ):
             _config_class(field_type, Field(reject_blank=True))
 
@@ -1342,7 +1345,7 @@ class TestRejectBlankDeclaration:
         class Text(str, metaclass=TextMeta):
             pass
 
-        with pytest.raises(TypeError, match="cannot carry it"):
+        with pytest.raises(TypeError, match="reject_blank applies only to str, SecretStr"):
             _config_class(Text, Field(reject_blank=True))
 
     def test_a_sensitive_declaration_error_never_renders_its_type(self) -> None:
@@ -1352,7 +1355,7 @@ class TestRejectBlankDeclaration:
                 Field(reject_blank=True, sensitive=True),
             )
 
-        assert "hunter2-secret" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret")
         assert "<sensitive>" in str(exc_info.value)
 
     def test_a_type_derived_sensitive_declaration_error_masks_literal_members(self) -> None:
@@ -1362,7 +1365,7 @@ class TestRejectBlankDeclaration:
                 Field(reject_blank=True),
             )
 
-        assert "hunter2-secret" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret")
         assert "<sensitive>" in str(exc_info.value)
 
     def test_a_declaration_tolerates_an_alias_it_cannot_expand(self) -> None:
@@ -1403,8 +1406,33 @@ class TestRejectBlankDeclaration:
             namespace,
         )
 
-        with pytest.raises(TypeCoercionError, match="cannot carry it"):
+        with pytest.raises(TypeCoercionError, match="reject_blank applies only to str, SecretStr"):
             namespace["Config"].load_from_dict({})
+
+    def test_a_deferred_alias_resolving_to_a_sensitive_unsupported_type_masks_its_type(
+        self,
+    ) -> None:
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Literal": Literal,
+            "SecretStr": SecretStr,
+        }
+        exec(
+            "type DeferredSecret = DeferredShape\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: DeferredSecret = Field(reject_blank=True)\n"
+            'DeferredShape = tuple[Literal["hunter2-secret"], SecretStr]\n',
+            namespace,
+        )
+
+        with pytest.raises(
+            TypeCoercionError, match="reject_blank applies only to str, SecretStr"
+        ) as exc_info:
+            namespace["Config"].load_from_dict({"VALUE": "top-secret-input"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret", "top-secret-input")
+        assert "<sensitive>" in str(exc_info.value)
 
     def test_field_info_repr_shows_reject_blank_only_when_enabled(self) -> None:
         assert "reject_blank=True" in repr(FieldInfo(reject_blank=True))

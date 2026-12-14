@@ -767,7 +767,7 @@ class TestDotEnvConfigInterop:
             cfg: Config
 
         # Mapping validation runs the field pipeline, so a blank value fails.
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="reject_blank"):
             Model.model_validate({"cfg": {"token": " " * 16}})
 
         # `strip=False` keeps valid surrounding whitespace intact.
