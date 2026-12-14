@@ -453,16 +453,27 @@ def class_knob_types() -> None:
     assert_type(UnannotatedPostgresDsn.allow_driver, bool)
 
 
-def pinned_postgres_components() -> tuple[str | None, str | None, str, str, str]:
+def pinned_postgres_components() -> tuple[str | None, str | None, str, str, str, str]:
     """Typed reads of the decoded DSN components a strict consumer uses."""
     dsn = PinnedPostgresDsn("postgresql+asyncpg://user%40team@host/db%20name#primary")
-    return dsn.username, dsn.driver, dsn.database, dsn.fragment, dsn.parsed.params
+    assert_type(dsn.params, str)
+    assert_type(dsn.parsed.params, str)
+    return dsn.username, dsn.driver, dsn.database, dsn.fragment, dsn.parsed.params, dsn.params
 
 
-def custom_base_components(dsn: AnnotatedGrpcDsn) -> tuple[str | None, str]:
+def http_url_components(url: HttpUrl) -> tuple[str, str]:
+    """`params` is `str` on `HttpUrl`, matching the raw parsed view."""
+    assert_type(url.params, str)
+    assert_type(url.parsed.params, str)
+    return url.params, url.parsed.params
+
+
+def custom_base_components(dsn: AnnotatedGrpcDsn) -> tuple[str | None, str, str]:
     """A custom DSN subclass exposes the inherited decoded component properties."""
     assert_type(dsn.port, int | None)
-    return dsn.username, dsn.fragment
+    assert_type(dsn.params, str)
+    assert_type(dsn.parsed.params, str)
+    return dsn.username, dsn.fragment, dsn.params
 
 
 def scrubber_secrets(config: Settings, include_dsn_credentials: bool) -> Iterator[str]:

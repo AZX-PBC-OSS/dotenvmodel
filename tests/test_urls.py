@@ -137,6 +137,17 @@ class TestUrlProperties:
         assert config.url.query == "q=1"
         assert config.url.fragment == "section"
 
+    def test_params_property_from_loaded_config(self) -> None:
+        """A DSN loaded into a config exposes its last-segment parameters."""
+
+        class Config(DotEnvConfig):
+            url: HttpUrl = Field()
+
+        config = Config.load_from_dict({"URL": "https://example.com/v1;a=1?q=1"})
+        assert config.url.path == "/v1"
+        assert config.url.params == "a=1"
+        assert config.url.query == "q=1"
+
     def test_multi_host_parsed_exposes_url_components(self) -> None:
         """.parsed works on a multi-host DSN, including the IPv6 recovery form."""
         dsn = PostgresDsn("postgresql://user:pw@[::1],[2001:db8::1]/appdb?sslmode=require")
@@ -220,3 +231,15 @@ class TestDsnConstructorTyping:
             "section",
             "section",
         )
+
+    def test_params_type_is_str_on_every_dsn_type(self) -> None:
+        """`params` is declared `str` on each built-in DSN type."""
+        http: HttpUrl = HttpUrl("https://api.example.com/v1;a=1")
+        postgres: PostgresDsn = PostgresDsn("postgresql://localhost:5432/db;a=1")
+        redis: RedisDsn = RedisDsn("redis://localhost:6379/0;a=1")
+
+        assert_type(http.params, str)
+        assert_type(postgres.params, str)
+        assert_type(redis.params, str)
+
+        assert (http.params, postgres.params, redis.params) == ("a=1", "", "")

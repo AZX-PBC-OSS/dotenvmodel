@@ -1467,6 +1467,133 @@ class TestUrlDsnProperties:
 
         assert dsn.fragment == "section"
 
+    @pytest.mark.parametrize(
+        ("dsn_type", "url", "expected_path", "expected_params"),
+        [
+            (HttpUrl, "https://example.invalid/;params", "/", "params"),
+            (HttpUrl, "https://example.invalid/v1;a=1;b=2?q=1#f", "/v1", "a=1;b=2"),
+            (HttpUrl, "https://example.invalid/;a;b", "/", "a;b"),
+            (HttpUrl, "https://example.invalid/a;b/c", "/a;b/c", ""),
+            (HttpUrl, "https://example.invalid/%3B", "/%3B", ""),
+            (HttpUrl, "https://example.invalid/;%3B", "/", "%3B"),
+            (HttpUrl, "https://example.invalid/v1;k=a%20b+c", "/v1", "k=a%20b+c"),
+            (PostgresDsn, "postgresql://localhost:5432/db;a=1", "/db;a=1", ""),
+            (RedisDsn, "redis://localhost:6379/0;a=1", "/0;a=1", ""),
+            (CustomDsn, "custom://host/path;a=1", "/path;a=1", ""),
+        ],
+        ids=[
+            "http-last-segment",
+            "http-multi-component-with-query-and-fragment",
+            "http-multiple-semicolons",
+            "http-semicolon-not-in-last-segment",
+            "http-percent-encoded-semicolon-only",
+            "http-semicolon-before-percent-encoded-semicolon",
+            "http-percent-encoding-and-literal-plus",
+            "postgres-keeps-semicolon-in-path",
+            "redis-keeps-semicolon-in-path",
+            "base-subclass-keeps-semicolon-in-path",
+        ],
+    )
+    def test_params_is_the_raw_last_segment_parameters(
+        self,
+        dsn_type: type[BaseDsn],
+        url: str,
+        expected_path: str,
+        expected_params: str,
+    ) -> None:
+        """`.params` is the wire-level text after the last segment's first `;`.
+
+        For schemes in `urllib.parse.uses_params`, `path` stops at the `;` and
+        nothing is percent-decoded; for every other scheme `;` stays in `path`
+        and `.params` is empty.
+        """
+        dsn = dsn_type(url)
+
+        assert dsn.path == expected_path
+        assert dsn.params == expected_params
+        assert dsn.parsed.params == expected_params
+
+    @pytest.mark.parametrize(
+        ("url", "expected_query", "expected_fragment"),
+        [
+            ("https://example.invalid/;", "", ""),
+            ("https://example.invalid/?", "", ""),
+            ("https://example.invalid/#", "", ""),
+            ("https://example.invalid/;?#", "", ""),
+            ("https://example.invalid/;?q=1", "q=1", ""),
+            ("https://example.invalid/;#f", "", "f"),
+        ],
+        ids=[
+            "trailing-semicolon",
+            "trailing-question",
+            "trailing-hash",
+            "all-three-empty",
+            "empty-params-with-query",
+            "empty-params-with-fragment",
+        ],
+    )
+    def test_present_but_empty_delimiters_report_empty_components(
+        self, url: str, expected_query: str, expected_fragment: str
+    ) -> None:
+        """A bare `;`, `?`, or `#` reads as an empty component but stays in `str(dsn)`."""
+        dsn = HttpUrl(url)
+
+        assert dsn.path == "/"
+        assert dsn.params == ""
+        assert dsn.query == expected_query
+        assert dsn.fragment == expected_fragment
+        assert str(dsn) == url
+
+    @pytest.mark.parametrize(
+        ("url", "expected_geturl"),
+        [
+            ("https://example.invalid/;", "https://example.invalid/"),
+            ("https://example.invalid/?", "https://example.invalid/"),
+            ("https://example.invalid/#", "https://example.invalid/"),
+            ("https://example.invalid/;?#", "https://example.invalid/"),
+            ("https://example.invalid/;?q=1", "https://example.invalid/?q=1"),
+            ("https://example.invalid/;#f", "https://example.invalid/#f"),
+        ],
+        ids=[
+            "trailing-semicolon",
+            "trailing-question",
+            "trailing-hash",
+            "all-three-empty",
+            "empty-params-with-query",
+            "empty-params-with-fragment",
+        ],
+    )
+    def test_empty_delimiters_survive_in_str_but_not_in_geturl(
+        self, url: str, expected_geturl: str
+    ) -> None:
+        """`str(dsn)` keeps empty delimiters that `.parsed.geturl()` drops."""
+        dsn = HttpUrl(url)
+
+        assert str(dsn) == url
+        assert dsn.parsed.geturl() == expected_geturl
+
+    def test_uses_params_subclass_populates_params(self) -> None:
+        """A custom DSN on a scheme stdlib treats as parameterized exposes `params`."""
+
+        class FtpDsn(BaseDsn):
+            allowed_schemes = ("ftp",)
+
+        dsn = FtpDsn("ftp://host/v1;a=1")
+
+        assert dsn.path == "/v1"
+        assert dsn.params == "a=1"
+
+    def test_params_is_read_only(self) -> None:
+        """The property has no setter, so a DSN's params cannot be reassigned."""
+        dsn = HttpUrl("https://api.example.com/v1;a=1")
+
+        with pytest.raises(AttributeError):
+            # Bypasses a static "cannot assign to read-only property" error so the
+            # test exercises the runtime descriptor contract other code sees.
+            object.__setattr__(dsn, "params", "other")
+
+        assert dsn.params == "a=1"
+
 
 class TestSingleHostEnforcement:
     """HttpUrl and RedisDsn stay single-host while PostgresDsn accepts a list."""
@@ -1556,7 +1683,7 @@ class TestSingleHostEnforcement:
         assert (http.username, http.password) == ("u", "p;w")
         assert http.host == "host"
         assert http.path == "/v1"
-        assert http.parsed.params == "a=1"
+        assert http.params == http.parsed.params == "a=1"
         assert http.query == "q=a;b"
         assert http.fragment == "f;g"
 
@@ -1573,6 +1700,7 @@ class TestSingleHostEnforcement:
         assert custom.password == "p;w"
         assert custom.host == "host"
         assert custom.path == "/path;a=1"
+        assert custom.params == ""
         assert custom.query == "q=a;b"
         assert custom.fragment == "f;g"
 
