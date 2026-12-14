@@ -377,6 +377,8 @@ class BaseDsn(str):
         port: URL port number (or `default_port` if not specified; the primary
             endpoint's port for a multi-host `PostgresDsn`)
         path: URL path
+        params: The last path segment's `;`-separated parameters, without the
+            leading `;` (`""` for schemes outside `urllib.parse.uses_params`)
         query: URL query string
         fragment: Raw URL fragment, without the leading `#`
         query_params: Parsed query parameters as an immutable mapping of
@@ -564,17 +566,42 @@ class BaseDsn(str):
         as parameterized (`http`, `https`, and the other members of
         `urllib.parse.uses_params`), a `;` in the last path segment starts that
         segment's parameters, so `http://host/path;a=1` reports `/path` and
-        keeps `a=1` in `.parsed.params`. A trailing bare `;` leaves
-        `.parsed.params` empty and is dropped from `.path` too. For any other
-        scheme, `;` stays part of `.path` and `.parsed.params` is always `""`.
+        keeps `a=1` in `.params`. A trailing bare `;` leaves `.params` empty
+        and is dropped from the path too. For any other scheme, `;` stays part
+        of the path and `.params` is always `""`.
         """
         return self.parsed.path
+
+    @property
+    def params(self) -> str:
+        """Get the last path segment's `;`-separated parameters, without the `;`.
+
+        These are path `;`-parameters rather than the query string (use
+        `query_params` or `query` for `?`-delimited query parameters).
+
+        This property delegates to `self.parsed.params`, which uses
+        `urllib.parse.urlparse` under the default `_parse_url` hook. Under
+        `urlparse`, for a scheme stdlib treats as parameterized (`http`,
+        `https`, `ftp`, and the other members of `urllib.parse.uses_params`),
+        this is the raw wire-level text after the first `;` of the final path
+        segment: not percent-decoded, `+` kept literal, and any later `;`
+        preserved, so `http://host/v1;k=a%20b+c` reports `k=a%20b+c`. It is
+        `""` when there is no final-segment `;`, when the `;` is present but
+        empty (`/;`, `/;?q=1`), or for any scheme outside
+        `urllib.parse.uses_params` (`postgresql`, `redis`, and custom
+        schemes), where `;` stays part of `.path`.
+
+        An empty `.params` therefore does not prove that no `;` delimiter was
+        present; when the exact raw spelling matters, check `str(dsn)`.
+        """
+        return self.parsed.params
 
     @property
     def query(self) -> str:
         """Get the URL query string, without the leading `?`.
 
-        The query ends at the first `#`, which starts the fragment.
+        The query ends at the first `#`, which starts the fragment. This is
+        `""` when the URL has no query or ends with a bare `?` (`/?`).
         """
         return self.parsed.query
 

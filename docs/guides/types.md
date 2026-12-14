@@ -673,9 +673,13 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
     ```
 
 !!! info "Available properties"
-    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `fragment`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts`, the ordered `(host, port)` pairs of every endpoint resolved from the authority and any libpq query parameters, plus `driver`, the SQLAlchemy driver name or `None`.
+    All DSN types inherit from `BaseDsn` and provide: `scheme`, `host`, `port`, `path`, `params`, `fragment`, `query`, `query_params`, `username`, `password`. `PostgresDsn` and `RedisDsn` add a `database` property, and `PostgresDsn` adds `hosts`, the ordered `(host, port)` pairs of every endpoint resolved from the authority and any libpq query parameters, plus `driver`, the SQLAlchemy driver name or `None`.
 
     `fragment` is the raw text after the first `#`, without the `#` itself and without percent-decoding, so `https://host/path#section%201` reads as `section%201`. It is `""` when the URL has no fragment or ends with a bare `#`.
+
+    `params` is the raw text after the first `;` of the last path segment, without the `;` itself, without percent-decoding, with `+` kept literal, and with any later `;` preserved: `https://host/v1;a=1;b=2` reports `path == "/v1"` and `params == "a=1;b=2"`, and `https://host/v1;k=a%20b+c` reads as `k=a%20b+c`. It is populated only for schemes `urllib.parse.urlparse` treats as parameterized (`http`, `https`, `ftp`, and the other members of `urllib.parse.uses_params`); for every other scheme (`postgresql`, `redis`, and custom schemes) it is `""` and `;` stays in `path`.
+
+    A delimiter can be present but empty, and the raw spelling is preserved even when every component reads empty: `https://host/;`, `https://host/?`, `https://host/#`, and `https://host/;?#` all report `params == ""`, `query == ""`, and `fragment == ""` with `path == "/"`, while `str(dsn)` keeps the trailing delimiters verbatim and `.parsed.geturl()` drops them (`https://host/;` re-serializes as `https://host/`). `https://host/;?q=1` reports `params == ""` with `query == "q=1"`, and `https://host/;#f` reports `params == ""` with `fragment == "f"`. An empty component therefore does not prove the delimiter was absent.
 
     `query_params` is a read-only mapping of the decoded query string: percent escapes are decoded, `+` reads as a space, repeated keys collect into a tuple, and blank values are kept. `?pool=5&tag=a&tag=b` becomes `{"pool": ("5",), "tag": ("a", "b")}`, and neither the mapping nor its tuples can be mutated. A parameter without `=` such as `?flag` is kept with an empty value. For `PostgresDsn`, connection endpoints are resolved per libpq in `hosts` rather than through this generic view.
 
@@ -685,7 +689,32 @@ URL/DSN types work like strings but validate the scheme and provide parsed compo
 
     `username`, `password`, and the `PostgresDsn.database` name are percent-decoded with `urllib.parse.unquote`: `%40` reads as `@`, `+` stays literal (it only means space in form encoding), double escapes decode once (`%2540` reads as `%40`), malformed escapes such as `%ZZ` are kept as-is, and valid hex escapes representing invalid UTF-8 bytes such as `%FF` are replaced with `U+FFFD` under `urllib.parse.unquote`. `username` likewise distinguishes an absent username (`None`) from an explicitly empty one (`""`, e.g. `postgresql://:@localhost/db`). The wire-level forms are untouched: `.parsed.username` and `str(dsn)` keep the raw percent-encoded form, while `repr(dsn)` preserves that encoding and masks the password. `PostgresDsn.database` strips the leading `/` from the path before decoding, so `postgresql://host/%2Fslashdb` reads as `/slashdb`.
 
-    `.parsed` is the raw `urllib.parse.ParseResult`. `urllib.parse` treats a `;` in the last path segment as that segment's parameters for `http`, `https`, and the other schemes in `urllib.parse.uses_params`, so for those `.parsed.params` holds the parameters while `.path` stops at the segment: `https://host/v1;a=1` has `.path == "/v1"` and `.parsed.params == "a=1"`. A trailing bare `;` leaves `.parsed.params` empty and is dropped from `.path` as well. For every other scheme, `;` stays in `.path` and `.parsed.params` is `""`. `BaseDsn` exposes no `params` property of its own; read `.parsed.params` when that view matters.
+    `.parsed` is the raw `urllib.parse.ParseResult`, exposing the un-decoded wire-level components before `BaseDsn` applies defaults or decoding (for example, `https://host/v1;a=1` has `.parsed.path == "/v1"` and `.parsed.params == "a=1"`). See `params` above for how `;` is split by scheme.
+
+    Strict origin validation should allowlist the exact raw spelling alongside parsed component checks, because each view normalizes or drops something the other keeps:
+
+    ```python
+    from dotenvmodel.types import HttpUrl
+
+    allowed_origins = {"https://api.example.com"}
+
+
+    def is_allowed_origin(url: HttpUrl) -> bool:
+        return (
+            url.scheme == "https"
+            and url.host == "api.example.com"
+            and url.port is None
+            and url.username is None
+            and url.password is None
+            and url.path in ("", "/")
+            and not url.params
+            and not url.query
+            and not url.fragment
+            and str(url) in allowed_origins
+        )
+    ```
+
+    Note the policy boundaries: `HttpUrl.port` is `None` when the URL omits the port and `443` when it spells one, so a port check must decide how both spellings are treated. Uppercase input (`HTTPS://API.EXAMPLE.COM`) normalizes `scheme` and `host` while failing the exact raw match, which makes `str(url) in allowed_origins` the decisive raw-spelling check. IPv6 allowlist entries need their brackets (`https://[::1]`). Neither `.parsed.geturl()`, which lowercases the scheme and drops empty delimiters, nor `f"{url.scheme}://{url.parsed.netloc}"`, which lowercases the scheme and retains the netloc's raw port and host spelling (empty ports like `https://example.invalid:`, leading-zero ports like `:0443`, and raw host casing), proves a canonical origin: semantic web-origin equivalence (case-insensitive scheme and host, default-port folding) needs its own explicit policy.
 
 !!! note "Port and host validation"
     A malformed or out-of-range port (anything outside `0`–`65535`) is rejected when the DSN is constructed, not lazily on first access. An explicit `:0` is preserved rather than replaced by the default port.
