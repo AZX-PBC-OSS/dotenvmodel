@@ -1729,6 +1729,57 @@ class TestValidation:
         assert Config.load_field(field_name, read_dotfiles=False) == expected
         assert getattr(Config.load(read_dotfiles=False), field_name) == expected
 
+    def test_reject_blank_applies_to_a_single_field_lookup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFBLANKSTRICT_"
+            token: str = Field(min_length=16, strip=False, reject_blank=True)
+
+        monkeypatch.setenv("LFBLANKSTRICT_TOKEN", " " * 16)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_field("token", read_dotfiles=False)
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+        # `strip=False` keeps valid surrounding whitespace intact.
+        monkeypatch.setenv("LFBLANKSTRICT_TOKEN", "  valid-token-value  ")
+        assert Config.load_field("token", read_dotfiles=False) == "  valid-token-value  "
+
+    def test_reject_blank_applies_to_load_field_with_source(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFBLANKSRC_"
+            token: str = Field(min_length=16, strip=False, reject_blank=True)
+
+        monkeypatch.setenv("LFBLANKSRC_TOKEN", "")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_field_with_source("token", read_dotfiles=False)
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+        monkeypatch.setenv("LFBLANKSRC_TOKEN", "a-plain-token-value")
+        assert Config.load_field_with_source("token", read_dotfiles=False) == (
+            "a-plain-token-value",
+            "environ",
+        )
+
+    def test_reject_blank_maps_an_empty_optional_value_to_none(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A non-explicitly-required `Optional` resolves empty to `None` first."""
+
+        class Config(DotEnvConfig):
+            env_prefix = "LFBLANKOPT_"
+            token: str | None = Field(default="fallback", reject_blank=True)
+
+        monkeypatch.setenv("LFBLANKOPT_TOKEN", "")
+
+        assert Config.load_field("token", read_dotfiles=False) is None
+
     def test_decorator_hooks_run_with_validate_false(self, tmp_path: Path) -> None:
         class Config(DotEnvConfig):
             env_prefix = "LFHOOK_"
@@ -1875,6 +1926,26 @@ class TestSensitiveDiagnostics:
         assert err.__cause__ is None
         assert err.__context__ is None
         assert_secret_absent_from_chain(err, "hunter2-short")
+
+    def test_blank_secret_constraint_failure_is_masked_and_detached(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "LFSEC_"
+            password: SecretStr = Field(min_length=64, strip=False, reject_blank=True)
+
+        monkeypatch.setenv("LFSEC_PASSWORD", "\t\n")
+        try:
+            raise RuntimeError("ambient caller failure")
+        except RuntimeError:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                Config.load_field("password", read_dotfiles=False)
+
+        err = exc_info.value
+        assert err.constraint == "reject_blank=True"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "\t\n")
 
     def test_sensitive_validator_failure_is_masked_and_detached(
         self, monkeypatch: pytest.MonkeyPatch

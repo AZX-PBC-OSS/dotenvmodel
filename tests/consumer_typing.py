@@ -161,6 +161,34 @@ def collection_values(
     return config.hosts, config.ports, config.coordinates
 
 
+class BlankRejectingSettings(DotEnvConfig):
+    """Exact-string blank rejection a strict consumer declares and reads."""
+
+    env_prefix = "NOBLANK_"
+    secret_token: SecretStr = Field(min_length=16, strip=False, reject_blank=True)
+    region: str = Field(min_length=16, strip=False, reject_blank=True)
+    optional_secret: SecretStr | None = Field(
+        default=None, min_length=16, strip=False, reject_blank=True
+    )
+    optional_region: str | None = Field(default=None, min_length=16, strip=False, reject_blank=True)
+
+
+def load_blank_rejecting_settings() -> BlankRejectingSettings:
+    """The `reject_blank` option is accepted by the declaration surface."""
+    return BlankRejectingSettings.load(read_dotfiles=False)
+
+
+def blank_rejecting_values(
+    config: BlankRejectingSettings,
+) -> tuple[SecretStr, str, SecretStr | None, str | None]:
+    """Typed reads keep the declared string and optional spellings."""
+    assert_type(config.secret_token, SecretStr)
+    assert_type(config.region, str)
+    assert_type(config.optional_secret, SecretStr | None)
+    assert_type(config.optional_region, str | None)
+    return config.secret_token, config.region, config.optional_secret, config.optional_region
+
+
 def runtime_path_values(config: RuntimePaths) -> tuple[Path, list[Path], Path | None, Path]:
     """Typed reads of the values a `Path` field with options exposes."""
     assert_type(config.cache_dir, Path)

@@ -45,6 +45,7 @@ class Config(DotEnvConfig):
 | `regex` | `str \| None` | Regular expression pattern the string must match. |
 | `starts_with` | `str \| None` | Required string prefix. For `str` and `SecretStr`. |
 | `ends_with` | `str \| None` | Required string suffix. For `str` and `SecretStr`. |
+| `reject_blank` | `bool` | Reject a resolved value that is empty or contains only Unicode whitespace. For exact `str` and `SecretStr` (including their `Optional` forms); an unsupported resolvable annotation raises `TypeError` at class definition, while a deferred alias that resolves to one raises `TypeCoercionError` at load. Default: `False`. See [Blank Rejection](validation.md#blank-rejection). |
 | `strip` | `bool \| str \| re.Pattern \| None` | Strip mode applied to the raw string before coercion. `None` inherits the class-level `strip_strings`; `True` strips whitespace; `False` disables; a non-empty `str` is a char set (`value.strip(chars)`); a compiled pattern removes every match. |
 | `choices` | `Sequence[Any] \| None` | Allowed values, as a list, tuple, or any other sequence (validated after type coercion). Stored as a `list` snapshot on `FieldInfo.choices`, so mutating the sequence afterwards does not change the field's allowed values. `str`/`bytes`-like, set, dict, generator, and scalar values are rejected with `TypeError`. |
 | `case_sensitive` | `bool` | Whether plain-string matching for `choices` and `Literal[...]` is case-sensitive. `False` matches inputs with `str.casefold()` and normalizes them to the declared spelling. Default: `True`. See [Case-Insensitive Matching](#case-insensitive-matching). |
@@ -65,7 +66,7 @@ class Config(DotEnvConfig):
 | `sensitive` | `bool` | Mask the field's value in errors, `repr()`, `describe()`, and `.env.example` output, without changing its runtime type. Default: `False`. |
 
 !!! info "Validation parameters"
-    The validation parameters (`ge`, `le`, `gt`, `lt`, `multiple_of`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
+    The validation parameters (`ge`, `le`, `gt`, `lt`, `multiple_of`, `min_length`, `max_length`, `regex`, `starts_with`, `ends_with`, `reject_blank`, `choices`, `case_sensitive`, `validator`, `min_items`, `max_items`, `uuid_version`) are documented in detail in the [Validation guide](validation.md).
 
 ---
 

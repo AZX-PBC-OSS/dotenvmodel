@@ -263,6 +263,29 @@ class TestRejectBlankResolvedValue:
         assert exc_info.value.constraint == "reject_blank=True"
         assert stripped.load_from_dict({"VALUE": raw}).dict()["value"] is None
 
+    @pytest.mark.parametrize("field_type", [str | None, SecretStr | None], ids=["str", "secretstr"])
+    def test_explicitly_required_optional_empty_value_stays_missing(self, field_type: Any) -> None:
+        """Requiring an `Optional` sends ``""`` to the missing-field path, not the blank check."""
+        config_cls = _config_class(field_type, reject_blank=True, default=...)
+
+        with pytest.raises(MissingFieldError):
+            config_cls.load_from_dict({"VALUE": ""})
+
+    @pytest.mark.parametrize("field_type", [str | None, SecretStr | None], ids=["str", "secretstr"])
+    def test_explicitly_required_optional_whitespace_is_rejected_unless_stripped(
+        self, field_type: Any
+    ) -> None:
+        """Whitespace survives as a real value on a required `Optional` `str`/`SecretStr`."""
+        rejected = _config_class(field_type, reject_blank=True, default=...)
+        stripped = _config_class(field_type, reject_blank=True, default=..., strip=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            rejected.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+        with pytest.raises(MissingFieldError):
+            stripped.load_from_dict({"VALUE": "   "})
+
     @pytest.mark.parametrize("raw", _BLANK_VALUES)
     def test_defaulted_str_rejects_a_present_blank_value(self, raw: str) -> None:
         config_cls = _config_class(str, default="fallback", reject_blank=True)

@@ -1202,6 +1202,19 @@ class TestValueFidelityExampleRendering:
         assert '# SIGNING_KEY="${BASE}/x"' in example
 
 
+class TestRejectBlankExampleRendering:
+    """A generated example names `reject_blank` before `min_length`."""
+
+    def test_the_constraints_line_lists_the_flag_before_min_length(self) -> None:
+        class Config(DotEnvConfig):
+            session_secret: SecretStr = Field(min_length=16, strip=False, reject_blank=True)
+
+        example = Config.generate_env_example()
+
+        assert "# Type: SecretStr | Constraints: reject_blank, min_length=16" in example
+        assert "# Constraints: min_length=16" not in example
+
+
 class TestTimedeltaDefaultEnvExampleRendering:
     """timedelta defaults render as the ISO-8601 durations the parser reads back."""
 

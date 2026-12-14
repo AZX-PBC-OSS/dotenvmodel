@@ -1578,8 +1578,9 @@ def Field(
         reject_blank: Reject a resolved value that is empty or contains only
             Unicode whitespace. Applies to `str` and `SecretStr` fields,
             including their `Optional` forms and PEP 695 aliases; declaring it
-            on any other annotation raises `TypeError` when the class is
-            defined (or at load time for a deferred alias). The check runs on a
+            on any other resolvable annotation raises `TypeError` when the class
+            is defined, while a deferred alias that resolves to an unsupported
+            type raises `TypeCoercionError` at load time. The check runs on a
             resolved, non-`None` value before `min_length`, and accepts any
             value holding at least one non-whitespace character, so
             `strip=False` keeps valid surrounding whitespace intact. Existing

@@ -660,6 +660,13 @@ def _format_constraint_entries(
     if field_info.finite and finite_capable:
         constraints.append("finite")
 
+    # The declaration guard pins reject_blank=True to exact str/SecretStr
+    # annotations, so the flag can only appear where loading applies it; it is
+    # rendered bare, immediately before min_length, to mirror the runtime
+    # evaluation order in validation._validate_string().
+    if field_info.reject_blank:
+        constraints.append("reject_blank")
+
     if field_info.min_length is not None:
         constraints.append(f"min_length={field_info.min_length}")
     if field_info.max_length is not None:

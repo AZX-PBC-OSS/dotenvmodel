@@ -46,8 +46,8 @@ libraries.
     ---
 
     Bound constraints (`ge`, `le`, `gt`, `lt`) for numeric and temporal fields,
-    string constraints (`min_length`, `max_length`, `regex`, `starts_with`,
-    `ends_with`), choice validation, custom `validator` hooks, a model-level
+    string constraints (`reject_blank`, `min_length`, `max_length`, `regex`,
+    `starts_with`, `ends_with`), choice validation, custom `validator` hooks, a model-level
     `post_load` hook for cross-field validation, string `strip` processing, and
     collection size constraints.
 
