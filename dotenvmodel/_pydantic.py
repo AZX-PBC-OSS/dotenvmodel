@@ -35,7 +35,7 @@ from dotenvmodel._overrides import validated_overrides
 from dotenvmodel._redaction import redact_url_password
 from dotenvmodel._schema import resolve_nested_section
 from dotenvmodel._typing import is_optional_type, resolve_type_aliases
-from dotenvmodel.coercion import _BUILTIN_DSN_TYPES, _is_empty_tuple_annotation
+from dotenvmodel.coercion import _is_empty_tuple_annotation
 from dotenvmodel.exceptions import (
     ConstraintViolationError,
     DotEnvModelError,
@@ -54,6 +54,7 @@ from dotenvmodel.types import (
     BaseDsn,
     SecretStr,
     _json_inner_type,
+    _uses_builtin_dsn_validation,
     contains_sensitive_type,
     is_field_sensitive,
 )
@@ -236,16 +237,18 @@ def _construct_dsn(cls: type[BaseDsn], value: object) -> BaseDsn:
         _raise_without_context(
             ValueError(f"{cls.__name__} must be validated from a string or instance")
         )
+    # Classify before construction so a hook that deletes itself before raising
+    # cannot change the answer. Only an exact `str` input and an exact
+    # `ValueError` from a subclass that leaves the built-in validation path
+    # untouched may surface its fixed, credential-free message; every other
+    # rejection stays generic and its chain is detached.
+    preserve_diagnostic = type(raw) is str and _uses_builtin_dsn_validation(cls)
     try:
         return cls(raw)
     except (TypeError, ValueError) as exc:
-        # Built-in ValueError messages name only the scheme or a fixed
-        # validation rule. A custom subclass can quote the rejected connection
-        # string from either rejection type, so its diagnostic stays generic
-        # and its exception chain is detached.
         message = (
             redact_url_password(str(exc))
-            if isinstance(exc, ValueError) and cls in _BUILTIN_DSN_TYPES
+            if preserve_diagnostic and type(exc) is ValueError
             else f"Invalid {cls.__name__} value"
         )
         _raise_without_context(ValueError(message))

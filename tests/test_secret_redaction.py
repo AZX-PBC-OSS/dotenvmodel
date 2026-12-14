@@ -317,8 +317,8 @@ class TestDsnCoercionErrorRedaction:
         assert err.__context__ is None
         self._assert_password_masked(err)
 
-    def test_custom_dsn_error_drops_preexisting_exception_context(self) -> None:
-        """A caller's active exception cannot carry credentials into the DSN error."""
+    def test_declarative_dsn_error_keeps_scheme_diagnostic_without_caller_context(self) -> None:
+        """A declarative subclass keeps the scheme diagnostic and drops the caller's context."""
 
         class CustomDsn(BaseDsn):
             allowed_schemes = ("custom",)
@@ -331,6 +331,33 @@ class TestDsnCoercionErrorRedaction:
         except ValueError:
             with pytest.raises(TypeCoercionError) as exc_info:
                 Config.load_from_dict({"ENDPOINT": "https://db.example.com/appdb"})
+
+        err = exc_info.value
+        assert err.error_msg == "URL scheme must be custom, got: https"
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        self._assert_password_masked(err)
+
+    def test_hook_overriding_dsn_error_is_generic_and_drops_caller_context(self) -> None:
+        """An overridden hook is arbitrary code, so its message is never surfaced."""
+
+        class CustomDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+            @classmethod
+            def _parse_url(cls, value: str) -> Any:
+                raise ValueError(f"rejected {value}")
+
+        class Config(DotEnvConfig):
+            endpoint: CustomDsn = Field()
+
+        try:
+            raise ValueError(SECRET)
+        except ValueError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load_from_dict(
+                    {"ENDPOINT": f"custom://dbuser:{SECRET}@db.example.com/appdb"}
+                )
 
         err = exc_info.value
         assert err.error_msg == "Invalid CustomDsn value"

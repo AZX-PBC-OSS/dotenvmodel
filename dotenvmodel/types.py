@@ -15,6 +15,7 @@ from typing import (
     Annotated,
     Any,
     ClassVar,
+    Final,
     ForwardRef,
     Literal,
     Self,
@@ -310,6 +311,22 @@ class BaseDsn(str):
           `_is_allowed_scheme` to name any extra accepted scheme forms
         - `_validate_authority`: validate the parsed authority (default: one
           host when `require_host` is true, no host lists, and a valid port)
+
+    A subclass keeps the built-in validation and its credential-free
+    `ValueError` diagnostics when it inherits a single built-in family's
+    construction, parsing, and validation hooks unchanged (under the plain
+    `type` metaclass) and sets its declarative class attributes with valid
+    plain shapes: an exact `tuple` of canonical lowercase RFC 3986 scheme names
+    (`[a-z][a-z0-9+.-]*`) for `allowed_schemes`, a real `bool` for
+    `require_host`, `int | None` for `default_port`, and (for `PostgresDsn`) a
+    real `bool` for `allow_driver`. A subclass that overrides a construction,
+    parsing, or validation hook, carries a custom metaclass, combines built-in
+    families, or sets a knob outside those plain shapes falls back to a generic
+    `Invalid <Type> value` diagnostic in config loading and Pydantic
+    validation, so custom exception prose never quotes a credential-bearing
+    value. On `PostgresDsn`, setting a non-`bool` `allow_driver` in the class
+    body raises `TypeError` at class definition, while mutating it afterward
+    fails closed with the generic diagnostic.
 
     Every DSN type rejects surrounding whitespace (ASCII or Unicode) and
     ASCII C0/DEL control characters (`< 0x20` or `0x7F`) anywhere in the raw
@@ -1336,6 +1353,114 @@ class RedisDsn(BaseDsn):
             except ValueError:
                 return 0
         return 0
+
+
+# Built-in hook entries captured once at import time. Comparing against the raw
+# class-dictionary objects keeps a later monkeypatch of a built-in class from
+# validating itself, and `inspect.getattr_static` resolves an inherited entry
+# without running a descriptor or `__getattribute__` on the subclass. Every
+# construction-path hook a family defines must be listed here: an omitted hook
+# would be inherited or overridden without inspection, so an overriding
+# subclass would wrongly keep the built-in diagnostic.
+_DSN_CONSTRUCTION_HOOKS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        # `__new__` is stored as an implicit static method, so the raw entry is
+        # what `inspect.getattr_static` returns for an inherited `__new__`.
+        "__new__": BaseDsn.__dict__["__new__"],
+        "__init__": object.__dict__["__init__"],
+    }
+)
+
+_BASE_DSN_HOOKS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        **_DSN_CONSTRUCTION_HOOKS,
+        "_parse_url": BaseDsn.__dict__["_parse_url"],
+        "_is_allowed_scheme": BaseDsn.__dict__["_is_allowed_scheme"],
+        "_validate_scheme": BaseDsn.__dict__["_validate_scheme"],
+        "_validate_authority": BaseDsn.__dict__["_validate_authority"],
+    }
+)
+
+_POSTGRES_DSN_HOOKS: Final[Mapping[str, object]] = MappingProxyType(
+    {
+        **_DSN_CONSTRUCTION_HOOKS,
+        "_parse_url": PostgresDsn.__dict__["_parse_url"],
+        "_is_allowed_scheme": PostgresDsn.__dict__["_is_allowed_scheme"],
+        "_validate_scheme": PostgresDsn.__dict__["_validate_scheme"],
+        "_validate_authority": PostgresDsn.__dict__["_validate_authority"],
+        "_allows_driver": PostgresDsn.__dict__["_allows_driver"],
+        "_effective_default_port": PostgresDsn.__dict__["_effective_default_port"],
+    }
+)
+
+# RFC 3986 §3.1 scheme, restricted to the lowercase spelling `urllib.parse`
+# reports. An `allowed_schemes` entry is class metadata echoed in diagnostics,
+# so a spelling no parsed URL can produce is treated as a custom policy.
+_CANONICAL_SCHEME_NAME: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9+.\-]*")
+
+# Every built-in DSN family. A class inheriting from more than one of them is a
+# diamond whose inherited hooks disagree, so it has no single built-in path.
+_DSN_FAMILIES: Final[tuple[type[BaseDsn], ...]] = (HttpUrl, PostgresDsn, RedisDsn)
+
+_ABSENT_ATTRIBUTE: Final[object] = object()
+
+
+def _is_canonical_scheme(entry: object) -> bool:
+    """True for a plain `str` holding a lowercase RFC 3986 scheme name."""
+    return type(entry) is str and _CANONICAL_SCHEME_NAME.fullmatch(entry) is not None
+
+
+def _uses_builtin_dsn_validation(cls: type[BaseDsn]) -> bool:
+    """Return whether `cls` reaches only the built-in DSN construction path.
+
+    A `BaseDsn` subclass that configures nothing but the declarative class
+    knobs (`allowed_schemes`, `require_host`, `default_port`, and
+    `PostgresDsn`'s `allow_driver`) still raises the built-in fixed,
+    credential-free messages, so a caller may surface those messages instead of
+    a generic rejection. A subclass that replaces a construction, parsing, or
+    validation hook, carries its own metaclass, or shapes a knob in a way the
+    built-in validation never expects is arbitrary code whose exception prose
+    may quote the rejected connection string; it does not qualify, and callers
+    keep the generic diagnostic.
+
+    Classification is fail-closed and deliberately unmemoized: class knobs and
+    hooks are mutable at runtime, so a cached answer could outlive the code it
+    describes. Hooks are compared by identity against the built-in
+    class-dictionary entries captured at import time. Knobs are read with
+    `inspect.getattr_static`, so a descriptor installed on one is never
+    invoked here, and each must be a plain instance of its expected type: a
+    `tuple` of canonical scheme names, a `bool` `require_host`, `None` or an
+    `int` `default_port`, and for the `PostgresDsn` family a `bool`
+    `allow_driver`.
+
+    Args:
+        cls: The declared `BaseDsn` subclass.
+
+    Returns:
+        True when `cls` inherits every built-in hook unchanged and declares
+        only plain knob values.
+    """
+    # A custom metaclass can intercept construction, so it never qualifies.
+    if type(cls) is not type:
+        return False
+    if sum(issubclass(cls, family) for family in _DSN_FAMILIES) > 1:
+        return False
+    is_postgres = issubclass(cls, PostgresDsn)
+    expected_hooks = _POSTGRES_DSN_HOOKS if is_postgres else _BASE_DSN_HOOKS
+    for name, expected in expected_hooks.items():
+        if inspect.getattr_static(cls, name, _ABSENT_ATTRIBUTE) is not expected:
+            return False
+    schemes = inspect.getattr_static(cls, "allowed_schemes", _ABSENT_ATTRIBUTE)
+    if type(schemes) is not tuple or not all(_is_canonical_scheme(entry) for entry in schemes):
+        return False
+    if type(inspect.getattr_static(cls, "require_host", _ABSENT_ATTRIBUTE)) is not bool:
+        return False
+    default_port = inspect.getattr_static(cls, "default_port", _ABSENT_ATTRIBUTE)
+    if default_port is not None and type(default_port) is not int:
+        return False
+    if is_postgres:
+        return type(inspect.getattr_static(cls, "allow_driver", _ABSENT_ATTRIBUTE)) is bool
+    return True
 
 
 def is_sensitive_type(tp: TypeForm[Any]) -> bool:
