@@ -66,8 +66,12 @@ pairing it with an explicit `read_environ=False` raises `ValueError`. Lookup and
 interpolation stay exact-case on every platform, and a supplied `dotenv_layer=`
 is never re-interpolated. The load-control knobs (`ENV`,
 `env_selector_var`, `DOTENV_DIR`, `DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`,
-`DOTENV_LOAD_LOCAL`) still resolve through the process environment, so pass
-explicit knobs or a resolved `params` record to make a lookup fully hermetic.
+`DOTENV_LOAD_LOCAL`) still resolve through the process environment — except
+when the mapping is paired with an explicit `read_dotfiles=False` and no
+`params` record: that lookup is fully hermetic already, consulting no control
+knob, with unset arguments taking their documented defaults. Outside that
+shape, pass explicit knobs or a resolved `params` record to make a lookup
+fully hermetic.
 
 `load_field_with_source()` takes the same keyword arguments and returns
 `(value, source)`, where `source` is the [`FieldSource`][dotenvmodel.config.FieldSource]

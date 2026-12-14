@@ -49,6 +49,8 @@ from dotenvmodel.loading import (
     _validate_environ,
     _validate_environ_conflict,
     _validate_load_params,
+    resolve_env_dir,
+    resolve_env_name,
     resolve_load_params,
 )
 
@@ -240,7 +242,16 @@ def _load_field(
           values.
         - Every knob merges across four tiers (explicit > `params` > ambient
           > default), always validating `env` via `resolve_load_params()`
-          with `cls.env_selector_var`.
+          with `cls.env_selector_var`. One combination is fully hermetic
+          instead: with no *params* record, an explicit `read_dotfiles=False`,
+          and a supplied *environ* mapping the caller has named every source
+          the lookup reads, so the ambient control knobs (`ENV`, the class's
+          `env_selector_var`, `DOTENV_DIR`, `DOTENV_OVERRIDE`,
+          `DOTENV_LOAD_LOCAL`, `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`)
+          are never consulted. Explicit `env` and `env_dir` still validate,
+          and the unset knobs take their documented defaults (`env="dev"`,
+          `env_dir=Path.cwd()`, `override=False`, `read_environ=True`,
+          `load_local` off in the `"test"` environment).
         - A supplied *dotenv_layer* bypasses *read_layer* completely and is
           consumed verbatim; a recorded or ambient `read_dotfiles=False`
           never suppresses it. A supplied *environ* is a value source in its
@@ -283,15 +294,35 @@ def _load_field(
         # supplies nothing and must never fall back to the process
         # environment). Only the explicit `False` above contradicts it.
         read_environ = True
-    resolved = resolve_load_params(
-        env,
-        env_selector_var=cls.env_selector_var,
-        override=override,
-        env_dir=env_dir,
-        read_dotfiles=read_dotfiles,
-        read_environ=read_environ,
-        load_local=load_local,
-    )
+    if params is None and read_dotfiles is False and environ is not None:
+        # Hermetic lookup: the caller named every source the field reads —
+        # no dotfiles, one explicit mapping — so the ambient control knobs
+        # are never consulted: a hostile `ENV` or `DOTENV_DIR` cannot break,
+        # warn on, or steer the resolution. Strict `is None` checks keep an
+        # explicit argument (including `env=""` and `env_dir=""`) on its
+        # validating resolver, and unset knobs take their documented
+        # defaults. A *params* record must not take this branch: it is
+        # merged into the keywords above, and `resolve_load_params()` then
+        # sees only fully resolved, already-hermetic values.
+        resolved_env = resolve_env_name(env) if env is not None else "dev"
+        resolved = LoadParams(
+            env=resolved_env,
+            override=False if override is None else override,
+            env_dir=resolve_env_dir(env_dir) if env_dir is not None else Path.cwd(),
+            read_dotfiles=False,
+            read_environ=True,
+            load_local=(resolved_env.lower() != "test") if load_local is None else load_local,
+        )
+    else:
+        resolved = resolve_load_params(
+            env,
+            env_selector_var=cls.env_selector_var,
+            override=override,
+            env_dir=env_dir,
+            read_dotfiles=read_dotfiles,
+            read_environ=read_environ,
+            load_local=load_local,
+        )
     # A supplied layer skips the cascade read entirely, so the snapshot is
     # reused verbatim: no probes, no duplicate-key warnings, and no
     # re-interpolation of values the reader already resolved.
