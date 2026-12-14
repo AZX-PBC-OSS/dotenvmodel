@@ -509,7 +509,7 @@ def config_core_schema(cls: type[DotEnvConfig], handler: GetCoreSchemaHandler) -
     from dotenvmodel.config import DotEnvConfig
 
     input_schema, output_schema, ser_schema, _has_required = _config_typed_dict_schemas(
-        cls, handler, ancestors=(cls,)
+        cls, handler, ancestors=(cls,), inherited_sensitive=False
     )
 
     def redact_input(value: object) -> object:
@@ -618,6 +618,7 @@ def _config_typed_dict_schemas(
     handler: GetCoreSchemaHandler,
     *,
     ancestors: tuple[type[DotEnvConfig], ...],
+    inherited_sensitive: bool,
 ) -> tuple[CoreSchema, CoreSchema, CoreSchema, bool]:
     """Build input, runtime-output, and serialization-JSON typed-dict schemas.
 
@@ -633,7 +634,10 @@ def _config_typed_dict_schemas(
 
     ``ancestors`` carries the classes already on the walk so a cyclically
     declared nested section (which ``load()`` rejects) cannot recurse forever
-    while the model schema is built.
+    while the model schema is built. ``inherited_sensitive`` carries the
+    enclosing mount's ``sensitive=True``, so a leaf inside such a section does
+    not publish its ``Literal``/``Enum`` member values through the validation
+    schema either.
     """
     from pydantic_core import core_schema
 
@@ -655,7 +659,10 @@ def _config_typed_dict_schemas(
             else:
                 input_field, output_field, ser_field, nested_has_required = (
                     _config_typed_dict_schemas(
-                        nested_cls, handler, ancestors=(*ancestors, nested_cls)
+                        nested_cls,
+                        handler,
+                        ancestors=(*ancestors, nested_cls),
+                        inherited_sensitive=inherited_sensitive or field_info.sensitive,
                     )
                 )
                 # An optional section is required in the mapping only when
@@ -670,7 +677,9 @@ def _config_typed_dict_schemas(
                 output_field = core_schema.nullable_schema(output_field)
                 ser_field = core_schema.nullable_schema(ser_field)
         else:
-            input_field = _input_field_schema(handler, field_type, field_info)
+            input_field = _input_field_schema(
+                handler, field_type, field_info, inherited_sensitive=inherited_sensitive
+            )
             input_required = field_info.required
             if _masks_whole_json_value(field_type, field_info):
                 output_field = _json_masked_field_schema(input_field)
@@ -681,6 +690,10 @@ def _config_typed_dict_schemas(
                 )
             else:
                 output_field = input_field
+                # Output and serialization schemas keep the declared shape:
+                # a section declared sensitive replaces this whole object with
+                # a mask at its mounting edge, so no inherited-sensitive leaf
+                # is ever published through them.
                 ser_field = input_field
         any_input_required = any_input_required or input_required
         input_fields[field_name] = core_schema.typed_dict_field(
@@ -707,17 +720,19 @@ def _json_masked_field_schema(declared_schema: CoreSchema) -> CoreSchema:
     return core_schema.union_schema([declared_schema, core_schema.str_schema()])
 
 
-def _masks_whole_json_value(field_type: Any, field_info: FieldInfo) -> bool:
+def _masks_whole_json_value(
+    field_type: Any, field_info: FieldInfo, *, inherited_sensitive: bool = False
+) -> bool:
     """Whether a field's entire JSON value becomes the shared mask.
 
     ``SecretStr`` masks itself through its own serializer, and a scalar
     ``BaseDsn`` deliberately round-trips as a connection string, so those two
     keep their own serialization. Every other field the canonical sensitivity
-    predicate flags — an explicit ``Field(sensitive=True)``, a collection whose
-    declared type holds a secret, or a secret-bearing ``Enum``/``Literal`` —
-    is replaced as a whole.
+    predicate flags — an explicit ``Field(sensitive=True)``, an enclosing
+    section declared sensitive, a collection whose declared type holds a
+    secret, or a secret-bearing ``Enum``/``Literal`` — is replaced as a whole.
     """
-    if field_info.sensitive:
+    if field_info.sensitive or inherited_sensitive:
         return True
     try:
         resolved = resolve_type_aliases(field_type)
@@ -745,7 +760,11 @@ def _is_scalar_self_masking_type(node: object) -> bool:
 
 
 def _input_field_schema(
-    handler: GetCoreSchemaHandler, field_type: Any, field_info: FieldInfo
+    handler: GetCoreSchemaHandler,
+    field_type: Any,
+    field_info: FieldInfo,
+    *,
+    inherited_sensitive: bool = False,
 ) -> CoreSchema:
     """Describe a leaf field's accepted input.
 
@@ -753,35 +772,47 @@ def _input_field_schema(
     generator, which tries to make its secret member values JSON-serializable.
     The field is masked on output, so an unconstrained input schema keeps the
     host model's schema generation working without pretending to describe a
-    value the config still validates itself.
+    value the config still validates itself. A leaf inside an enclosing section
+    declared sensitive inherits that opacity, because the validation schema is
+    published independently of the whole-section JSON mask.
     """
     from pydantic_core import core_schema
 
-    if _masks_whole_json_value(field_type, field_info) and _is_sensitive_enum_input(
-        field_type, field_info
-    ):
+    if _masks_whole_json_value(
+        field_type, field_info, inherited_sensitive=inherited_sensitive
+    ) and _is_sensitive_enum_input(field_type, field_info, inherited_sensitive=inherited_sensitive):
         return core_schema.any_schema()
     return _field_core_schema(handler, field_type)
 
 
-def _is_sensitive_enum_input(field_type: Any, field_info: FieldInfo) -> bool:
+def _is_sensitive_enum_input(
+    field_type: Any, field_info: FieldInfo, *, inherited_sensitive: bool = False
+) -> bool:
     """True when an annotation's ``Enum``/``Literal`` members must stay out of schema."""
+    sensitive = field_info.sensitive or inherited_sensitive
     try:
         node = resolve_type_aliases(field_type)
     except TypeAliasResolutionError:
-        return False
+        # Pydantic may still resolve a recursive alias and publish its members.
+        # A sensitive field cannot safely expose that fallback schema.
+        return sensitive
     if isinstance(node, type) and issubclass(node, Enum):
-        return field_info.sensitive or contains_sensitive_type(node)
+        return sensitive or contains_sensitive_type(node)
     origin = get_origin(node)
     if origin is Literal:
-        return field_info.sensitive or any(
+        return sensitive or any(
             isinstance(argument, Enum) and contains_sensitive_type(type(argument))
             for argument in get_args(node)
         )
     if origin is Annotated:
         args = get_args(node)
-        return bool(args) and _is_sensitive_enum_input(args[0], field_info)
-    return any(_is_sensitive_enum_input(argument, field_info) for argument in get_args(node))
+        return bool(args) and _is_sensitive_enum_input(
+            args[0], field_info, inherited_sensitive=inherited_sensitive
+        )
+    return any(
+        _is_sensitive_enum_input(argument, field_info, inherited_sensitive=inherited_sensitive)
+        for argument in get_args(node)
+    )
 
 
 def _field_core_schema(handler: GetCoreSchemaHandler, field_type: Any) -> CoreSchema:
@@ -807,29 +838,68 @@ def _serialize_config(
     info: SerializationInfo,
 ) -> Any:
     """Serialize a config through its typed-dict schema, masking JSON secrets."""
-    return handler(_field_values(instance, mask_json=info.mode == "json"))
+    try:
+        return handler(_field_values(instance, mask_json=info.mode == "json"))
+    finally:
+        # Pydantic retains this frame when the nested walk fails closed.
+        del instance
 
 
 def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, object]:
-    """Return field values as plain dicts, applying JSON masking at every depth."""
+    """Return field values as plain dicts, applying JSON masking at every depth.
+
+    A nested section declared ``sensitive=True`` becomes the shared mask as a
+    whole, so its own fields are never walked: neither a throwaway child dict
+    nor the child's extraction guard is needed to keep its values out of JSON.
+
+    An instance extracted from such a mount carries the mount's sensitivity as
+    ``_inherited_sensitive`` and fails closed here. JSON serialization has no
+    way to know whether some outer config still needs to mask it, and emitting
+    a masked object would claim the child never held a secret. Python mode keeps
+    returning live values, and serializing the enclosing root config still
+    produces the whole-section mask.
+    """
     values: dict[str, object] = {}
-    for field_name, (field_type, _field_info) in type(instance)._fields.items():
-        value = getattr(instance, field_name, _MISSING)
-        if value is _MISSING:
-            continue
-        if value is not None and resolve_nested_section(field_type) is not None:
-            # The declared annotation is a section, and load() only ever stores
-            # a loaded section instance (or None for an optional section) in
-            # that slot.
-            value = _field_values(cast("DotEnvConfig", value), mask_json=mask_json)
-        values[field_name] = value
-    if mask_json:
-        _mask_whole_json_values(values, instance)
-    return values
+    value: object = _MISSING
+    try:
+        if mask_json and instance._inherited_sensitive:
+            name = type(instance).__name__
+            _raise_without_context(
+                ValueError(
+                    f"{name} was extracted from a field declared sensitive=True and cannot be "
+                    f"serialized to JSON on its own. Serialize the enclosing root config "
+                    f"instead, or dump {name} in Python mode."
+                )
+            )
+        for field_name, (field_type, field_info) in type(instance)._fields.items():
+            value = getattr(instance, field_name, _MISSING)
+            if value is _MISSING:
+                continue
+            if mask_json and field_info.sensitive and value is not None:
+                values[field_name] = SENSITIVE_MASK
+                continue
+            if value is not None and resolve_nested_section(field_type) is not None:
+                # The declared annotation is a section, and load() only ever
+                # stores a loaded section instance (or None for an optional
+                # section) in that slot.
+                value = _field_values(cast("DotEnvConfig", value), mask_json=mask_json)
+            values[field_name] = value
+        if mask_json:
+            _mask_whole_json_values(values, instance)
+        return values
+    finally:
+        # Pydantic retains these frames in its structured serialization error.
+        del instance, value, values
 
 
 def _mask_whole_json_values(values: dict[str, object], instance: DotEnvConfig) -> None:
-    """Replace whole-value secrets with the shared mask before JSON serialization."""
+    """Mask the fields whose declared type holds a secret.
+
+    A field declared ``sensitive=True`` was already replaced whole in
+    ``_field_values()``, before the walk descended, so masking again there is
+    idempotent; this pass covers the type-derived cases (a collection of
+    ``SecretStr``, a secret-bearing ``Enum``, and so on).
+    """
     for field_name, (field_type, field_info) in type(instance)._fields.items():
         if (
             field_name in values

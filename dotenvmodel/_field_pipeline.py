@@ -1741,6 +1741,36 @@ def _process_overridden_field(
     )
 
 
+def _propagate_loaded_section_sensitivity(
+    instance: DotEnvConfig,
+    *,
+    inherited_sensitive: bool,
+    _seen: set[int] | None = None,
+) -> None:
+    """Reapply mount provenance after hooks replace or graft nested sections.
+
+    ``post_load()`` may replace a section with an independently loaded instance.
+    That instance carries its own mount's provenance, not the destination's, so
+    the completed tree needs one monotonic pass before it becomes observable.
+    """
+    seen = set() if _seen is None else _seen
+    instance_id = id(instance)
+    if instance_id in seen:
+        return
+    seen.add(instance_id)
+    effective_sensitive = inherited_sensitive or instance._inherited_sensitive
+    instance._inherited_sensitive = effective_sensitive
+    for field_name, (field_type, field_info) in type(instance)._fields.items():
+        section = resolve_nested_section(field_type)
+        if section is None:
+            continue
+        child = _bound_field_value(instance, field_name)
+        if not isinstance(child, section[0]):
+            continue
+        if effective_sensitive or field_info.sensitive or child._inherited_sensitive:
+            _propagate_loaded_section_sensitivity(child, inherited_sensitive=True, _seen=seen)
+
+
 def _load_fields(
     instance: DotEnvConfig,
     env_source: Mapping[str, str] | None,
@@ -1953,6 +1983,7 @@ def _load_fields(
     instance._read_environ = read_environ
     instance._loaded = True
     _raise_collected(instance.post_load())
+    _propagate_loaded_section_sensitivity(instance, inherited_sensitive=inherited_sensitive)
 
 
 def _resolve_nested_override_target(
@@ -2321,5 +2352,9 @@ def _apply_overrides(
         else:
             if hook_errors:
                 errors.extend(hook_errors)
+            else:
+                _propagate_loaded_section_sensitivity(
+                    instance, inherited_sensitive=inherited_sensitive
+                )
 
     return changed

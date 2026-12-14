@@ -32,10 +32,12 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     StringConstraints,
+    TypeAdapter,
     ValidationError,
     create_model,
 )
 from pydantic import Field as PydanticField
+from pydantic_core import PydanticSerializationError
 
 from dotenvmodel import (
     BaseDsn,
@@ -128,6 +130,27 @@ def _assert_traceback_does_not_retain(error: BaseException, value: object) -> No
     while traceback is not None:
         assert all(local is not value for local in traceback.tb_frame.f_locals.values())
         traceback = traceback.tb_next
+
+
+def _assert_serialization_traceback_does_not_retain(error: BaseException, value: object) -> None:
+    """Check library frames throughout the chain, excluding caller-owned references."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback = current.__traceback__
+        while traceback is not None:
+            module = traceback.tb_frame.f_globals.get("__name__", "")
+            if module == "dotenvmodel" or module.startswith("dotenvmodel."):
+                assert all(local is not value for local in traceback.tb_frame.f_locals.values())
+            traceback = traceback.tb_next
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
 
 
 def _assert_traceback_omits(error: BaseException, *needles: str) -> None:
@@ -1399,6 +1422,217 @@ class TestDotEnvConfigInterop:
             read_environ=False,
             load_local=False,
         )
+
+
+class DeploymentTarget(Enum):
+    """An enum whose member values are secret material inside a sensitive section."""
+
+    PROD = "deployment-secret"
+
+
+type SecretLiteralCycle = Literal["recursive-secret"] | list[SecretLiteralCycle]
+
+
+class SectionSecrets(DotEnvConfig):
+    """A section whose whole value a sensitive mount keeps out of JSON and schemas."""
+
+    username: str = Field(default="admin")
+    deployment: DeploymentTarget = Field(default=DeploymentTarget.PROD)
+    tier: Literal["tier-secret"] = Field(default="tier-secret")
+
+
+SECTION_SECRETS_JSON = {
+    "username": "admin",
+    "deployment": "deployment-secret",
+    "tier": "tier-secret",
+}
+
+
+class SectionMounts(DotEnvConfig):
+    """One section class mounted both sensitively and publicly on one config."""
+
+    secret: SectionSecrets = Field(default_factory=SectionSecrets, sensitive=True)
+    public: SectionSecrets = Field(default_factory=SectionSecrets)
+
+
+class TestNestedSensitiveSectionInterop:
+    """A ``Field(sensitive=True)`` mount governs schemas and extracted child dumps."""
+
+    def test_validation_schema_redacts_members_inside_a_sensitive_section(self) -> None:
+        class Host(BaseModel):
+            cfg: SectionMounts
+
+        schema = Host.model_json_schema(mode="validation")
+        properties = schema["properties"]["cfg"]["properties"]
+
+        # The sensitive branch publishes neither a member value nor a reference
+        # that would resolve to one.
+        assert "deployment-secret" not in json.dumps(properties["secret"])
+        assert "tier-secret" not in json.dumps(properties["secret"])
+        assert "$ref" not in json.dumps(properties["secret"])
+
+        # The public sibling of the same class keeps its value-bearing schema.
+        assert "deployment-secret" in json.dumps(schema)
+        assert properties["public"]["properties"]["tier"]["const"] == "tier-secret"
+
+    def test_validation_schema_redacts_members_below_a_multi_level_sensitive_section(self) -> None:
+        class Nested(DotEnvConfig):
+            secrets: SectionSecrets = Field(default_factory=SectionSecrets)
+
+        class App(DotEnvConfig):
+            wrapper: Nested = Field(default_factory=Nested, sensitive=True)
+
+        class Host(BaseModel):
+            cfg: App
+
+        schema = Host.model_json_schema(mode="validation")
+        published = json.dumps(schema)
+
+        # Nothing else references the enum, so no part of the schema carries a
+        # member value either.
+        assert "deployment-secret" not in published
+        assert "tier-secret" not in published
+
+    def test_validation_schema_redacts_members_of_an_optional_choice(self) -> None:
+        class Choices(DotEnvConfig):
+            deployment: DeploymentTarget | None = Field(default=None)
+
+        class App(DotEnvConfig):
+            choices: Choices = Field(default_factory=Choices, sensitive=True)
+
+        class Host(BaseModel):
+            cfg: App
+
+        published = json.dumps(Host.model_json_schema(mode="validation"))
+
+        assert "deployment-secret" not in published
+
+    def test_validation_schema_redacts_members_of_a_recursive_alias(self) -> None:
+        class Choices(DotEnvConfig):
+            deployment: SecretLiteralCycle = Field()
+
+        class App(DotEnvConfig):
+            choices: Choices = Field(default_factory=Choices, sensitive=True)
+
+        class Host(BaseModel):
+            cfg: App
+
+        published = json.dumps(Host.model_json_schema(mode="validation"))
+
+        assert "recursive-secret" not in published
+
+    def test_parent_host_masks_a_sensitive_section_as_a_whole(self) -> None:
+        class Host(BaseModel):
+            cfg: SectionMounts
+
+        host = Host.model_validate({"cfg": SectionMounts.load_from_dict({})})
+
+        python_dump = host.model_dump(mode="python")
+        assert python_dump["cfg"]["secret"]["tier"] == "tier-secret"
+        assert python_dump["cfg"]["secret"]["deployment"] == DeploymentTarget.PROD
+        assert python_dump["cfg"]["public"]["tier"] == "tier-secret"
+
+        json_dump = host.model_dump(mode="json")
+        assert json_dump["cfg"]["secret"] == SENSITIVE_MASK
+        assert json_dump["cfg"]["public"] == SECTION_SECRETS_JSON
+        assert json.loads(host.model_dump_json())["cfg"]["secret"] == SENSITIVE_MASK
+
+        properties = Host.model_json_schema(mode="serialization")["properties"]["cfg"]["properties"]
+        assert properties["secret"]["type"] == "string"
+        assert properties["public"]["type"] == "object"
+
+    def test_inactive_optional_sensitive_section_remains_null(self) -> None:
+        class OptionalMounts(DotEnvConfig):
+            secret: SectionSecrets | None = Field(default=None, sensitive=True)
+
+        class Host(BaseModel):
+            cfg: OptionalMounts
+
+        host = Host.model_validate({"cfg": {}})
+
+        assert host.model_dump(mode="python") == {"cfg": {"secret": None}}
+        assert host.model_dump(mode="json") == {"cfg": {"secret": None}}
+        assert json.loads(host.model_dump_json()) == {"cfg": {"secret": None}}
+
+    def test_extracted_sensitive_section_fails_closed_in_json_mode(self) -> None:
+        class DirectHost(BaseModel):
+            cfg: SectionSecrets
+
+        child = SectionMounts.load_from_dict({}).secret
+        direct = DirectHost.model_validate({"cfg": child})
+
+        python_dump = direct.model_dump(mode="python")
+        assert python_dump["cfg"]["tier"] == "tier-secret"
+        assert python_dump["cfg"]["deployment"] == DeploymentTarget.PROD
+
+        dumps = (
+            lambda: direct.model_dump(mode="json"),
+            direct.model_dump_json,
+            lambda: TypeAdapter(SectionSecrets).dump_json(child),
+        )
+        for dump in dumps:
+            with pytest.raises(PydanticSerializationError) as exc_info:
+                dump()
+            assert isinstance(exc_info.value, ValueError)
+            assert_secret_absent_from_chain(exc_info.value, "tier-secret", "deployment-secret")
+            _assert_serialization_traceback_does_not_retain(exc_info.value, child)
+            assert "SectionSecrets" in str(exc_info.value)
+            assert "Python mode" in str(exc_info.value)
+
+    def test_grafted_sensitive_section_fails_closed_in_json_mode(self) -> None:
+        class OtherConfig(DotEnvConfig):
+            creds: SectionSecrets = Field(default_factory=SectionSecrets)
+
+        class OtherHost(BaseModel):
+            cfg: OtherConfig
+
+        app = SectionMounts.load_from_dict({})
+        other = OtherConfig.load_from_dict({})
+        other.creds = app.secret
+
+        host = OtherHost.model_validate({"cfg": other})
+        python_dump = host.model_dump(mode="python")
+        assert python_dump["cfg"]["creds"]["tier"] == "tier-secret"
+        assert python_dump["cfg"]["creds"]["deployment"] == DeploymentTarget.PROD
+
+        with pytest.raises(PydanticSerializationError) as exc_info:
+            host.model_dump_json()
+        assert_secret_absent_from_chain(exc_info.value, "tier-secret", "deployment-secret")
+        _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
+        _assert_serialization_traceback_does_not_retain(exc_info.value, other)
+
+        # The same host still serializes a section that was never extracted from
+        # a sensitive mount, so the guard keys on provenance rather than class.
+        plain = OtherHost.model_validate({"cfg": OtherConfig.load_from_dict({})})
+        assert json.loads(plain.model_dump_json())["cfg"]["creds"] == SECTION_SECRETS_JSON
+
+    def test_post_load_replacements_of_a_sensitive_section_fail_closed_when_extracted(
+        self,
+    ) -> None:
+        class App(DotEnvConfig):
+            secret: SectionSecrets = Field(default_factory=SectionSecrets, sensitive=True)
+
+            def post_load(self) -> None:
+                self.secret = SectionSecrets.load_from_dict({})
+
+        app = App.load_from_dict({})
+        children = (app.secret, app.with_overrides({}).secret)
+
+        for child in children:
+            with pytest.raises(PydanticSerializationError):
+                TypeAdapter(SectionSecrets).dump_json(child)
+
+    def test_standalone_and_public_sections_serialize_to_json_objects(self) -> None:
+        standalone = SectionSecrets.load_from_dict({})
+        public_child = SectionMounts.load_from_dict({}).public
+
+        assert json.loads(TypeAdapter(SectionSecrets).dump_json(standalone)) == SECTION_SECRETS_JSON
+        assert json.loads(TypeAdapter(SectionSecrets).dump_json(public_child)) == (
+            SECTION_SECRETS_JSON
+        )
+        schema = TypeAdapter(SectionSecrets).json_schema(mode="validation")
+        assert schema["properties"]["tier"]["const"] == "tier-secret"
+        assert schema["$defs"]["DeploymentTarget"]["enum"] == ["deployment-secret"]
 
 
 class TestLoadedInstanceRequirement:
