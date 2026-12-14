@@ -757,6 +757,36 @@ class TestDsnDiagnosticFailClosed:
         assert_secret_absent_from_chain(exc_info.value, _LEAKED_SECRET)
         assert not _uses_builtin_dsn_validation(BaseDsn)
 
+    def test_hook_replacement_after_builtin_diagnostic_stays_generic(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A later hook mutation invalidates an earlier built-in classification."""
+
+        class DeclarativeDsn(BaseDsn):
+            allowed_schemes = ("custom",)
+
+        config_cls = _dsn_config(DeclarativeDsn)
+        with pytest.raises(TypeCoercionError) as initial_exc:
+            config_cls.load_from_dict(
+                {"ENDPOINT": f"https://dbuser:{_LEAKED_SECRET}@db.example.com/db"}
+            )
+        assert initial_exc.value.error_msg == "URL scheme must be custom, got: https"
+
+        def leaky_parse(cls: type[BaseDsn], value: str) -> Any:
+            raise ValueError(f"rejected connection string: {value}")
+
+        monkeypatch.setattr(DeclarativeDsn, "_parse_url", classmethod(leaky_parse))
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({"ENDPOINT": _CUSTOM_DSN})
+
+        error = exc_info.value
+        assert error.error_msg == "Invalid DeclarativeDsn value"
+        assert error.value == SecretStr("**********")
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert_secret_absent_from_chain(error, _LEAKED_SECRET)
+
 
 class TestDsnValidationClassification:
     """Knob shapes construction cannot distinguish, asserted on the predicate itself.
