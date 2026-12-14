@@ -759,6 +759,25 @@ class TestDotEnvConfigInterop:
 
         assert model.cfg.port == 8000
 
+    def test_reject_blank_mapping_validation_and_loaded_instance_passthrough(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(min_length=16, strip=False, reject_blank=True)
+
+        class Model(BaseModel):
+            cfg: Config
+
+        # Mapping validation runs the field pipeline, so a blank value fails.
+        with pytest.raises(ValidationError, match="reject_blank"):
+            Model.model_validate({"cfg": {"token": " " * 16}})
+
+        # `strip=False` keeps valid surrounding whitespace intact.
+        model = Model.model_validate({"cfg": {"token": "  padded-valid-token  "}})
+        assert model.cfg.token == "  padded-valid-token  "
+
+        # An already-loaded instance skips revalidation entirely.
+        loaded = Config.load_from_dict({"TOKEN": "x" * 16})
+        assert Model.model_validate({"cfg": loaded}).cfg is loaded
+
     def test_validation_json_schema_publishes_required_fields_and_forbids_extras(self) -> None:
         class AllDefaultSection(DotEnvConfig):
             host: str = Field(default="localhost")

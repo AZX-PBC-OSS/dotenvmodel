@@ -59,6 +59,7 @@ from dotenvmodel.fields import (
 from dotenvmodel.types import (
     _NOT_JSON,
     _SECRET_PLACEHOLDER,
+    SecretStr,
     _json_inner_type,
     contains_sensitive_type,
 )
@@ -786,6 +787,60 @@ def _reject_drop_empty_on_unsupported_types(
         )
 
 
+def _is_reject_blank_capable_type(resolved_type: Any) -> bool:
+    """True when an alias-resolved annotation matches ``Field(reject_blank=True)``'s exact-type contract.
+
+    The contract intentionally restricts ``reject_blank=True`` to exact ``str``
+    and ``SecretStr`` annotations (unwrapping ``Optional`` first). A ``str``
+    subclass (a DSN type, a custom string type, ``StrEnum``), a ``Literal``
+    member, a disjoint union arm, and every collection or non-string scalar are
+    rejected even where ``issubclass`` would treat them as string-like.
+    """
+    resolved = unwrap_optional(resolved_type)
+    return resolved is str or resolved is SecretStr
+
+
+def _reject_reject_blank_on_unsupported_types(
+    class_name: str,
+    fields: Mapping[str, tuple[Any, FieldInfo]],
+    own_fields: set[str],
+) -> None:
+    """Fail class definition when ``Field(reject_blank=True)`` is declared on an unsupported annotation.
+
+    ``reject_blank=True`` follows an exact-annotation contract limited to
+    ``str``, ``SecretStr``, and their ``Optional`` forms (after alias
+    expansion), so declaring it on any other annotation fails immediately
+    rather than applying outside that contract or silently doing nothing. Runs
+    after the union grammar guard, so the annotations inspected here are known
+    to be loadable in shape, and again when a deferred PEP 695 alias resolves
+    at load time. ``reject_blank=False`` stays legal everywhere because it only
+    restates the default. Inherited fields were already checked against the
+    annotation they were declared with.
+
+    Raises:
+        TypeError: If a field declares ``reject_blank=True`` on a resolvable
+            annotation other than ``str``, ``SecretStr``, their ``Optional``
+            forms, or aliases resolving to them.
+    """
+    for field_name, (field_type, field_info) in fields.items():
+        if field_name not in own_fields or not field_info.reject_blank:
+            continue
+        try:
+            resolved_type = resolve_type_aliases(field_type)
+        except TypeAliasResolutionError:
+            # Class definition tolerates an alias it cannot expand and load
+            # reports the real problem; there is no live type to judge.
+            continue
+        if _is_reject_blank_capable_type(resolved_type):
+            continue
+        rendered_type = _render_declared_type(field_type, resolved_type, field_info)
+        raise TypeError(
+            f"{class_name}.{field_name} declares reject_blank=True, which is "
+            f"not supported for type {rendered_type}; reject_blank applies only to str, "
+            "SecretStr, and their Optional forms"
+        )
+
+
 def _reject_path_options_on_non_path_types(
     class_name: str,
     fields: Mapping[str, tuple[Any, FieldInfo]],
@@ -964,6 +1019,7 @@ _DECLARATION_GUARDS: Final[
     _reject_unsupported_case_insensitive_fields,
     _reject_path_options_on_non_path_types,
     _reject_incompatible_literal_union_constraints,
+    _reject_reject_blank_on_unsupported_types,
 )
 
 

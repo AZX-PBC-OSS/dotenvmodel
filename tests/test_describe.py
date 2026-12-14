@@ -4242,6 +4242,29 @@ class TestMultipleOfDescribeConstraints:
         assert "multiple_of=256" in Config.generate_env_example()
 
 
+class TestRejectBlankDescribeConstraints:
+    """`Field(reject_blank=True)` appears bare in the constraints column."""
+
+    def test_the_flag_renders_before_min_length_like_runtime_order(self) -> None:
+        field_info = FieldInfo(min_length=16, strip=False, reject_blank=True)
+
+        assert format_constraints(field_info) == "reject_blank, min_length=16"
+
+    def test_the_default_and_explicit_false_render_nothing(self) -> None:
+        assert format_constraints(FieldInfo(min_length=16)) == "min_length=16"
+        assert format_constraints(FieldInfo(reject_blank=False)) == "-"
+
+    def test_describe_and_env_example_surface_the_flag(self) -> None:
+        class Config(DotEnvConfig):
+            token: str = Field(min_length=16, strip=False, reject_blank=True)
+
+        (row,) = Config.describe_fields()
+
+        assert row.constraints == "reject_blank, min_length=16"
+        assert "reject_blank, min_length=16" in Config.describe()
+        assert "reject_blank, min_length=16" in Config.generate_env_example()
+
+
 class TestDescribePathOptions:
     """Non-default Path options appear in the constraints column.
 

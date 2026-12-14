@@ -212,6 +212,7 @@ String constraints apply to `str` and `SecretStr` fields.
 
 | Parameter | Description |
 |-----------|-------------|
+| `reject_blank` | Reject a value that is empty or contains only Unicode whitespace. See [Blank Rejection](#blank-rejection) |
 | `min_length` | Minimum string length (inclusive) |
 | `max_length` | Maximum string length (inclusive) |
 | `regex` | Regular expression pattern the string must match (uses `re.match`) |
@@ -284,6 +285,46 @@ class Config(DotEnvConfig):
 
 !!! warning "Use linear-time patterns (ReDoS)"
     `regex` and `strip` with an `re.Pattern` run developer-supplied patterns against env values, which can be operator-controlled. Avoid patterns with nested quantifiers (e.g. `(a+)+`, `(a*)*`) that can cause catastrophic backtracking (ReDoS). Prefer anchored, linear-time patterns.
+
+### Blank Rejection
+
+`reject_blank=True` rejects a resolved value that is empty or contains only Unicode whitespace (`" "`, `"\t\n"`, a non-breaking space). It runs **before** `min_length`, so a blank value reports `reject_blank=True` rather than a length violation that would suggest adding characters:
+
+```python
+from dotenvmodel import DotEnvConfig, Field
+from dotenvmodel.types import SecretStr
+
+
+class Config(DotEnvConfig):
+    # A 16-character whitespace value passes min_length=16 but is still rejected
+    session_secret: SecretStr = Field(min_length=16, strip=False, reject_blank=True)
+```
+
+```bash
+# .env
+SESSION_SECRET="                "
+```
+
+```python
+# Raises ConstraintViolationError:
+# Field 'session_secret' violates constraint.
+# Constraint: reject_blank=True
+# Error: String must not be empty or whitespace-only
+```
+
+The constraint decides the value that the ordinary pipeline has already resolved, and every earlier step still runs first:
+
+- **Whitespace counts as content:** with `strip=False` a valid value keeps its leading and trailing spaces (`"  valid-secret-value  "` loads unchanged), while a whitespace-only value is still blank and rejected. With stripping enabled, a whitespace-only value arrives as `""`; when that empty string remains a resolved value it is rejected, while the missing, `Optional`, and default-fallback rules below still apply.
+- **Missing vs blank:** on a required `SecretStr` field an empty value is *missing* and raises `MissingFieldError`; whitespace-only values raise the blank rejection. On a plain `str` field an empty value is a real value and raises the blank rejection.
+- **Optional fields:** a non-explicitly-required `Optional[str]` / `Optional[SecretStr]` maps an empty value to `None` before constraints run, so the blank rejection never fires for it; a whitespace-only value is still rejected unless stripping empties it first. Declaring the field explicitly required (`Field(...)`) sends an empty value to the missing-field path (`MissingFieldError`), while a whitespace-only value is a real value and raises the blank rejection — or, once stripped to empty, is missing again.
+- **Defaulted fields:** a present blank value on a defaulted plain `str` is rejected. A defaulted `SecretStr` falls back to its default when the value is empty or is stripped to empty; with `strip=False` a whitespace-only value stays a real value and is rejected. A blank *default* (including a blank `default_factory` result) is rejected like any other resolved value.
+- **URL-decoded secrets:** `SecretStr` values are URL-decoded (when `url_unquote` is enabled) before the check, so a value of `%20` sequences is rejected as blank too.
+- **Validators and `validate=False`:** `before` hooks run before the check and can supply a non-blank value; `validate=False` skips it like every built-in constraint.
+
+`reject_blank=True` is accepted only on exact `str` and `SecretStr` annotations (their `Optional` forms and [type aliases](types.md#type-aliases) included). Any other annotation — DSNs, `str` subclasses, enums, literals, collections, disjoint `Literal | Scalar` unions — is rejected with `TypeError` at class definition (a deferred alias that resolves to an unsupported type instead raises `TypeCoercionError` at load time), so a disjoint union never carries `reject_blank` alongside its other string constraints. In Pydantic models, validating a mapping through a `DotEnvConfig`-typed field runs the same pipeline and rejects blank values, while an already-loaded instance passes through unchanged.
+
+!!! note "Checking blankness after loading"
+    To treat an empty and a whitespace-only `SecretStr` the same after loading, use [`SecretStr.is_blank()`](types.md#truthiness-and-blank-secrets) — `reject_blank` rejects the value at load time instead.
 
 ---
 

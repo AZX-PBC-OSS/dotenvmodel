@@ -673,6 +673,8 @@ class FieldInfo:
         gt: Greater-than constraint (>), same accepted value families.
         lt: Less-than constraint (<), same accepted value families.
         multiple_of: Positive, finite exact-divisibility step for numeric fields
+        reject_blank: Whether an empty or whitespace-only resolved value is
+            rejected for a `str` or `SecretStr` field (default False)
         min_length: Minimum string length
         max_length: Maximum string length
         regex: Regular expression pattern to match
@@ -739,6 +741,7 @@ class FieldInfo:
     gt: BoundValue | None
     lt: BoundValue | None
     multiple_of: MultipleOfValue | None
+    reject_blank: bool
     min_length: int | None
     max_length: int | None
     regex: str | None
@@ -787,6 +790,7 @@ class FieldInfo:
         lt: BoundValue | None = None,
         multiple_of: MultipleOfValue | None = None,
         # String validation
+        reject_blank: bool = False,
         min_length: int | None = None,
         max_length: int | None = None,
         regex: str | None = None,
@@ -1012,6 +1016,13 @@ class FieldInfo:
             raise TypeError(f"case_sensitive must be bool, got {type(case_sensitive).__name__}")
 
         # A plain bool, so a misspelled string such as "false" cannot silently
+        # read as truthy and reject values the author meant to accept. The
+        # message names only the type: the value may be credential-shaped and
+        # must never be echoed.
+        if not isinstance(reject_blank, bool):
+            raise TypeError(f"reject_blank must be bool, got {type(reject_blank).__name__}")
+
+        # A plain bool, so a misspelled string such as "false" cannot silently
         # read as truthy and drop items the author meant to keep.
         if not isinstance(drop_empty, bool):
             raise TypeError(f"drop_empty must be bool, got {type(drop_empty).__name__}")
@@ -1099,6 +1110,7 @@ class FieldInfo:
         self.multiple_of = multiple_of
 
         # String constraints
+        self.reject_blank = reject_blank
         self.min_length = min_length
         self.max_length = max_length
         self.regex = regex
@@ -1284,6 +1296,7 @@ class FieldInfo:
             and self.gt == other.gt
             and self.lt == other.lt
             and self.multiple_of == other.multiple_of
+            and self.reject_blank == other.reject_blank
             and self.min_length == other.min_length
             and self.max_length == other.max_length
             and self.regex == other.regex
@@ -1375,6 +1388,8 @@ class FieldInfo:
             parts.append(f"lt={self.lt}")
         if self.multiple_of is not None:
             parts.append(f"multiple_of={_format_bound(self.multiple_of)}")
+        if self.reject_blank:
+            parts.append("reject_blank=True")
         if self.min_length is not None:
             parts.append(f"min_length={self.min_length}")
         if self.max_length is not None:
@@ -1442,6 +1457,7 @@ def Field(
     gt: BoundValue | None = None,
     lt: BoundValue | None = None,
     multiple_of: MultipleOfValue | None = None,
+    reject_blank: bool = False,
     min_length: int | None = None,
     max_length: int | None = None,
     regex: str | None = None,
@@ -1559,6 +1575,21 @@ def Field(
             approximation. A value constrained to a step must be finite, and
             `finite=False` cannot be combined with it.
             Example: `multiple_of=Decimal("0.01")` for whole currency cents
+        reject_blank: Reject a resolved value that is empty or contains only
+            Unicode whitespace. Applies to `str` and `SecretStr` fields,
+            including their `Optional` forms and PEP 695 aliases; declaring it
+            on any other resolvable annotation raises `TypeError` when the class
+            is defined, while a deferred alias that resolves to an unsupported
+            type raises `TypeCoercionError` at load time. The check runs on a
+            resolved, non-`None` value before `min_length`, and accepts any
+            value holding at least one non-whitespace character, so
+            `strip=False` keeps valid surrounding whitespace intact. Existing
+            empty-value handling still runs first: a required or defaulted `str`
+            keeps `""` and fails this check, an unrequired `Optional[str]` or
+            `Optional[SecretStr]` turns `""` into `None`, and a defaulted
+            `SecretStr` resolves its default when empty handling produces no
+            value. Skipped by `validate=False`, like the other built-in constraints.
+            Example: `reject_blank=True` for a token that must carry a value
         min_length: Minimum string length (inclusive). For str and SecretStr fields.
             Example: `min_length=8` ensures string is at least 8 characters
         max_length: Maximum string length (inclusive). For str and SecretStr fields.
@@ -1728,10 +1759,14 @@ def Field(
             `require_file`, or `require_dir` is not a bool, if
             `resolve_relative_to` is not a str, if
             `case_sensitive` or `sensitive` is
-            not a bool, if `drop_empty` is not a bool or is True on a field whose
-            annotation is not `list[T]`, `set[T]`, `tuple[T, ...]`, or an
-            unparameterized `typing.List`/`typing.Set`/`typing.Tuple` (including
-            their `Optional` forms), if `example` is neither a `str` nor `None`, or if
+            not a bool, if `drop_empty` or `reject_blank` is not a bool, if
+            `drop_empty=True` is declared on an annotation other than
+            `list[T]`, `set[T]`, `tuple[T, ...]`, or an unparameterized
+            `typing.List`/`typing.Set`/`typing.Tuple` (including their
+            `Optional` forms), if `reject_blank=True` is declared on a
+            resolvable annotation other than `str`, `SecretStr`, their
+            `Optional` forms, or aliases resolving to them, if `example` is
+            neither a `str` nor `None`, or if
             `metadata` is neither a `Mapping` nor `None`, or has a non-`str` key
 
     Example:
@@ -1819,6 +1854,7 @@ def Field(
         gt=gt,
         lt=lt,
         multiple_of=multiple_of,
+        reject_blank=reject_blank,
         min_length=min_length,
         max_length=max_length,
         regex=regex,

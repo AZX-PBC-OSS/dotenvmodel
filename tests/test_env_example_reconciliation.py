@@ -761,6 +761,20 @@ class TestSharedVariableReconciliation:
         with pytest.raises(ValueError, match=r"SHARED_PATH.*differ in constraints"):
             generate_env_example([DefaultPath, DifferentPath])
 
+    def test_differing_reject_blank_flags_fail_closed(self) -> None:
+        """A shared entry cannot hide that one root rejects blank values."""
+
+        class Tolerant(DotEnvConfig):
+            token: str = Field(alias="SHARED_TOKEN", default="x" * 16, min_length=16)
+
+        class Strict(DotEnvConfig):
+            token: str = Field(
+                alias="SHARED_TOKEN", default="x" * 16, min_length=16, reject_blank=True
+            )
+
+        with pytest.raises(ValueError, match=r"SHARED_TOKEN.*differ in constraints"):
+            generate_env_example([Tolerant, Strict])
+
     @pytest.mark.parametrize(
         ("resolve_path", "require_exists"),
         [(False, False), (True, True)],

@@ -1695,6 +1695,31 @@ class TestValidationAndHooks:
         assert copy.port == 99999
         assert calls == [99999]
 
+    def test_reject_blank_applies_to_overrides_and_reload(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Secrets(DotEnvConfig):
+            env_prefix = "OVR_REJECT_BLANK_"
+            token: str = Field(min_length=16, strip=False, reject_blank=True)
+
+        monkeypatch.setenv("OVR_REJECT_BLANK_TOKEN", "a-valid-secret-token")
+        config = Secrets.load(read_dotfiles=False)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config.with_overrides(token=" " * 16)
+        assert exc_info.value.constraint == "reject_blank=True"
+
+        monkeypatch.setenv("OVR_REJECT_BLANK_TOKEN", " " * 16)
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config.reload()
+        assert exc_info.value.constraint == "reject_blank=True"
+        # A failed reload leaves the previous value in place.
+        assert config.token == "a-valid-secret-token"
+
+        # `strip=False` keeps valid surrounding whitespace in the override.
+        padded = config.with_overrides(token="  padded-valid-token  ")
+        assert padded.token == "  padded-valid-token  "
+
     def test_inline_validator_and_after_hooks_run_with_validation_off(self) -> None:
         seen: list[int] = []
 

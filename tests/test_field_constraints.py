@@ -31,12 +31,22 @@ type PortSetting = int
 type AmountSetting = Decimal
 type LevelSetting = Literal["Dev", "dev"]
 type EnvNameSetting = str
+type MaybeEnvNameSetting = str | None
+type SessionSecretSetting = SecretStr
 type RequiredFilePath = Path
 type MaybeRequiredFilePath = Path | None
 
 
 class _Color(Enum):
     RED = "red"
+
+
+class _OutputFormat(StrEnum):
+    FAST = "fast"
+
+
+class _CustomText(str):
+    """A custom str subclass: `reject_blank` only accepts the exact ``str``."""
 
 
 class _StampPath(Path):
@@ -1239,6 +1249,268 @@ class TestDropEmptyDeclaration:
     def test_field_info_equality_distinguishes_drop_empty(self) -> None:
         assert FieldInfo(drop_empty=True) == FieldInfo(drop_empty=True)
         assert FieldInfo(drop_empty=True) != FieldInfo()
+
+
+class TestRejectBlankDeclaration:
+    """`Field(reject_blank=True)` is limited to exact str and SecretStr fields."""
+
+    @pytest.mark.parametrize("reject_blank", [1, 0, "true", None], ids=repr)
+    def test_non_bool_reject_blank_is_rejected(self, reject_blank: Any) -> None:
+        with pytest.raises(TypeError, match="reject_blank must be bool"):
+            Field(reject_blank=reject_blank)  # Deliberately invalid declaration.
+
+    def test_non_bool_reject_blank_error_names_only_the_type(self) -> None:
+        offending: Any = "hunter2-secret"
+
+        with pytest.raises(TypeError) as exc_info:
+            Field(reject_blank=offending)
+
+        assert str(exc_info.value) == "reject_blank must be bool, got str"
+        assert "hunter2-secret" not in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            str,
+            SecretStr,
+            str | None,
+            SecretStr | None,
+            EnvNameSetting,
+            MaybeEnvNameSetting,
+            SessionSecretSetting,
+        ],
+        ids=[
+            "str",
+            "secretstr",
+            "optional-str",
+            "optional-secretstr",
+            "str-alias",
+            "optional-str-alias",
+            "secretstr-alias",
+        ],
+    )
+    def test_supported_annotations_accept_reject_blank(self, field_type: Any) -> None:
+        config_cls = _config_class(field_type, Field(reject_blank=True))
+
+        assert config_cls.get_fields()["value"][1].reject_blank is True
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [
+            HttpUrl,
+            _CustomText,
+            _OutputFormat,
+            Literal["fast", "slow"],
+            int | Literal["auto"],
+            list[str],
+            int,
+            bool,
+        ],
+        ids=[
+            "dsn",
+            "str-subclass",
+            "strenum",
+            "literal",
+            "disjoint-union",
+            "collection",
+            "int",
+            "bool",
+        ],
+    )
+    def test_other_annotations_are_rejected(self, field_type: Any) -> None:
+        with pytest.raises(
+            TypeError,
+            match=(
+                r"declares reject_blank=True, which is not supported for type .*; "
+                r"reject_blank applies only to str, SecretStr, and their Optional forms"
+            ),
+        ):
+            _config_class(field_type, Field(reject_blank=True))
+
+    @pytest.mark.parametrize(
+        "field_type",
+        [int, list[str], HttpUrl, Literal["fast", "slow"]],
+        ids=["int", "collection", "dsn", "literal"],
+    )
+    def test_reject_blank_false_is_legal_on_any_annotation(self, field_type: Any) -> None:
+        config_cls = _config_class(field_type, Field(reject_blank=False))
+
+        assert config_cls.get_fields()["value"][1].reject_blank is False
+
+    def test_a_str_subclass_with_equality_overload_is_still_rejected(self) -> None:
+        class TextMeta(type):
+            def __eq__(cls, other: object) -> bool:
+                return other is str
+
+        class Text(str, metaclass=TextMeta):
+            pass
+
+        with pytest.raises(TypeError, match="reject_blank applies only to str, SecretStr"):
+            _config_class(Text, Field(reject_blank=True))
+
+    def test_a_sensitive_declaration_error_never_renders_its_type(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(
+                int | Literal["hunter2-secret"],
+                Field(reject_blank=True, sensitive=True),
+            )
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret")
+        assert "<sensitive>" in str(exc_info.value)
+
+    def test_a_type_derived_sensitive_declaration_error_masks_literal_members(self) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            _config_class(
+                tuple[Literal["hunter2-secret"], SecretStr],
+                Field(reject_blank=True),
+            )
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret")
+        assert "<sensitive>" in str(exc_info.value)
+
+    def test_a_declaration_tolerates_an_alias_it_cannot_expand(self) -> None:
+        """There is no live type to judge, so load owns the alias failure."""
+        namespace: dict[str, Any] = {}
+        exec("type Loop = Loop\n", namespace)  # the cycle needs lazy alias source
+
+        config_cls = _config_class(namespace["Loop"], Field(reject_blank=True))
+
+        with pytest.raises(TypeCoercionError, match="cyclic type alias"):
+            config_cls.load_from_dict({})
+
+    def test_a_deferred_alias_that_loads_as_str_is_enforced(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredText = DeferredName\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: DeferredText = Field(reject_blank=True)\n"
+            "DeferredName = str\n",
+            namespace,
+        )
+
+        config_cls = namespace["Config"]
+
+        assert config_cls.load_from_dict({"VALUE": "  token  "}).value == "  token  "
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    def test_a_deferred_alias_resolving_to_another_type_fails_at_load(self) -> None:
+        namespace: dict[str, Any] = {"DotEnvConfig": DotEnvConfig, "Field": Field}
+        exec(
+            "type DeferredValue = DeferredNumber\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: DeferredValue = Field(default=0, reject_blank=True)\n"
+            "DeferredNumber = int\n",
+            namespace,
+        )
+
+        with pytest.raises(TypeCoercionError, match="reject_blank applies only to str, SecretStr"):
+            namespace["Config"].load_from_dict({})
+
+    def test_a_deferred_alias_resolving_to_a_sensitive_unsupported_type_masks_its_type(
+        self,
+    ) -> None:
+        namespace: dict[str, Any] = {
+            "DotEnvConfig": DotEnvConfig,
+            "Field": Field,
+            "Literal": Literal,
+            "SecretStr": SecretStr,
+        }
+        exec(
+            "type DeferredSecret = DeferredShape\n"
+            "class Config(DotEnvConfig):\n"
+            "    value: DeferredSecret = Field(reject_blank=True)\n"
+            'DeferredShape = tuple[Literal["hunter2-secret"], SecretStr]\n',
+            namespace,
+        )
+
+        with pytest.raises(
+            TypeCoercionError, match="reject_blank applies only to str, SecretStr"
+        ) as exc_info:
+            namespace["Config"].load_from_dict({"VALUE": "top-secret-input"})
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-secret", "top-secret-input")
+        assert "<sensitive>" in str(exc_info.value)
+
+    def test_field_info_repr_shows_reject_blank_only_when_enabled(self) -> None:
+        assert "reject_blank=True" in repr(FieldInfo(reject_blank=True))
+        assert "reject_blank" not in repr(FieldInfo())
+
+    def test_field_info_equality_distinguishes_reject_blank(self) -> None:
+        assert FieldInfo(reject_blank=True) == FieldInfo(reject_blank=True)
+        assert FieldInfo(reject_blank=True) != FieldInfo()
+
+
+class TestRejectBlankEnforcement:
+    """The blank check runs on the resolved value before other string constraints."""
+
+    def test_whitespace_only_session_secret_is_rejected(self) -> None:
+        class AppConfig(DotEnvConfig):
+            session_secret: SecretStr = Field(min_length=16, strip=False, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            AppConfig.load_from_dict({"SESSION_SECRET": " " * 16})
+
+        error = exc_info.value
+        assert error.constraint == "reject_blank=True"
+        assert error.error_msg == "String must not be empty or whitespace-only"
+        assert repr(error.value) == "SecretStr('**********')"
+
+    def test_valid_surrounding_whitespace_is_preserved_when_strip_is_disabled(self) -> None:
+        class AppConfig(DotEnvConfig):
+            strip_strings = True
+
+            session_secret: SecretStr = Field(strip=False, reject_blank=True)
+
+        config = AppConfig.load_from_dict({"SESSION_SECRET": "  valid-secret-value  "})
+
+        assert config.session_secret.get_secret_value() == "  valid-secret-value  "
+
+    @pytest.mark.parametrize(
+        ("field_type", "raw", "expected_constraint"),
+        [
+            pytest.param(str, "", "reject_blank=True", id="str-empty"),
+            pytest.param(str, "   ", "reject_blank=True", id="str-spaces"),
+            pytest.param(str, " " * 16, "reject_blank=True", id="str-min-length-sized-blank"),
+            pytest.param(str, "abc", "min_length=16", id="str-too-short"),
+            pytest.param(SecretStr, " " * 16, "reject_blank=True", id="secretstr-blank"),
+            pytest.param(SecretStr, "abc", "min_length=16", id="secretstr-too-short"),
+        ],
+    )
+    def test_blank_is_reported_before_min_length(
+        self, field_type: Any, raw: str, expected_constraint: str
+    ) -> None:
+        config_cls = _config_class(field_type, Field(min_length=16, strip=False, reject_blank=True))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == expected_constraint
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["\u00a0", "\u3000", "\u2028", "\t\n\r"],
+        ids=["no-break-space", "ideographic-space", "line-separator", "tabs-newlines"],
+    )
+    def test_unicode_whitespace_is_blank(self, raw: str) -> None:
+        config_cls = _config_class(str, Field(reject_blank=True))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["\u200b", "  token  "],
+        ids=["zero-width-space", "surrounded-token"],
+    )
+    def test_non_whitespace_characters_are_not_blank(self, raw: str) -> None:
+        config_cls = _config_class(str, Field(reject_blank=True))
+
+        assert config_cls.load_from_dict({"VALUE": raw}).dict()["value"] == raw
 
 
 class TestChoicesDeclaration:

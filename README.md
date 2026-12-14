@@ -19,7 +19,7 @@
 - **Environment Selector**: Class-level `env_selector_var` names the variable that picks the cascade environment (`APP_ENV`) instead of sharing the process-wide `ENV`
 - **Unknown-Key Policy**: Class-level `extra_policy` (`ignore`/`warn`/`forbid`) reports stray or misspelled variables selected for the load's unknown-key scan, with `extra_ignored_vars` exempting known non-field names, `extra_ignored_prefixes` exempting whole shared namespaces, and `extra_policy_scope` limiting the check to the `.env` files while the process environment still supplies values
 - **Multi-Config Diagnostics**: `find_unknown_env_vars()` scans the `.env` cascade and process environment across several config classes at once and reports the variables none of them reads, with source attribution and typo suggestions; `inspect_env_vars()` returns the full names-only recognized / ignored / unknown report
-- **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, exact numeric divisibility (`multiple_of`), string constraints (min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
+- **Validation**: Bound constraints (ge, le, gt, lt) for numeric and temporal (`timedelta`, `datetime`, `date`) fields, exact numeric divisibility (`multiple_of`), string constraints (reject_blank, min_length, max_length, regex, starts_with, ends_with), choice validation, custom validator hooks — inline `Field(validator=...)` or the `@field_validator` decorator with before/after modes — a model-level `post_load` hook for cross-field validation, and collection size constraints (min_items, max_items)
 - **String Stripping**: Per-field and class-level whitespace/char-set/regex stripping of raw values before coercion
 - **Clear Error Messages**: Helpful validation errors that guide you to fixes
 - **Optional Logging**: Built-in logging support to debug configuration loading
@@ -589,6 +589,9 @@ class Config(DotEnvConfig):
     # Required prefix / suffix
     client_key: str = Field(starts_with="sk-")
     signed_token: str = Field(ends_with=".sig")
+
+    # Reject empty and whitespace-only values (a 16-space value passes min_length=16)
+    session_secret: SecretStr = Field(min_length=16, strip=False, reject_blank=True)
 
     # Combined constraints
     password: str = Field(min_length=8, max_length=128, regex=r"^(?=.*[A-Z])(?=.*[a-z])(?=.*\d).+$")

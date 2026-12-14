@@ -1,5 +1,6 @@
 """Tests for empty and whitespace-only external value handling."""
 
+import re
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -14,6 +15,7 @@ from dotenvmodel import (
     DotEnvConfig,
     Field,
     MissingFieldError,
+    SecretStr,
     TypeCoercionError,
     ValidatorContext,
     field_validator,
@@ -206,6 +208,205 @@ def _config_class(
         "value": Field(**field_kwargs),
     }
     return type("Config", (DotEnvConfig,), namespace)
+
+
+class TestRejectBlankResolvedValue:
+    """`reject_blank=True` judges the value the empty-value pipeline leaves behind.
+
+    The option is a constraint on a resolved, non-``None`` string value, so the
+    existing empty-value, ``Optional``, default, strip, and unquote behaviour
+    runs first and ``reject_blank`` only decides the value that survives it.
+    """
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_required_str_rejects_every_blank_value(self, raw: str) -> None:
+        config_cls = _config_class(str, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    @pytest.mark.parametrize("raw", _WHITESPACE_VALUES)
+    def test_required_secretstr_rejects_whitespace(self, raw: str) -> None:
+        config_cls = _config_class(SecretStr, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    def test_required_secretstr_empty_value_stays_missing(self) -> None:
+        """The empty-value path runs first: ``""`` is missing, not blank."""
+        config_cls = _config_class(SecretStr, reject_blank=True)
+
+        with pytest.raises(MissingFieldError):
+            config_cls.load_from_dict({"VALUE": ""})
+
+    @pytest.mark.parametrize("field_type", [str | None, SecretStr | None], ids=["str", "secretstr"])
+    def test_optional_empty_value_resolves_none(self, field_type: Any) -> None:
+        config_cls = _config_class(field_type, reject_blank=True)
+
+        assert config_cls.load_from_dict({"VALUE": ""}).dict()["value"] is None
+
+    @pytest.mark.parametrize("field_type", [str | None, SecretStr | None], ids=["str", "secretstr"])
+    @pytest.mark.parametrize("raw", _WHITESPACE_VALUES)
+    def test_optional_whitespace_is_rejected_unless_stripped(
+        self, field_type: Any, raw: str
+    ) -> None:
+        rejected = _config_class(field_type, reject_blank=True)
+        stripped = _config_class(field_type, reject_blank=True, strip=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            rejected.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+        assert stripped.load_from_dict({"VALUE": raw}).dict()["value"] is None
+
+    @pytest.mark.parametrize("field_type", [str | None, SecretStr | None], ids=["str", "secretstr"])
+    def test_explicitly_required_optional_empty_value_stays_missing(self, field_type: Any) -> None:
+        """Requiring an `Optional` sends ``""`` to the missing-field path, not the blank check."""
+        config_cls = _config_class(field_type, reject_blank=True, default=...)
+
+        with pytest.raises(MissingFieldError):
+            config_cls.load_from_dict({"VALUE": ""})
+
+    @pytest.mark.parametrize("field_type", [str | None, SecretStr | None], ids=["str", "secretstr"])
+    def test_explicitly_required_optional_whitespace_is_rejected_unless_stripped(
+        self, field_type: Any
+    ) -> None:
+        """Whitespace survives as a real value on a required `Optional` `str`/`SecretStr`."""
+        rejected = _config_class(field_type, reject_blank=True, default=...)
+        stripped = _config_class(field_type, reject_blank=True, default=..., strip=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            rejected.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+        with pytest.raises(MissingFieldError):
+            stripped.load_from_dict({"VALUE": "   "})
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_defaulted_str_rejects_a_present_blank_value(self, raw: str) -> None:
+        config_cls = _config_class(str, default="fallback", reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": raw})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_defaulted_secretstr_resolves_its_default(self, raw: str) -> None:
+        config_cls = _config_class(
+            SecretStr, default=SecretStr("fallback"), reject_blank=True, strip=True
+        )
+
+        assert (
+            config_cls.load_from_dict({"VALUE": raw}).dict()["value"].get_secret_value()
+            == "fallback"
+        )
+
+    def test_defaulted_secretstr_rejects_whitespace_when_stripping_is_disabled(self) -> None:
+        config_cls = _config_class(
+            SecretStr, default=SecretStr("fallback"), reject_blank=True, strip=False
+        )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    @pytest.mark.parametrize(
+        ("field_type", "blank_default"),
+        [(str, ""), (SecretStr, SecretStr(""))],
+        ids=["str", "secretstr"],
+    )
+    def test_a_blank_default_is_rejected(self, field_type: Any, blank_default: Any) -> None:
+        config_cls = _config_class(field_type, default=blank_default, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    @pytest.mark.parametrize("field_type", [str, SecretStr], ids=["str", "secretstr"])
+    def test_a_blank_default_factory_result_is_rejected(self, field_type: Any) -> None:
+        blank = SecretStr("") if field_type is SecretStr else ""
+        config_cls = _config_class(field_type, default_factory=lambda: blank, reject_blank=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    def test_a_strip_char_set_that_empties_the_value_is_rejected(self) -> None:
+        config_cls = _config_class(str, reject_blank=True, strip="-_")
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "--__"})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    def test_a_strip_regex_that_empties_the_value_is_rejected(self) -> None:
+        config_cls = _config_class(str, reject_blank=True, strip=re.compile(r"[-\s]"))
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({"VALUE": "- - "})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+
+    @pytest.mark.parametrize(
+        ("url_unquote", "rejected"),
+        [(True, True), (False, False)],
+        ids=["decoded-blank", "literal-escapes"],
+    )
+    def test_secretstr_url_unquote_decides_the_resolved_value(
+        self, url_unquote: bool, rejected: bool
+    ) -> None:
+        config_cls = _config_class(SecretStr, reject_blank=True, url_unquote=url_unquote)
+
+        if rejected:
+            with pytest.raises(ConstraintViolationError) as exc_info:
+                config_cls.load_from_dict({"VALUE": "%20%20"})
+
+            assert exc_info.value.constraint == "reject_blank=True"
+        else:
+            loaded = config_cls.load_from_dict({"VALUE": "%20%20"}).dict()["value"]
+
+            assert loaded.get_secret_value() == "%20%20"
+
+    def test_a_before_hook_can_supply_a_non_blank_value(self) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(reject_blank=True)
+
+            @field_validator("value", mode="before")
+            def normalize(self, value: str, ctx: ValidatorContext) -> str:
+                return "filled" if not value.strip() else value
+
+        assert Config.load_from_dict({"VALUE": "   "}).value == "filled"
+
+    def test_an_after_hook_never_sees_a_blank_value(self) -> None:
+        seen: list[str] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(reject_blank=True)
+
+            @field_validator("value")
+            def record(self, value: str, ctx: ValidatorContext) -> str:
+                seen.append(value)
+                return value
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"VALUE": "   "})
+
+        assert exc_info.value.constraint == "reject_blank=True"
+        assert seen == []
+
+    @pytest.mark.parametrize("raw", _BLANK_VALUES)
+    def test_validate_false_skips_the_blank_check(self, raw: str) -> None:
+        config_cls = _config_class(str, reject_blank=True)
+
+        assert config_cls.load_from_dict({"VALUE": raw}, validate=False).dict()["value"] == raw
 
 
 class TestWhitespaceOnlyExternalValue:
