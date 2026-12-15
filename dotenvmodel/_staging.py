@@ -15,6 +15,11 @@ allocated without running ``__init__``. This module owns that machinery:
   per-section copy `with_overrides()` returns; `_NON_TRAVERSED_REFERENT_TYPES`
   bounds the `gc.get_referents` walk `_clear_detached_section_clones()` uses to
   clear only the clones a successful override hook actually detached.
+- `_clone_sensitive_section_tree()` builds a schema-only owned copy for a
+  pre-populated `default` or `default_factory` value on an inactive optional
+  `Field(sensitive=True)` section, copying only declared fields, nested
+  sections, and load provenance without borrowing custom attributes outside the
+  schema.
 
 `DotEnvConfig` is imported only under ``TYPE_CHECKING``; this module never
 imports `dotenvmodel.config` at runtime. `_clone_nested_sections()` takes the
@@ -195,6 +200,81 @@ def _clone_nested_sections(
         cloned_bindings.append((instance, field_name, clone))
         _clone_nested_sections(clone, clones, cloned_bindings, config_base=config_base)
         setattr(instance, field_name, clone)
+
+
+def _clone_sensitive_section_tree(instance: DotEnvConfig) -> DotEnvConfig:
+    """Build a schema-only owned copy of a declared section tree marked sensitive.
+
+    An inactive optional section declared `Field(sensitive=True)` resolves its
+    `default` or `default_factory` value without loading it, and that value may
+    be an instance the caller does not own: a module-level singleton a factory
+    hands back, or one a public sibling mounts too. Marking sensitivity on such
+    an object would leak this mount's secrecy into every other holder, so the
+    caller marks this owned copy instead.
+
+    Only declared field bindings, nested sections, and `DotEnvConfig` load
+    provenance are copied; custom attributes and subclass slots outside the
+    schema are deliberately omitted. A cloned sensitive section therefore never
+    borrows or finalizes a caller's shared resource handle on load failure,
+    hook detachment, `reload()`, garbage collection, or cache eviction, and
+    non-deepcopyable custom attributes (such as locks) cannot break cloning.
+    Declared leaf values get the same `smart_deepcopy` isolation the
+    `with_overrides()` copy receives, and a section instance reachable twice is
+    cloned once, bounding a cyclic section graph to a finite walk.
+    """
+    return _clone_sensitive_section(instance, {})
+
+
+def _clone_sensitive_section(
+    instance: DotEnvConfig,
+    clones_by_id: dict[int, DotEnvConfig],
+) -> DotEnvConfig:
+    """Clone one declared section's schema state, reusing any prior clone for *instance*."""
+    cls = type(instance)
+    clone = object.__new__(cls)
+
+    field_sources = instance._field_sources
+    field_env_vars = instance._field_env_vars
+    object.__setattr__(clone, "_loaded", instance._loaded)
+    object.__setattr__(
+        clone, "_field_sources", None if field_sources is None else field_sources.copy()
+    )
+    object.__setattr__(
+        clone, "_field_env_vars", None if field_env_vars is None else field_env_vars.copy()
+    )
+    object.__setattr__(clone, "_load_params", instance._load_params)
+    object.__setattr__(clone, "_load_overrides", instance._load_overrides)
+    object.__setattr__(clone, "_read_environ", instance._read_environ)
+    object.__setattr__(clone, "_parent_section_chain", instance._parent_section_chain)
+    object.__setattr__(clone, "_inherited_sensitive", True)
+
+    clones_by_id[id(instance)] = clone
+    instance_dict: dict[str, object] = object.__getattribute__(instance, "__dict__")
+    slot_names = frozenset(_iter_slot_names(cls))
+    for field_name, (field_type, _field_info) in cls._fields.items():
+        if field_name in instance_dict:
+            value = instance_dict[field_name]
+        elif field_name in slot_names:
+            try:
+                value = object.__getattribute__(instance, field_name)
+            except AttributeError:
+                continue
+        else:
+            continue
+        if value is None:
+            object.__setattr__(clone, field_name, None)
+            continue
+        section = resolve_nested_section(field_type)
+        if section is not None:
+            section_cls, _optional = section
+            if isinstance(value, section_cls):
+                child = clones_by_id.get(id(value))
+                if child is None:
+                    child = _clone_sensitive_section(value, clones_by_id)
+                object.__setattr__(clone, field_name, child)
+                continue
+        object.__setattr__(clone, field_name, smart_deepcopy(value))
+    return clone
 
 
 def _clear_detached_section_clones(

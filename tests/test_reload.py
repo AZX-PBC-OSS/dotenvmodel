@@ -67,6 +67,20 @@ class ReloadDeepRoot(DotEnvConfig):
     middle: ReloadDeepMiddle = Field(default_factory=ReloadDeepMiddle)
 
 
+class ReloadSensitiveCreds(DotEnvConfig):
+    """Module-level child for the inherited-sensitivity pickle contract."""
+
+    env_prefix = "RLD_PICKLE_CREDS_"
+    token: str = Field(default="pickle-secret")
+
+
+class ReloadSensitiveRoot(DotEnvConfig):
+    """Module-level sensitive mount for pickle round trips."""
+
+    env_prefix = "RLD_PICKLE_"
+    creds: ReloadSensitiveCreds = Field(default_factory=ReloadSensitiveCreds, sensitive=True)
+
+
 class TestReload:
     """Test configuration reload functionality."""
 
@@ -1974,3 +1988,162 @@ class TestReloadExtraPolicyScope:
 
         assert vars(config) == before
         assert config.port == 8000
+
+
+class TestReloadNestedSensitiveSections:
+    """A sensitive section keeps masking and sensitivity across reload()."""
+
+    def test_pickle_round_trip_preserves_child_sensitivity(self) -> None:
+        app = ReloadSensitiveRoot.load_from_dict({})
+
+        restored = pickle.loads(pickle.dumps(app))
+        restored_child = pickle.loads(pickle.dumps(app.creds))
+
+        assert repr(restored.creds) == "ReloadSensitiveCreds(token='**********')"
+        assert list(restored.creds.iter_sensitive_values()) == ["pickle-secret"]
+        assert repr(restored_child) == "ReloadSensitiveCreds(token='**********')"
+        assert list(restored_child.iter_sensitive_values()) == ["pickle-secret"]
+
+    def test_root_reload_masks_a_failing_leaf_and_rolls_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "RLD_NS_CREDS_"
+            token: str = Field(min_length=40)
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_NS_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        monkeypatch.setenv("RLD_NS_CREDS_TOKEN", "a" * 40)
+        app = App.load(read_dotfiles=False)
+        before = dict(vars(app))
+        before_creds = app.creds
+        assert repr(app.creds) == "Creds(token='**********')"
+
+        monkeypatch.setenv("RLD_NS_CREDS_TOKEN", "hunter2-reload")
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            app.reload()
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-reload")
+        assert vars(app) == before
+        assert app.creds is before_creds
+        assert app.creds.token == "a" * 40
+        assert repr(app.creds) == "Creds(token='**********')"
+
+        monkeypatch.setenv("RLD_NS_CREDS_TOKEN", "b" * 40)
+        assert app.reload() is app
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert list(app.creds.iter_sensitive_values()) == ["b" * 40]
+
+    def test_failed_reload_does_not_finalize_a_shared_default_resource(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_NS_RESOURCE_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+            port: int = Field(default=1)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        original_child = app.creds
+        monkeypatch.setenv("RLD_NS_RESOURCE_PORT", "not-an-int")
+
+        with pytest.raises(TypeCoercionError):
+            app.reload(read_environ=True)
+        gc.collect()
+
+        assert resource.closed is False
+        assert app.creds is original_child
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert "shared-secret" in repr(shared)
+
+    def test_successful_reload_does_not_finalize_a_shared_default_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            env_prefix = "RLD_NS_SUCCESS_RESOURCE_CREDS_"
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource = Resource()
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = shared.resource
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_NS_SUCCESS_RESOURCE_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        gc.collect()
+        assert app.creds is not shared
+        assert resource.closed is False
+
+        # Drop the previous copy by committing a fresh successful reload.
+        app.reload(read_dotfiles=False, read_environ=False)
+        gc.collect()
+
+        assert app.creds is not shared
+        assert resource.closed is False
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert "shared-secret" in repr(shared)
+
+    def test_direct_child_reload_masks_errors_and_keeps_sensitivity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "RLD_NS_CHILD_CREDS_"
+            token: str = Field(min_length=40)
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_NS_CHILD_"
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+
+        monkeypatch.setenv("RLD_NS_CHILD_CREDS_TOKEN", "a" * 40)
+        child = App.load(read_dotfiles=False).creds
+        assert repr(child) == "Creds(token='**********')"
+
+        monkeypatch.setenv("RLD_NS_CHILD_CREDS_TOKEN", "hunter2-child-reload")
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            child.reload()
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-child-reload")
+        assert child.token == "a" * 40
+        assert repr(child) == "Creds(token='**********')"
+
+        monkeypatch.setenv("RLD_NS_CHILD_CREDS_TOKEN", "b" * 40)
+        assert child.reload() is child
+        assert repr(child) == "Creds(token='**********')"
+        assert list(child.iter_sensitive_values()) == ["b" * 40]

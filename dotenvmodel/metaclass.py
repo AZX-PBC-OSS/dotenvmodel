@@ -910,6 +910,19 @@ _STRING_CONSTRAINT_OPTIONS: Final[tuple[str, ...]] = (
 )
 
 
+def _render_declared_option(value: object, field_info: FieldInfo) -> str:
+    """Render a declared string option value, masked on a sensitive field.
+
+    A sensitive field's declared string options (a ``starts_with`` prefix, an
+    ``ends_with`` suffix, a ``regex``) are authored data as secret as the
+    values the field loads, so no declaration diagnostic echoes them. Numeric
+    options stay readable, because they carry no authored text.
+    """
+    if field_info.sensitive and isinstance(value, str):
+        return _SECRET_PLACEHOLDER
+    return repr(value)
+
+
 def _literal_union_constraint_conflicts(
     union: DisjointLiteralUnion, field_info: FieldInfo
 ) -> list[tuple[str, str]]:
@@ -922,6 +935,10 @@ def _literal_union_constraint_conflicts(
     shape neither arm has: a string constraint on a non-string arm governs
     neither the sentinels nor the scalar values, while a collection size, a UUID
     version on another scalar, and ``require_exists`` likewise apply to neither.
+
+    A declaration carries the constraint's declared value, so each option is
+    rendered through ``_render_declared_option`` and a sensitive field never
+    reports the text it declared.
     """
     scalar_type = union.scalar_type
     conflicts: list[tuple[str, str]] = []
@@ -931,7 +948,7 @@ def _literal_union_constraint_conflicts(
             if value is not None:
                 conflicts.append(
                     (
-                        f"{option}={value!r}",
+                        f"{option}={_render_declared_option(value, field_info)}",
                         "string constraints apply only to a str-like scalar arm",
                     )
                 )

@@ -302,6 +302,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
     # on reload() so direct nested reloads observe ancestor policy changes,
     # matching a root reload().
     _parent_section_chain: "tuple[type[DotEnvConfig], ...]" = ()
+    # Whether the field this instance was loaded for is declared
+    # `Field(sensitive=True)`. Set by the load that populated the instance,
+    # monotonic (a nested mount can add sensitivity but never remove it), and
+    # copied with the rest of the instance state by reload(), with_overrides(),
+    # and pickle. An instance extracted from a sensitive mount (`app.creds`) or
+    # grafted onto another config keeps masking that mount's values on repr(),
+    # iter_sensitive_values(), reload(), and with_overrides().
+    _inherited_sensitive: bool = False
     # Bare annotation only — no assignment. An actual `= None` here would
     # place a real entry in DotEnvConfig.__dict__, making has_cached() treat
     # the base class as already-cached and letting reset_cached() delete the
@@ -946,6 +954,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 parent_policies=parent_policies,
                 parent_section_chain=self._parent_section_chain,
                 overrides=applied_overrides,
+                inherited_sensitive=self._inherited_sensitive,
                 path_base_dir=params.env_dir,
             )
             # Loading, validation, and post_load() all ran against the staging
@@ -1186,6 +1195,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 errors=errors,
                 expected_children=expected_children,
                 is_root=True,
+                inherited_sensitive=clone._inherited_sensitive,
                 path_base_dir=None if recorded_params is None else recorded_params.env_dir,
             )
             # The single boundary for every collected failure: one error keeps
@@ -2226,10 +2236,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 # A sensitive value that masks itself (SecretStr/BaseDsn) keeps
                 # its own precise repr. A value that would render verbatim is
                 # replaced by the plain mask string, never a SecretStr, so the
-                # repr does not lie about the field's runtime type.
+                # repr does not lie about the field's runtime type. An instance
+                # extracted from a sensitive mount masks every field for the
+                # same reason.
                 if (
                     value is not None
-                    and _is_sensitive_field(field_info, field_type)
+                    and (self._inherited_sensitive or _is_sensitive_field(field_info, field_type))
                     and not is_sensitive_value(value)
                 ):
                     field_strs.append(f"{field_name}='{SENSITIVE_MASK}'")
@@ -2270,8 +2282,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Each `FieldSpec` describes one leaf field `load()` would read: every env
         var name it resolves (the owning section's `env_prefix` plus the field
         name, or its absolute aliases in priority order), its dotted Python
-        path, its declared type, its `FieldInfo`, and its owning section. The
-        root class's `env_selector_var` is not a field and is never yielded.
+        path, its declared type, a resolved copy of its `FieldInfo` whose
+        `sensitive` flag reflects any enclosing sensitive mount, and its owning
+        section. The root class's `env_selector_var` is not a field and is never
+        yielded.
 
         Args:
             recursive: Whether to descend into nested `DotEnvConfig` sections
@@ -2406,6 +2420,12 @@ class DotEnvConfig(metaclass=ConfigMeta):
         skipped. Only declared fields are inspected, never `post_load()`-computed
         attributes.
 
+        A section instance extracted from a `Field(sensitive=True)` mount
+        (`app.creds`) keeps that mount's secrecy, so calling this on the
+        section itself yields its own values, and a section grafted under a
+        non-sensitive field of another config (`other.creds = app.creds`) still
+        contributes them to that config's walk.
+
         !!! warning "The yielded values are plaintext"
             Feed them straight into your scrubber and never log, persist, or
             embed them in error messages. Scrubber ordering and length policy
@@ -2459,19 +2479,36 @@ class DotEnvConfig(metaclass=ConfigMeta):
     ) -> Iterator[str]:
         """Run the sensitive-value walk behind the eager `iter_sensitive_values()` check."""
         seen: set[str] = set()
-        for spec in type(self).iter_fields(recursive=recursive):
+        # An instance extracted from a sensitive mount resolves its own leaves
+        # as sensitive, exactly as the mount's schema walk does for the root.
+        specs: Iterator[FieldSpec] = leaf_fields(
+            type(self),
+            recursive=recursive,
+            include_nested_sections=False,
+            inherited_sensitive=self._inherited_sensitive,
+        )
+        for spec in specs:
             # A bare instance, or a partially populated one, has no attribute
             # for a field (or for an intermediate section): `getattr` defaults
             # to None and the `None` check below skips that leaf.
+            in_sensitive_field = spec.field_info.sensitive
             value: object = self
             for attribute in spec.field_path:
                 value = getattr(value, attribute, None)
+                # A grafted section keeps the sensitivity of the mount it was
+                # extracted from, even when this config mounts it publicly.
+                if (
+                    not in_sensitive_field
+                    and isinstance(value, DotEnvConfig)
+                    and value._inherited_sensitive
+                ):
+                    in_sensitive_field = True
             if value is None:
                 continue
             for secret in iter_secret_strings(
                 value,
                 spec.field_type,
-                in_sensitive_field=spec.field_info.sensitive,
+                in_sensitive_field=in_sensitive_field,
                 include_dsn_credentials=include_dsn_credentials,
             ):
                 if secret not in seen:

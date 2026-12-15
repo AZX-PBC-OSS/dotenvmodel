@@ -28,7 +28,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Union, get_args, get_origin
 
-from dotenvmodel._schema import FieldSpec, resolve_nested_section
+from dotenvmodel._schema import FieldSpec, _explicitly_sensitive_env_vars
 from dotenvmodel._typing import (
     _is_runtime_json,
     is_optional_type,
@@ -45,7 +45,6 @@ from dotenvmodel.describe.formatters import (
 )
 from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.exceptions import TypeAliasResolutionError
-from dotenvmodel.loading import get_field_env_var_names
 from dotenvmodel.validation import _matches_choice, _unwrap_secret
 
 if TYPE_CHECKING:
@@ -225,40 +224,6 @@ class _EnvExampleBlock:
     fields: list[_ReconciledField]
 
 
-def _explicitly_sensitive_env_vars(
-    config_classes: Sequence[type[DotEnvConfig]], *, recursive: bool
-) -> frozenset[str]:
-    """Primary variables whose explicit sensitivity must cover alias failures.
-
-    Reconciliation normally tightens presentation after extraction. An
-    unresolvable alias fails during extraction, before that tightening can
-    happen, so discover the same explicit flags while tolerating field-alias
-    expansion failures. Unresolvable section aliases simply do not lead
-    anywhere in this tolerant walk; the real schema walk still owns their
-    diagnostic.
-    """
-    sensitive: set[str] = set()
-    seen: set[type[DotEnvConfig]] = set()
-
-    def visit(config_cls: type[DotEnvConfig]) -> None:
-        if config_cls in seen:
-            return
-        seen.add(config_cls)
-        for field_name, (field_type, field_info) in config_cls._fields.items():
-            if field_info.sensitive:
-                sensitive.add(
-                    get_field_env_var_names(field_name, field_info, config_cls.env_prefix)[0]
-                )
-            if recursive:
-                section = resolve_nested_section(field_type)
-                if section is not None:
-                    visit(section[0])
-
-    for config_cls in config_classes:
-        visit(config_cls)
-    return frozenset(sensitive)
-
-
 def render_env_example(
     config_classes: Sequence[type[DotEnvConfig]],
     *,
@@ -386,7 +351,8 @@ def _reconcile(
             # hook-chain constraint comparison, not a second default conflict.
             and not any(leaf.spec.field_info.before_validators for leaf in leaves)
         )
-        # Only the declared flag tightens the presentation. Type-derived
+        # Only the resolved sensitive flag (declared or inherited from an
+        # enclosing section) tightens the presentation. Type-derived
         # sensitivity already applies equally to every declaration of a shared
         # env var, and forcing the flag would replace the established redacted
         # DSN/SecretStr render.

@@ -2086,6 +2086,55 @@ class TestSensitiveDiagnostics:
 
         assert empty_info.value.errors == []
 
+    @pytest.mark.parametrize("method_name", ["load_field", "load_field_with_source"])
+    def test_nested_sensitive_section_masks_every_leaf_failure(self, method_name: str) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "LFNS_CREDS_"
+            port: int = Field(default=1)
+            limit: int = Field(default=100, ge=10)
+            token: str = Field(default="hunter2-rejected")
+
+            @field_validator("token")
+            def reject(self, value: str, ctx: ValidatorContext) -> str:
+                raise ValueError(f"rejected {value}")
+
+        class App(DotEnvConfig):
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+            public_creds: Creds = Field(default_factory=Creds)
+
+        load = getattr(App, method_name)
+        for field_name, environ, error_type in [
+            ("creds.port", {"LFNS_CREDS_PORT": "hunter2-coercion"}, TypeCoercionError),
+            ("creds.limit", {"LFNS_CREDS_LIMIT": "5"}, ConstraintViolationError),
+            ("creds.token", {}, ConstraintViolationError),
+        ]:
+            with pytest.raises(error_type) as exc_info:
+                load(field_name, read_dotfiles=False, environ=environ)
+
+            assert exc_info.value.value == "**********"
+            assert exc_info.value.__cause__ is None
+            assert exc_info.value.__context__ is None
+            assert_secret_absent_from_chain(exc_info.value, "hunter2-coercion", "hunter2-rejected")
+
+        # The same section mounted publicly stays diagnosable.
+        with pytest.raises(TypeCoercionError) as exc_info:
+            load(
+                "public_creds.port",
+                read_dotfiles=False,
+                environ={"LFNS_CREDS_PORT": "hunter2-public"},
+            )
+        assert "hunter2-public" in str(exc_info.value)
+
+        # Loading the shared section directly remains equally diagnosable.
+        standalone_load = getattr(Creds, method_name)
+        with pytest.raises(TypeCoercionError) as exc_info:
+            standalone_load(
+                "port",
+                read_dotfiles=False,
+                environ={"LFNS_CREDS_PORT": "hunter2-standalone"},
+            )
+        assert "hunter2-standalone" in str(exc_info.value)
+
 
 class TestAssembledLeafParity:
     """`load_field()` matches `load()` for every leaf of one assembled schema.

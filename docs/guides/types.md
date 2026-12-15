@@ -1133,17 +1133,37 @@ Serialization depends on the mode:
   any field declared `Field(sensitive=True)`, and a field type the canonical
   sensitivity check flags as holding a secret (a collection such as
   `list[SecretStr]`, or a secret-bearing `Enum`), replacing the whole value
-  with `**********`. A scalar DSN is serialized as its raw connection string
-  (not its `repr`-redacted form), so it round-trips through
-  `model_validate_json`. Declare `Field(sensitive=True)` on a DSN field to mask
-  it instead.
+  with `**********`. A nested section declared `Field(sensitive=True)` is
+  replaced as one whole value, so its fields never appear individually. A
+  scalar DSN is serialized as its raw connection string (not its
+  `repr`-redacted form), so it round-trips through `model_validate_json`.
+  Declare `Field(sensitive=True)` on a DSN field to mask it instead.
 - `model_json_schema()` reports
   `{"type": "string", "format": "password", "writeOnly": true}` for
   `SecretStr` and `{"type": "string", "format": "uri"}` for DSNs. A config
   is an object with `additionalProperties: false` whose properties mirror its
-  fields: validation mode lists required fields and sections in `required`,
-  while serialization mode describes the dumped field types (including string
-  masks for whole-value sensitive fields) with every declared field present.
+  fields: validation mode lists required fields and sections in `required` and
+  omits `Literal` and `Enum` member values from the declared leaf annotations
+  of a nested section marked `Field(sensitive=True)` (including inside unions,
+  `Annotated`, and generic collections; external nested Pydantic `BaseModel`
+  schemas referenced by a leaf are not rewritten), while serialization mode
+  describes the dumped field types (including string masks for whole-value
+  sensitive fields) with every declared field present.
+
+Any section instance loaded inside a `Field(sensitive=True)` mount, including
+deeper nested child sections, carries that inherited sensitivity after it is
+extracted. Serializing that instance on its own (for example through a host
+model holding `app.creds` or `TypeAdapter(Creds).dump_json(app.creds)`) or
+grafting it onto a non-sensitive field of another config fails closed in JSON
+mode with a `pydantic_core.PydanticSerializationError` (a `ValueError`
+subclass) whose message names the class and no value. A config holding a
+grafted sensitive child on a non-sensitive field has no JSON form: dump it in
+Python mode (`model_dump(mode="python")`), serialize the original
+declared-sensitive root config where applicable, or declare the receiving
+field `Field(sensitive=True)` so JSON mode masks that field as a whole.
+`model_dump(mode="python")` keeps returning live values, and the same section
+class loaded on its own or mounted publicly elsewhere serializes to a JSON
+object as usual.
 
 A `DotEnvModelError` raised while loading the config becomes a
 `pydantic.ValidationError` with a mapping-oriented, already-redacted

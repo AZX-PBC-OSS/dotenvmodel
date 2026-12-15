@@ -11,8 +11,19 @@ plaintext secrets it holds through `iter_sensitive_values()`. Pass
 
 `describe_fields()` returns the formatted, redacted `FieldDescription` rows
 `describe()` renders for the same options; `iter_fields()` returns raw typed
-`FieldSpec` leaves with the full `FieldInfo` for tooling that needs the
-declaration itself.
+`FieldSpec` leaves carrying a resolved `FieldInfo` snapshot (with section
+policies and any enclosing sensitive mount applied) for tooling that needs the
+structured field metadata.
+
+Sensitivity declared on a nested section container applies to every leaf below
+it. A leaf inside a `Field(sensitive=True)` section masks its value on load,
+reload, and override errors, in `repr()`, and on the schema surfaces above, at
+any depth. Its plaintext is included in `iter_sensitive_values()` for log
+scrubbing. A section instance extracted from such a mount (`config.creds`)
+keeps that sensitivity: it masks its own `repr()`, yields its own secrets, and
+carries the sensitivity through `reload()` and `with_overrides()`, including
+after it is assigned under a non-sensitive field of another config. The same
+section class mounted publicly elsewhere, or used on its own, stays unmasked.
 
 Each instance also reports its load state through the read-only `is_loaded`
 boolean, its leaf-local `field_sources` mapping (each direct field's

@@ -44,6 +44,7 @@ only under ``TYPE_CHECKING`` for the same reason.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import os
@@ -80,11 +81,15 @@ from dotenvmodel._overrides import (
 from dotenvmodel._schema import (
     ConfigEnvSchema,
     SectionPolicies,
+    _reject_cycle,
     leaf_fields,
     resolve_nested_section,
     resolve_section_policies,
 )
-from dotenvmodel._staging import _bound_field_value
+from dotenvmodel._staging import (
+    _bound_field_value,
+    _clone_sensitive_section_tree,
+)
 from dotenvmodel._typing import (
     is_optional_type,
     resolve_type_aliases,
@@ -311,6 +316,14 @@ def _reject_invalid_declaration(
     if field_name not in cls._deferred_declaration_fields:
         return
     declared_type, declared_info = cls._fields[field_name]
+    if field_info.sensitive and not declared_info.sensitive:
+        # The guards render declared option values (a `starts_with` prefix, a
+        # `Literal` member of a union's scalar arm). On a leaf inside a
+        # sensitive section those are secret, so judge a sensitive copy while
+        # preserving every declared option, including a tri-state `finite=None`
+        # that only an explicit override may resolve.
+        declared_info = copy.copy(declared_info)
+        declared_info.sensitive = True
     try:
         _reject_deferred_declaration(cls.__name__, field_name, declared_type, declared_info)
     except (TypeError, ValueError) as exc:
@@ -371,6 +384,7 @@ def _optional_section_is_active(
     override: bool,
     read_environ: bool,
     parent_policies: SectionPolicies,
+    inherited_sensitive: bool = False,
 ) -> bool:
     """Whether an optional nested section has any value of its own to load.
 
@@ -397,6 +411,10 @@ def _optional_section_is_active(
         read_environ: Whether the process environment is a value source.
         parent_policies: The enclosing section's resolved policies, inherited
             by leaves exactly as they are during the actual nested load.
+        inherited_sensitive: Whether the mount being activated is declared
+            `sensitive=True`. The activation checks judge each leaf's
+            declaration, and a sensitive mount must keep their diagnostics
+            masked even though the section itself stays inactive.
 
     Returns:
         True when at least one leaf has a non-inactive winning value.
@@ -410,7 +428,9 @@ def _optional_section_is_active(
             that the declaration guards reject, even when the section would
             otherwise stay inactive.
     """
-    for leaf in leaf_fields(section_cls, parent_policies=parent_policies):
+    for leaf in leaf_fields(
+        section_cls, parent_policies=parent_policies, inherited_sensitive=inherited_sensitive
+    ):
         if env_source is not None:
             raw_value = _dict_field_value(env_source, leaf.env_vars, leaf.field_name).raw_value
         else:
@@ -436,7 +456,9 @@ def _optional_section_is_active(
     # Leaves were already checked above, but nested section container fields
     # inside an inactive section are not yielded by `leaf_fields()`; check them
     # here so an inactive section cannot hide a deferred section declaration.
-    _check_deactivated_section_declarations(section_cls, parent_policies=parent_policies)
+    _check_deactivated_section_declarations(
+        section_cls, parent_policies=parent_policies, inherited_sensitive=inherited_sensitive
+    )
     return False
 
 
@@ -1105,11 +1127,7 @@ def _process_field(
     if section is not None:
         section_cls, optional = section
         if section_cls in section_ancestors:
-            chain = " -> ".join(cls.__name__ for cls in (*section_ancestors, section_cls))
-            raise ValueError(
-                f"cyclic nested configuration: {chain}; a DotEnvConfig class "
-                "cannot contain itself directly or indirectly"
-            )
+            _reject_cycle(section_ancestors, section_cls)
 
         def _load_section(
             *, empty: bool = False, existing: DotEnvConfig | None = None
@@ -1137,6 +1155,7 @@ def _process_field(
                 parent_section_chain=(*parent_section_chain, type(instance)),
                 section_ancestors=(*section_ancestors, type(nested)),
                 overrides=None if empty else nested_overrides,
+                inherited_sensitive=field_info.sensitive,
                 path_base_dir=path_base_dir,
             )
             return _ProcessedField(nested, None)
@@ -1154,6 +1173,7 @@ def _process_field(
                     override=override,
                     read_environ=read_environ,
                     parent_policies=section_policies,
+                    inherited_sensitive=field_info.sensitive,
                 )
             except TypeAliasResolutionError:
                 # The normal nested load resolves the same annotation through
@@ -1172,7 +1192,13 @@ def _process_field(
             # env var is never read, and sibling leaves are NOT fallback
             # aliases for one another, so craft a section-specific hint
             # distinguishing required leaves from activation leaves.
-            leaves = tuple(leaf_fields(section_cls))
+            leaves = tuple(
+                leaf_fields(
+                    section_cls,
+                    parent_policies=section_policies,
+                    inherited_sensitive=field_info.sensitive,
+                )
+            )
             leaf_env_vars = tuple(name for leaf in leaves for name in leaf.env_vars)
             required_leaf_vars = tuple(leaf.env_var for leaf in leaves if leaf.required)
             if required_leaf_vars:
@@ -1204,6 +1230,20 @@ def _process_field(
                 hint=section_hint,
             )
 
+        if (
+            field_info.sensitive
+            and field_info.default_factory is None
+            and isinstance(field_info.default, section_cls)
+        ):
+            # Clone a literal sensitive section default directly into a
+            # schema-only owned copy instead of letting `FieldInfo.get_default()`
+            # run `smart_deepcopy()` on custom resource wrappers outside the
+            # schema.
+            value = _clone_sensitive_section_tree(field_info.default)
+            if _is_unloaded_section_instance(value, section_cls):
+                return _load_section(empty=True, existing=value)
+            return _ProcessedField(value, None)
+
         value, _template = _resolve_default_value(
             field_name,
             field_type,
@@ -1216,12 +1256,27 @@ def _process_field(
             path_base_dir=path_base_dir,
         )
         if _is_unloaded_section_instance(value, section_cls):
-            # `default_factory=Section` (or any factory that merely
-            # constructs the class) means "build the section from its own
-            # defaults". An empty in-memory load populates exactly those
-            # defaults, without letting the blank external values that kept
-            # the section inactive overwrite them.
+            # An empty in-memory load populates a bare section from its own
+            # defaults without letting the blank external values that kept the
+            # section inactive overwrite them. On a sensitive mount, bare class
+            # factories (`default_factory=Section` or a subclass) hydrate the
+            # fresh instance directly; any other `default=` literal (handled
+            # above) or custom `default_factory=` callable produces a
+            # schema-only owned copy first.
+            if not field_info.sensitive or (
+                isinstance(field_info.default_factory, type)
+                and issubclass(field_info.default_factory, section_cls)
+            ):
+                return _load_section(empty=True, existing=value)
+            value = _clone_sensitive_section_tree(value)
             return _load_section(empty=True, existing=value)
+        if field_info.sensitive and isinstance(value, section_cls):
+            # A custom `default_factory` may hand back an instance this mount
+            # does not own (a module-level singleton, or one a public sibling
+            # mounts too). Mark sensitivity on a schema-only owned copy so the
+            # shared instance and every other holder keep their own visibility
+            # and resource ownership.
+            value = _clone_sensitive_section_tree(value)
         return _ProcessedField(value, None)
 
     # Missing-field errors always direct the caller to the primary name,
@@ -1537,16 +1592,20 @@ def _check_deactivated_section_declarations(
     section_cls: type[DotEnvConfig],
     *,
     parent_policies: SectionPolicies,
-    _seen: set[type[DotEnvConfig]] | None = None,
+    inherited_sensitive: bool = False,
+    _seen: set[tuple[type[DotEnvConfig], bool]] | None = None,
 ) -> None:
     """Check declarations hidden by an explicitly deactivated optional section.
 
     Clearing a section needs no leaf values, but it must not hide a deferred
     declaration that the ordinary inactive-section path rejects. Each field
     expands its own aliases independently so one still-unresolvable annotation
-    skips only itself rather than aborting sibling or nested checks.
+    skips only itself rather than aborting sibling or nested checks. The visited
+    set is keyed by section class and sensitivity, so a class mounted twice is
+    judged once per visibility, keeping the walk finite through a cycle.
     """
-    seen = {section_cls} if _seen is None else _seen
+    state = (section_cls, inherited_sensitive)
+    seen = {state} if _seen is None else _seen
     policies = resolve_section_policies(section_cls, parent_policies)
     prefix = section_cls.env_prefix
     for field_name, (field_type, field_info) in section_cls._fields.items():
@@ -1558,6 +1617,7 @@ def _check_deactivated_section_declarations(
             url_unquote=policies.url_unquote_secrets,
             interpolate=policies.interpolate_values,
             allow_non_finite=policies.allow_non_finite,
+            inherited_sensitive=inherited_sensitive,
         )
         env_var_name = get_field_env_var_names(field_name, resolved_info, prefix)[0]
         _reject_invalid_declaration(
@@ -1569,13 +1629,16 @@ def _check_deactivated_section_declarations(
             env_var_name,
         )
         section = resolve_nested_section(resolved_type)
-        if section is not None and section[0] not in seen:
-            seen.add(section[0])
-            _check_deactivated_section_declarations(
-                section[0],
-                parent_policies=policies,
-                _seen=seen,
-            )
+        if section is not None:
+            section_state = (section[0], resolved_info.sensitive)
+            if section_state not in seen:
+                seen.add(section_state)
+                _check_deactivated_section_declarations(
+                    section[0],
+                    parent_policies=policies,
+                    inherited_sensitive=resolved_info.sensitive,
+                    _seen=seen,
+                )
 
 
 def _process_overridden_field(
@@ -1634,7 +1697,11 @@ def _process_overridden_field(
             _reject_invalid_declaration(
                 type(instance), field_name, resolved_field_type, None, field_info, env_var_name
             )
-            _check_deactivated_section_declarations(section[0], parent_policies=section_policies)
+            _check_deactivated_section_declarations(
+                section[0],
+                parent_policies=section_policies,
+                inherited_sensitive=field_info.sensitive,
+            )
             return _ProcessedField(None, None)
         # The value is a mapping: load()/reload() validate the whole tree
         # before any dotfile is read (`validated_overrides()`), and a
@@ -1676,6 +1743,43 @@ def _process_overridden_field(
     )
 
 
+def _propagate_loaded_section_sensitivity(
+    instance: DotEnvConfig,
+    *,
+    inherited_sensitive: bool,
+    _seen: set[tuple[int, bool]] | None = None,
+) -> None:
+    """Reapply mount provenance after hooks replace or graft nested sections.
+
+    ``post_load()`` may replace a section with an independently loaded instance.
+    That instance carries its own mount's provenance, not the destination's, so
+    the completed tree needs one monotonic pass before it becomes observable.
+    Public intermediate sections must be walked too: a root hook can replace a
+    sensitive mount below them. Visits are keyed by effective sensitivity as
+    well as identity so a shared instance first seen publicly is revisited when
+    a sensitive mount reaches it later.
+    """
+    seen = set() if _seen is None else _seen
+    effective_sensitive = inherited_sensitive or instance._inherited_sensitive
+    state = (id(instance), effective_sensitive)
+    if state in seen:
+        return
+    seen.add(state)
+    instance._inherited_sensitive = effective_sensitive
+    for field_name, (field_type, field_info) in type(instance)._fields.items():
+        section = resolve_nested_section(field_type)
+        if section is None:
+            continue
+        child = _bound_field_value(instance, field_name)
+        if not isinstance(child, section[0]):
+            continue
+        _propagate_loaded_section_sensitivity(
+            child,
+            inherited_sensitive=effective_sensitive or field_info.sensitive,
+            _seen=seen,
+        )
+
+
 def _load_fields(
     instance: DotEnvConfig,
     env_source: Mapping[str, str] | None,
@@ -1690,6 +1794,7 @@ def _load_fields(
     parent_section_chain: tuple[type[DotEnvConfig], ...] = (),
     section_ancestors: tuple[type[DotEnvConfig], ...] | None = None,
     overrides: Mapping[str, object] | None = None,
+    inherited_sensitive: bool = False,
     path_base_dir: Path | None,
 ) -> None:
     """Process all fields from the given source, setting attributes on *instance*.
@@ -1745,6 +1850,10 @@ def _load_fields(
             field names; a nested section's entry is a mapping forwarded to
             that section. Already validated by `load()` / `reload()` before
             any dotfile I/O, so an invalid tree never reaches here.
+        inherited_sensitive: Whether the mount that loads this section is
+            declared `sensitive=True`. Recorded on the instance and resolved
+            into every field, so nested loads, leaf error masking, and direct
+            operations on the section all inherit it monotonically.
         path_base_dir: The load's resolved ``env_dir``, threaded to every
             field so ``resolve_relative_to="env_dir"`` anchors relative
             ``Path`` values there. None keeps the working directory as the
@@ -1760,6 +1869,7 @@ def _load_fields(
     prefix = cls.env_prefix
     policies = resolve_section_policies(cls, parent_policies)
     instance._parent_section_chain = parent_section_chain
+    instance._inherited_sensitive = inherited_sensitive
     errors: list[ValidationError] = []
     field_sources: dict[str, FieldSource] = {}
     field_env_vars: dict[str, str | None] = {}
@@ -1783,6 +1893,7 @@ def _load_fields(
             url_unquote=policies.url_unquote_secrets,
             interpolate=policies.interpolate_values,
             allow_non_finite=policies.allow_non_finite,
+            inherited_sensitive=inherited_sensitive,
         )
         env_var_names = get_field_env_var_names(field_name, resolved_info, prefix)
 
@@ -1875,6 +1986,7 @@ def _load_fields(
     instance._read_environ = read_environ
     instance._loaded = True
     _raise_collected(instance.post_load())
+    _propagate_loaded_section_sensitivity(instance, inherited_sensitive=inherited_sensitive)
 
 
 def _resolve_nested_override_target(
@@ -2006,6 +2118,7 @@ def _apply_overrides(
     errors: list[ValidationError],
     expected_children: Mapping[tuple[int, str], DotEnvConfig],
     is_root: bool = False,
+    inherited_sensitive: bool = False,
     path_base_dir: Path | None,
     _path_prefix: str = "",
 ) -> bool:
@@ -2043,6 +2156,11 @@ def _apply_overrides(
             on. The root runs `post_load()` even when no override changed
             anything, which is what `with_overrides({})` guarantees; a nested
             section runs it only when its subtree changed.
+        inherited_sensitive: Whether this section is mounted under a
+            `sensitive=True` edge, either on the source config or on the
+            instance being descended into. Overridden leaves resolve with the
+            effective sensitivity, and a section activated or descended into
+            keeps it monotonically.
         path_base_dir: The source load's resolved ``env_dir`` (None for a
             dict-loaded instance), threaded to every adopted leaf, to each
             activated optional section, and to the nested recursion so
@@ -2078,6 +2196,7 @@ def _apply_overrides(
             url_unquote=policies.url_unquote_secrets,
             interpolate=policies.interpolate_values,
             allow_non_finite=policies.allow_non_finite,
+            inherited_sensitive=inherited_sensitive,
         )
         env_var_name = get_field_env_var_names(key, resolved_info, cls.env_prefix)[0]
         # dotenv_layer=None and override=False: this copy reads no files, so
@@ -2123,12 +2242,15 @@ def _apply_overrides(
         if section is None:  # pragma: no cover - invariant guaranteed by partitioning
             continue
         child_cls, optional = section
+        edge_sensitive = inherited_sensitive or fields[key][1].sensitive
         if child_overrides is None:
             # Partitioning permits None only for an optional nested section.
             # This copy path does not go through `_process_overridden_field`,
             # so run the same declaration scan before clearing the section.
             try:
-                _check_deactivated_section_declarations(child_cls, parent_policies=policies)
+                _check_deactivated_section_declarations(
+                    child_cls, parent_policies=policies, inherited_sensitive=edge_sensitive
+                )
             except ValidationError as err:
                 errors.append(err)
             except MultipleValidationErrors as err:
@@ -2169,6 +2291,7 @@ def _apply_overrides(
                     parent_section_chain=(*instance._parent_section_chain, cls),
                     section_ancestors=(*instance._parent_section_chain, cls, child_cls),
                     overrides=child_overrides,
+                    inherited_sensitive=edge_sensitive,
                     path_base_dir=path_base_dir,
                 )
             except ValidationError as err:
@@ -2179,6 +2302,11 @@ def _apply_overrides(
                 setattr(instance, key, activated)
                 changed = True
             continue
+        # A grafted section may already carry the sensitivity of the mount it
+        # was extracted from, so the two combine monotonically; the clone is
+        # already this call's own copy.
+        child_sensitive = edge_sensitive or loaded_child._inherited_sensitive
+        loaded_child._inherited_sensitive = child_sensitive
         if _apply_overrides(
             loaded_child,
             child_overrides,
@@ -2187,6 +2315,7 @@ def _apply_overrides(
             parent_policies=policies,
             errors=errors,
             expected_children=expected_children,
+            inherited_sensitive=child_sensitive,
             path_base_dir=path_base_dir,
             _path_prefix=f"{section_path}.",
         ):
@@ -2221,5 +2350,9 @@ def _apply_overrides(
         else:
             if hook_errors:
                 errors.extend(hook_errors)
+            else:
+                _propagate_loaded_section_sensitivity(
+                    instance, inherited_sensitive=inherited_sensitive
+                )
 
     return changed

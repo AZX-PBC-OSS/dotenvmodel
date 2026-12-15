@@ -238,10 +238,20 @@ def assert_secret_absent_from_chain(error: BaseException, *needles: str) -> None
             pending.extend(current.exceptions)
 
 
-# A generated value line, e.g. ``# TTL=PT30M``. Matches nothing else the dotenv
-# renderer emits: description, ``# Type:``, and ``# Example:`` lines carry no
-# uppercase environment variable directly followed by ``=``.
-_GENERATED_VALUE_LINE = re.compile(r"^# (?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
+# A generated value line, e.g. ``# TTL=PT30M`` or active ``API_KEY=``. Matches
+# nothing else the dotenv renderer emits: description, ``# Type:``, and
+# ``# Example:`` lines carry no uppercase environment variable directly followed
+# by ``=``.
+_GENERATED_VALUE_LINE = re.compile(r"^(?:# )?(?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)$")
+
+
+def generated_keys(example: str) -> set[str]:
+    """Return the environment variable names published as value lines in *example*."""
+    return {
+        match["key"]
+        for match in map(_GENERATED_VALUE_LINE.fullmatch, example.splitlines())
+        if match is not None
+    }
 
 
 def generated_value(example: str, env_var: str) -> str:

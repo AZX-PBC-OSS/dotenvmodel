@@ -307,11 +307,20 @@ print(config.api_key.get_secret_value())  # 'actual-secret-key'
 
 **Sensitive plain fields (`Field(sensitive=True)`)**
 ```python
+class Credentials(DotEnvConfig):
+    token: str = Field(min_length=32)
+
+
 class Config(DotEnvConfig):
     webhook_secret: str = Field(sensitive=True, min_length=32)
     # Errors, repr(config), describe(), and .env.example mask the value;
     # config.webhook_secret stays a plain str at runtime.
+
+    creds: Credentials = Field(default_factory=Credentials, sensitive=True)
+    # Sensitive nested sections propagate sensitive=True down to every leaf.
 ```
+
+Setting `Field(sensitive=True)` on a nested `DotEnvConfig` section marks every leaf below it across errors, `repr()`, `iter_fields()`, `iter_sensitive_values()`, `describe()`, and `.env.example`, while keeping public mounts of the same section class unmasked. An extracted child (`config.creds`) retains that inherited sensitivity on `repr()`, `iter_sensitive_values()`, `reload()`, and `with_overrides()`, inactive optional sensitive defaults return owned schema copies without mutating shared instances, and Pydantic JSON serialization fails closed if an extracted or grafted sensitive child is dumped outside a `sensitive=True` field. See [Nested Sections](docs/guides/fields.md#nested-sections) and [Pydantic v2 Integration](docs/guides/types.md#pydantic-v2-integration).
 
 The flag is a display and error-path guarantee only: `dict()`, `post_load()` values, and traceback frame locals still hold the plaintext. See [SECURITY.md](SECURITY.md).
 
@@ -712,7 +721,7 @@ Semantics to know:
 - The load's resolved parameters are readable inside the hook: `self.loaded_with()` returns the `LoadParams` of the load in progress for a root config and for every nested section, on `load()` and on the new record during `reload()`. It raises `RuntimeError` for an instance built by `load_from_dict()`.
 - If the hook both mutates and returns errors, the load still fails and every staged mutation vanishes — on `load()`/`load_from_dict()` with the half-built instance, and on `reload()` with the staging clone. In-place mutation of an already-shared object (a mutable custom attribute, a slot value, a `default_factory` returning a shared object) is not rolled back; see the [reload atomicity note](docs/guides/loading.md#reloading-configuration).
 
-> **Warning — keep secrets out of `post_load()` errors.** The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN types, collections holding them, and `Field(sensitive=True)` fields, but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
+> **Warning — keep secrets out of `post_load()` errors.** The library applies sensitive-field redaction to per-field load errors for `SecretStr`/DSN types, collections holding them, and `Field(sensitive=True)` fields (including leaves inside a `Field(sensitive=True)` nested section), but `post_load()` is outside that guarantee. Never embed secret values in a returned error's `value` or `error_msg`, or in exceptions raised from the hook; those propagate unmasked.
 
 The pattern follows pydantic's `model_validator(mode="after")` (run after all fields validate; mutate and return `self`) and the zod/t3-env final-schema `.transform()` pattern (one post-hook that can both transform values and accumulate multiple issues).
 
@@ -1251,7 +1260,7 @@ generate_env_example([AppConfig, DatabaseConfig], output=".env.example", comment
 
 `AppConfig.generate_env_example()` keeps its single-class form and, with default formatting controls, matches `AppConfig.describe(output_format="dotenv")` whenever the class declares each primary variable once and no fallback-alias coupling annotations apply (duplicate primary declarations are merged and primary keys that double as another field's fallback alias receive a coupling note in the template, while `describe()` stays lossless and documents every declaration without reconciliation notes); shared options such as `recursive`, `line_ending`, `include_validators`, and `group_by_section` produce identical output. The generate entry point additionally accepts `include_descriptions` and `include_examples`.
 
-A primary environment variable declared in several places — two roots nesting the same section, two services that both declare `DATABASE_URL`, or two fields of one flattened config with colliding names — is written exactly once, at its first occurrence, so copying the template to `.env` produces no duplicate keys and a `default_factory` reached through the same shared or inherited declaration runs once. Compatible declarations merge: any `Field(sensitive=True)` declaration masks the retained entry's default, choices, and `Enum`/`Literal` members; any required declaration makes the entry a required `VAR=` line presented from that declaration's type; and an `# Also used by: OtherConfig` comment names every other consumer that declares it — the config root when that declaration sits in another root's block, including a root deduplication pruned entirely, the nested section class when another section shares the same block, or `ClassName.field_name` when a distinct second field on the same class resolves to the same variable (a later declaration that forced requiredness shows as `Other (required)`). A name that is another entry's fallback alias stays a separate primary entry annotated with the primary it belongs to. Declarations that disagree on type, constraints, separator, fallback aliases, or a comparable non-secret default raise `ValueError` naming only the variable, the declaring classes or fields, and the differing dimensions, before any file is written. `describe_configs(..., output_format="dotenv")` stays lossless and documents every declaration.
+A primary environment variable declared in several places — two roots nesting the same section, two services that both declare `DATABASE_URL`, or two fields of one flattened config with colliding names — is written exactly once, at its first occurrence, so copying the template to `.env` produces no duplicate keys and a `default_factory` reached through the same shared or inherited declaration runs once. Compatible declarations merge: any `Field(sensitive=True)` declaration (including one inherited from an enclosing sensitive section) masks the retained entry's default, choices, and `Enum`/`Literal` members; any required declaration makes the entry a required `VAR=` line presented from that declaration's type; and an `# Also used by: OtherConfig` comment names every other consumer that declares it — the config root when that declaration sits in another root's block, including a root deduplication pruned entirely, the nested section class when another section shares the same block, or `ClassName.field_name` when a distinct second field on the same class resolves to the same variable (a later declaration that forced requiredness shows as `Other (required)`). A name that is another entry's fallback alias stays a separate primary entry annotated with the primary it belongs to. Declarations that disagree on type, constraints, separator, fallback aliases, or a comparable non-secret default raise `ValueError` naming only the variable, the declaring classes or fields, and the differing dimensions, before any file is written. `describe_configs(..., output_format="dotenv")` stays lossless and documents every declaration.
 
 ### Document Multiple Configurations
 
