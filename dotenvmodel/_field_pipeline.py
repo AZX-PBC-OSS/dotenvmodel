@@ -88,7 +88,6 @@ from dotenvmodel._schema import (
 )
 from dotenvmodel._staging import (
     _bound_field_value,
-    _clear_staging_instance,
     _clone_sensitive_section_tree,
 )
 from dotenvmodel._typing import (
@@ -983,7 +982,6 @@ def _process_field(
     parent_section_chain: tuple[type[DotEnvConfig], ...],
     section_ancestors: tuple[type[DotEnvConfig], ...],
     nested_overrides: Mapping[str, object] | None = None,
-    sensitive_clones: list[DotEnvConfig] | None = None,
     path_base_dir: Path | None,
 ) -> _ProcessedField:
     """
@@ -1047,9 +1045,6 @@ def _process_field(
             fields, forwarded to its `_load_fields()` call. Ignored for a
             leaf field, whose overrides `_load_fields()` has already
             adopted before calling this method.
-        sensitive_clones: Allocations owned by the enclosing load, cleared if
-            any part of that operation fails. None keeps cleanup local to this
-            field.
         path_base_dir: The load's resolved ``env_dir``, threaded to every
             coercion and typed-default finalization so a
             ``resolve_relative_to="env_dir"`` field anchors there, and
@@ -1161,7 +1156,6 @@ def _process_field(
                 section_ancestors=(*section_ancestors, type(nested)),
                 overrides=None if empty else nested_overrides,
                 inherited_sensitive=field_info.sensitive,
-                sensitive_clones=sensitive_clones,
                 path_base_dir=path_base_dir,
             )
             return _ProcessedField(nested, None)
@@ -1247,31 +1241,31 @@ def _process_field(
             interpolate=interpolate,
             path_base_dir=path_base_dir,
         )
-        new_sensitive_clones: list[DotEnvConfig] = []
-        try:
-            if field_info.sensitive and isinstance(value, section_cls):
-                # A `default` or `default_factory` may hand back an instance this
-                # mount does not own (a module-level singleton, or one a public
-                # sibling mounts too), and it is returned unloaded. Mark
-                # sensitivity on an owned clone so the shared instance and every
-                # other holder keep their own visibility.
-                value = _clone_sensitive_section_tree(value, new_sensitive_clones)
-                if sensitive_clones is not None:
-                    sensitive_clones.extend(new_sensitive_clones)
-            if _is_unloaded_section_instance(value, section_cls):
-                # `default_factory=Section` (or any factory that merely
-                # constructs the class) means "build the section from its own
-                # defaults". An empty in-memory load populates exactly those
-                # defaults, without letting the blank external values that kept
-                # the section inactive overwrite them.
+        if _is_unloaded_section_instance(value, section_cls):
+            # `default_factory=Section` (or any factory that merely
+            # constructs the class) means "build the section from its own
+            # defaults". An empty in-memory load populates exactly those
+            # defaults, without letting the blank external values that kept
+            # the section inactive overwrite them.
+            if (
+                not field_info.sensitive
+                or field_info.default_factory is None
+                or (
+                    isinstance(field_info.default_factory, type)
+                    and issubclass(field_info.default_factory, section_cls)
+                )
+            ):
                 return _load_section(empty=True, existing=value)
-        except BaseException:
-            # Sensitive clones shallowly borrow custom attributes from the
-            # factory's instance. Do not let a discarded clone's finalizer
-            # release resources the shared source still owns.
-            for clone in reversed(new_sensitive_clones):
-                _clear_staging_instance(clone)
-            raise
+            value = _clone_sensitive_section_tree(value)
+            return _load_section(empty=True, existing=value)
+        if field_info.sensitive and isinstance(value, section_cls):
+            # A `default` or `default_factory` may hand back an instance this
+            # mount does not own (a module-level singleton, or one a public
+            # sibling mounts too), and it is returned unloaded. Mark
+            # sensitivity on a schema-only owned copy so the shared instance
+            # and every other holder keep their own visibility and resource
+            # ownership.
+            value = _clone_sensitive_section_tree(value)
         return _ProcessedField(value, None)
 
     # Missing-field errors always direct the caller to the primary name,
@@ -1652,7 +1646,6 @@ def _process_overridden_field(
     section_policies: SectionPolicies,
     parent_section_chain: tuple[type[DotEnvConfig], ...],
     section_ancestors: tuple[type[DotEnvConfig], ...],
-    sensitive_clones: list[DotEnvConfig] | None,
     path_base_dir: Path | None,
 ) -> _ProcessedField:
     """Process one field whose value a layered load override supplies.
@@ -1672,7 +1665,6 @@ def _process_overridden_field(
         section_policies: The policies resolved for the owning section.
         parent_section_chain: Enclosing section classes, outermost first.
         section_ancestors: Classes on the active nested-section path.
-        sensitive_clones: Allocations owned by the enclosing load.
         path_base_dir: The load's resolved ``env_dir``, used by
             ``resolve_relative_to="env_dir"``.
 
@@ -1722,7 +1714,6 @@ def _process_overridden_field(
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
             nested_overrides=nested_overrides,
-            sensitive_clones=sensitive_clones,
             path_base_dir=path_base_dir,
         )
     return _process_override(
@@ -1793,7 +1784,6 @@ def _load_fields(
     section_ancestors: tuple[type[DotEnvConfig], ...] | None = None,
     overrides: Mapping[str, object] | None = None,
     inherited_sensitive: bool = False,
-    sensitive_clones: list[DotEnvConfig] | None = None,
     path_base_dir: Path | None,
 ) -> None:
     """Process all fields from the given source, setting attributes on *instance*.
@@ -1853,9 +1843,6 @@ def _load_fields(
             declared `sensitive=True`. Recorded on the instance and resolved
             into every field, so nested loads, leaf error masking, and direct
             operations on the section all inherit it monotonically.
-        sensitive_clones: Allocations owned by the whole load. The public
-            operation clears them on every failure, including a later sibling
-            or `post_load()` failure after this section has loaded.
         path_base_dir: The load's resolved ``env_dir``, threaded to every
             field so ``resolve_relative_to="env_dir"`` anchors relative
             ``Path`` values there. None keeps the working directory as the
@@ -1921,7 +1908,6 @@ def _load_fields(
                     section_policies=policies,
                     parent_section_chain=parent_section_chain,
                     section_ancestors=section_ancestors,
-                    sensitive_clones=sensitive_clones,
                     path_base_dir=path_base_dir,
                 )
             else:
@@ -1961,7 +1947,6 @@ def _load_fields(
                     section_policies=policies,
                     parent_section_chain=parent_section_chain,
                     section_ancestors=section_ancestors,
-                    sensitive_clones=sensitive_clones,
                     path_base_dir=path_base_dir,
                 )
             setattr(instance, field_name, processed.value)
@@ -2123,7 +2108,6 @@ def _apply_overrides(
     expected_children: Mapping[tuple[int, str], DotEnvConfig],
     is_root: bool = False,
     inherited_sensitive: bool = False,
-    sensitive_clones: list[DotEnvConfig] | None = None,
     path_base_dir: Path | None,
     _path_prefix: str = "",
 ) -> bool:
@@ -2166,8 +2150,6 @@ def _apply_overrides(
             instance being descended into. Overridden leaves resolve with the
             effective sensitivity, and a section activated or descended into
             keeps it monotonically.
-        sensitive_clones: Allocations owned by the enclosing override operation,
-            cleared with its other staged clones on failure.
         path_base_dir: The source load's resolved ``env_dir`` (None for a
             dict-loaded instance), threaded to every adopted leaf, to each
             activated optional section, and to the nested recursion so
@@ -2299,7 +2281,6 @@ def _apply_overrides(
                     section_ancestors=(*instance._parent_section_chain, cls, child_cls),
                     overrides=child_overrides,
                     inherited_sensitive=edge_sensitive,
-                    sensitive_clones=sensitive_clones,
                     path_base_dir=path_base_dir,
                 )
             except ValidationError as err:
@@ -2324,7 +2305,6 @@ def _apply_overrides(
             errors=errors,
             expected_children=expected_children,
             inherited_sensitive=child_sensitive,
-            sensitive_clones=sensitive_clones,
             path_base_dir=path_base_dir,
             _path_prefix=f"{section_path}.",
         ):

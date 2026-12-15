@@ -2904,7 +2904,12 @@ class TestAssembledNestedSensitiveInterop:
             assert isinstance(exc_info.value, ValueError)
             assert_secret_absent_from_chain(exc_info.value, "deploy-user", "tier-secret")
             _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
-            assert "SectionSecrets" in str(exc_info.value)
+            message = str(exc_info.value)
+            assert "SectionSecrets" in message
+            assert "inherited sensitive=True" in message
+            assert "through a field declared sensitive=True" in message
+            assert "Python mode" in message
+            assert "Serialize the enclosing root config" not in message
 
         # A section grafted under a non-sensitive field of another config fails
         # closed the same way, while a plain config still serializes its own
@@ -2918,6 +2923,10 @@ class TestAssembledNestedSensitiveInterop:
             grafted.model_dump_json()
         assert_secret_absent_from_chain(exc_info.value, "deploy-user", "tier-secret")
         _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
+        grafted_message = str(exc_info.value)
+        assert "SectionSecrets" in grafted_message
+        assert "through a field declared sensitive=True" in grafted_message
+        assert "Serialize the enclosing root config" not in grafted_message
 
         standalone = SectionSecrets.load_from_dict({})
         assert json.loads(TypeAdapter(SectionSecrets).dump_json(standalone)) == dict(

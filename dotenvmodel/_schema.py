@@ -811,17 +811,80 @@ def iter_section_classes(config_cls: type[DotEnvConfig]) -> Iterator[type[DotEnv
     yield from _walk_sections(config_cls, ancestors=(config_cls,), seen=set())
 
 
+def _explicitly_sensitive_env_vars(
+    config_classes: Sequence[type[DotEnvConfig]], *, recursive: bool
+) -> frozenset[str]:
+    """Primary variables whose explicit sensitivity must cover alias failures.
+
+    Reconciliation normally tightens presentation after extraction. An
+    unresolvable alias fails during extraction, before that tightening can
+    happen, so discover the same explicit flags while tolerating field-alias
+    expansion failures. Unresolvable section aliases simply do not lead
+    anywhere in this tolerant walk; the real schema walk still owns their
+    diagnostic.
+
+    Sensitivity is monotonic, so a section declared `sensitive=True` makes
+    every descendant leaf sensitive: in recursive mode this records those
+    leaves' own primary variables, never the section's non-existent container
+    variable. A class is memoized by the sensitivity it was reached under, so
+    mounting the same section both publicly and sensitively in one root or
+    across roots records both states regardless of declaration order.
+    """
+    sensitive: set[str] = set()
+    seen: set[tuple[type[DotEnvConfig], bool]] = set()
+
+    def visit(
+        config_cls: type[DotEnvConfig],
+        *,
+        inherited_sensitive: bool,
+        ancestors: tuple[type[DotEnvConfig], ...],
+    ) -> None:
+        if config_cls in ancestors or (config_cls, inherited_sensitive) in seen:
+            return
+        seen.add((config_cls, inherited_sensitive))
+        for field_name, (field_type, field_info) in config_cls._fields.items():
+            effective_sensitive = inherited_sensitive or field_info.sensitive
+            section = resolve_nested_section(field_type) if recursive else None
+            if section is not None:
+                visit(
+                    section[0],
+                    inherited_sensitive=effective_sensitive,
+                    ancestors=(*ancestors, config_cls),
+                )
+                continue
+            if effective_sensitive:
+                sensitive.add(
+                    get_field_env_var_names(field_name, field_info, config_cls.env_prefix)[0]
+                )
+
+    for config_cls in config_classes:
+        visit(config_cls, inherited_sensitive=False, ancestors=())
+    return frozenset(sensitive)
+
+
 def _resolve_schema_field_type(
     field_type: TypeForm[Any],
     field_info: FieldInfo,
     *,
+    config_cls: type[DotEnvConfig],
+    field_name: str,
+    root_cls: type[DotEnvConfig],
+    recursive: bool,
     reconciled_sensitive: bool = False,
 ) -> Any:
     """Expand a field annotation without exposing sensitive alias details."""
     try:
         return resolve_type_aliases(field_type)
     except TypeAliasResolutionError as exc:
-        if not (field_info.sensitive or reconciled_sensitive):
+        sensitive = field_info.sensitive or reconciled_sensitive
+        if not sensitive:
+            primary_env_var = get_field_env_var_names(
+                field_name, field_info, config_cls.env_prefix
+            )[0]
+            sensitive = primary_env_var in _explicitly_sensitive_env_vars(
+                (root_cls,), recursive=recursive
+            )
+        if not sensitive:
             raise
         _raise_without_context(
             TypeAliasResolutionError(
@@ -843,15 +906,22 @@ def _walk_sections(
 
     Section classes are yielded once each even when several fields reuse one
     (class-only *seen* deduplication). Type-alias resolution failures on a
-    path that already inherited `sensitive=True` are redacted like every other
-    schema walk, so walking the class list never echoes a secret.
+    path that inherits `sensitive=True` (including when a sibling mount later
+    in the same root declares the section sensitive) are redacted like every
+    other schema walk, so walking the class list never echoes a secret.
     """
     seen.add(config_cls)
     yield config_cls
-    for field_type, field_info in config_cls._fields.values():
+    for field_name, (field_type, field_info) in config_cls._fields.items():
         edge_sensitive = inherited_sensitive or field_info.sensitive
         resolved_type = _resolve_schema_field_type(
-            field_type, field_info, reconciled_sensitive=inherited_sensitive
+            field_type,
+            field_info,
+            config_cls=config_cls,
+            field_name=field_name,
+            root_cls=ancestors[0],
+            recursive=True,
+            reconciled_sensitive=inherited_sensitive,
         )
         section = resolve_nested_section(resolved_type)
         if section is None:
@@ -984,6 +1054,10 @@ def _walk(
         resolved_type = _resolve_schema_field_type(
             field_type,
             field_info,
+            config_cls=config_cls,
+            field_name=field_name,
+            root_cls=ancestors[0],
+            recursive=recursive,
             reconciled_sensitive=inherited_sensitive or reconciled_sensitive,
         )
         section = resolve_nested_section(resolved_type)

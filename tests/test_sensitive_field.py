@@ -1508,7 +1508,86 @@ class TestInactiveOptionalSensitiveSectionDefaults:
 
         assert resource.closed is False
 
-    def test_a_later_load_failure_does_not_finalize_a_shared_custom_resource(self) -> None:
+    def test_a_bare_class_factory_keeps_its_own_resource_open(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        init_calls = 0
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_OWNED_RESOURCE_CREDS_"
+            token: str = Field(default="factory-secret")
+
+            def __init__(self) -> None:
+                nonlocal init_calls
+                init_calls += 1
+                self.resource = Resource()
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_OWNED_RESOURCE_"
+            creds: Creds | None = Field(default_factory=Creds, sensitive=True)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        gc.collect()
+
+        assert init_calls == 1
+        assert app.creds is not None
+        assert app.creds.resource.closed is False
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert list(app.creds.iter_sensitive_values()) == ["factory-secret"]
+
+    def test_collecting_an_owned_copy_does_not_finalize_a_shared_custom_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_GC_CLEANUP_CREDS_"
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_GC_CLEANUP_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        assert app.creds is not None
+        assert app.creds is not shared
+        assert repr(app.creds) == "Creds(token='**********')"
+
+        del app
+        gc.collect()
+
+        assert resource.closed is False
+        assert shared.resource is resource
+
+    @pytest.mark.parametrize("loader", ["load_from_dict", "load"])
+    def test_a_later_load_failure_does_not_finalize_a_shared_custom_resource(
+        self, loader: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         class Resource:
             def __init__(self) -> None:
                 self.closed = False
@@ -1538,12 +1617,17 @@ class TestInactiveOptionalSensitiveSectionDefaults:
             port: int = Field()
 
         with pytest.raises(TypeCoercionError):
-            App.load_from_dict({"NSS_SIBLING_CLEANUP_PORT": "not-an-int"})
+            if loader == "load_from_dict":
+                App.load_from_dict({"NSS_SIBLING_CLEANUP_PORT": "not-an-int"})
+            else:
+                monkeypatch.setenv("NSS_SIBLING_CLEANUP_PORT", "not-an-int")
+                App.load(read_dotfiles=False)
         gc.collect()
 
         assert resource.closed is False
 
-    def test_a_detached_clone_does_not_finalize_a_shared_custom_resource(self) -> None:
+    @pytest.mark.parametrize("loader", ["load_from_dict", "load"])
+    def test_a_detached_clone_does_not_finalize_a_shared_custom_resource(self, loader: str) -> None:
         class Resource:
             def __init__(self) -> None:
                 self.closed = False
@@ -1552,6 +1636,7 @@ class TestInactiveOptionalSensitiveSectionDefaults:
                 self.closed = True
 
         class Creds(DotEnvConfig):
+            env_prefix = "NSS_DETACH_CLEANUP_CREDS_"
             token: str = Field(default="shared-secret")
 
             def __init__(self) -> None:
@@ -1567,12 +1652,16 @@ class TestInactiveOptionalSensitiveSectionDefaults:
         shared.resource = resource
 
         class App(DotEnvConfig):
+            env_prefix = "NSS_DETACH_CLEANUP_"
             creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
 
             def post_load(self) -> None:
                 self.creds = None
 
-        app = App.load_from_dict({})
+        if loader == "load_from_dict":
+            app = App.load_from_dict({})
+        else:
+            app = App.load(read_dotfiles=False, read_environ=False)
         gc.collect()
 
         assert app.creds is None
@@ -1931,6 +2020,10 @@ class TestAssembledNestedSensitiveSections:
     ) -> None:
         app = journey.app
         before = dict(vars(app))
+        before_creds = app.creds
+        before_public_creds = app.public_creds
+        before_stack = app.stack
+        before_audit = app.audit
 
         # An operator's bad edit: the deployment's role line becomes invalid.
         # One bad value on a shared variable fails both mounts, redacted on the
@@ -1941,6 +2034,17 @@ class TestAssembledNestedSensitiveSections:
         assert len([error for error in exc_info.value.errors if error.value == SENSITIVE_MASK]) == 1
         assert len([error for error in exc_info.value.errors if error.value == "escalate"]) == 1
         assert vars(app) == before
+        assert app.creds is before_creds
+        assert app.creds.api_token == "live-api-token-4c2f"
+        assert app.creds.role == "writer"
+        assert app.public_creds is before_public_creds
+        assert app.public_creds.role == "writer"
+        assert app.stack is before_stack
+        assert app.stack.region == "eu-west-1"
+        assert app.stack.service.healthcheck_token == "live-healthcheck-token-9b7"
+        assert app.audit is before_audit
+        assert app.audit is not None
+        assert app.audit.sink_url == "https://audit-shared.internal/sink"
 
         _write_deployment(tmp_path)
         assert app.reload() is app

@@ -1148,18 +1148,20 @@ Serialization depends on the mode:
   the dumped field types (including string masks for whole-value sensitive
   fields) with every declared field present.
 
-An instance of a section declared `Field(sensitive=True)` on some config
-(`app.creds`) keeps that mount's sensitivity after it is extracted. Serialized
-on its own (through `DirectHost(cfg=app.creds)`,
-`TypeAdapter(Creds).dump_json(app.creds)`, or after being grafted onto a
-non-sensitive field of another config), JSON mode fails closed with a
-`pydantic_core.PydanticSerializationError` (a `ValueError` subclass) whose
-message names the class and no value. JSON cannot tell whether an outer
-config still needs to mask the instance, and
-emitting a masked object would misreport that it never held a secret, so
-serialize the enclosing root config instead. `model_dump(mode="python")` keeps
-returning the live values, and the same section class loaded on its own or
-mounted publicly elsewhere serializes to a JSON object as usual.
+Any section instance loaded inside a `Field(sensitive=True)` mount, including
+deeper nested child sections, carries that inherited sensitivity after it is
+extracted. Serializing that instance on its own (for example through a host
+model holding `app.creds` or `TypeAdapter(Creds).dump_json(app.creds)`) or
+grafting it onto a non-sensitive field of another config fails closed in JSON
+mode with a `pydantic_core.PydanticSerializationError` (a `ValueError`
+subclass) whose message names the class and no value. A config holding a
+grafted sensitive child on a non-sensitive field has no JSON form: dump it in
+Python mode (`model_dump(mode="python")`), serialize the original
+declared-sensitive root config where applicable, or declare the receiving
+field `Field(sensitive=True)` so JSON mode masks that field as a whole.
+`model_dump(mode="python")` keeps returning live values, and the same section
+class loaded on its own or mounted publicly elsewhere serializes to a JSON
+object as usual.
 
 A `DotEnvModelError` raised while loading the config becomes a
 `pydantic.ValidationError` with a mapping-oriented, already-redacted

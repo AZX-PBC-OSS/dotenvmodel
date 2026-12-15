@@ -385,7 +385,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
         parent_section_chain: "tuple[type[DotEnvConfig], ...]",
         section_ancestors: "tuple[type[DotEnvConfig], ...]",
         nested_overrides: Mapping[str, object] | None = None,
-        sensitive_clones: "list[DotEnvConfig] | None" = None,
         path_base_dir: Path | None,
     ) -> _ProcessedField:
         """Forward to the field pipeline with this module's live interpolator.
@@ -418,7 +417,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
             parent_section_chain=parent_section_chain,
             section_ancestors=section_ancestors,
             nested_overrides=nested_overrides,
-            sensitive_clones=sensitive_clones,
             path_base_dir=path_base_dir,
         )
 
@@ -712,25 +710,17 @@ class DotEnvConfig(metaclass=ConfigMeta):
         instance._load_overrides = record_overrides(cls, overrides)
         instance._load_params = params
 
-        sensitive_clones: list[DotEnvConfig] = []
-        try:
-            _load_fields(
-                instance,
-                None,
-                dotenv_layer=dotenv_layer,
-                override=params.override,
-                read_environ=params.read_environ,
-                is_root=True,
-                root_schema=root_schema,
-                overrides=overrides,
-                sensitive_clones=sensitive_clones,
-                path_base_dir=params.env_dir,
-            )
-            _clear_detached_section_clones(instance, [instance, *sensitive_clones], [])
-        except BaseException:
-            for clone in reversed(sensitive_clones):
-                _clear_staging_instance(clone)
-            raise
+        _load_fields(
+            instance,
+            None,
+            dotenv_layer=dotenv_layer,
+            override=params.override,
+            read_environ=params.read_environ,
+            is_root=True,
+            root_schema=root_schema,
+            overrides=overrides,
+            path_base_dir=params.env_dir,
+        )
 
         logger.info(f"{cls.__name__} configuration loaded successfully")
         logger.debug(f"Loaded fields: {', '.join(cls._fields.keys())}")
@@ -953,33 +943,25 @@ class DotEnvConfig(metaclass=ConfigMeta):
             # reload's parameters through loaded_with().
             staging._load_overrides = recorded_overrides
             staging._load_params = params
-            sensitive_clones: list[DotEnvConfig] = []
-            try:
-                _load_fields(
-                    staging,
-                    None,
-                    dotenv_layer=dotenv_layer,
-                    override=params.override,
-                    read_environ=params.read_environ,
-                    is_root=True,
-                    root_schema=root_schema,
-                    parent_policies=parent_policies,
-                    parent_section_chain=self._parent_section_chain,
-                    overrides=applied_overrides,
-                    inherited_sensitive=self._inherited_sensitive,
-                    sensitive_clones=sensitive_clones,
-                    path_base_dir=params.env_dir,
-                )
-                # Loading, validation, and post_load() all ran against the staging
-                # clone, which also carries the staged load state (`_loaded`, both
-                # provenance maps, the recorded overrides, and the load
-                # parameters); any failure above left this instance untouched.
-                _commit_staged_state(self, staging)
-                _clear_detached_section_clones(self, [self, *sensitive_clones], [])
-            except BaseException:
-                for clone in reversed(sensitive_clones):
-                    _clear_staging_instance(clone)
-                raise
+            _load_fields(
+                staging,
+                None,
+                dotenv_layer=dotenv_layer,
+                override=params.override,
+                read_environ=params.read_environ,
+                is_root=True,
+                root_schema=root_schema,
+                parent_policies=parent_policies,
+                parent_section_chain=self._parent_section_chain,
+                overrides=applied_overrides,
+                inherited_sensitive=self._inherited_sensitive,
+                path_base_dir=params.env_dir,
+            )
+            # Loading, validation, and post_load() all ran against the staging
+            # clone, which also carries the staged load state (`_loaded`, both
+            # provenance maps, the recorded overrides, and the load
+            # parameters); any failure above left this instance untouched.
+            _commit_staged_state(self, staging)
         finally:
             _clear_staging_instance(staging)
 
@@ -1214,7 +1196,6 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 expected_children=expected_children,
                 is_root=True,
                 inherited_sensitive=clone._inherited_sensitive,
-                sensitive_clones=clones,
                 path_base_dir=None if recorded_params is None else recorded_params.env_dir,
             )
             # The single boundary for every collected failure: one error keeps
@@ -1313,22 +1294,14 @@ class DotEnvConfig(metaclass=ConfigMeta):
         # without a prefix. A dict load has no `env_dir` context, so a
         # `resolve_relative_to="env_dir"` field keeps its working-directory
         # fallback.
-        sensitive_clones: list[DotEnvConfig] = []
-        try:
-            _load_fields(
-                instance,
-                data,
-                validate=validate,
-                read_environ=True,
-                is_root=True,
-                sensitive_clones=sensitive_clones,
-                path_base_dir=None,
-            )
-            _clear_detached_section_clones(instance, [instance, *sensitive_clones], [])
-        except BaseException:
-            for clone in reversed(sensitive_clones):
-                _clear_staging_instance(clone)
-            raise
+        _load_fields(
+            instance,
+            data,
+            validate=validate,
+            read_environ=True,
+            is_root=True,
+            path_base_dir=None,
+        )
         return instance
 
     @classmethod
@@ -2309,8 +2282,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Each `FieldSpec` describes one leaf field `load()` would read: every env
         var name it resolves (the owning section's `env_prefix` plus the field
         name, or its absolute aliases in priority order), its dotted Python
-        path, its declared type, its `FieldInfo`, and its owning section. The
-        root class's `env_selector_var` is not a field and is never yielded.
+        path, its declared type, a resolved copy of its `FieldInfo` whose
+        `sensitive` flag reflects any enclosing sensitive mount, and its owning
+        section. The root class's `env_selector_var` is not a field and is never
+        yielded.
 
         Args:
             recursive: Whether to descend into nested `DotEnvConfig` sections

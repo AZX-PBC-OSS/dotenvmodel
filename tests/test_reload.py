@@ -2018,6 +2018,7 @@ class TestReloadNestedSensitiveSections:
         monkeypatch.setenv("RLD_NS_CREDS_TOKEN", "a" * 40)
         app = App.load(read_dotfiles=False)
         before = dict(vars(app))
+        before_creds = app.creds
         assert repr(app.creds) == "Creds(token='**********')"
 
         monkeypatch.setenv("RLD_NS_CREDS_TOKEN", "hunter2-reload")
@@ -2026,6 +2027,8 @@ class TestReloadNestedSensitiveSections:
 
         assert_secret_absent_from_chain(exc_info.value, "hunter2-reload")
         assert vars(app) == before
+        assert app.creds is before_creds
+        assert app.creds.token == "a" * 40
         assert repr(app.creds) == "Creds(token='**********')"
 
         monkeypatch.setenv("RLD_NS_CREDS_TOKEN", "b" * 40)
@@ -2073,6 +2076,47 @@ class TestReloadNestedSensitiveSections:
 
         assert resource.closed is False
         assert app.creds is original_child
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert "shared-secret" in repr(shared)
+
+    def test_successful_reload_does_not_finalize_a_shared_default_resource(self) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            env_prefix = "RLD_NS_SUCCESS_RESOURCE_CREDS_"
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource = Resource()
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = shared.resource
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_NS_SUCCESS_RESOURCE_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        gc.collect()
+        assert app.creds is not shared
+        assert resource.closed is False
+
+        # Drop the previous copy by committing a fresh successful reload.
+        app.reload(read_dotfiles=False, read_environ=False)
+        gc.collect()
+
+        assert app.creds is not shared
+        assert resource.closed is False
         assert repr(app.creds) == "Creds(token='**********')"
         assert "shared-secret" in repr(shared)
 

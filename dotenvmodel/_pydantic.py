@@ -852,12 +852,14 @@ def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, objec
     whole, so its own fields are never walked: neither a throwaway child dict
     nor the child's extraction guard is needed to keep its values out of JSON.
 
-    An instance extracted from such a mount carries the mount's sensitivity as
-    ``_inherited_sensitive`` and fails closed here. JSON serialization has no
-    way to know whether some outer config still needs to mask it, and emitting
-    a masked object would claim the child never held a secret. Python mode keeps
-    returning live values, and serializing the enclosing root config still
-    produces the whole-section mask.
+    An instance loaded inside a ``sensitive=True`` mount (at any nesting depth)
+    carries ``_inherited_sensitive`` and fails closed here when serialized on
+    its own or through a non-sensitive field of another config. JSON
+    serialization cannot know whether an outer config still needs to mask it,
+    and emitting a masked object would misreport that it never held a secret.
+    Serializing through a field declared ``sensitive=True`` (such as the
+    original root config) still produces the whole-section mask, and Python
+    mode keeps returning live values.
     """
     values: dict[str, object] = {}
     value: object = _MISSING
@@ -866,9 +868,10 @@ def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, objec
             name = type(instance).__name__
             _raise_without_context(
                 ValueError(
-                    f"{name} was extracted from a field declared sensitive=True and cannot be "
-                    f"serialized to JSON on its own. Serialize the enclosing root config "
-                    f"instead, or dump {name} in Python mode."
+                    f"{name} inherited sensitive=True from an enclosing section and cannot be "
+                    f"serialized to JSON on its own or through a non-sensitive field. Serialize "
+                    f"it through a field declared sensitive=True (such as the original root "
+                    f"config), or dump it in Python mode."
                 )
             )
         for field_name, (field_type, field_info) in type(instance)._fields.items():

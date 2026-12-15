@@ -11,8 +11,9 @@ plaintext secrets it holds through `iter_sensitive_values()`. Pass
 
 `describe_fields()` returns the formatted, redacted `FieldDescription` rows
 `describe()` renders for the same options; `iter_fields()` returns raw typed
-`FieldSpec` leaves with the full `FieldInfo` for tooling that needs the
-declaration itself.
+`FieldSpec` leaves carrying a resolved `FieldInfo` snapshot (with section
+policies and any enclosing sensitive mount applied) for tooling that needs the
+structured field metadata.
 
 Sensitivity declared on a nested section container applies to every leaf below
 it. A leaf inside a `Field(sensitive=True)` section masks its value on load,

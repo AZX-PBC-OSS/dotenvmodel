@@ -774,12 +774,21 @@ class TestNestedSensitiveSectionAliases:
             "class Root(DotEnvConfig):\n"
             "    section: Section = Field(default_factory=Section, sensitive=True)\n"
             "class OptionalRoot(DotEnvConfig):\n"
-            "    section: Section | None = Field(default=None, sensitive=True)\n",
+            "    section: Section | None = Field(default=None, sensitive=True)\n"
+            "class PublicFirstSiblings(DotEnvConfig):\n"
+            "    public: Section = Field(default_factory=Section)\n"
+            "    secret: Section = Field(default_factory=Section, sensitive=True)\n"
+            "class SensitiveFirstSiblings(DotEnvConfig):\n"
+            "    secret: Section = Field(default_factory=Section, sensitive=True)\n"
+            "    public: Section = Field(default_factory=Section)\n",
             namespace,
         )
         return namespace
 
-    @pytest.mark.parametrize("root_name", ["Root", "OptionalRoot"])
+    @pytest.mark.parametrize(
+        "root_name",
+        ["Root", "OptionalRoot", "PublicFirstSiblings", "SensitiveFirstSiblings"],
+    )
     @pytest.mark.parametrize(
         "surface", ["iter_fields", "describe", "describe_fields", "env_example", "sections"]
     )

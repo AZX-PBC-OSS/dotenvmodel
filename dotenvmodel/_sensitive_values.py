@@ -40,13 +40,14 @@ def iter_secret_strings(
         node_type: The field's declared annotation, which decides whether a
             plain string is secret and what a container's items are. Type
             aliases inside it are expanded as the walk reaches each container.
-        in_sensitive_field: Whether the owning field is declared
-            `sensitive=True`, which makes its plain strings and whole DSN
-            URLs secret.
+        in_sensitive_field: Whether the owning field is effectively sensitive
+            (declared `sensitive=True` or inherited from an enclosing sensitive
+            section), which makes its plain strings and whole DSN URLs secret.
         include_dsn_credentials: Whether credential substrings of runtime
             `BaseDsn` values (userinfo password, `;`-params, query, fragment)
             are extracted. With `False`, a DSN contributes only its whole URL
-            when the owning field is declared `sensitive=True`.
+            when the owning field is effectively sensitive (declared
+            `sensitive=True` or inherited from an enclosing sensitive section).
 
     Yields:
         Secret strings in traversal order. The same value can be yielded more
