@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.11.0...v1.12.0) (2026-12-15)
+
+
+### Features
+
+* **security:** propagate Field(sensitive=True) across nested sections ([#225](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/225)) ([e8029b6](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/e8029b693fd12d5ea1b92ea72b53be80b5a6d3ad))
+
 ## [1.11.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.10.0...v1.11.0) (2026-12-14)
 
 
