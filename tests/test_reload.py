@@ -2033,6 +2033,49 @@ class TestReloadNestedSensitiveSections:
         assert repr(app.creds) == "Creds(token='**********')"
         assert list(app.creds.iter_sensitive_values()) == ["b" * 40]
 
+    def test_failed_reload_does_not_finalize_a_shared_default_resource(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class Creds(DotEnvConfig):
+            token: str = Field(default="shared-secret")
+
+            def __init__(self) -> None:
+                self.resource: Resource | None = None
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = Creds.load_from_dict({})
+        resource = Resource()
+        shared.resource = resource
+
+        class App(DotEnvConfig):
+            env_prefix = "RLD_NS_RESOURCE_"
+            creds: Creds | None = Field(default_factory=lambda: shared, sensitive=True)
+            port: int = Field(default=1)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        original_child = app.creds
+        monkeypatch.setenv("RLD_NS_RESOURCE_PORT", "not-an-int")
+
+        with pytest.raises(TypeCoercionError):
+            app.reload(read_environ=True)
+        gc.collect()
+
+        assert resource.closed is False
+        assert app.creds is original_child
+        assert repr(app.creds) == "Creds(token='**********')"
+        assert "shared-secret" in repr(shared)
+
     def test_direct_child_reload_masks_errors_and_keeps_sensitivity(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
