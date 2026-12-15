@@ -1230,6 +1230,20 @@ def _process_field(
                 hint=section_hint,
             )
 
+        if (
+            field_info.sensitive
+            and field_info.default_factory is None
+            and isinstance(field_info.default, section_cls)
+        ):
+            # Clone a literal sensitive section default directly into a
+            # schema-only owned copy instead of letting `FieldInfo.get_default()`
+            # run `smart_deepcopy()` on custom resource wrappers outside the
+            # schema.
+            value = _clone_sensitive_section_tree(field_info.default)
+            if _is_unloaded_section_instance(value, section_cls):
+                return _load_section(empty=True, existing=value)
+            return _ProcessedField(value, None)
+
         value, _template = _resolve_default_value(
             field_name,
             field_type,
@@ -1242,29 +1256,26 @@ def _process_field(
             path_base_dir=path_base_dir,
         )
         if _is_unloaded_section_instance(value, section_cls):
-            # `default_factory=Section` (or any factory that merely
-            # constructs the class) means "build the section from its own
-            # defaults". An empty in-memory load populates exactly those
-            # defaults, without letting the blank external values that kept
-            # the section inactive overwrite them.
-            if (
-                not field_info.sensitive
-                or field_info.default_factory is None
-                or (
-                    isinstance(field_info.default_factory, type)
-                    and issubclass(field_info.default_factory, section_cls)
-                )
+            # An empty in-memory load populates a bare section from its own
+            # defaults without letting the blank external values that kept the
+            # section inactive overwrite them. On a sensitive mount, bare class
+            # factories (`default_factory=Section` or a subclass) hydrate the
+            # fresh instance directly; any other `default=` literal (handled
+            # above) or custom `default_factory=` callable produces a
+            # schema-only owned copy first.
+            if not field_info.sensitive or (
+                isinstance(field_info.default_factory, type)
+                and issubclass(field_info.default_factory, section_cls)
             ):
                 return _load_section(empty=True, existing=value)
             value = _clone_sensitive_section_tree(value)
             return _load_section(empty=True, existing=value)
         if field_info.sensitive and isinstance(value, section_cls):
-            # A `default` or `default_factory` may hand back an instance this
-            # mount does not own (a module-level singleton, or one a public
-            # sibling mounts too), and it is returned unloaded. Mark
-            # sensitivity on a schema-only owned copy so the shared instance
-            # and every other holder keep their own visibility and resource
-            # ownership.
+            # A custom `default_factory` may hand back an instance this mount
+            # does not own (a module-level singleton, or one a public sibling
+            # mounts too). Mark sensitivity on a schema-only owned copy so the
+            # shared instance and every other holder keep their own visibility
+            # and resource ownership.
             value = _clone_sensitive_section_tree(value)
         return _ProcessedField(value, None)
 

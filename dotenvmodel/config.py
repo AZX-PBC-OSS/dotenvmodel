@@ -2481,15 +2481,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
         seen: set[str] = set()
         # An instance extracted from a sensitive mount resolves its own leaves
         # as sensitive, exactly as the mount's schema walk does for the root.
-        specs: Iterator[FieldSpec] = (
-            leaf_fields(
-                type(self),
-                recursive=recursive,
-                include_nested_sections=False,
-                inherited_sensitive=True,
-            )
-            if self._inherited_sensitive
-            else type(self).iter_fields(recursive=recursive)
+        specs: Iterator[FieldSpec] = leaf_fields(
+            type(self),
+            recursive=recursive,
+            include_nested_sections=False,
+            inherited_sensitive=self._inherited_sensitive,
         )
         for spec in specs:
             # A bare instance, or a partially populated one, has no attribute

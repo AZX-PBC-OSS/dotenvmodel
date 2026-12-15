@@ -1143,10 +1143,12 @@ Serialization depends on the mode:
   `SecretStr` and `{"type": "string", "format": "uri"}` for DSNs. A config
   is an object with `additionalProperties: false` whose properties mirror its
   fields: validation mode lists required fields and sections in `required` and
-  omits the `Literal` and `Enum` member values of leaves inside a nested
-  section declared `Field(sensitive=True)`, while serialization mode describes
-  the dumped field types (including string masks for whole-value sensitive
-  fields) with every declared field present.
+  omits `Literal` and `Enum` member values from the declared leaf annotations
+  of a nested section marked `Field(sensitive=True)` (including inside unions,
+  `Annotated`, and generic collections; external nested Pydantic `BaseModel`
+  schemas referenced by a leaf are not rewritten), while serialization mode
+  describes the dumped field types (including string masks for whole-value
+  sensitive fields) with every declared field present.
 
 Any section instance loaded inside a `Field(sensitive=True)` mount, including
 deeper nested child sections, carries that inherited sensitivity after it is

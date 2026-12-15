@@ -9,8 +9,10 @@ assert both that the secret is absent and that the runtime value is unchanged.
 import gc
 import json
 import logging
-import re
+import os
+import sys
 import threading
+import weakref
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -37,7 +39,7 @@ from dotenvmodel._constants import SENSITIVE_MASK
 from dotenvmodel.coercion import coerce_value
 from dotenvmodel.describe.formatters import format_constraints, format_default
 from dotenvmodel.fields import FieldInfo
-from tests.conftest import assert_secret_absent_from_chain, generated_value
+from tests.conftest import assert_secret_absent_from_chain, generated_keys, generated_value
 
 
 class _CredEnum(Enum):
@@ -1578,9 +1580,11 @@ class TestInactiveOptionalSensitiveSectionDefaults:
         assert app.creds is not shared
         assert repr(app.creds) == "Creds(token='**********')"
 
+        copy_ref = weakref.ref(app.creds)
         del app
         gc.collect()
 
+        assert copy_ref() is None
         assert resource.closed is False
         assert shared.resource is resource
 
@@ -1724,6 +1728,202 @@ class TestInactiveOptionalSensitiveSectionDefaults:
         assert repr(app.creds) == "Creds(token='**********', inner='**********')"
         assert list(app.creds.iter_sensitive_values()) == ["outer-secret"]
 
+    @pytest.mark.parametrize(
+        "preloaded", [False, True], ids=["unloaded_literal", "preloaded_literal"]
+    )
+    def test_a_literal_default_does_not_close_a_live_file_descriptor(self, preloaded: bool) -> None:
+        r_fd, w_fd = os.pipe()
+        try:
+
+            class FdHandle:
+                def __init__(self, fd: int) -> None:
+                    self.fd = fd
+                    self.closed = False
+
+                def close(self) -> None:
+                    if not self.closed:
+                        self.closed = True
+                        os.close(self.fd)
+
+            class Creds(DotEnvConfig):
+                env_prefix = "NSS_LITERAL_FD_CREDS_"
+                token: str = Field(default="literal-fd-secret")
+
+                def __init__(self) -> None:
+                    self.handle: FdHandle | None = None
+
+                def __del__(self) -> None:
+                    handle = getattr(self, "handle", None)
+                    if handle is not None:
+                        handle.close()
+
+            default_creds = Creds.load_from_dict({}) if preloaded else Creds()
+            handle = FdHandle(r_fd)
+            default_creds.handle = handle
+
+            class App(DotEnvConfig):
+                env_prefix = "NSS_LITERAL_FD_"
+                creds: Creds | None = Field(default=default_creds, sensitive=True)
+
+            app = App.load_from_dict({})
+            assert app.creds is not None
+            assert app.creds is not default_creds
+            assert not hasattr(app.creds, "handle")
+            assert repr(app.creds) == "Creds(token='**********')"
+            assert list(app.creds.iter_sensitive_values()) == ["literal-fd-secret"]
+            assert os.fstat(r_fd).st_ino >= 0
+
+            app.reload(read_dotfiles=False, read_environ=False)
+            gc.collect()
+            assert os.fstat(r_fd).st_ino >= 0
+
+            copy_ref = weakref.ref(app.creds)
+            del app
+            gc.collect()
+            assert copy_ref() is None
+            assert handle.closed is False
+            assert os.fstat(r_fd).st_ino >= 0
+
+            # Detach before cleanup so the finally block owns closing the pipe.
+            default_creds.handle = None
+            handle.closed = True
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_factory_dispatch_distinguishes_bare_class_from_custom_callable(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "NSS_DISPATCH_CREDS_"
+            token: str = Field(default="dispatch-secret")
+
+            def __init__(self) -> None:
+                self.marker = "from-init"
+
+        class ClassFactoryApp(DotEnvConfig):
+            env_prefix = "NSS_DISPATCH_CLASS_"
+            creds: Creds | None = Field(default_factory=Creds, sensitive=True)
+
+        class LambdaFactoryApp(DotEnvConfig):
+            env_prefix = "NSS_DISPATCH_LAMBDA_"
+            creds: Creds | None = Field(default_factory=lambda: Creds(), sensitive=True)
+
+        class_app = ClassFactoryApp.load_from_dict({})
+        assert class_app.creds is not None
+        assert class_app.creds.marker == "from-init"
+        assert repr(class_app.creds) == "Creds(token='**********')"
+
+        inactive_lambda_app = LambdaFactoryApp.load_from_dict({})
+        assert inactive_lambda_app.creds is not None
+        assert not hasattr(inactive_lambda_app.creds, "marker")
+        assert repr(inactive_lambda_app.creds) == "Creds(token='**********')"
+
+        active_lambda_app = LambdaFactoryApp.load_from_dict(
+            {"NSS_DISPATCH_CREDS_TOKEN": "active-secret"}
+        )
+        assert active_lambda_app.creds is not None
+        assert active_lambda_app.creds.marker == "from-init"
+        assert active_lambda_app.creds.token == "active-secret"
+        assert repr(active_lambda_app.creds) == "Creds(token='**********')"
+
+    def test_guarded_finalizer_emits_no_unraisable_exceptions_across_copy_lifecycle(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Resource:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class UncopyableValue:
+            def __deepcopy__(self, memo: dict[int, Any]) -> None:
+                raise TypeError("cannot deepcopy payload")
+
+        class GuardedCreds(DotEnvConfig):
+            env_prefix = "NSS_GUARDED_DEL_CREDS_"
+            token: str = Field(default="guarded-secret")
+
+            def __init__(self) -> None:
+                self.resource = Resource()
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        class FailingCreds(DotEnvConfig):
+            env_prefix = "NSS_GUARDED_FAIL_CREDS_"
+            payload: Any = Field(default_factory=UncopyableValue)
+
+            def __init__(self) -> None:
+                self.resource = Resource()
+
+            def __del__(self) -> None:
+                resource = getattr(self, "resource", None)
+                if resource is not None:
+                    resource.close()
+
+        shared = GuardedCreds.load_from_dict({})
+        failing_shared = FailingCreds.load_from_dict({})
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_GUARDED_DEL_"
+            creds: GuardedCreds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        class FailingApp(DotEnvConfig):
+            env_prefix = "NSS_GUARDED_FAIL_"
+            creds: FailingCreds | None = Field(
+                default_factory=lambda: failing_shared, sensitive=True
+            )
+
+        unraisable: list[sys.UnraisableHookArgs] = []
+        monkeypatch.setattr(sys, "unraisablehook", unraisable.append)
+
+        app = App.load(read_dotfiles=False, read_environ=False)
+        assert app.creds is not None
+        app.reload(read_dotfiles=False, read_environ=False)
+        copy_ref = weakref.ref(app.creds)
+        del app
+        gc.collect()
+        assert copy_ref() is None
+
+        with pytest.raises(TypeError, match="cannot deepcopy payload"):
+            FailingApp.load_from_dict({})
+        gc.collect()
+
+        assert unraisable == []
+        assert shared.resource.closed is False
+        assert failing_shared.resource.closed is False
+
+    def test_schema_only_copy_preserves_slotted_and_bound_none_declared_fields(self) -> None:
+        class BaseCreds(DotEnvConfig):
+            env_prefix = "NSS_SLOTTED_CREDS_"
+            token: str = Field(default="slotted-secret")
+            optional_note: str | None = Field(default=None)
+
+        class SlottedCreds(BaseCreds):
+            __slots__ = ("custom_slot", "token")
+
+        shared = SlottedCreds.load_from_dict({})
+        shared.custom_slot = "outside-schema"
+        assert "token" not in shared.__dict__
+        assert "optional_note" in shared.__dict__
+        assert shared.optional_note is None
+
+        class App(DotEnvConfig):
+            env_prefix = "NSS_SLOTTED_"
+            creds: SlottedCreds | None = Field(default_factory=lambda: shared, sensitive=True)
+
+        app = App.load_from_dict({})
+        assert app.creds is not None
+        assert app.creds is not shared
+        assert app.creds.token == "slotted-secret"
+        assert "optional_note" in app.creds.__dict__
+        assert app.creds.optional_note is None
+        assert not hasattr(app.creds, "custom_slot")
+        assert repr(app.creds) == "SlottedCreds(token='**********', optional_note=None)"
+        assert list(app.creds.iter_sensitive_values()) == ["slotted-secret"]
+
 
 class TestSensitiveOptIn:
     """Without the flag, every surface keeps its existing plaintext behaviour."""
@@ -1820,11 +2020,6 @@ JOURNEY_DEPLOYMENT = {
 # What a sensitive-mount child instance renders like, wherever it is asserted.
 _MASKED_CREDS_REPR = "_JourneyCredentials(api_token='**********', role='**********')"
 
-# A value line the template publishes: commented (a default or masked
-# placeholder) or active (a required variable), anchored at line start so a
-# description or constraint that merely contains "=" cannot pose as one.
-_TEMPLATE_VALUE_LINE = re.compile(r"#? ?(?P<key>[A-Z][A-Z0-9_]*)=(?P<value>.*)")
-
 
 def _write_deployment(tmp_path: Path, **extra: str) -> Path:
     """Write the deployment's `.env`, plus any extra variable overrides."""
@@ -1874,11 +2069,7 @@ class TestAssembledNestedSensitiveSections:
     def test_the_template_publishes_exactly_the_schema_variables(
         self, journey: _JourneyDeployment
     ) -> None:
-        published = {
-            match["key"]
-            for line in journey.template.splitlines()
-            if (match := _TEMPLATE_VALUE_LINE.fullmatch(line)) is not None
-        }
+        published = generated_keys(journey.template)
         schema_vars = {spec.env_var for spec in _JourneyApp.iter_fields()}
 
         assert published == schema_vars

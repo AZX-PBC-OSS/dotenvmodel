@@ -10,6 +10,7 @@ a hermetic `.env` load inside ``isolated_env()``, and Pydantic embedding with
 the same secret masking on every surface.
 """
 
+import gc
 import importlib.metadata
 import json
 import logging
@@ -17,12 +18,14 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
+import weakref
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
+from types import TracebackType
 from typing import Annotated, Literal, NoReturn
 from uuid import UUID
 
@@ -132,25 +135,36 @@ def _assert_traceback_does_not_retain(error: BaseException, value: object) -> No
         traceback = traceback.tb_next
 
 
-def _assert_serialization_traceback_does_not_retain(error: BaseException, value: object) -> None:
-    """Check library frames throughout the chain, excluding caller-owned references."""
-    pending = [error]
-    seen: set[int] = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        traceback = current.__traceback__
-        while traceback is not None:
-            module = traceback.tb_frame.f_globals.get("__name__", "")
-            if module == "dotenvmodel" or module.startswith("dotenvmodel."):
-                assert all(local is not value for local in traceback.tb_frame.f_locals.values())
-            traceback = traceback.tb_next
-        if current.__cause__ is not None:
-            pending.append(current.__cause__)
-        if current.__context__ is not None:
-            pending.append(current.__context__)
+def _clear_non_library_frames(tb: TracebackType | None) -> None:
+    """Clear non-dotenvmodel frames on the outer traceback without touching library frames."""
+    while tb is not None:
+        module = tb.tb_frame.f_globals.get("__name__", "")
+        if module != "dotenvmodel" and not module.startswith("dotenvmodel."):
+            tb.tb_frame.clear()
+        tb = tb.tb_next
+
+
+def _assert_serialization_error_does_not_retain(
+    trigger: Callable[[list[Callable[[], object]]], None],
+) -> PydanticSerializationError:
+    """Verify a caught serialization error does not keep tracked objects alive.
+
+    *trigger* constructs the objects under test, appends ``weakref.ref`` handles
+    to the list it receives, and triggers the failing dump. Outer caller and
+    Pydantic wrapper frames (which hold ``self`` or ``instance`` as method
+    arguments) are cleared while every ``dotenvmodel`` frame and the entire
+    ``__cause__`` / ``__context__`` chain stay intact across ``gc.collect()``.
+    """
+    refs: list[Callable[[], object]] = []
+    with pytest.raises(PydanticSerializationError) as exc_info:
+        trigger(refs)
+    error = exc_info.value
+    del exc_info, trigger
+    _clear_non_library_frames(error.__traceback__.tb_next if error.__traceback__ else None)
+    gc.collect()
+    assert refs
+    assert all(ref() is None for ref in refs)
+    return error
 
 
 def _assert_traceback_omits(error: BaseException, *needles: str) -> None:
@@ -1565,19 +1579,34 @@ class TestNestedSensitiveSectionInterop:
         assert python_dump["cfg"]["tier"] == "tier-secret"
         assert python_dump["cfg"]["deployment"] == DeploymentTarget.PROD
 
-        dumps = (
-            lambda: direct.model_dump(mode="json"),
-            direct.model_dump_json,
-            lambda: TypeAdapter(SectionSecrets).dump_json(child),
-        )
-        for dump in dumps:
-            with pytest.raises(PydanticSerializationError) as exc_info:
-                dump()
-            assert isinstance(exc_info.value, ValueError)
-            assert_secret_absent_from_chain(exc_info.value, "tier-secret", "deployment-secret")
-            _assert_serialization_traceback_does_not_retain(exc_info.value, child)
-            assert "SectionSecrets" in str(exc_info.value)
-            assert "Python mode" in str(exc_info.value)
+        adapter = TypeAdapter(SectionSecrets)
+
+        def _make_trigger(
+            mode: Literal["dict", "json", "adapter"],
+        ) -> Callable[[list[Callable[[], object]]], None]:
+            def _run(refs: list[Callable[[], object]]) -> None:
+                loaded = SectionMounts.load_from_dict({})
+                extracted = loaded.secret
+                host = DirectHost.model_validate({"cfg": extracted})
+                refs.extend((weakref.ref(loaded), weakref.ref(extracted), weakref.ref(host)))
+                try:
+                    if mode == "dict":
+                        host.model_dump(mode="json")
+                    elif mode == "json":
+                        host.model_dump_json()
+                    else:
+                        adapter.dump_json(extracted)
+                finally:
+                    del loaded, extracted, host
+
+            return _run
+
+        for mode in ("dict", "json", "adapter"):
+            error = _assert_serialization_error_does_not_retain(_make_trigger(mode))
+            assert isinstance(error, ValueError)
+            assert_secret_absent_from_chain(error, "tier-secret", "deployment-secret")
+            assert "SectionSecrets" in str(error)
+            assert "Python mode" in str(error)
 
     def test_grafted_sensitive_section_fails_closed_in_json_mode(self) -> None:
         class OtherConfig(DotEnvConfig):
@@ -1595,11 +1624,36 @@ class TestNestedSensitiveSectionInterop:
         assert python_dump["cfg"]["creds"]["tier"] == "tier-secret"
         assert python_dump["cfg"]["creds"]["deployment"] == DeploymentTarget.PROD
 
-        with pytest.raises(PydanticSerializationError) as exc_info:
-            host.model_dump_json()
-        assert_secret_absent_from_chain(exc_info.value, "tier-secret", "deployment-secret")
-        _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
-        _assert_serialization_traceback_does_not_retain(exc_info.value, other)
+        def _make_grafted_trigger(
+            mode: Literal["dict", "json"],
+        ) -> Callable[[list[Callable[[], object]]], None]:
+            def _run(refs: list[Callable[[], object]]) -> None:
+                loaded = SectionMounts.load_from_dict({})
+                extracted = loaded.secret
+                receiver = OtherConfig.load_from_dict({})
+                receiver.creds = extracted
+                grafted_host = OtherHost.model_validate({"cfg": receiver})
+                refs.extend(
+                    (
+                        weakref.ref(loaded),
+                        weakref.ref(extracted),
+                        weakref.ref(receiver),
+                        weakref.ref(grafted_host),
+                    )
+                )
+                try:
+                    if mode == "dict":
+                        grafted_host.model_dump(mode="json")
+                    else:
+                        grafted_host.model_dump_json()
+                finally:
+                    del loaded, extracted, receiver, grafted_host
+
+            return _run
+
+        for mode in ("dict", "json"):
+            error = _assert_serialization_error_does_not_retain(_make_grafted_trigger(mode))
+            assert_secret_absent_from_chain(error, "tier-secret", "deployment-secret")
 
         # The same host still serializes a section that was never extracted from
         # a sensitive mount, so the guard keys on provenance rather than class.
@@ -2893,18 +2947,33 @@ class TestAssembledNestedSensitiveInterop:
         assert python_dump["cfg"]["username"] == "deploy-user"
         assert python_dump["cfg"]["deployment"] == DeploymentTarget.PROD
 
-        dumps = (
-            lambda: direct.model_dump(mode="json"),
-            direct.model_dump_json,
-            lambda: TypeAdapter(SectionSecrets).dump_json(app.secret),
-        )
-        for dump in dumps:
-            with pytest.raises(PydanticSerializationError) as exc_info:
-                dump()
-            assert isinstance(exc_info.value, ValueError)
-            assert_secret_absent_from_chain(exc_info.value, "deploy-user", "tier-secret")
-            _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
-            message = str(exc_info.value)
+        adapter = TypeAdapter(SectionSecrets)
+
+        def _make_direct_trigger(
+            mode: Literal["dict", "json", "adapter"],
+        ) -> Callable[[list[Callable[[], object]]], None]:
+            def _run(refs: list[Callable[[], object]]) -> None:
+                loaded = _JourneyApp.load_from_dict(JOURNEY_DEPLOYMENT)
+                extracted = loaded.secret
+                host = _JourneyDirectHost.model_validate({"cfg": extracted})
+                refs.extend((weakref.ref(loaded), weakref.ref(extracted), weakref.ref(host)))
+                try:
+                    if mode == "dict":
+                        host.model_dump(mode="json")
+                    elif mode == "json":
+                        host.model_dump_json()
+                    else:
+                        adapter.dump_json(extracted)
+                finally:
+                    del loaded, extracted, host
+
+            return _run
+
+        for mode in ("dict", "json", "adapter"):
+            error = _assert_serialization_error_does_not_retain(_make_direct_trigger(mode))
+            assert isinstance(error, ValueError)
+            assert_secret_absent_from_chain(error, "deploy-user", "tier-secret")
+            message = str(error)
             assert "SectionSecrets" in message
             assert "inherited sensitive=True" in message
             assert "through a field declared sensitive=True" in message
@@ -2919,14 +2988,41 @@ class TestAssembledNestedSensitiveInterop:
         grafted = _JourneyGraftHost.model_validate({"cfg": receiver})
 
         assert grafted.model_dump(mode="python")["cfg"]["borrowed"]["tier"] == "tier-secret"
-        with pytest.raises(PydanticSerializationError) as exc_info:
-            grafted.model_dump_json()
-        assert_secret_absent_from_chain(exc_info.value, "deploy-user", "tier-secret")
-        _assert_serialization_traceback_does_not_retain(exc_info.value, app.secret)
-        grafted_message = str(exc_info.value)
-        assert "SectionSecrets" in grafted_message
-        assert "through a field declared sensitive=True" in grafted_message
-        assert "Serialize the enclosing root config" not in grafted_message
+
+        def _make_grafted_trigger(
+            mode: Literal["dict", "json"],
+        ) -> Callable[[list[Callable[[], object]]], None]:
+            def _run(refs: list[Callable[[], object]]) -> None:
+                loaded = _JourneyApp.load_from_dict(JOURNEY_DEPLOYMENT)
+                extracted = loaded.secret
+                graft_receiver = _JourneyGraftReceiver.load_from_dict({})
+                graft_receiver.borrowed = extracted
+                graft_host = _JourneyGraftHost.model_validate({"cfg": graft_receiver})
+                refs.extend(
+                    (
+                        weakref.ref(loaded),
+                        weakref.ref(extracted),
+                        weakref.ref(graft_receiver),
+                        weakref.ref(graft_host),
+                    )
+                )
+                try:
+                    if mode == "dict":
+                        graft_host.model_dump(mode="json")
+                    else:
+                        graft_host.model_dump_json()
+                finally:
+                    del loaded, extracted, graft_receiver, graft_host
+
+            return _run
+
+        for mode in ("dict", "json"):
+            grafted_error = _assert_serialization_error_does_not_retain(_make_grafted_trigger(mode))
+            assert_secret_absent_from_chain(grafted_error, "deploy-user", "tier-secret")
+            grafted_message = str(grafted_error)
+            assert "SectionSecrets" in grafted_message
+            assert "through a field declared sensitive=True" in grafted_message
+            assert "Serialize the enclosing root config" not in grafted_message
 
         standalone = SectionSecrets.load_from_dict({})
         assert json.loads(TypeAdapter(SectionSecrets).dump_json(standalone)) == dict(

@@ -725,12 +725,14 @@ def _masks_whole_json_value(
 ) -> bool:
     """Whether a field's entire JSON value becomes the shared mask.
 
-    ``SecretStr`` masks itself through its own serializer, and a scalar
+    An explicit ``Field(sensitive=True)`` or an enclosing section declared
+    sensitive always replaces the entire value with the shared mask. When
+    sensitivity comes only from the field's declared type, a scalar
+    ``SecretStr`` masks itself through its own serializer and a scalar
     ``BaseDsn`` deliberately round-trips as a connection string, so those two
-    keep their own serialization. Every other field the canonical sensitivity
-    predicate flags — an explicit ``Field(sensitive=True)``, an enclosing
-    section declared sensitive, a collection whose declared type holds a
-    secret, or a secret-bearing ``Enum``/``Literal`` — is replaced as a whole.
+    keep their own serialization; every other type-derived sensitive field
+    (such as a collection holding a secret or a secret-bearing
+    ``Enum``/``Literal``) is replaced as a whole.
     """
     if field_info.sensitive or inherited_sensitive:
         return True
@@ -841,8 +843,9 @@ def _serialize_config(
     try:
         return handler(_field_values(instance, mask_json=info.mode == "json"))
     finally:
-        # Pydantic retains this frame when the nested walk fails closed.
-        del instance
+        # Pydantic chains this frame on model_dump(mode="json") failures,
+        # and `handler` holds a reference to the enclosing host model.
+        del instance, handler, info
 
 
 def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, object]:
@@ -861,6 +864,7 @@ def _field_values(instance: DotEnvConfig, *, mask_json: bool) -> dict[str, objec
     original root config) still produces the whole-section mask, and Python
     mode keeps returning live values.
     """
+    # Bind locals deleted in finally before try so cleanup cannot raise UnboundLocalError.
     values: dict[str, object] = {}
     value: object = _MISSING
     try:
