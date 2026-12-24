@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.1](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.12.0...v1.12.1) (2026-12-24)
+
+
+### Build System
+
+* **deps:** bump actions/upload-pages-artifact from 5.0.0 to 5.0.1 ([#229](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/229)) ([41e50d3](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/41e50d3a8faaa7d7842493f18b72b5198bed13c0))
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.3 ([#227](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/227)) ([b4b4c53](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/b4b4c537e2161a7dd8f2e212113699fcedc0ce28))
+* **deps:** bump googleapis/release-please-action from 5.0.3 to 5.0.4 ([#230](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/230)) ([f2bcf69](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/f2bcf69fdfcad4fc3f5f3d1dcdd0c3adcaafaf75))
+
 ## [1.12.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.11.0...v1.12.0) (2026-12-15)
 
 
