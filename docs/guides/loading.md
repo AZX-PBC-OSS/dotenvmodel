@@ -600,6 +600,8 @@ Beyond the hermetic single-field combination described under [Loading a Single F
 
 Use `load_from_dict()` for testing or when you have config values from a non-environment source. This bypasses `.env` file loading entirely. Any `Mapping[str, str]` is accepted — including a read-only view such as `types.MappingProxyType` — and is neither copied nor mutated.
 
+Every key and value is validated up front before any field is resolved, and used entries are read again during resolution, so supply a side-effect-free, inexpensive mapping. A non-`Mapping` argument, or a mapping with a non-`str` key or value, raises `TypeError` naming only the offending type and never echoing keys or values, because the mapping may carry real secrets.
+
 ```python
 # Load from dictionary for testing
 config = AppConfig.load_from_dict(
