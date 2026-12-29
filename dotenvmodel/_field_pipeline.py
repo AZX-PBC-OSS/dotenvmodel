@@ -669,6 +669,7 @@ def _resolve_default_value(
     # default_factory=list) are left alone. Validation runs afterwards on the
     # typed value, so constraints fire.
     if isinstance(value, str) and unwrap_optional(field_type) is not str:
+        default_text = value
         if template is None or (field_info.sensitive and not _is_dsn_field(field_type)):
             value = _coerce_field_value(
                 field_name,
@@ -708,6 +709,30 @@ def _resolve_default_value(
                         error_msg="resolved template value was redacted because coercion failed",
                     )
                 )
+        if value is None and not is_optional_type(field_type):
+            # An empty string default (literal, factory-produced, or a
+            # template that resolved to "") coerces to None, which a
+            # non-Optional field must never load: None would violate the
+            # declared type and silently bypass every constraint and validator
+            # hook. Sensitive and template-backed fields keep their masking
+            # policies (mask the value / report the template) and detach the
+            # exception chain, matching the coercion-failure paths above.
+            if _is_sensitive_field(field_info, field_type):
+                reported_value, detached = _masked_report_value(default_text, field_type), True
+            elif template is not None:
+                reported_value, detached = template, True
+            else:
+                reported_value, detached = default_text, False
+            error = TypeCoercionError(
+                field_name=field_name,
+                value=reported_value,
+                field_type=field_type,
+                env_var_name=env_var_name,
+                error_msg="default coerced to None, which a non-Optional field cannot load",
+            )
+            if detached:
+                _raise_without_context(error)
+            raise error
     else:
         # Typed defaults never reach the string-coercion branch above. Apply
         # the same finalization to scalar Paths and Paths inside collections,
