@@ -248,7 +248,7 @@ Collection types are parsed from comma-separated strings by default. Use the `se
     ```
 
 !!! tip "Custom separators"
-    If your values contain commas, use a different delimiter: `separator=";"`, `separator="|"`, etc. The separator applies to `list`, `set`, `tuple`, and `dict` types.
+    If your values contain commas, use a different delimiter: `separator=";"`, `separator="|"`, etc. Multi-character delimiters are supported. The separator applies to `list`, `set`, `tuple`, and `dict` types, and must be a non-empty string; an empty or non-string separator raises at declaration time.
 
 ### Dropping Empty Items
 

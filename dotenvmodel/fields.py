@@ -725,7 +725,8 @@ class FieldInfo:
 
     Attributes:
         default: Default value if env var not set (or `_MISSING` if required)
-        default_factory: Callable that returns a default value (for mutable defaults)
+        default_factory: Callable that returns a default value (for mutable defaults).
+            Must be callable and cannot be combined with `default`
         alias: Primary alternative environment variable name (overrides prefix),
             or None when the field reads its prefixed field name
         aliases: Every declared alias in priority order, as an immutable
@@ -773,7 +774,8 @@ class FieldInfo:
         min_items: Minimum items in a collection
         max_items: Maximum items in a collection
         uuid_version: Required UUID version (1, 3, 4, or 5)
-        separator: Delimiter for parsing list/set/tuple/dict from string (default ",")
+        separator: Non-empty delimiter string for parsing list/set/tuple/dict from
+            string (default ",")
         drop_empty: Whether blank items produced by a leading, trailing, or
             repeated separator are dropped from a delimited ``list``, ``set``,
             or variadic ``tuple`` value (default False)
@@ -906,15 +908,24 @@ class FieldInfo:
         # Display/security options
         sensitive: bool = False,
     ) -> None:
-        # Validate that only one default mechanism is used
-        if default is not _MISSING and default is not ... and default_factory is not None:
+        # Validate that only one default mechanism is used. The ellipsis is a
+        # default spelling (`Field(...)`), so combining it with a factory is
+        # the same conflict as passing a literal default.
+        if default is not _MISSING and default_factory is not None:
             raise ValueError("Cannot specify both 'default' and 'default_factory'")
+
+        # Reject a non-callable factory at declaration instead of failing
+        # later with a raw TypeError when the loader resolves the default.
+        if default_factory is not None and not callable(default_factory):
+            raise TypeError(
+                f"default_factory must be callable, got {type(default_factory).__name__}"
+            )
 
         # Preserve explicit ellipsis (`Field(...)`) before normalizing it to
         # `_MISSING` so `Optional[T] = Field(...)` stays required (matching
         # `Required` and bare `...`), while `Optional[T] = Field()` still
         # defaults to `None`.
-        explicit_required = default is ... and default_factory is None
+        explicit_required = default is ...
         if default is ...:
             default = _MISSING
 
@@ -1105,6 +1116,14 @@ class FieldInfo:
         # read as truthy and drop items the author meant to keep.
         if not isinstance(drop_empty, bool):
             raise TypeError(f"drop_empty must be bool, got {type(drop_empty).__name__}")
+
+        # A collection delimiter has to be usable by str.split at load time,
+        # so reject a non-string or empty value here instead of letting it
+        # surface as a raw error from the coercer.
+        if not isinstance(separator, str):
+            raise TypeError(f"separator must be str, got {type(separator).__name__}")
+        if not separator:
+            raise ValueError(f"separator must be a non-empty string, got {separator!r}")
 
         # Validate and snapshot the declared choices before anything reads
         # them, so every later check and consumer sees the stored list.
@@ -1668,7 +1687,8 @@ def Field(
             mutable `default` (e.g. a list or dict) to avoid the per-load deep-copy
             cost; the factory is invoked on every load and its result is normally
             handed out as-is, subject to the Path finalization described above.
-            Construct new values inside the factory.
+            Construct new values inside the factory. Must be callable, and cannot
+            be combined with `default` (including `Field(...)`).
             Example: `default_factory=list`
         alias: Alternative environment variable name(s) to read from. A `str`
             declares one alias; an ordered `Sequence[str]` (list or tuple)
@@ -1809,8 +1829,9 @@ def Field(
             Example: `max_items=10` ensures at most 10 items
         uuid_version: Required UUID version (1, 3, 4, or 5). For UUID fields.
             Example: `uuid_version=4` ensures the UUID is version 4
-        separator: Delimiter for parsing list/set/tuple/dict from a string.
-            Default is comma (","). Example: `separator=";"` for semicolon-delimited
+        separator: Non-empty delimiter string for parsing list/set/tuple/dict from a
+            string. Default is comma (","). Multi-character delimiters are
+            supported. Example: `separator=";"` for semicolon-delimited
         drop_empty: Drop blank items produced by a leading, trailing, or repeated
             separator from a delimited collection, so `"a,,b,"` loads as
             `["a", "b"]` (default False leaves existing item handling unchanged).
@@ -1879,7 +1900,8 @@ def Field(
         metaclass to discover and process fields.
 
     Raises:
-        ValueError: If both `default` and `default_factory` are specified,
+        ValueError: If both `default` and `default_factory` are specified
+            (including the explicit-ellipsis spelling `Field(...)`),
             if constraint values are invalid (e.g., `ge > le`, `gt >= lt`,
             `ge >= lt`, `gt >= le`, a NaN numeric bound, bounds from different
             value families, or mixed naive and timezone-aware datetime
@@ -1891,6 +1913,7 @@ def Field(
             bound,
             if `case_sensitive=False` names `choices` entries that collide
             under `str.casefold()`, if `strip` is an empty string, if
+            `separator` is an empty string, if
             `require_file` and `require_dir` are both True, if
             `resolve_relative_to` is not `"cwd"` or `"env_dir"`, if
             `resolve_relative_to="env_dir"` is combined with
@@ -1914,6 +1937,7 @@ def Field(
             `resolve_relative_to` is not a str, if
             `case_sensitive` or `sensitive` is
             not a bool, if `drop_empty` or `reject_blank` is not a bool, if
+            `default_factory` is not callable, if `separator` is not a str, if
             `drop_empty=True` is declared on an annotation other than
             `list[T]`, `set[T]`, `tuple[T, ...]`, or an unparameterized
             `typing.List`/`typing.Set`/`typing.Tuple` (including their

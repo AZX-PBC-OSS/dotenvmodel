@@ -30,7 +30,7 @@ class Config(DotEnvConfig):
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `default` | `Any` | Default value if the env var is not set. Omit for required non-`Optional` fields (`Optional[T]` defaults to `None`), or pass `...` (ellipsis) to mark any field — including `Optional[T]` — explicitly required. |
-| `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). |
+| `default_factory` | `Callable[[], Any] \| None` | Callable that returns a default value. Use for mutable defaults (`list`, `dict`, `set`). Must be callable, and cannot be combined with `default` (including `...`). |
 | `alias` | `str \| Sequence[str] \| None` | Alternative environment variable name, or an ordered list of fallback names. Overrides `env_prefix`. |
 | `description` | `str \| None` | Human-readable description shown in `describe()` output and `.env.example` files. |
 | `example` | `str \| None` | Author-declared public placeholder shown in the `Example` column of table, markdown, and HTML output and in generated `.env.example` files. The empty string is valid. Control characters and Unicode line separators are rejected. Never read from a runtime value or a secret default. |
@@ -53,7 +53,7 @@ class Config(DotEnvConfig):
 | `min_items` | `int \| None` | Minimum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `max_items` | `int \| None` | Maximum items in a collection (`list`, `set`, `tuple`, `dict`). |
 | `uuid_version` | `int \| None` | Required UUID version (`1`, `3`, `4`, or `5`). |
-| `separator` | `str` | Delimiter for parsing `list`/`set`/`tuple`/`dict` from a string. Default: `","`. |
+| `separator` | `str` | Non-empty delimiter string for parsing `list`/`set`/`tuple`/`dict` from a string. Multi-character delimiters are supported. Default: `","`. |
 | `drop_empty` | `bool` | Drop blank items a leading, trailing, or repeated separator leaves in a delimited `list`, `set`, or variadic `tuple` (default `False`). Applies only to those annotations, the unparameterized `typing.List`/`typing.Set`/`typing.Tuple` spellings, and their `Optional` forms. See [Dropping Empty Items](types.md#dropping-empty-items). |
 | `url_unquote` | `bool \| None` | Whether to URL-unquote `SecretStr` values. `None` (default) inherits the class-level `url_unquote_secrets`; `True` decodes; `False` keeps the value percent-encoded. |
 | `interpolate` | `bool \| None` | Whether `${VAR}` / `${VAR:-default}` references in dotfile values and in this field's literal string default are resolved. `None` (default) inherits the class-level `interpolate_values`; `False` keeps the text as written. |
@@ -137,7 +137,7 @@ An inactive optional sensitive section (`creds: Credentials | None = Field(defau
 
 ## Required Fields
 
-There are three ways to mark a field as required. All produce identical runtime behavior on non-`Optional` fields and have no type checker issues. On an `Optional[T]` (or `T | None`) annotation — including optional nested sections — `Field(...)`, `Required`, and bare `...` keep the field explicitly required, whereas `Field()` with no arguments defaults to `None`.
+There are three ways to mark a field as required. All produce identical runtime behavior on non-`Optional` fields and have no type checker issues. On an `Optional[T]` (or `T | None`) annotation, including optional nested sections, `Field(...)`, `Required`, and bare `...` keep the field explicitly required, whereas `Field()` with no arguments defaults to `None`. An explicitly required field cannot also declare a `default_factory`: combining `Field(...)` with `default_factory` raises `ValueError` when the field is declared.
 
 === "`Field(...)` — Recommended"
 
@@ -200,7 +200,7 @@ There are three ways to mark a field as required. All produce identical runtime 
 
 === "`default_factory` — Mutable values, no copy cost"
 
-    Prefer `default_factory` for mutable defaults: the factory is invoked on every load and its result is normally handed out as-is, avoiding a per-load deep copy. Construct new values inside the factory: a factory that returns a shared object keeps that object shared across loads. During default resolution, a scalar `Path` is finalized when its options apply, and a collection declared to hold `Path` elements is rebuilt while a path option is active, without mutating the factory's object. With every path option off, the value's identity is preserved. `Field()` raises a `ValueError` if you specify both `default` and `default_factory`.
+    Prefer `default_factory` for mutable defaults: the factory is invoked on every load and its result is normally handed out as-is, avoiding a per-load deep copy. Construct new values inside the factory: a factory that returns a shared object keeps that object shared across loads. During default resolution, a scalar `Path` is finalized when its options apply, and a collection declared to hold `Path` elements is rebuilt while a path option is active, without mutating the factory's object. With every path option off, the value's identity is preserved. `Field()` raises a `ValueError` if you specify both `default` and `default_factory`, including the explicit-ellipsis spelling `Field(...)`. A non-callable `default_factory` raises `TypeError` at declaration.
 
     ```python
     class Config(DotEnvConfig):
