@@ -318,3 +318,20 @@ class TestDeepcopyableDefaultContract:
 
         with pytest.raises(TypeError):
             Config.load_from_dict({})
+
+    def test_uncopyable_default_raises_on_inspection_but_override_load_still_works(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            name: str = Field(default=threading.Lock())
+
+        with pytest.raises(TypeError):
+            Config.get_fields()
+        with pytest.raises(TypeError):
+            list(Config.iter_fields())
+
+        assert Config.load_from_dict({"APP_NAME": "overridden"}).name == "overridden"
+        assert (
+            Config.load_field("name", read_dotfiles=False, environ={"APP_NAME": "overridden"})
+            == "overridden"
+        )
+        assert Config.env_var_names() == frozenset({"APP_NAME"})

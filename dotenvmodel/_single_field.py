@@ -4,7 +4,7 @@
 run through the engine here:
 
 - `_leaf_spec()` is the fail-fast path lookup, backed by the one schema walk
-  (`iter_fields(recursive=True)`) that describes the leaves `load()` reads, so a
+  (`leaf_fields(recursive=True)`) that describes the leaves `load()` reads, so a
   typo fails the same way whatever the environment or `env_dir` looks like.
   `_unknown_leaf_path_error()` turns a miss into an actionable diagnostic that
   names the public method the caller used.
@@ -38,6 +38,7 @@ from dotenvmodel._overrides import nested_section_class
 from dotenvmodel._schema import (
     FieldSpec,
     _resolve_parent_policies,
+    leaf_fields,
     resolve_section_policies,
 )
 from dotenvmodel.exceptions import MultipleValidationErrors, ValidationError
@@ -80,7 +81,7 @@ def _leaf_spec(
     """Resolve a Python field path to the schema leaf it names.
 
     The single-field engine's fail-fast lookup, backed by the one schema walk
-    (`iter_fields(recursive=True)`) that describes the leaves `load()` reads.
+    (`leaf_fields(recursive=True)`) that describes the leaves `load()` reads.
     The path is resolved before any dotfile I/O, so a typo fails the same way
     whatever the environment or `env_dir` looks like.
 
@@ -100,7 +101,7 @@ def _leaf_spec(
         TypeAliasResolutionError: If a field annotation contains a type
             alias that cannot be expanded.
     """
-    specs = list(cls.iter_fields(recursive=True))
+    specs = list(leaf_fields(cls, recursive=True, include_nested_sections=False))
     for spec in specs:
         if spec.dotted_name == field_name:
             return spec

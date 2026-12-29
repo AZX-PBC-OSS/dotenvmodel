@@ -2308,7 +2308,22 @@ class DotEnvConfig(metaclass=ConfigMeta):
     def get_fields(cls) -> builtins.dict[str, tuple[Any, FieldInfo]]:
         """Get all fields defined on this configuration class.
 
-        Returns a copy of the fields dictionary to prevent external modification.
+        Returns a fresh dictionary holding an isolated snapshot of each field's
+        `FieldInfo`. Built-in containers (the literal default, `choices`,
+        nested containers inside metadata values, and validator lists) are
+        copied, so mutating a copied container or snapshot attribute cannot
+        change the class's declared schema, loading, redaction, `describe()`
+        output, or generated `.env.example`. Immutable scalars, validator
+        callables/hooks, and opaque metadata values or choice entries (locks,
+        modules, custom objects) are shared references and must be treated as
+        read-only; mutating a shared opaque object can still affect matching,
+        rendering, or loading where it is read. An uncopyable literal default
+        raises `TypeError` here, matching the documented default contract. The
+        returned snapshot keeps declared state: inherited
+        `url_unquote`, `interpolate`, and `finite` options stay unresolved, and
+        `sensitive` reflects only the field's own declaration. Runtime
+        configuration belongs in `Field(...)` declarations, not in mutation of an
+        inspection result.
 
         This is an inspection helper only: `describe()`, `generate_env_example()`,
         `load()`, `load_from_dict()`, and `reload()` read the metaclass-assembled
@@ -2328,7 +2343,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         See Also:
             - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata class.
         """
-        return cls._fields.copy()
+        return {
+            field_name: (field_type, field_info._isolated_copy())
+            for field_name, (field_type, field_info) in cls._fields.items()
+        }
 
     @classmethod
     def iter_fields(cls, *, recursive: bool = True) -> Iterator[FieldSpec]:
@@ -2337,10 +2355,19 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Each `FieldSpec` describes one leaf field `load()` would read: every env
         var name it resolves (the owning section's `env_prefix` plus the field
         name, or its absolute aliases in priority order), its dotted Python
-        path, its declared type, a resolved copy of its `FieldInfo` whose
-        `sensitive` flag reflects any enclosing sensitive mount, and its owning
-        section. The root class's `env_selector_var` is not a field and is never
-        yielded.
+        path, its declared type, an isolated snapshot of its `FieldInfo` whose
+        `url_unquote`, `interpolate`, and `finite` flags are resolved against
+        the owning section's policies and whose `sensitive` flag reflects any
+        enclosing sensitive mount, and its owning section. Built-in containers
+        in the snapshot are copied, while opaque metadata values, opaque choice
+        entries, and callables are shared references and must be treated as
+        read-only; mutating a shared opaque object can still affect matching,
+        rendering, or loading where it is read. Literal defaults follow their
+        existing deep-copy contract, so an uncopyable literal default raises
+        `TypeError` during iteration. Mutating a copied snapshot container or
+        snapshot attribute cannot change the class's schema, loading,
+        redaction, `describe()`, or generated `.env.example`. The root class's
+        `env_selector_var` is not a field and is never yielded.
 
         Args:
             recursive: Whether to descend into nested `DotEnvConfig` sections
@@ -2353,8 +2380,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             One `FieldSpec` per leaf, in declaration order.
 
         Raises:
-            TypeError: If *recursive* is not a `bool`. Checked eagerly at call
-                time, before the generator is created.
+            TypeError: If *recursive* is not a `bool` (checked eagerly at call
+                time, before the generator is created), or if a literal default
+                cannot be deep-copied when its spec is iterated.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2371,17 +2399,20 @@ class DotEnvConfig(metaclass=ConfigMeta):
               than raw declarations.
         """
         _require_bool(recursive, "recursive")
-        return leaf_fields(cls, recursive=recursive, include_nested_sections=False)
+        return (
+            replace(spec, field_info=spec.field_info._isolated_copy())
+            for spec in leaf_fields(cls, recursive=recursive, include_nested_sections=False)
+        )
 
     @classmethod
     def env_var_names(cls, *, recursive: bool = True) -> frozenset[str]:
         """Return every environment variable name this schema's leaves read.
 
-        Names come from `iter_fields()`: a nested section's leaves contribute
-        their own prefixed names and an absolute `alias` appears unprefixed. A
-        field declaring several aliases contributes every one of them. The
-        root class's `env_selector_var` is excluded: it selects an
-        environment and is not a value field.
+        Names come from the same schema walk `iter_fields()` reports: a nested
+        section's leaves contribute their own prefixed names and an absolute
+        `alias` appears unprefixed. A field declaring several aliases
+        contributes every one of them. The root class's `env_selector_var` is
+        excluded: it selects an environment and is not a value field.
 
         Args:
             recursive: Whether to include leaves of nested `DotEnvConfig`
@@ -2402,8 +2433,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             AppConfig.env_var_names()  # frozenset({'APP_PORT', 'APP_DEBUG'})
             ```
         """
+        _require_bool(recursive, "recursive")
         return frozenset(
-            name for spec in cls.iter_fields(recursive=recursive) for name in spec.env_vars
+            name
+            for spec in leaf_fields(cls, recursive=recursive, include_nested_sections=False)
+            for name in spec.env_vars
         )
 
     @classmethod
@@ -2453,9 +2487,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
     ) -> Iterator[str]:
         """Yield the plaintext secret values this instance currently holds.
 
-        Walks the schema `iter_fields()` reports and extracts the actual secret
-        material of each leaf, so a caller can seed a log scrubber or a
-        redaction filter without hand-rolling a recursive walk. `SecretStr`
+        Walks the schema leaves directly, with the same schema walk
+        `env_var_names()` uses and without inspection snapshot semantics, and
+        extracts the actual secret material of each leaf, so a caller can seed
+        a log scrubber or a redaction filter without hand-rolling a recursive
+        walk. `SecretStr`
         values yield their plaintext, a DSN yields its userinfo password and
         any sensitive `;`-params, query, or fragment credentials (and, when the
         field is `sensitive=True`, the whole URL), a `sensitive=True` string or

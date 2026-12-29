@@ -175,12 +175,19 @@ class FieldSpec:
             the leaf field, outermost first.
         field_type: The field's declared type annotation, with type aliases
             expanded so it can be inspected directly.
-        field_info: A snapshot of the field's metadata, with `url_unquote`,
-            `interpolate`, and `finite` already resolved against the owning
-            section's policies, and `sensitive` resolved against the field's
-            own declaration or any enclosing nested section declared
-            `sensitive=True`. Mutating it does not affect the class's declared
-            schema.
+        field_info: An isolated snapshot of the field's metadata, with
+            `url_unquote`, `interpolate`, and `finite` already resolved against
+            the owning section's policies, and `sensitive` resolved against the
+            field's own declaration or any enclosing nested section declared
+            `sensitive=True`. Built-in mutable containers (the literal default,
+            `choices`, nested metadata containers, validator lists) are copied;
+            opaque metadata values, opaque choice entries, and callables are
+            shared references and must be treated as read-only; mutating a
+            shared opaque object can still affect matching, rendering, or
+            loading where it is read. Mutating copied snapshot containers or
+            snapshot attributes cannot affect the class's declared schema,
+            loading, redaction, `describe()` output, or generated
+            `.env.example`.
         section_cls: The class that declares the field — the root class for a
             top-level leaf, or the nested section that owns it.
         strip_strings: The effective `strip_strings` policy of the owning
@@ -746,6 +753,12 @@ def leaf_fields(
     Yields:
         One `FieldSpec` per leaf, in declaration order.
 
+    Note:
+        This internal walk returns the declaration `FieldInfo` (or its cheap
+        policy-resolved copy) so load and describe paths never pay snapshot
+        cost. Public `DotEnvConfig.iter_fields()` applies `_isolated_copy()` to
+        each yielded spec's `field_info`.
+
     Raises:
         ValueError: If recursion reaches a class already on the current path
             (a true `A -> B -> A` cycle). Sibling reuse of the same section
@@ -1125,7 +1138,6 @@ def _walk(
                 interpolate=policies.interpolate_values,
                 allow_non_finite=policies.allow_non_finite,
                 inherited_sensitive=inherited_sensitive,
-                always_copy=True,
             ),
             section_cls=config_cls,
             strip_strings=policies.strip_strings,

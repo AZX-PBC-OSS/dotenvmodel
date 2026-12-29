@@ -7,6 +7,8 @@ secrets those leaves hold.
 """
 
 import logging
+import threading
+import types
 from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -29,7 +31,10 @@ from dotenvmodel import (
     PostgresDsn,
     RedisDsn,
     SecretStr,
+    ValidatorContext,
+    field_validator,
 )
+from dotenvmodel.fields import _MISSING
 
 
 class _Section(DotEnvConfig):
@@ -176,6 +181,355 @@ class TestFieldSpecProperties:
 
         loaded = Config.load_from_dict({"APP_MODE": "prod", "MUTATED_ALIAS": "injected"})
         assert loaded.mode == "prod"
+
+
+class _OpaqueMetadataValue:
+    """Custom metadata object that fails if an inspection path copies or reduces it."""
+
+    def __init__(self) -> None:
+        self.deepcopy_calls = 0
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> object:
+        self.deepcopy_calls += 1
+        raise AssertionError("inspection must not deep-copy opaque metadata")
+
+    def __copy__(self) -> object:
+        raise AssertionError("inspection must not shallow-copy opaque metadata")
+
+    def __reduce__(self) -> str | tuple[Any, ...]:
+        raise AssertionError("inspection must not reduce opaque metadata")
+
+
+class TestFieldInfoSnapshots:
+    """Public inspection surfaces return isolated snapshots, never live declarations."""
+
+    def test_get_fields_returns_fresh_dict_and_distinct_field_info(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            host: str = Field(default="localhost")
+            token: str = Field()
+
+        first = Config.get_fields()
+        second = Config.get_fields()
+
+        assert first is not second
+        assert list(first) == ["host", "token"]
+        assert first["host"][0] is str
+        assert first["token"][0] is str
+        assert first["host"][1] is not second["host"][1]
+        assert first == second
+        assert first["token"][1].required is True
+        assert first["token"][1].default is _MISSING
+
+    def test_mutating_snapshot_scalars_does_not_alter_schema_load_or_rendering(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            mode: str = Field(default="dev", choices=["dev", "prod"])
+            ratio: float = Field(default=1.5, finite=True)
+            token: str = Field(default="top-secret-value", sensitive=True)
+
+        baseline_describe = Config.describe()
+        baseline_example = Config.generate_env_example()
+        snapshot = Config.get_fields()
+        snapshot["mode"][1].default = "prod"
+        snapshot["mode"][1].alias = "HACKED_MODE"
+        snapshot["mode"][1].required = True
+        snapshot["ratio"][1].finite = False
+        snapshot["ratio"][1].url_unquote = False
+        snapshot["ratio"][1].interpolate = False
+        snapshot["token"][1].sensitive = False
+
+        fresh = Config.get_fields()
+        assert fresh["mode"][1].default == "dev"
+        assert fresh["mode"][1].alias is None
+        assert fresh["mode"][1].required is False
+        assert fresh["ratio"][1].finite is True
+        assert fresh["ratio"][1].url_unquote is True
+        assert fresh["ratio"][1].interpolate is True
+        assert fresh["token"][1].sensitive is True
+        assert next(Config.iter_fields()).env_vars == ("APP_MODE",)
+
+        assert Config.load_from_dict({}).mode == "dev"
+        loaded = Config.load_from_dict({"APP_MODE": "prod"})
+        assert loaded.mode == "prod"
+        assert loaded.ratio == 1.5
+        assert "top-secret-value" not in repr(loaded)
+        assert Config.describe() == baseline_describe
+        assert Config.generate_env_example() == baseline_example
+        assert "top-secret-value" not in Config.describe()
+        assert "top-secret-value" not in Config.generate_env_example()
+
+    def test_mutating_snapshot_nested_containers_does_not_alter_schema_or_loading(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            limits: dict[str, list[int]] = Field(default={"cpu": [1, 2]})
+            route: dict[str, str] = Field(
+                default={"name": "a"}, choices=[{"name": "a"}, {"name": "b"}]
+            )
+            tagged: str = Field(
+                default="x", metadata={"owner": ["platform"], "nested": {"regions": ["us"]}}
+            )
+
+        baseline_describe = Config.describe()
+        snapshot = Config.get_fields()
+        snapshot["limits"][1].default["cpu"].append(9)
+        route_choices = snapshot["route"][1].choices
+        assert route_choices is not None
+        route_choices[0]["name"] = "mutated"
+        route_choices.append({"name": "injected"})
+        snapshot["tagged"][1].metadata["owner"].append("mutated")
+        snapshot["tagged"][1].metadata["nested"]["regions"].append("eu")
+
+        fresh = Config.get_fields()
+        assert fresh["limits"][1].default == {"cpu": [1, 2]}
+        assert fresh["route"][1].choices == [{"name": "a"}, {"name": "b"}]
+        assert fresh["tagged"][1].metadata == {
+            "owner": ["platform"],
+            "nested": {"regions": ["us"]},
+        }
+        loaded = Config.load_from_dict({})
+        assert loaded.limits == {"cpu": [1, 2]}
+        assert loaded.route == {"name": "a"}
+        assert Config.describe() == baseline_describe
+        assert "mutated" not in Config.describe()
+
+    def test_iter_fields_snapshot_isolates_mutables_and_preserves_validator_identity(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            hosts: list[str] = Field(default=["a"])
+            mode: str = Field(default="dev", choices=["dev", "prod"])
+            tagged: str = Field(default="x", metadata={"tags": ["one"]})
+
+            @field_validator("tagged")
+            def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+        hosts_spec, mode_spec, tagged_spec = Config.iter_fields()
+        declared_tagged = Config.get_fields()["tagged"][1]
+        assert declared_tagged.after_validators
+        assert tagged_spec.field_info.after_validators[0] is declared_tagged.after_validators[0]
+        assert tagged_spec.field_info.after_validators is not declared_tagged.after_validators
+
+        hosts_spec.field_info.default.append("mutated")
+        mode_choices = mode_spec.field_info.choices
+        assert mode_choices is not None
+        mode_choices.append("injected")
+        tagged_spec.field_info.metadata["tags"].append("mutated")
+        declared_hooks = list(tagged_spec.field_info.after_validators)
+        tagged_spec.field_info.after_validators.clear()
+        tagged_spec.field_info.after_validators.extend(declared_hooks)
+        tagged_spec.field_info.after_validators.append(declared_hooks[0])
+
+        fresh_hosts, fresh_mode, fresh_tagged = Config.iter_fields()
+        assert fresh_hosts.field_info.default == ["a"]
+        assert fresh_mode.field_info.choices == ["dev", "prod"]
+        assert fresh_tagged.field_info.metadata == {"tags": ["one"]}
+        assert len(fresh_tagged.field_info.after_validators) == 1
+        assert fresh_tagged.field_info.after_validators[0] is declared_hooks[0]
+        assert fresh_tagged.field_info.before_validators == []
+        loaded = Config.load_from_dict({"APP_TAGGED": "abc"})
+        assert loaded.tagged == "ABC"
+        assert loaded.hosts == ["a"]
+
+    def test_iter_fields_snapshot_scalar_mutation_does_not_alter_schema_or_redaction(self) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            token: str = Field(default="top-secret-value", sensitive=True)
+            ratio: float = Field(default=1.5, finite=True)
+
+        baseline_describe = Config.describe()
+        baseline_example = Config.generate_env_example()
+        token_spec, ratio_spec = Config.iter_fields()
+        token_spec.field_info.default = "mutated"
+        token_spec.field_info.sensitive = False
+        token_spec.field_info.required = True
+        token_spec.field_info.alias = "MUTATED_ALIAS"
+        ratio_spec.field_info.finite = False
+        ratio_spec.field_info.url_unquote = False
+        ratio_spec.field_info.interpolate = False
+
+        fresh_token, fresh_ratio = Config.iter_fields()
+        assert fresh_token.field_info.default == "top-secret-value"
+        assert fresh_token.field_info.sensitive is True
+        assert fresh_token.field_info.required is False
+        assert fresh_token.field_info.alias is None
+        assert fresh_ratio.field_info.finite is True
+        assert fresh_ratio.field_info.url_unquote is True
+        assert fresh_ratio.field_info.interpolate is True
+        loaded = Config.load_from_dict({})
+        assert loaded.token == "top-secret-value"
+        assert "top-secret-value" not in repr(loaded)
+        assert Config.describe() == baseline_describe
+        assert Config.generate_env_example() == baseline_example
+
+    def test_iter_fields_resolves_policies_while_get_fields_keeps_declared_state(self) -> None:
+        class Creds(DotEnvConfig):
+            env_prefix = "CREDS_"
+            token: SecretStr = Field()
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            url_unquote_secrets = False
+            interpolate_values = False
+            allow_non_finite = False
+            creds: Creds = Field(default_factory=Creds, sensitive=True)
+            ratio: float = Field(default=1.0)
+            pinned_ratio: float = Field(default=2.0, finite=False)
+
+        declared = Config.get_fields()
+        assert declared["ratio"][1].finite is None
+        assert declared["ratio"][1].url_unquote is True
+        assert declared["ratio"][1].interpolate is True
+        assert declared["pinned_ratio"][1].finite is False
+        assert declared["creds"][1].sensitive is True
+        assert Creds.get_fields()["token"][1].sensitive is False
+
+        specs = {spec.dotted_name: spec for spec in Config.iter_fields()}
+        ratio_info = specs["ratio"].field_info
+        assert ratio_info.url_unquote is False
+        assert ratio_info.interpolate is False
+        assert ratio_info.finite is True
+        assert specs["pinned_ratio"].field_info.finite is False
+        assert specs["creds.token"].field_info.sensitive is True
+        assert Creds.get_fields()["token"][1].sensitive is False
+
+        specs["creds.token"].field_info.sensitive = False
+        fresh = {spec.dotted_name: spec for spec in Config.iter_fields()}
+        assert fresh["creds.token"].field_info.sensitive is True
+        assert Creds.get_fields()["token"][1].sensitive is False
+
+    def test_get_fields_and_iter_fields_share_opaque_metadata_without_deepcopy(self) -> None:
+        lock = threading.Lock()
+        module = types.ModuleType("opaque_module")
+        opaque = _OpaqueMetadataValue()
+        owners = ["platform"]
+        regions = ["us"]
+        nested = {"regions": regions}
+        calls: list[str] = []
+
+        def make_default() -> str:
+            calls.append("factory")
+            return "generated"
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            value: str = Field(
+                default_factory=make_default,
+                metadata={
+                    "lock": lock,
+                    "module": module,
+                    "opaque": opaque,
+                    "owners": owners,
+                    "nested": nested,
+                },
+            )
+
+            @field_validator("value")
+            def track(self, value: str, ctx: ValidatorContext) -> str:
+                calls.append("validator")
+                return value
+
+        field_info = Config.get_fields()["value"][1]
+        (spec,) = Config.iter_fields()
+        for info in (field_info, spec.field_info):
+            assert info.metadata["lock"] is lock
+            assert info.metadata["module"] is module
+            assert info.metadata["opaque"] is opaque
+            assert info.metadata["owners"] is not owners
+            assert info.metadata["owners"] == ["platform"]
+            assert info.metadata["nested"] is not nested
+            assert info.metadata["nested"]["regions"] is not regions
+            info.metadata["owners"].append("mutated")
+            info.metadata["nested"]["regions"].append("eu")
+
+        assert opaque.deepcopy_calls == 0
+        assert owners == ["platform"]
+        assert regions == ["us"]
+        assert nested == {"regions": ["us"]}
+        assert calls == []
+        assert Config.get_fields()["value"][1].metadata["owners"] == ["platform"]
+        assert Config.get_fields()["value"][1].metadata["nested"] == {"regions": ["us"]}
+        assert Config.load_from_dict({}).value == "generated"
+        assert calls == ["factory", "validator"]
+
+    def test_snapshot_copies_cyclic_mutable_containers_without_recursion(self) -> None:
+        loop: list[Any] = []
+        loop.append(loop)
+        mapping: dict[str, Any] = {}
+        mapping["self"] = mapping
+        tuple_loop: list[Any] = []
+        tuple_value = (tuple_loop,)
+        tuple_loop.append(tuple_value)
+        proxy_loop: dict[str, Any] = {}
+        proxy_value = types.MappingProxyType(proxy_loop)
+        proxy_loop["self"] = proxy_value
+
+        class Config(DotEnvConfig):
+            env_prefix = "APP_"
+            value: object = Field(
+                default=loop,
+                metadata={
+                    "loop": loop,
+                    "mapping": mapping,
+                    "tuple_cycle": tuple_value,
+                    "proxy_cycle": proxy_value,
+                },
+            )
+
+        for info in (Config.get_fields()["value"][1], next(Config.iter_fields()).field_info):
+            assert info.default is not loop
+            assert info.default[0] is info.default
+            assert info.metadata["loop"] is not loop
+            assert info.metadata["loop"][0] is info.metadata["loop"]
+            assert info.metadata["mapping"] is not mapping
+            assert info.metadata["mapping"]["self"] is info.metadata["mapping"]
+            copied_tuple = info.metadata["tuple_cycle"]
+            assert copied_tuple is not tuple_value
+            assert copied_tuple[0] is not tuple_loop
+            assert copied_tuple[0][0] is copied_tuple
+            copied_proxy = info.metadata["proxy_cycle"]
+            assert copied_proxy is not proxy_value
+            assert copied_proxy["self"] is copied_proxy
+
+    def test_set_bytearray_tuple_and_mapping_proxy_are_isolated(self) -> None:
+        tags = {"one", "two"}
+        payload = bytearray(b"abc")
+        nested = ["original"]
+        metadata = {
+            "tags": tags,
+            "payload": payload,
+            "tuple": (nested,),
+            "proxy": types.MappingProxyType({"nested": nested}),
+        }
+
+        class Config(DotEnvConfig):
+            value: object = Field(default="x", metadata=metadata)
+
+        tags.add("caller")
+        payload.extend(b"caller")
+        nested.append("caller")
+
+        info = Config.get_fields()["value"][1]
+        assert info.metadata["tags"] == {"one", "two"}
+        assert info.metadata["payload"] == b"abc"
+        assert info.metadata["tuple"] == (["original"],)
+        assert info.metadata["proxy"] == {"nested": ["original"]}
+        assert info.metadata["tags"] is not tags
+        assert info.metadata["payload"] is not payload
+        assert info.metadata["tuple"] is not metadata["tuple"]
+        assert info.metadata["proxy"] is not metadata["proxy"]
+        assert info.metadata["tuple"][0] is info.metadata["proxy"]["nested"]
+
+        snapshot_payload: Any = info.metadata["payload"]
+        info.metadata["tags"].add("snapshot")
+        snapshot_payload.extend(b"snapshot")
+        info.metadata["tuple"][0].append("snapshot")
+
+        fresh = next(Config.iter_fields()).field_info
+        assert fresh.metadata["tags"] == {"one", "two"}
+        assert fresh.metadata["payload"] == b"abc"
+        assert fresh.metadata["tuple"] == (["original"],)
+        assert fresh.metadata["proxy"] == {"nested": ["original"]}
 
 
 class TestFieldSpecRepr:

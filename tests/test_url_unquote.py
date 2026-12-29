@@ -379,13 +379,31 @@ class TestUrlUnquoteFieldOption:
         assert FieldInfo().url_unquote is True
         assert FieldInfo(url_unquote=False).url_unquote is False
 
-    def test_assigning_the_public_bool_pins_the_field_option(self) -> None:
-        """Existing callers can adjust FieldInfo metadata without a private inheritance flag."""
+    def test_assigning_the_public_bool_on_a_snapshot_does_not_change_load(self) -> None:
+        """The setter validates a snapshot copy without pinning the declared field."""
 
         class Config(DotEnvConfig):
             api_key: SecretStr = Field()
 
-        Config.get_fields()["api_key"][1].url_unquote = False
+        snapshot = Config.get_fields()["api_key"][1]
+        snapshot.url_unquote = False
+
+        assert snapshot.url_unquote is False
+        assert Config.get_fields()["api_key"][1].url_unquote is True
+
+        config = Config.load_from_dict({"API_KEY": "a%2Fb"})
+
+        assert config.api_key.get_secret_value() == "a/b"
+
+    def test_assigning_the_public_bool_on_a_live_declaration_pins_the_field(self) -> None:
+        """The setter pins a declaration before it is used as a class field."""
+        declaration = Field()
+        declaration.url_unquote = False
+
+        class Config(DotEnvConfig):
+            url_unquote_secrets = True
+
+            api_key: SecretStr = declaration
 
         config = Config.load_from_dict({"API_KEY": "a%2Fb"})
 
