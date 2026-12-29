@@ -8,7 +8,7 @@ from decimal import Decimal
 from enum import StrEnum
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, ClassVar, Literal, SupportsIndex, cast, overload
+from typing import Any, ClassVar, Literal, SupportsIndex, cast, get_type_hints, overload
 
 import pytest
 from typing_extensions import TypeForm
@@ -28,6 +28,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.describe import (
     FieldDescription,
+    OutputFormat,
     describe_class,
     describe_single,
     render_env_example,
@@ -80,6 +81,15 @@ class _ConfigClasses(Sequence[type[DotEnvConfig]]):
 
     def __len__(self) -> int:
         return len(self._classes)
+
+
+def _config_with_recording_factory(side_effects: list[str]) -> type[DotEnvConfig]:
+    """A config whose ``default_factory`` records that it ran."""
+
+    class Config(DotEnvConfig):
+        value: str = Field(default_factory=lambda: side_effects.append("factory") or "value")
+
+    return Config
 
 
 class TestFormatTypeName:
@@ -675,6 +685,11 @@ class TestFormatDefault:
 
 class TestDescribeClassmethod:
     """Test DotEnvConfig.describe() classmethod."""
+
+    def test_describe_type_hints_resolve_at_runtime(self) -> None:
+        hints = get_type_hints(DotEnvConfig.describe)
+
+        assert hints["output_format"] == OutputFormat
 
     def test_basic_describe(self) -> None:
         """Test basic describe output."""
@@ -1434,10 +1449,13 @@ class TestDescribeConfigs:
         assert data[0]["class_name"] == "AppConfig"
         assert data[1]["class_name"] == "DbConfig"
 
-    def test_empty_list(self) -> None:
-        """Test describing empty list of classes."""
-        output = describe_configs([])
-        assert "No configuration classes provided" in output
+    @pytest.mark.parametrize("output_format", ["table", "markdown", "json", "html", "dotenv"])
+    def test_empty_sequence_returns_the_placeholder_for_every_format(
+        self, output_format: OutputFormat
+    ) -> None:
+        output = describe_configs([], output_format=output_format)
+
+        assert output == "No configuration classes provided."
 
     def test_accepts_a_tuple_of_config_classes(self) -> None:
         class AppConfig(DotEnvConfig):
@@ -1528,6 +1546,186 @@ class TestDescribeConfigs:
     def test_invalid_layout_is_rejected_before_the_empty_list_shortcut(self) -> None:
         with pytest.raises(ValueError, match="between 1 and 6"):
             describe_configs([], heading_level=7)
+
+
+class TestDescribeEntryValidation:
+    """Entry points validate output formats and config classes before rendering."""
+
+    @pytest.mark.parametrize("entry_point", ["describe", "describe_single", "describe_configs"])
+    def test_unknown_format_is_rejected_before_layout_factory_or_write(
+        self, tmp_path: Path, entry_point: str
+    ) -> None:
+        side_effects: list[str] = []
+        config_cls = _config_with_recording_factory(side_effects)
+        output = tmp_path / "out.txt"
+        output.write_text("existing", encoding="utf-8")
+        kwargs: dict[str, Any] = {
+            "output_format": "bogus",
+            "output": output,
+            "group_by_section": True,
+        }
+
+        with pytest.raises(ValueError, match="Unknown output_format"):
+            if entry_point == "describe":
+                config_cls.describe(**kwargs)
+            elif entry_point == "describe_single":
+                describe_single(config_cls, **kwargs)
+            else:
+                describe_configs([config_cls], **kwargs)
+
+        assert side_effects == []
+        assert output.read_text(encoding="utf-8") == "existing"
+
+    @pytest.mark.parametrize(
+        ("invalid", "expected_detail"),
+        [
+            ("bogus", "'bogus'"),
+            (None, "NoneType"),
+            (["markdown"], "list"),
+            ({"DB_PASSWORD": "hunter2"}, "dict"),
+        ],
+        ids=["str", "none", "list", "mapping"],
+    )
+    def test_describe_configs_rejects_an_unknown_format_for_an_empty_sequence(
+        self, invalid: Any, expected_detail: str
+    ) -> None:
+        with pytest.raises(ValueError, match="Unknown output_format") as exc_info:
+            describe_configs([], **{"output_format": invalid})
+
+        message = str(exc_info.value)
+        assert f"Unknown output_format: {expected_detail}" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize("entry_point", ["describe", "describe_single", "describe_configs"])
+    def test_non_string_format_is_reported_by_type_without_echoing_values(
+        self, entry_point: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            pass
+
+        secret_format = {"DB_PASSWORD": "hunter2"}
+
+        with pytest.raises(ValueError, match="Unknown output_format: dict") as exc_info:
+            if entry_point == "describe":
+                Config.describe(
+                    output_format=secret_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid format exercises the runtime guard.
+                )
+            elif entry_point == "describe_single":
+                describe_single(
+                    Config,
+                    output_format=secret_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid format exercises the runtime guard.
+                )
+            else:
+                describe_configs(
+                    [Config],
+                    output_format=secret_format,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid format exercises the runtime guard.
+                )
+
+        assert "hunter2" not in str(exc_info.value)
+        assert "DB_PASSWORD" not in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_describe_single_rejects_an_unknown_format_for_an_empty_config(self) -> None:
+        class EmptyConfig(DotEnvConfig):
+            pass
+
+        with pytest.raises(ValueError, match="Unknown output_format"):
+            describe_single(
+                EmptyConfig,
+                output_format="bogus",  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid Literal exercises the runtime guard.
+            )
+
+    def test_describe_configs_validates_entries_before_rendering_or_writing(
+        self, tmp_path: Path
+    ) -> None:
+        output = tmp_path / "out.txt"
+        output.write_text("existing", encoding="utf-8")
+        rendered: list[str] = []
+        config_cls = _config_with_recording_factory(rendered)
+
+        with pytest.raises(TypeError, match="DotEnvConfig subclasses"):
+            describe_configs(
+                [config_cls, 42],  # type: ignore[list-item]  # ty: ignore[invalid-argument-type]  # Invalid entry exercises the runtime guard.
+                output=output,
+            )
+
+        assert rendered == []
+        assert output.read_text(encoding="utf-8") == "existing"
+
+    @pytest.mark.parametrize(
+        ("config_classes", "expected"),
+        [
+            ([object()], "got object"),
+            ([42], "got int"),
+            (["Config"], "got str"),
+            ([DotEnvConfig], "not DotEnvConfig itself"),
+            ([{"DB_PASSWORD": "hunter2"}], "got dict"),
+        ],
+        ids=["object", "int", "str", "base-class", "mapping"],
+    )
+    def test_describe_configs_rejects_invalid_entries_without_echoing_values(
+        self, config_classes: list[object], expected: str
+    ) -> None:
+        with pytest.raises(TypeError, match="config_classes entries must be") as exc_info:
+            describe_configs(
+                config_classes,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid entries exercise the runtime guard.
+            )
+
+        assert expected in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("Config", "got str"),
+            (b"Config", "got bytes"),
+            (42, "got int"),
+            ({"Config": 1}, "got dict"),
+            (iter([DotEnvConfig]), "got list_iterator"),
+            (DotEnvConfig, "got ConfigMeta"),
+        ],
+        ids=["str", "bytes", "int", "mapping", "iterator", "bare-class"],
+    )
+    def test_describe_configs_rejects_non_sequence_arguments(
+        self, value: object, expected: str
+    ) -> None:
+        with pytest.raises(TypeError, match="config_classes must be a sequence") as exc_info:
+            describe_configs(
+                value,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid arguments exercise the runtime guard.
+            )
+
+        assert expected in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("config_cls", "expected"),
+        [
+            (object(), "config_cls must be a DotEnvConfig subclass, got object"),
+            ("Config", "config_cls must be a DotEnvConfig subclass, got str"),
+            (42, "config_cls must be a DotEnvConfig subclass, got int"),
+            ([DotEnvConfig], "config_cls must be a DotEnvConfig subclass, got list"),
+            (
+                {"DB_PASSWORD": "hunter2"},
+                "config_cls must be a DotEnvConfig subclass, got dict",
+            ),
+            (DotEnvConfig, "not DotEnvConfig itself"),
+        ],
+        ids=["instance", "str", "int", "sequence", "mapping", "base-class"],
+    )
+    def test_describe_single_rejects_invalid_config_classes(
+        self, tmp_path: Path, config_cls: object, expected: str
+    ) -> None:
+        output = tmp_path / "out.txt"
+        output.write_text("existing", encoding="utf-8")
+
+        with pytest.raises(TypeError) as exc_info:
+            describe_single(
+                config_cls,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # Invalid classes exercise the runtime guard.
+                output=output,
+            )
+
+        assert expected in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+        assert output.read_text(encoding="utf-8") == "existing"
 
 
 class TestEdgeCases:
@@ -4636,10 +4834,7 @@ class TestNonBoolDocumentationOptions:
 
     @staticmethod
     def _config_cls(side_effects: list[str]) -> type[DotEnvConfig]:
-        class Config(DotEnvConfig):
-            value: str = Field(default_factory=lambda: side_effects.append("factory") or "value")
-
-        return Config
+        return _config_with_recording_factory(side_effects)
 
     @staticmethod
     def _assert_option_error(
@@ -4689,6 +4884,33 @@ class TestNonBoolDocumentationOptions:
 
         with pytest.raises(TypeError) as exc_info:
             describe_configs(classes, **kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+        assert not output.exists()
+
+    @pytest.mark.parametrize("entry_point", ["describe_single", "describe_configs"])
+    @pytest.mark.parametrize(
+        "option_name", ["truncate", "recursive", "group_by_section", "include_validators"]
+    )
+    def test_non_bool_option_wins_over_an_unknown_output_format(
+        self, tmp_path: Path, entry_point: str, option_name: str
+    ) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+        output = tmp_path / "out.txt"
+        invalid: Any = "false"
+        kwargs: dict[str, Any] = {
+            "output_format": "bogus",
+            option_name: invalid,
+            "output": output,
+        }
+
+        with pytest.raises(TypeError) as exc_info:
+            if entry_point == "describe_single":
+                describe_single(config_cls, **kwargs)
+            else:
+                describe_configs([config_cls], **kwargs)
 
         self._assert_option_error(exc_info, option_name, invalid)
         assert side_effects == []

@@ -237,6 +237,8 @@ The same controls exist on `describe_single()` and `describe_configs()`. `group_
 
 Boolean options on the documentation entry points (`describe()`, `describe_single()`, `describe_configs()`, `describe_fields()`, `generate_env_example()`) and the public renderer/formatter helpers must be real `bool` values. A non-bool such as `"false"`, `0`, or a container raises `TypeError` naming the option and offending type before any schema walk, `default_factory` call, layout `ValueError`, or output write, including for an empty `config_classes`/`config_cls` sequence. `truncate=None` opts into the per-format default on `describe()`, `describe_single()`, `describe_configs()`, `describe_class()`, and `format_default()`, while `describe_fields(truncate=...)`, `render_table(truncate=...)`, and `format_constraints(truncate=...)` accept only a `bool`.
 
+An unknown `output_format` raises `ValueError` before layout validation, any schema walk, `default_factory` call, or output write, including when `describe_configs()` receives an empty sequence. The config class arguments (`describe_single()`'s single class and `describe_configs()`'s sequence) are validated before any rendering or file I/O: a non-class entry, a bare `DotEnvConfig`, a string, or another non-sequence raises `TypeError` naming only the offending type. When validation passes and the `describe_configs()` sequence is empty, the call returns the `"No configuration classes provided."` placeholder.
+
 `include_validators=False` removes every `validator=<name>` entry from the constraints column. The remaining constraints are unchanged, so internal hook names stay out of published documentation without losing the documented rules:
 
 ```python
@@ -597,7 +599,7 @@ Defaults render in the format dotenvmodel itself parses, so uncommenting a defau
 
 ## Documenting Multiple Configurations
 
-Use `describe_configs()` to document multiple config classes in a single output. Each class is shown as a separate section. It accepts any sequence of classes — a list, a tuple, or a custom `Sequence` — read in order and never modified.
+Use `describe_configs()` to document multiple config classes in a single output. Each class is shown as a separate section. It accepts any sequence of classes - a list, a tuple, or a custom `Sequence` - read in order and never modified. Every entry is validated before any rendering or file I/O: a non-class entry or a bare `DotEnvConfig` raises `TypeError` naming only the offending type, and a non-sequence argument such as a string or mapping is rejected the same way. When validation passes and the sequence is empty, the call returns the `"No configuration classes provided."` placeholder.
 
 ```python
 from dotenvmodel import DotEnvConfig, Field, describe_configs

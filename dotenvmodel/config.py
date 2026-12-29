@@ -2687,13 +2687,15 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Formatted string describing the configuration
 
         Raises:
-            TypeError: If `heading_level` is not an `int`, or any boolean
+            TypeError: If the receiving class is not a concrete `DotEnvConfig`
+                subclass, `heading_level` is not an `int`, or any boolean
                 option (`truncate` when not None, `recursive`,
                 `group_by_section`, `include_validators`) is not a `bool`.
             ValueError: If output_format is not recognized, `heading_level` is
                 outside 1-6, `group_by_section` is requested for a format
                 without section headings, or Markdown grouping would exceed
-                level 6
+                level 6. An unrecognized format is rejected before layout
+                validation, the schema walk, factory calls, or output writes.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded
 
