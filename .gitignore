@@ -201,6 +201,9 @@ cython_debug/
 # Shipwright
 .shipwright/
 
+# Local git worktrees
+/.worktrees/
+
 # Ruff stuff:
 .ruff_cache/
 
