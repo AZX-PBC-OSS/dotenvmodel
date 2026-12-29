@@ -204,6 +204,8 @@ import signal
 from config import AppConfig, DatabaseConfig, RedisConfig
 
 # Initial load
+db_config = DatabaseConfig.load(env="dev")
+redis_config = RedisConfig.load(env="dev")
 app_config = AppConfig.load(env="dev")
 print(app_config.port)  # 8000
 

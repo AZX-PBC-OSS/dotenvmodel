@@ -396,7 +396,7 @@ A nested config section inherits the enclosing section's `strip_strings` unless 
     `strip` runs even with `validate=False`, and constraints see the stripped value — `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`.
 
 !!! note "Strip runs before URL-unquoting on `SecretStr`"
-    For `SecretStr` fields, `strip` is applied to the raw value **before** `url_unquote`, so percent-encoded whitespace (e.g. `%20`) survives stripping — it is removed while still percent-encoded, then unquoted. Use a `re.Pattern` strip if you need to strip decoded whitespace.
+    For `SecretStr` fields, `strip` is applied to the raw value **before** `url_unquote`. With `strip=True`, only literal whitespace is removed, so percent-encoded whitespace such as `%20` survives unchanged and is decoded to a space afterwards; a trailing `%20` therefore leaves a trailing space in the loaded secret. Use a `re.Pattern` strip matching the percent-encoded form if you need to remove it before decoding.
 
 !!! warning "Use linear-time regex patterns"
     Both the `regex` constraint and `strip` with an `re.Pattern` run developer-supplied patterns against env values, which can be operator-controlled. Avoid patterns with nested quantifiers (e.g. `(a+)+`, `(a*)*`) that can cause catastrophic backtracking (ReDoS). Prefer anchored, linear-time patterns.

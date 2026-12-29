@@ -508,7 +508,7 @@ class Config(DotEnvConfig):
 
 Stripping is value processing, not validation: it runs even with `validate=False`, and constraints see the stripped value (e.g. `min_length` checks the final length, and a whitespace-only value for an `Optional[str]` field strips to `""`, which maps to `None`). A value that already is a declared `Literal` or `Enum`/`StrEnum` member is taken verbatim instead, so a whitespace-bearing member stays reachable under `strip_strings = True`.
 
-For `SecretStr` fields, `strip` runs **before** `url_unquote`, so percent-encoded whitespace (e.g. `%20`) survives stripping — it is removed while still percent-encoded, then unquoted. Use a `re.Pattern` strip if you need to strip decoded whitespace.
+For `SecretStr` fields, `strip` runs **before** `url_unquote`. With `strip=True`, only literal whitespace is removed, so percent-encoded whitespace such as `%20` survives unchanged and is decoded to a space afterwards. Use a `re.Pattern` strip matching the percent-encoded form if you need to remove it before decoding.
 
 > **Warning — use linear-time regex patterns.** Both the `regex` constraint and `strip` with an `re.Pattern` run developer-supplied patterns against env values, which can be operator-controlled. Avoid patterns with nested quantifiers (e.g. `(a+)+`, `(a*)*`) that can cause catastrophic backtracking (ReDoS). Prefer anchored, linear-time patterns.
 
@@ -896,7 +896,7 @@ configure_logging("DEBUG")
 # INFO - Shows file loading and configuration status
 configure_logging("INFO")
 
-# WARNING - Only shows warnings (e.g., missing files, duplicate keys)
+# WARNING - Shows warnings and errors (e.g., duplicate keys, extra_policy="warn" findings)
 configure_logging("WARNING")
 
 # ERROR - Only shows errors
@@ -1385,7 +1385,7 @@ config = DatabaseConfig.load_from_dict(
 )
 ```
 
-`DotEnvConfig`'s class-level settings — `env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, and `extra_ignored_prefixes` — are declared as `ClassVar[...]`. Override one with an unannotated assignment (as above) or a matching `ClassVar[...]` annotation. The instance-attribute spelling (`env_prefix: str = "DB_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. See [Overriding the Built-in Class-Level Knobs](docs/guides/fields.md#overriding-the-built-in-class-level-knobs).
+`DotEnvConfig`'s class-level settings (`env_prefix`, `strip_strings`, `url_unquote_secrets`, `interpolate_values`, `allow_non_finite`, `env_selector_var`, `extra_policy`, `extra_policy_scope`, `extra_ignored_vars`, `extra_ignored_prefixes`, and `cached_ttl`) are declared as `ClassVar[...]`. Override one with an unannotated assignment (as above) or a matching `ClassVar[...]` annotation. The instance-attribute spelling (`env_prefix: str = "DB_"`) still loads at runtime, but static type checkers reject it as an instance variable overriding a class variable. See [Overriding the Built-in Class-Level Knobs](docs/guides/fields.md#overriding-the-built-in-class-level-knobs).
 
 ### Prefix Behavior
 
@@ -1587,6 +1587,10 @@ A union that mixes a nested section with any other non-`None` type (for example 
 ### Missing Required Field
 
 ```python
+class AppConfig(DotEnvConfig):
+    api_key: str = Field()
+
+
 try:
     config = AppConfig.load()
 except MissingFieldError as e:
@@ -1601,6 +1605,10 @@ except MissingFieldError as e:
 ### Type Coercion Error
 
 ```python
+class AppConfig(DotEnvConfig):
+    port: int = Field(default=8000)
+
+
 try:
     config = AppConfig.load_from_dict({"PORT": "abc"})
 except TypeCoercionError as e:
@@ -1616,6 +1624,10 @@ except TypeCoercionError as e:
 ### Validation Constraint Error
 
 ```python
+class AppConfig(DotEnvConfig):
+    port: int = Field(default=8000, ge=1, le=65535)
+
+
 try:
     config = AppConfig.load_from_dict({"PORT": "99999"})
 except ConstraintViolationError as e:
@@ -1633,8 +1645,14 @@ except ConstraintViolationError as e:
 Raised by `extra_policy = "forbid"` when a variable selected for the load's unknown-key scan matches neither a field nor an `extra_ignored_vars` entry or `extra_ignored_prefixes` prefix. The message and the error carry the key name and, when the key resembles a declared name, the closest spellings, never the variable's value:
 
 ```python
+class AppConfig(DotEnvConfig):
+    env_prefix = "APP_"
+    extra_policy = "forbid"
+    port: int = Field(default=8000)
+
+
 try:
-    config = AppConfig.load()
+    config = AppConfig.load_from_dict({"APP_PROT": "9000"})
 except UnknownFieldError as e:
     print(e)
     # UnknownFieldError: Unknown environment variable 'APP_PROT'.
@@ -1725,6 +1743,7 @@ from dotenvmodel import DotEnvConfig, Field, Required, MissingFieldError
 class TestConfig(DotEnvConfig):
     database_url: str = Required
     api_key: str = Required
+    port: int = Field(default=8000)
     debug: bool = Field(default=False)
 
 
@@ -1764,14 +1783,16 @@ def test_with_fixture(test_config):
     assert test_config.database_url == "sqlite:///:memory:"
 ```
 
-The `load_from_dict()` examples above test a config's field-parsing logic directly. If your application code calls `AppConfig.cached()` — the process-wide singleton — one test's cached instance will leak into the next. Use `cached_override()` for a scoped, self-restoring per-test override (the recommended approach, structurally similar to Django's `override_settings`):
+The `load_from_dict()` examples above test a config's field-parsing logic directly. If the config class your application uses exposes the process-wide `cached()` singleton, one test's cached instance will leak into the next. Use `cached_override()` for a scoped, self-restoring per-test override (the recommended approach, structurally similar to Django's `override_settings`):
 
 ```python
 def test_with_custom_config():
-    test_config = AppConfig.load_from_dict({"DATABASE_URL": "postgresql://localhost/test"})
-    with AppConfig.cached_override(test_config):
-        assert AppConfig.cached() is test_config
-    # Previous cached() state is automatically restored here — even if the test raised.
+    test_config = TestConfig.load_from_dict(
+        {"database_url": "postgresql://localhost/test", "api_key": "test-key-123"}
+    )
+    with TestConfig.cached_override(test_config):
+        assert TestConfig.cached() is test_config
+    # Previous cached() state is automatically restored here, even if the test raised.
 ```
 
 For a blanket teardown between test modules, use `reset_cached()` in an `autouse` fixture:
@@ -1780,22 +1801,24 @@ For a blanket teardown between test modules, use `reset_cached()` in an `autouse
 @pytest.fixture(autouse=True)
 def reset_config_cache():
     yield
-    AppConfig.reset_cached()
+    TestConfig.reset_cached()
 ```
 
 See the [Caching guide](docs/guides/loading.md#caching-a-singleton-instance) for the full lazy/thread-safe singleton pattern, test idioms, and guidance on when `cached()` is appropriate vs. dependency injection. Use `is_cached()` / `peek_cached()` when a test or pre-startup check needs to inspect the cache without triggering `load()`. A long-running service that must pick up rotated values on its own can set the class-level `cached_ttl` (a `timedelta` or a positive number of seconds) so an expired instance is refreshed by the next `cached()` call — see [Expiring the cache](docs/guides/loading.md#expiring-the-cache).
 
-When a test must exercise the real cascade — and an ambient `APP_*` variable or a previously cached instance would make it flaky — wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins the dotfile knobs per call (`read_dotfiles`, `load_local`, and `env_dir`; passing `None` for `load_local` leaves that knob absent so `load()`'s own default applies), clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override every argument pin, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
+When a test must exercise the real cascade, and an ambient config variable or a previously cached instance would make it flaky, wrap it in `isolated_env()`. It scrubs the six load knobs, the config's own env vars and prefixes, pins the dotfile knobs per call (`read_dotfiles`, `load_local`, and `env_dir`; passing `None` for `load_local` leaves that knob absent so `load()`'s own default applies), clears the config tree's caches, applies any explicit `env={...}` overrides last (so knob keys in `env` override every argument pin, and passing `os.environ` or an ambient copy reinstates scrubbed variables and knobs), and restores the exact prior environment and cache state on exit, even when the test fails:
 
 ```python
 from dotenvmodel.testing import isolated_env
 
 
 def test_dotenv_cascade(tmp_path):
-    (tmp_path / ".env").write_text("APP_PORT=9000\n")
+    (tmp_path / ".env").write_text(
+        "DATABASE_URL=postgresql://localhost/test\nAPI_KEY=test-key-123\nPORT=9000\n"
+    )
 
-    with isolated_env(AppConfig, read_dotfiles=True, env_dir=tmp_path):
-        assert AppConfig.load().port == 9000
+    with isolated_env(TestConfig, read_dotfiles=True, env_dir=tmp_path):
+        assert TestConfig.load().port == 9000
 ```
 
 See the [Testing guide](docs/guides/testing.md#isolating-the-process-environment-and-caches) for the full isolation contract.

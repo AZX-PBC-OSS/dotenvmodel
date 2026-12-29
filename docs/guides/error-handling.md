@@ -13,7 +13,8 @@ DotEnvModelError (base)
 │   ├── TypeCoercionError
 │   ├── ConstraintViolationError
 │   └── UnknownFieldError
-└── MultipleValidationErrors
+├── MultipleValidationErrors
+└── TypeAliasResolutionError (also inherits TypeError)
 ```
 
 - **`DotEnvModelError`** — Base exception for all dotenvmodel errors
@@ -23,6 +24,7 @@ DotEnvModelError (base)
 - **`ConstraintViolationError`** — A value fails a validation constraint
 - **`UnknownFieldError`** — `extra_policy="forbid"` found an env var neither a field nor `extra_ignored_vars` / `extra_ignored_prefixes` recognises
 - **`MultipleValidationErrors`** — Multiple fields failed validation simultaneously
+- **`TypeAliasResolutionError`**: A type alias in a field annotation cannot be expanded, for example a cyclic alias. It inherits from both `DotEnvModelError` and `TypeError`. `describe()`, `describe_configs()`, `describe_fields()`, `generate_env_example()`, `iter_fields()`, `load_field()`, and `load_field_with_source()` propagate it directly, while `load()`, `load_from_dict()`, and `reload()` wrap it in a field-scoped `TypeCoercionError`
 
 ## MissingFieldError
 
@@ -34,7 +36,6 @@ from dotenvmodel import DotEnvConfig, Field, MissingFieldError
 
 class AppConfig(DotEnvConfig):
     api_key: str = Field()
-    database_url: str = Field()
 
 
 try:
@@ -100,7 +101,7 @@ except TypeCoercionError as e:
 | `field_type` | The target type |
 | `env_var_name` | The environment variable name |
 
-For a `Json[...]` field, a parse failure or a root-container mismatch reports the parser's line/column detail or the expected container in `error_msg`, while `value` stays `None` and the raw JSON payload — which often holds service-account credentials or webhook secrets — is never attached to the error or its `__cause__`/`__context__` chain.
+For a `Json[...]` field, a parse failure or a root-container mismatch reports the parser's line/column detail or the expected container in `error_msg`, while `value` stays `None` and the raw JSON payload (which often holds service-account credentials or webhook secrets) is never attached to the error or its `__cause__`/`__context__` chain. On a sensitive `Json[...]` field (`Field(sensitive=True)`), `value` is the shared mask (`**********`) and `error_msg` is the generic redaction message instead, and the raw payload is still never attached.
 
 ## ConstraintViolationError
 
@@ -304,17 +305,29 @@ except MultipleValidationErrors as e:
 
 ## Catching Patterns
 
+The examples in this section use the following config class:
+
+```python
+from dotenvmodel import DotEnvConfig, Field
+
+
+class AppConfig(DotEnvConfig):
+    api_key: str = Field()
+    database_url: str = Field()
+```
+
 ### Catch Specific Exceptions
 
 Catch individual exception types when you want different handling for different error kinds:
 
 ```python
+import sys
+
 from dotenvmodel import (
-    DotEnvConfig,
-    Field,
-    MissingFieldError,
-    TypeCoercionError,
     ConstraintViolationError,
+    MissingFieldError,
+    MultipleValidationErrors,
+    TypeCoercionError,
 )
 
 try:
@@ -329,19 +342,27 @@ except TypeCoercionError as e:
 except ConstraintViolationError as e:
     print(f"Constraint failed for {e.field_name}: {e.constraint}")
     sys.exit(1)
+except MultipleValidationErrors as e:
+    for error in e.errors:
+        print(f"{error.field_name}: {error.error_msg}")
+    sys.exit(1)
 ```
 
 ### Catch All Validation Errors
 
-Catch `ValidationError` to handle all validation failures (missing fields, coercion, constraints, and unknown keys) uniformly:
+Catch `ValidationError` for a single validation failure (missing fields, coercion, constraints, and unknown keys). When several fields fail at once the errors aggregate into `MultipleValidationErrors`, which is not a `ValidationError`, so catch both:
 
 ```python
-from dotenvmodel import DotEnvConfig, Field, ValidationError
+import sys
+
+from dotenvmodel import MultipleValidationErrors, ValidationError
 
 try:
     config = AppConfig.load()
-except ValidationError as e:
-    print(f"Config error in {e.field_name}: {e.error_msg}")
+except (ValidationError, MultipleValidationErrors) as e:
+    errors = e.errors if isinstance(e, MultipleValidationErrors) else [e]
+    for error in errors:
+        print(f"Config error in {error.field_name}: {error.error_msg}")
     sys.exit(1)
 ```
 
@@ -350,7 +371,9 @@ except ValidationError as e:
 Catch `DotEnvModelError` to handle any dotenvmodel error, including `MultipleValidationErrors`:
 
 ```python
-from dotenvmodel import DotEnvConfig, Field, DotEnvModelError
+import sys
+
+from dotenvmodel import DotEnvModelError
 
 try:
     config = AppConfig.load()
@@ -369,6 +392,7 @@ Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environm
     except MissingFieldError:      # Most specific
     except TypeCoercionError:      # Specific
     except ConstraintViolationError:  # Specific
+    except MultipleValidationErrors:  # Aggregated field errors (not a ValidationError)
     except ValidationError:        # General validation
     except DotEnvModelError:       # Most general (catches MultipleValidationErrors too)
     ```
@@ -378,7 +402,9 @@ Note that `ValueError` is not a `DotEnvModelError`. An invalid resolved environm
 When you want to show all errors at once, catch `MultipleValidationErrors`:
 
 ```python
-from dotenvmodel import DotEnvConfig, Field, MultipleValidationErrors
+import sys
+
+from dotenvmodel import MultipleValidationErrors
 
 try:
     config = AppConfig.load()
