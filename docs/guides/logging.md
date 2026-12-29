@@ -29,7 +29,7 @@ configure_logging("DEBUG")
 # INFO - Shows file loading and configuration status
 configure_logging("INFO")
 
-# WARNING - Only shows warnings (e.g., duplicate keys in a file)
+# WARNING - Shows warnings and errors (e.g., duplicate keys in a file)
 configure_logging("WARNING")
 
 # ERROR - Only shows errors

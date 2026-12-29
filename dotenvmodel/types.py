@@ -105,8 +105,8 @@ class SecretStr:
             password: SecretStr = Field(min_length=8)
 
         config = Config.load()
-        print(config.api_key)                    # SecretStr('**********')
-        print(repr(config.api_key))              # "SecretStr('**********')"
+        print(config.api_key)                    # **********
+        print(repr(config.api_key))              # SecretStr('**********')
         print(config.api_key.get_secret_value()) # 'actual-secret-key'
         ```
 

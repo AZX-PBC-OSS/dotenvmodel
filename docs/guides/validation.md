@@ -67,6 +67,7 @@ class Config(DotEnvConfig):
         TIMEOUT=30.0
         PERCENTAGE=75.5
         PORT=8000
+        TAX_RATE=0.08
         CACHE_TTL=PT30M
         RELEASED_ON=2025-01-15
         STARTS_AT=2025-06-01T00:00:00Z
@@ -85,12 +86,14 @@ class Config(DotEnvConfig):
         TIMEOUT=0            # violates gt=0
         PERCENTAGE=100.0     # violates lt=100.0
         PORT=99999           # violates le=65535
+        TAX_RATE=0.08
         CACHE_TTL=30s        # violates ge=PT5M
         RELEASED_ON=2024-12-31  # violates ge=2025-01-01
+        STARTS_AT=2025-06-01T00:00:00Z
         ```
 
         ```python
-        # Raises ConstraintViolationError:
+        # Raises MultipleValidationErrors (7 fields fail). The port entry reads:
         # Field 'port' violates constraint.
         # Value: 99999
         # Constraint: le=65535
@@ -255,7 +258,10 @@ class Config(DotEnvConfig):
         API_KEY=this-is-a-very-long-api-key-with-32+chars
         USERNAME=johndoe
         EMAIL=john.doe@example.com
+        CLIENT_KEY=sk-live-abc123
+        SIGNED_TOKEN=payload.sig
         PASSWORD=SecurePass123
+        SECRET=this-is-a-very-long-secret-value-32chars
         ```
 
         ```python
@@ -266,14 +272,18 @@ class Config(DotEnvConfig):
 
         ```bash
         # .env
-        API_KEY=short              # violates min_length=32
-        USERNAME=a_very_long_name  # violates max_length=20
-        EMAIL=not-an-email         # violates regex pattern
-        PASSWORD=weak              # violates min_length=8 and regex
+        API_KEY=short                       # violates min_length=32
+        USERNAME=a_very_long_username_value # violates max_length=20
+        EMAIL=not-an-email                  # violates regex pattern
+        CLIENT_KEY=sk-live-abc123
+        SIGNED_TOKEN=payload.sig
+        PASSWORD=weak                       # violates min_length=8 and regex
+        SECRET=this-is-a-very-long-secret-value-32chars
         ```
 
         ```python
-        # Raises ConstraintViolationError:
+        # Raises MultipleValidationErrors (api_key, username, email, and password fail).
+        # The api_key entry reads:
         # Field 'api_key' violates constraint.
         # Value: 'short'
         # Constraint: min_length=32
@@ -743,7 +753,8 @@ class Config(DotEnvConfig):
         ```
 
         ```python
-        # Raises ConstraintViolationError:
+        # Raises MultipleValidationErrors (allowed_hosts, allowed_ips, and tags fail).
+        # The allowed_hosts entry reads:
         # Field 'allowed_hosts' violates constraint.
         # Value: []
         # Constraint: min_items=1
@@ -773,20 +784,23 @@ class Config(DotEnvConfig):
     === "Valid"
 
         ```bash
-        # .env — version 4 UUID
+        # .env (version 4 UUID for tenant_id, version 1 UUID for request_id)
         TENANT_ID=550e8400-e29b-41d4-a716-446655440000
+        REQUEST_ID=a0eebc99-9c0b-11ee-8e8f-1b4e4d5c6f00
         ```
 
         ```python
         config = Config.load()
         assert config.tenant_id.version == 4
+        assert config.request_id.version == 1
         ```
 
     === "Invalid"
 
         ```bash
-        # .env — this is a version 1 UUID, but field requires version 4
+        # .env (tenant_id is a version 1 UUID, but the field requires version 4)
         TENANT_ID=a0eebc99-9c0b-11ee-8e8f-1b4e4d5c6f00
+        REQUEST_ID=a0eebc99-9c0b-11ee-8e8f-1b4e4d5c6f00
         ```
 
         ```python

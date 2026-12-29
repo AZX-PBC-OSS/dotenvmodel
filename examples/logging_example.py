@@ -1,5 +1,7 @@
 """Example demonstrating dotenvmodel logging capabilities."""
 
+import os
+
 from dotenvmodel import DotEnvConfig, Field, configure_logging
 
 # Enable logging to see what's happening
@@ -32,20 +34,28 @@ if __name__ == "__main__":
     print("=" * 60)
     print()
 
-    # Load configuration - you'll see log messages showing:
+    # Set every field so ambient values cannot change or break the demonstration.
+    os.environ["DATABASE_URL"] = "postgresql://localhost/myapp"
+    os.environ["API_KEY"] = "test-key-123"
+    os.environ["DEBUG"] = "true"
+    os.environ["PORT"] = "3000"
+    os.environ["WORKERS"] = "4"
+    os.environ["ALLOWED_HOSTS"] = "localhost,example.com"
+
+    # Use load() rather than load_from_dict(): the dict entry point reads no
+    # files and emits no load-level log records. Pin the load knobs so ambient
+    # DOTENV_* variables cannot change the demonstration. With load() you'll see:
     # - Which environment is being used
-    # - Which .env files are being searched for
-    # - Which files are found and loaded
+    # - Where .env files are searched for and whether any were found
     # - Configuration loading progress
     try:
-        config = AppConfig.load_from_dict(
-            {
-                "DATABASE_URL": "postgresql://localhost/myapp",
-                "API_KEY": "test-key-123",
-                "DEBUG": "true",
-                "PORT": "3000",
-                "ALLOWED_HOSTS": "localhost,example.com",
-            }
+        config = AppConfig.load(
+            env="dev",
+            env_dir=".",
+            override=False,
+            read_dotfiles=True,
+            read_environ=True,
+            load_local=True,
         )
 
         print()
@@ -82,13 +92,13 @@ DEBUG level shows:
 
 INFO level shows:
   - Environment being used
-  - Files being loaded
+  - Files being loaded, or that no .env files were found
   - Load summary (how many files loaded)
   - Configuration class name
   - Success/failure status
 
 WARNING level shows:
-  - Only warnings (e.g., no .env files found)
+  - Warnings (e.g., duplicate keys, extra_policy="warn" findings)
   - Errors
 
 ERROR level shows:

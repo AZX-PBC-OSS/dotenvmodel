@@ -847,6 +847,25 @@ class TestReadDotfilesFalse:
         assert config.value == "from_env"
 
 
+class TestLoadFromDictLogging:
+    """load_from_dict() reads no dotfiles and emits no load-level log records."""
+
+    def test_successful_load_from_dict_emits_no_records(self, caplog, monkeypatch) -> None:
+        monkeypatch.setattr(logging.getLogger("dotenvmodel"), "propagate", True)
+
+        class Config(DotEnvConfig):
+            value: str = Field()
+
+        with caplog.at_level(logging.DEBUG, logger="dotenvmodel"):
+            config = Config.load_from_dict({"VALUE": "from_dict"})
+
+        assert config.value == "from_dict"
+        assert not any(
+            record.name == "dotenvmodel" or record.name.startswith("dotenvmodel.")
+            for record in caplog.records
+        )
+
+
 class TestReadEnvironFalse:
     """read_environ=False excludes the process environment as a value source: dotfiles and defaults only."""
 

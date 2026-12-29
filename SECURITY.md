@@ -27,7 +27,7 @@ We follow coordinated disclosure. Once a fix is released, we will publish a GitH
 dotenvmodel masks secrets on the common display and error paths for `SecretStr` fields, DSN-typed fields, `Enum` and `Literal` types whose members wrap `SecretStr` or DSN values, collection fields whose declared type holds any of them (`list[SecretStr]`, `dict[str, PostgresDsn]`, `list[CredEnum]`, nested generics included), and fields declared with `Field(sensitive=True)`:
 
 - constraint, sensitive plain-field coercion, and validator-hook errors — the reported `value`, the message, and the `__cause__`/`__context__` chain; constraint and coercion errors on DSN-formatted fields retain their existing URL-password redaction and diagnostics, while validator-hook failures report the shared mask,
-- `Json[...]` parse and root-shape failures — `value` is `None`, the message keeps only the parser's position or the expected container, and the raw payload (which may hold service-account credentials) is never attached to the exception or its chain,
+- `Json[...]` parse and root-shape failures: for a non-sensitive field `value` is `None` and the message keeps only the parser's position or the expected container; for a sensitive field (`Field(sensitive=True)`) `value` is the shared mask and the message is the generic redaction text. In both cases the raw payload (which may hold service-account credentials) is never attached to the exception or its chain,
 - `repr(config)` and a sensitive literal default in `repr(FieldInfo)`,
 - `describe()` (table, markdown, JSON, and HTML) and `generate_env_example()`.
 
