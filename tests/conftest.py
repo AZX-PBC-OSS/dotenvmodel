@@ -2,63 +2,43 @@
 
 import os
 import re
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from dotenvmodel import DOTENV_KNOB_VARS, DotEnvConfig, MultipleValidationErrors
+from dotenvmodel import DotEnvConfig, MultipleValidationErrors
 from dotenvmodel.caching import _CACHED_ATTR
 from dotenvmodel.loading import read_env_files
 from dotenvmodel.types import BaseDsn
 
-# Environment variables that steer load() behavior (explicit argument >
-# env var > default). Scrubbed at setup so an ambient value in the
-# developer's or CI's shell cannot silently flip behavior for one test
-# and not the next. The names come from the package's single source of
-# truth, so a knob added to load() is scrubbed here automatically.
-_KNOB_ENV_VARS = DOTENV_KNOB_VARS
+# Windows needs these few variables to start child processes: the interpreter
+# loads system DLLs from SystemRoot and tempfile falls back to TEMP/TMP.
+# Matching folds case, consistent with Windows environment lookup. POSIX keeps
+# no ambient variables but still gets a deterministic HOME below so
+# Path.home() never consults the host account database. Tests that launch bare
+# executables later should supply an explicit environment.
+_WINDOWS_ENV_ALLOWLIST = frozenset({"SYSTEMROOT", "TEMP", "TMP"})
+_WINDOWS_ENV_ALLOWLIST_FOLDED = frozenset(name.casefold() for name in _WINDOWS_ENV_ALLOWLIST)
 
-# Env vars that tests use as field lookups but that distro profiles,
-# containers, or developer shells commonly set. NAME is derived from the
-# hostname by Debian/WSL profiles (verified: it broke the interpolation
-# suite on such a machine by beating a field's default template), PORT and
-# HOST come from container/PaaS conventions, and the rest are typical
-# local-dev exports. An ambient value here silently overrides the dotfile
-# value or default the test means to exercise, so they are scrubbed like
-# the knobs above.
-_AMBIENT_FIELD_ENV_VARS = (
-    "API_KEY",
-    "BASE_URL",
-    "DATABASE_URL",
-    "DEBUG",
-    "ENVIRONMENT",
-    "HOST",
-    "LOG_LEVEL",
-    "NAME",
-    "PASSWORD",
-    "PORT",
-    "REDIS_URL",
-    "TIMEOUT",
-    "TOKEN",
-    "WORKERS",
-)
+# Windows Path.home() needs USERPROFILE or HOMEDRIVE/HOMEPATH, and POSIX
+# Path.home() needs HOME. Supply a deterministic home for each rather than
+# trusting an ambient value.
+_WINDOWS_TEST_HOME = r"C:\Users\dotenvmodel-tests"
+_POSIX_TEST_HOME = "/home/dotenvmodel"
 
-# Prefixes scanned against the ambient process environment by extra_policy and
-# diagnostics tests. Scrubbed suite-wide so exported developer-shell variables
-# under these prefixes cannot silently join an unknown-variable scan.
-_AMBIENT_SCANNED_PREFIXES = (
-    "APP_",
-    "CACHE_",
-    "CLOUD_",
-    "DB_",
-    "EMPTY_",
-    "STRICT_",
-    "WORKER_",
-)
-_AMBIENT_SCANNED_PREFIXES_FOLDED = tuple(prefix.casefold() for prefix in _AMBIENT_SCANNED_PREFIXES)
+
+def _platform_environ(platform_name: str, environ: Mapping[str, str]) -> dict[str, str]:
+    """Return the ambient entries the suite keeps at setup for *platform_name*."""
+    if platform_name != "nt":
+        return {}
+    return {
+        name: value
+        for name, value in environ.items()
+        if name.casefold() in _WINDOWS_ENV_ALLOWLIST_FOLDED
+    }
 
 
 def _all_dotenv_subclasses() -> Iterator[type[DotEnvConfig]]:
@@ -87,51 +67,46 @@ def _all_dotenv_subclasses() -> Iterator[type[DotEnvConfig]]:
 
 @pytest.fixture(autouse=True)
 def _isolate_environ() -> Iterator[None]:
-    """Snapshot ``os.environ`` around every test and scrub ambient hazards.
+    """Run every test against a cleared process environment.
 
-    Two classes of ambient value are scrubbed at setup:
+    Any ambient variable can reach production code: field values, the load()
+    knobs, ``${VAR}`` interpolation bases, unknown-key scans, and the log
+    level all read ``os.environ``. A selective scrub list cannot keep up with
+    hundreds of field names, so setup clears everything except the minimal
+    Windows startup allowlist and supplies a deterministic home for path
+    expansion on each platform. Tests that need a variable set it themselves.
 
-    - The load() behavior knobs (``ENV`` / ``DOTENV_*``): the documented
-      channel is explicit argument > environment variable > default, so a
-      stray knob in the ambient environment — a developer's shell, a CI
-      runner, or a previous test that forgot to clean up — would silently
-      flip precedence or file discovery for every test after it.
-    - Field-name collisions (``_AMBIENT_FIELD_ENV_VARS``): a distro profile
-      can export ``NAME`` (derived from the hostname), a container
-      ``PORT``/``HOST``, a dev shell ``DEBUG``/``DATABASE_URL`` — any of
-      which silently overrides the dotfile value or default a test means
-      to exercise.
-
-    Restoring the exact pre-test snapshot at teardown keeps any mid-test
-    mutation (raw ``os.environ`` writes, subprocess helpers) from leaking
-    onward. ``monkeypatch`` users are unaffected: its own undo runs against
-    the same snapshot semantics, and this fixture never re-adds anything the
-    test did not leave behind.
+    Teardown restores the exact pre-test snapshot in a finally block so a
+    failing test or an interrupted generator cannot leak environment state
+    into the next test.
     """
     yield from _snapshot_and_restore_environ()
 
 
-def _snapshot_and_restore_environ() -> Iterator[None]:
-    """Generator that snapshots/restores ``os.environ`` around a test.
+def _snapshot_and_restore_environ() -> Generator[None, None, None]:
+    """Generator that clears/restores ``os.environ`` around a test.
 
     This is the underlying logic for :func:`_isolate_environ`, extracted as
     a plain (non-fixture) generator so it can be driven manually in unit
-    tests that verify the scrub/restore behavior — the same pattern as
+    tests that verify the clear/restore behavior, the same pattern as
     ``_snapshot_and_restore_cached_state``.
 
-    Drive with ``next(gen)`` to run setup (snapshot + scrub), then
+    Drive with ``next(gen)`` to run setup (snapshot + clear), then
     ``next(gen)`` again to run teardown (restore); the second call raises
     ``StopIteration``.
     """
     before = dict(os.environ)
-    for var in (*_KNOB_ENV_VARS, *_AMBIENT_FIELD_ENV_VARS):
-        os.environ.pop(var, None)
-    for name in list(os.environ):
-        if name.casefold().startswith(_AMBIENT_SCANNED_PREFIXES_FOLDED):
-            os.environ.pop(name, None)
-    yield
     os.environ.clear()
-    os.environ.update(before)
+    os.environ.update(_platform_environ(os.name, before))
+    if os.name == "nt":
+        os.environ["USERPROFILE"] = _WINDOWS_TEST_HOME
+    else:
+        os.environ["HOME"] = _POSIX_TEST_HOME
+    try:
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
 
 
 @pytest.fixture(autouse=True)
