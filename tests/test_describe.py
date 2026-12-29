@@ -1882,8 +1882,11 @@ class TestRenderFunctions:
             constraints="-",
         )
         output = render_markdown("TestConfig", "", [field], "\n")
-        # Pipes should be escaped as \|
-        assert "SOME\\|VAR" in output or "This \\| has \\| pipes" in output
+
+        assert "SOME\\|VAR" in output
+        assert "This \\| has \\| pipes" in output
+        assert "SOME|VAR" not in output
+        assert "This | has | pipes" not in output
 
     def test_newline_in_description_table(self) -> None:
         """Test that newlines in descriptions don't break table rendering."""
@@ -1907,7 +1910,8 @@ class TestRenderFunctions:
         assert len(data_rows) == 1
 
         # The newlines should be replaced with spaces
-        assert "Line 1 Line 2 Line 3" in output or "Line 1" in output
+        assert "Line 1 Line 2 Line 3" in output
+        assert "Line 1\nLine 2" not in output
 
     def test_newline_in_description_markdown(self) -> None:
         """Test that newlines in descriptions don't break markdown rendering."""
@@ -2180,14 +2184,12 @@ class TestSecretStrMasking:
             api_key: SecretStr = Required
 
         output = Config.describe()
-        # Required fields should show "-" as default, not a secret value
-        assert "Yes" in output  # Required column
-        # Should not contain any secret markers for required fields
-        lines = output.split("\n")
-        for line in lines:
-            if "API_KEY" in line:
-                # The default column should show "-" for required fields
-                assert "<secret>" not in line or "|-" in line
+        rows = [line for line in output.splitlines() if "API_KEY" in line]
+
+        assert len(rows) == 1
+        cells = _table_cells(rows[0])
+        assert cells == ["API_KEY", "SecretStr", "Yes", "-", "-", "-"]
+        assert "<secret>" not in output
 
     def test_secretstr_multiple_fields(self) -> None:
         """Test that multiple SecretStr fields are all masked."""
@@ -2626,7 +2628,7 @@ class TestNewFormats:
         assert "&lt;tags&gt;" in output
         assert "&amp;" in output
         # Should NOT contain unescaped
-        assert "<tags>" not in output or output.count("<tags>") == 0  # Only in HTML tags
+        assert "<tags>" not in output
 
     def test_html_format_secret_styling(self) -> None:
         """Test that secrets get special styling in HTML."""
@@ -3420,25 +3422,7 @@ class TestDescribeFormattingEdgeCases:
 
     def test_callable_without_parameters(self) -> None:
         """Test Callable without parameters."""
-        from collections.abc import Callable
-
-        from dotenvmodel.describe.formatters import format_type_name
-
-        # Bare Callable without type args
-        result = format_type_name(Callable)
-        assert result == "Callable"
-
-        # Create a Callable with args that are not a list/tuple (edge case)
-        try:
-            from collections.abc import Callable as TypingCallable
-
-            # Create partial callable annotation (edge case)
-            result2 = format_type_name(TypingCallable)
-            # Should return "Callable" as fallback
-            assert "Callable" in result2
-        except Exception:
-            # If we can't construct the edge case, that's okay
-            pass
+        assert format_type_name(Callable) == "Callable"
 
     def test_generic_type_without_args(self) -> None:
         """Test generic type without args."""

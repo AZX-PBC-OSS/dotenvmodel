@@ -371,6 +371,41 @@ class TestDisjointLiteralUnionCoercion:
         assert coerce_value("field", "b", _type_form(field_type), "FIELD") == "b"
         assert coerce_value("field", "3", _type_form(field_type), "FIELD") == 3
 
+    def test_flattened_literal_union_rejects_none_when_required(self) -> None:
+        """A required flattened literal union has no external None spelling."""
+        field_type = Literal["a"] | Literal["b"]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            coerce_value("field", None, _type_form(field_type), "FIELD")
+
+        error = exc_info.value
+        assert error.field_name == "field"
+        assert error.env_var_name == "FIELD"
+        assert error.error_msg == "Value cannot be None for Literal type"
+        assert error.value is None
+
+    def test_flattened_literal_union_accepts_none_when_optional(self) -> None:
+        """An optional flattened literal union keeps the ordinary optional codec."""
+        field_type = Literal["a"] | Literal["b"] | None
+
+        assert coerce_value("field", None, _type_form(field_type), "FIELD") is None
+
+    def test_sensitive_flattened_literal_union_none_rejects_with_detached_chain(self) -> None:
+        """Sensitive flattened literal unions reject None without ambient cause/context."""
+        field_type = Literal["a"] | Literal["b"]
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            try:
+                raise RuntimeError("ambient-secret")
+            except RuntimeError:
+                coerce_value("field", None, _type_form(field_type), "FIELD", Field(sensitive=True))
+
+        error = exc_info.value
+        assert error.error_msg == "Value cannot be None for Literal type"
+        assert error.value is None
+        assert error.__cause__ is None
+        assert error.__context__ is None
+
     def test_reordered_literal_unions_preserve_their_distinct_declaration_orders(self) -> None:
         """Memoised analysis keeps equal-but-reordered unions in separate cache slots."""
         # ``int | Literal["alpha-order", "beta-order"]`` and

@@ -154,8 +154,13 @@ class TestCached:
         class Config(DotEnvConfig):
             value: str = Field(default="x")
 
-        # Should not raise.
+        assert not has_cached(Config)
         Config.reset_cached()
+
+        assert not has_cached(Config)
+        loaded = Config.cached()
+        assert loaded.value == "x"
+        assert has_cached(Config)
 
     def test_read_environ_false_cold_path_loads_from_dotfiles_not_the_process_env(
         self, tmp_path, monkeypatch
