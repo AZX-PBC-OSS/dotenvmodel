@@ -107,6 +107,34 @@ def _layer_for(params: LoadParams, environ: Mapping[str, str] | None = None) -> 
     return replace(layer, values=_interpolate(layer.raw_values, environ=environ))
 
 
+def _validate_dict_source(data: object) -> None:
+    """Reject a `load_from_dict()` *data* argument that is not str-keyed and str-valued.
+
+    Runs once at the public boundary, before any field resolution. Inside the
+    field pipeline an absent mapping means "read `os.environ`" and a non-`str`
+    value means "already typed by a `mode="before"` hook", so an unvalidated
+    `data` would either fall through to the process environment, silently
+    resolve field defaults, or crash with an error far from this boundary.
+    Unlike `_validate_environ()`, `None` is not allowed: a dict load has no
+    "default to the process environment" case. Reads *data* in place without
+    copying or mutating it, and never echoes a key or value in a message,
+    because the mapping may carry real secrets.
+
+    Raises:
+        TypeError: If *data* is not a `Mapping`, or a key or value is not a
+            `str`. The message names only the offending type.
+    """
+    if not isinstance(data, Mapping):
+        # No repr: the caller may have handed over a mapping of real values.
+        raise TypeError(f"data must be a Mapping[str, str], got {type(data).__name__}")
+    for key in data:
+        if not isinstance(key, str):
+            raise TypeError(f"data keys must be str, got {type(key).__name__}")
+        value = data[key]
+        if not isinstance(value, str):
+            raise TypeError(f"data values must be str, got {type(value).__name__}")
+
+
 class DotEnvConfig(metaclass=ConfigMeta):
     """Base class for type-safe environment configuration.
 
@@ -1243,8 +1271,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Args:
             data: Mapping of environment variable names (or field names) to
-                string values. Any `Mapping` is accepted and is read in place,
-                never copied or mutated. Keys can be either an env var name
+                string values. Any `Mapping` with `str` keys and `str` values
+                is accepted and is read in place, never copied or mutated.
+                Every entry is read up front for the boundary type check (keys
+                and values must be `str`), and used entries are read again
+                during resolution, so custom mappings should have
+                side-effect-free, inexpensive `__getitem__`. Keys can be
+                either an env var name
                 (e.g., "DATABASE_URL", including any declared fallback alias)
                 or the field name (e.g., "database_url") — a field's declared
                 aliases are consulted in declaration order before its field
@@ -1264,6 +1297,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Instance of the config class with all fields populated
 
         Raises:
+            TypeError: If `data` is not a `Mapping`, or a key or value in it
+                is not a `str`. Checked before any field is resolved,
+                independent of `validate`
             MissingFieldError: If a required field is missing from the mapping
             TypeCoercionError: If a value cannot be coerced to the field type
             ConstraintViolationError: If a value fails validation constraints
@@ -1285,6 +1321,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
         See Also:
             - [`load`][dotenvmodel.config.DotEnvConfig.load]: For production loading.
         """
+        _validate_dict_source(data)
         instance = cls()
         # read_environ=True keeps the documented dict-load behavior: the dict
         # is the field-value source, and template defaults resolve against

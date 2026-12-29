@@ -20,6 +20,7 @@ from dotenvmodel import (
     TypeCoercionError,
     UnknownFieldError,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 type LogLevelSetting = Literal["DEBUG", "INFO"]
 
@@ -597,7 +598,7 @@ class TestLoadFromDictMappingInputs:
 
         assert config.region == "eu-west-1"
 
-    def test_mapping_is_read_on_demand_without_materializing_unused_values(self) -> None:
+    def test_custom_mapping_is_read_without_mutation(self) -> None:
         class ReadTrackingMapping(Mapping[str, str]):
             def __init__(self, values: dict[str, str]) -> None:
                 self._values = values
@@ -616,13 +617,34 @@ class TestLoadFromDictMappingInputs:
         class Config(DotEnvConfig):
             port: int = Field(default=80)
 
-        data = ReadTrackingMapping({"PORT": "8080", "UNUSED": "do-not-read"})
+        values = {"PORT": "8080", "UNUSED": "do-not-read"}
+        data = ReadTrackingMapping(values)
 
         config = Config.load_from_dict(data)
 
         assert config.port == 8080
         assert "PORT" in data.read_keys
-        assert "UNUSED" not in data.read_keys
+        assert "UNUSED" in data.read_keys
+        assert values == {"PORT": "8080", "UNUSED": "do-not-read"}
+
+    def test_eager_validation_reads_unused_mapping_values(self) -> None:
+        class GuardOnUnusedMapping(Mapping[str, str]):
+            def __getitem__(self, key: str) -> str:
+                if key == "UNUSED":
+                    raise RuntimeError("unused value was read eagerly")
+                return "8080"
+
+            def __iter__(self) -> Iterator[str]:
+                return iter(("PORT", "UNUSED"))
+
+            def __len__(self) -> int:
+                return 2
+
+        class Config(DotEnvConfig):
+            port: int = Field(default=80)
+
+        with pytest.raises(RuntimeError, match="unused value was read eagerly"):
+            Config.load_from_dict(GuardOnUnusedMapping())
 
     def test_read_only_mapping_keys_are_checked_by_a_forbid_policy(self) -> None:
         class Config(DotEnvConfig):
@@ -636,6 +658,108 @@ class TestLoadFromDictMappingInputs:
             Config.load_from_dict(data)
 
         assert exc_info.value.env_var_name == "APP_PROT"
+
+    @pytest.mark.parametrize(
+        "bad_input",
+        [
+            None,
+            [("VALUE", "hunter2")],
+            (("VALUE", "hunter2"),),
+            "hunter2",
+            b"hunter2",
+            bytearray(b"hunter2"),
+            123,
+        ],
+    )
+    def test_rejects_non_mapping_inputs_before_field_resolution_or_environ_read(
+        self,
+        bad_input: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("VALUE", "from_env")
+        side_effects: list[str] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(default_factory=lambda: side_effects.append("default") or "default")
+
+            def post_load(self) -> None:
+                side_effects.append("post_load")
+
+        for validate in (True, False):
+            with pytest.raises(TypeError) as exc_info:
+                Config.load_from_dict(bad_input, validate=validate)
+
+            message = str(exc_info.value)
+            assert "mapping" in message.lower()
+            assert type(bad_input).__name__ in message
+            assert_secret_absent_from_chain(exc_info.value, "hunter2", "from_env")
+            assert side_effects == []
+
+    @pytest.mark.parametrize("bad_key", [987654, b"SECRET_KEY", None])
+    def test_rejects_non_string_mapping_keys_without_echoing_keys_or_values(
+        self,
+        bad_key: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("VALUE", "from_env")
+        side_effects: list[str] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(default_factory=lambda: side_effects.append("default") or "default")
+
+            def post_load(self) -> None:
+                side_effects.append("post_load")
+
+        bad_data: Any = {bad_key: "hunter2"}
+        for validate in (True, False):
+            with pytest.raises(TypeError) as exc_info:
+                Config.load_from_dict(bad_data, validate=validate)
+
+            message = str(exc_info.value)
+            assert "key" in message.lower()
+            assert type(bad_key).__name__ in message
+            assert_secret_absent_from_chain(exc_info.value, "hunter2", "987654", "SECRET_KEY")
+            assert side_effects == []
+
+    @pytest.mark.parametrize(
+        ("key", "bad_value"),
+        [
+            ("PORT", 8000),
+            ("NAME", 123),
+            ("VALUE", None),
+            ("DEBUG", True),
+            ("SECRET_UNUSED", ["hunter2"]),
+        ],
+    )
+    def test_rejects_non_string_mapping_values_without_echoing_keys_or_values(
+        self,
+        key: str,
+        bad_value: Any,
+    ) -> None:
+        side_effects: list[str] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(default_factory=lambda: side_effects.append("default") or "default")
+            port: int = Field(default=80)
+            name: str = Field(default="unnamed")
+            debug: bool = Field(default=False)
+
+            def post_load(self) -> None:
+                side_effects.append("post_load")
+
+        bad_data: Any = {key: bad_value}
+        for validate in (True, False):
+            with pytest.raises(TypeError) as exc_info:
+                Config.load_from_dict(bad_data, validate=validate)
+
+            message = str(exc_info.value)
+            assert "value" in message.lower()
+            assert type(bad_value).__name__ in message
+            needles = [key, "hunter2"]
+            if isinstance(bad_value, int) and not isinstance(bad_value, bool):
+                needles.append(str(bad_value))
+            assert_secret_absent_from_chain(exc_info.value, *needles)
+            assert side_effects == []
 
 
 def test_empty_string_with_default():
