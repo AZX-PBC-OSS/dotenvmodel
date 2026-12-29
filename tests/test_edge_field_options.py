@@ -546,6 +546,91 @@ class TestFieldExampleOption:
         assert "example" not in repr(Field())
 
 
+class TestDefaultFactoryDeclarations:
+    """`default_factory` is validated at declaration and conflicts with any default."""
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    def test_explicit_required_ellipsis_conflicts_with_a_factory(self, constructor) -> None:
+        with pytest.raises(ValueError, match="Cannot specify both 'default' and 'default_factory'"):
+            constructor(..., default_factory=list)
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    @pytest.mark.parametrize(
+        "factory",
+        [42, "not-a-callable", [], {"name": "value"}],
+        ids=["int", "str", "list", "dict"],
+    )
+    def test_non_callable_factory_is_rejected_at_declaration(
+        self, constructor, factory: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            constructor(default_factory=factory)
+
+        message = str(exc_info.value)
+        assert "default_factory must be callable" in message
+        assert type(factory).__name__ in message
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    def test_factory_rejection_never_echoes_the_rejected_value(self, constructor) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            constructor(default_factory="hunter2-factory")
+
+        assert_secret_absent_from_chain(exc_info.value, "hunter2-factory")
+
+    def test_valid_required_and_factory_declarations_keep_their_requiredness(self) -> None:
+        assert Field(...).required is True
+        assert Field().required is True
+        assert Field(default_factory=list).required is False
+
+
+class TestSeparatorDeclarations:
+    """The collection delimiter is validated as a non-empty string at declaration."""
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    @pytest.mark.parametrize(
+        "separator",
+        [5, None, b",", [","], True],
+        ids=["int", "none", "bytes", "list", "bool"],
+    )
+    def test_non_str_separator_is_rejected_at_declaration(
+        self, constructor, separator: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            constructor(separator=separator)
+
+        message = str(exc_info.value)
+        assert "separator must be str" in message
+        assert type(separator).__name__ in message
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    def test_empty_separator_is_rejected_at_declaration(self, constructor) -> None:
+        with pytest.raises(ValueError, match="separator must be a non-empty string"):
+            constructor(separator="")
+
+    @pytest.mark.parametrize("constructor", [Field, FieldInfo], ids=["field", "field-info"])
+    @pytest.mark.parametrize(
+        "separator", [";", "::", "||"], ids=["semicolon", "double-colon", "pipes"]
+    )
+    def test_valid_separators_are_preserved(self, constructor, separator: str) -> None:
+        assert constructor(separator=separator).separator == separator
+
+    @pytest.mark.parametrize("separator", ["::", "||"], ids=["double-colon", "pipes"])
+    def test_multi_character_separators_load_collections(self, separator: str) -> None:
+        class Config(DotEnvConfig):
+            hosts: list[str] = Field(separator=separator)
+            ports: dict[str, int] = Field(separator=separator)
+
+        config = Config.load_from_dict(
+            {
+                "HOSTS": f"alpha{separator}beta",
+                "PORTS": f"web=8080{separator}api=3000",
+            }
+        )
+
+        assert config.hosts == ["alpha", "beta"]
+        assert config.ports == {"web": 8080, "api": 3000}
+
+
 class TestPathOptionMetadata:
     """`FieldInfo` equality and `repr()` cover the Path options."""
 
