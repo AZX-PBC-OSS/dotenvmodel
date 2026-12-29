@@ -1387,17 +1387,17 @@ class TestUnionHelpers:
 class TestSecretStrExceptionChain:
     """SecretStr plaintext must not leak anywhere in the exception chain."""
 
-    def _raise(self) -> Exception:
+    def _raise(self) -> ConstraintViolationError:
         secret_value = "super-secret-value-that-is-long"
 
         class Config(DotEnvConfig):
             token: SecretStr = Field(min_length=999)
 
-        try:
+        with pytest.raises(ConstraintViolationError) as exc_info:
             Config.load_from_dict({"TOKEN": secret_value})
-        except Exception as exc:
-            return exc
-        pytest.fail("expected a validation error for the too-short SecretStr")
+
+        assert exc_info.value.constraint == "min_length=999"
+        return exc_info.value
 
     def test_full_traceback_has_no_plaintext(self) -> None:
         exc = self._raise()

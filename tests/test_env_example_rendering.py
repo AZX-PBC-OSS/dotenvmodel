@@ -211,6 +211,47 @@ class TestParseableRendering:
         # rendering failure, so it must not trip the never-crash warning.
         assert not [record for record in caplog.records if record.levelno == logging.WARNING]
 
+    def test_enum_field_string_default_naming_a_member_renders_its_value(self) -> None:
+        """A string default that names an Enum member round-trips as that member's value."""
+
+        class Mode(Enum):
+            DEV = "dev"
+            PROD = "prod"
+
+        class Config(DotEnvConfig):
+            mode: Mode = Field(default="dev")
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "MODE") == "dev"
+
+    def test_enum_field_string_default_naming_no_member_renders_placeholder(self) -> None:
+        """A string default that matches no Enum member cannot render a plausible value."""
+
+        class Mode(Enum):
+            DEV = "dev"
+            PROD = "prod"
+
+        class Config(DotEnvConfig):
+            mode: Mode = Field(default="unknown")
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "MODE") == "<<set per environment>>"
+
+    def test_enum_field_non_string_default_renders_placeholder(self) -> None:
+        """An Enum field default of neither member nor string type stays a placeholder."""
+
+        class Mode(Enum):
+            ONE = 1
+
+        class Config(DotEnvConfig):
+            mode: Mode = Field(default=1)
+
+        example = Config.generate_env_example()
+
+        assert _generated_value(example, "MODE") == "<<set per environment>>"
+
     def test_ambiguous_literal_default_renders_placeholder(self) -> None:
         """An ambiguous external spelling must not stand in for a valid typed default."""
 

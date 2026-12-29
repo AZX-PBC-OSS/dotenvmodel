@@ -7,8 +7,10 @@ from typing import Any
 import pytest
 
 from dotenvmodel import (
+    ConstraintViolationError,
     DotEnvConfig,
     Field,
+    MultipleValidationErrors,
     ValidatorContext,
     field_validator,
 )
@@ -158,14 +160,18 @@ class TestMultipleValidationErrorsSecretMasking:
             key1: SecretStr = Field(min_length=32)
             key2: SecretStr = Field(min_length=32)
 
-        try:
-            Config.load_from_dict({"KEY1": "short", "KEY2": "also-short"})
-            raise AssertionError("Should have raised")
-        except Exception as e:
-            msg = str(e)
-            assert "short" not in msg
-            assert "also-short" not in msg
-            assert "**********" in msg
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            Config.load_from_dict({"KEY1": "first-short", "KEY2": "second-tiny"})
+
+        error = exc_info.value
+        assert len(error.errors) == 2
+        first, second = error.errors
+        assert isinstance(first, ConstraintViolationError)
+        assert isinstance(second, ConstraintViolationError)
+        assert (first.field_name, first.constraint) == ("key1", "min_length=32")
+        assert (second.field_name, second.constraint) == ("key2", "min_length=32")
+        assert_secret_absent_from_chain(error, "first-short", "second-tiny")
+        assert str(error).count("**********") == 2
 
 
 class TestFieldMetadata:

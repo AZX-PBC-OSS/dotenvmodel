@@ -173,32 +173,42 @@ class TestFieldConstraintValidation:
 
     def test_valid_constraints(self) -> None:
         """Test that valid constraints are accepted."""
-        # These should all succeed
-        Field(ge=5, le=10)
-        Field(gt=5, lt=10)
-        Field(min_length=5, max_length=10)
-        Field(min_items=1, max_items=5)
-        Field(uuid_version=4)
-        Field(regex=r"^\d+$")
-        Field(default="test")
-        Field(default_factory=list)
+        numeric = Field(ge=5, le=10)
+        assert (numeric.ge, numeric.le) == (5, 10)
+        exclusive = Field(gt=5, lt=10)
+        assert (exclusive.gt, exclusive.lt) == (5, 10)
+        length = Field(min_length=5, max_length=10)
+        assert (length.min_length, length.max_length) == (5, 10)
+        items = Field(min_items=1, max_items=5)
+        assert (items.min_items, items.max_items) == (1, 5)
+        assert Field(uuid_version=4).uuid_version == 4
+        assert Field(regex=r"^\d+$").regex == r"^\d+$"
+        assert Field(default="test").default == "test"
+        assert Field(default_factory=list).default_factory is list
 
     def test_equal_ge_le(self) -> None:
         """Test that ge == le is valid."""
-        # Should succeed - allows only one value
-        Field(ge=5, le=5)
+        field = Field(ge=5, le=5)
+        assert (field.ge, field.le) == (5, 5)
 
     def test_decimal_constraints(self) -> None:
         """Test that Decimal values work for numeric constraints."""
-        # Should succeed
-        Field(ge=Decimal("0"), le=Decimal("1"))
-        Field(gt=Decimal("0"), lt=Decimal("1"))
+        inclusive = Field(ge=Decimal("0"), le=Decimal("1"))
+        assert (inclusive.ge, inclusive.le) == (Decimal("0"), Decimal("1"))
+        exclusive = Field(gt=Decimal("0"), lt=Decimal("1"))
+        assert (exclusive.gt, exclusive.lt) == (Decimal("0"), Decimal("1"))
 
     def test_temporal_constraints_accepted(self) -> None:
         """timedelta, datetime, and date bounds are all valid declarations."""
-        Field(ge=timedelta(minutes=1), le=timedelta(hours=1))
-        Field(ge=datetime(2025, 1, 1, tzinfo=UTC), lt=datetime(2026, 1, 1, tzinfo=UTC))
-        Field(ge=date(2025, 1, 1), lt=date(2026, 1, 1))
+        duration = Field(ge=timedelta(minutes=1), le=timedelta(hours=1))
+        assert (duration.ge, duration.le) == (timedelta(minutes=1), timedelta(hours=1))
+        moment = Field(ge=datetime(2025, 1, 1, tzinfo=UTC), lt=datetime(2026, 1, 1, tzinfo=UTC))
+        assert (moment.ge, moment.lt) == (
+            datetime(2025, 1, 1, tzinfo=UTC),
+            datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        day = Field(ge=date(2025, 1, 1), lt=date(2026, 1, 1))
+        assert (day.ge, day.lt) == (date(2025, 1, 1), date(2026, 1, 1))
 
     def test_mixed_bound_families_rejected(self) -> None:
         """One field has one value family, so mixed-family bounds cannot compare."""
@@ -215,7 +225,11 @@ class TestFieldConstraintValidation:
             Field(ge=datetime(2025, 1, 1), le=datetime(2025, 2, 1, tzinfo=UTC))  # noqa: DTZ001 — the naive bound is what the test mixes
 
     def test_aware_datetime_bounds_accepted(self) -> None:
-        Field(ge=datetime(2025, 1, 1, tzinfo=UTC), lt=datetime(2025, 2, 1, tzinfo=UTC))
+        field = Field(ge=datetime(2025, 1, 1, tzinfo=UTC), lt=datetime(2025, 2, 1, tzinfo=UTC))
+        assert (field.ge, field.lt) == (
+            datetime(2025, 1, 1, tzinfo=UTC),
+            datetime(2025, 2, 1, tzinfo=UTC),
+        )
 
     def test_impossible_temporal_intervals_rejected(self) -> None:
         """All four interval contradictions fail at declaration for each family."""
@@ -2088,7 +2102,12 @@ class TestPathOptionDeclaration:
     def test_path_holding_annotations_accept_the_kind_flags(
         self, field_type: Any, option: str
     ) -> None:
-        _config_class(field_type, _field_declaring(option, True))
+        config_cls = _config_class(field_type, _field_declaring(option, True))
+
+        _, stored = config_cls.get_fields()["value"]
+        assert getattr(stored, option) is True
+        other_option = "require_dir" if option == "require_file" else "require_file"
+        assert getattr(stored, other_option) is False
 
     @pytest.mark.parametrize("option", ["require_file", "require_dir"])
     @pytest.mark.parametrize(
@@ -2131,18 +2150,33 @@ class TestPathOptionDeclaration:
             _config_class(field_type, _field_declaring(option, True))
 
     @pytest.mark.parametrize(
-        ("field_type", "field_info"),
+        ("field_type", "field_info", "option", "expected"),
         [
-            pytest.param(list[Path], Field(resolve_path=False), id="list-resolve-path"),
-            pytest.param(str, Field(resolve_path=False), id="str-resolve-path"),
-            pytest.param(str, Field(require_exists=True), id="str-require-exists"),
-            pytest.param(list[Path], Field(require_exists=True), id="list-require-exists"),
+            pytest.param(
+                list[Path], Field(resolve_path=False), "resolve_path", False, id="list-resolve-path"
+            ),
+            pytest.param(
+                str, Field(resolve_path=False), "resolve_path", False, id="str-resolve-path"
+            ),
+            pytest.param(
+                str, Field(require_exists=True), "require_exists", True, id="str-require-exists"
+            ),
+            pytest.param(
+                list[Path],
+                Field(require_exists=True),
+                "require_exists",
+                True,
+                id="list-require-exists",
+            ),
         ],
     )
     def test_legacy_path_options_stay_declaration_compatible(
-        self, field_type: Any, field_info: FieldInfo
+        self, field_type: Any, field_info: FieldInfo, option: str, expected: bool
     ) -> None:
-        _config_class(field_type, field_info)
+        config_cls = _config_class(field_type, field_info)
+
+        _, stored = config_cls.get_fields()["value"]
+        assert getattr(stored, option) is expected
 
     def test_forward_reference_is_checked_after_resolution(self) -> None:
         with pytest.raises(TypeError, match="supported Path-containing annotation"):
@@ -2170,7 +2204,11 @@ class TestPathOptionDeclaration:
         ],
     )
     def test_path_holding_annotations_accept_the_env_dir_anchor(self, field_type: Any) -> None:
-        _config_class(field_type, Field(resolve_relative_to="env_dir"))
+        config_cls = _config_class(field_type, Field(resolve_relative_to="env_dir"))
+
+        _, stored = config_cls.get_fields()["value"]
+        assert stored.resolve_relative_to == "env_dir"
+        assert stored.resolve_path is True
 
     @pytest.mark.parametrize(
         "field_type",

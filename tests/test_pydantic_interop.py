@@ -56,6 +56,12 @@ from dotenvmodel import (
     generate_env_example,
 )
 from dotenvmodel._constants import SENSITIVE_MASK
+from dotenvmodel.exceptions import (
+    DotEnvModelError,
+    MissingFieldError,
+    UnknownFieldError,
+)
+from dotenvmodel.exceptions import ValidationError as DotEnvValidationError
 from dotenvmodel.loading import LoadParams, read_env_file
 from dotenvmodel.testing import isolated_env
 from tests.conftest import assert_secret_absent_from_chain
@@ -909,6 +915,55 @@ class TestDotEnvConfigInterop:
         assert any(v.get("type") == "null" for v in sens_variants)
         assert any(v.get("type") == "string" for v in sens_variants)
 
+    @pytest.mark.parametrize(
+        ("error", "expected_message"),
+        [
+            pytest.param(
+                MissingFieldError("thing"),
+                "Missing required field 'thing' in configuration mapping",
+                id="typeless-missing-field",
+            ),
+            pytest.param(
+                UnknownFieldError(env_var_name="FOO"),
+                "Unknown field 'FOO' in configuration mapping",
+                id="unknown-field",
+            ),
+        ],
+    )
+    def test_post_load_error_translates_to_mapping_message(
+        self, error: DotEnvValidationError, expected_message: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="ok")
+
+            def post_load(self) -> list[DotEnvValidationError] | None:
+                return [error]
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {}})
+
+        (error_detail,) = exc_info.value.errors()
+        assert error_detail["msg"] == f"Value error, {expected_message}"
+
+    def test_post_load_raised_generic_error_keeps_its_message(self) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="ok")
+
+            def post_load(self) -> None:
+                raise DotEnvModelError("boom")
+
+        class Model(BaseModel):
+            cfg: Config
+
+        with pytest.raises(ValidationError) as exc_info:
+            Model.model_validate({"cfg": {}})
+
+        (error_detail,) = exc_info.value.errors()
+        assert error_detail["msg"] == "Value error, boom"
+
     def test_missing_required_field_becomes_a_mapping_validation_error(self) -> None:
         class ExplicitConfig(DotEnvConfig):
             env_prefix = "APP_"
@@ -943,8 +998,6 @@ class TestDotEnvConfigInterop:
         assert_secret_absent_from_chain(exc_info.value, "top-secret-plain")
 
     def test_coercion_constraint_and_post_load_errors_omit_env_hints(self) -> None:
-        from dotenvmodel.exceptions import ValidationError as DotEnvValidationError
-
         class CheckedConfig(DotEnvConfig):
             env_prefix = "CHK_"
             port: int = Field(ge=1, le=65535)

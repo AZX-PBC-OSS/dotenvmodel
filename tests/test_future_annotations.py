@@ -459,6 +459,23 @@ class TestUnresolvableFieldAnnotations:
 
         assert isinstance(exc_info.value.__cause__, NameError)
 
+    def test_malformed_string_annotation_fails_with_field_context(self) -> None:
+        """A malformed string annotation is a field, not class state, and fails clearly."""
+        with pytest.raises(TypeError, match=r"Config\.value") as exc_info:
+            type(
+                "Config",
+                (DotEnvConfig,),
+                {
+                    "__module__": __name__,
+                    "__annotations__": {"value": "ClassVar["},
+                    "value": Field(default=1),
+                },
+            )
+
+        message = str(exc_info.value)
+        assert "cannot resolve annotation 'ClassVar['" in message
+        assert isinstance(exc_info.value.__cause__, SyntaxError)
+
     def test_missing_attribute_on_shadowed_qualifier_is_not_classvar(self) -> None:
         """A qualified name that exists but has no `ClassVar` attribute is a field."""
 

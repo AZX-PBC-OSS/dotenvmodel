@@ -691,12 +691,14 @@ class TestStripFieldInfoValidation:
         assert "strip" in str(exc_info.value)
 
     def test_strip_valid_modes_accepted(self) -> None:
-        """All documented strip modes are accepted."""
-        Field(strip=True)
-        Field(strip=False)
-        Field(strip=None)
-        Field(strip=",")
-        Field(strip=re.compile(r"\s+"))
+        """All documented strip modes are accepted and stored."""
+        pattern = re.compile(r"\s+")
+
+        assert Field(strip=True).strip is True
+        assert Field(strip=False).strip is False
+        assert Field(strip=None).strip is None
+        assert Field(strip=",").strip == ","
+        assert Field(strip=pattern).strip is pattern
 
     def test_strip_mode_stored_on_field_info(self) -> None:
         """FieldInfo stores the raw strip mode."""
@@ -721,7 +723,11 @@ class TestStripFieldInfoValidation:
 
     def test_strip_str_pattern_accepted(self) -> None:
         """A re.Pattern with a str pattern is accepted (regression guard)."""
-        Field(strip=re.compile(r"\s+"))
+        pattern = re.compile(r"\s+")
+
+        stored = Field(strip=pattern).strip
+        assert isinstance(stored, re.Pattern)
+        assert stored is pattern
 
 
 class TestStripStringsClassLevelValidation:
