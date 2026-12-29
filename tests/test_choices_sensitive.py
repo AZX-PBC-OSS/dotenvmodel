@@ -1,9 +1,10 @@
 """Tests for choices validation on sensitive (secret-typed) fields."""
 
 import json
+from collections import OrderedDict
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, ForwardRef
+from typing import Annotated, Any, ForwardRef, cast
 
 import pytest
 
@@ -102,6 +103,356 @@ class TestSecretStrChoices:
         assert "gold" not in message
         assert "platinum" not in message
         assert "enterprise" not in message
+
+
+class TestSecretCollectionChoices:
+    """Choices validation on secret-bearing collection fields."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "env_value", "choice", "expected"),
+        [
+            pytest.param(
+                list[SecretStr],
+                "alpha,beta",
+                ["alpha", "beta"],
+                [SecretStr("alpha"), SecretStr("beta")],
+                id="list",
+            ),
+            pytest.param(
+                tuple[SecretStr, ...],
+                "alpha,beta",
+                ("alpha", "beta"),
+                (SecretStr("alpha"), SecretStr("beta")),
+                id="tuple",
+            ),
+            pytest.param(
+                set[SecretStr],
+                "alpha,beta",
+                {"alpha", "beta"},
+                {SecretStr("alpha"), SecretStr("beta")},
+                id="set",
+            ),
+            pytest.param(
+                dict[str, SecretStr],
+                "alpha=one,beta=two",
+                {"alpha": "one", "beta": "two"},
+                {"alpha": SecretStr("one"), "beta": SecretStr("two")},
+                id="mapping-values",
+            ),
+            pytest.param(
+                dict[SecretStr, str],
+                "alpha=one,beta=two",
+                {"alpha": "one", "beta": "two"},
+                {SecretStr("alpha"): "one", SecretStr("beta"): "two"},
+                id="mapping-keys",
+            ),
+            pytest.param(
+                dict[SecretStr, SecretStr],
+                "alpha=one,beta=two",
+                {"alpha": "one", "beta": "two"},
+                {SecretStr("alpha"): SecretStr("one"), SecretStr("beta"): SecretStr("two")},
+                id="mapping-keys-and-values",
+            ),
+            pytest.param(
+                list[list[SecretStr]],
+                "alpha,beta",
+                [["alpha"], ["beta"]],
+                [[SecretStr("alpha")], [SecretStr("beta")]],
+                id="nested-list",
+            ),
+            pytest.param(
+                list[SecretStr] | None,
+                "alpha,beta",
+                ["alpha", "beta"],
+                [SecretStr("alpha"), SecretStr("beta")],
+                id="optional-list",
+            ),
+        ],
+    )
+    def test_plain_string_choice_matches_loaded_secret_collection(
+        self,
+        field_type: Any,
+        env_value: str,
+        choice: Any,
+        expected: Any,
+    ) -> None:
+        """A plain-string choice matches the coerced secret collection at any depth."""
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"items": field_type},
+                "items": Field(choices=[choice]),
+            },
+        )
+
+        config = config_cls.load_from_dict({"ITEMS": env_value})
+
+        assert cast(Any, config).items == expected
+
+    def test_wrapped_secret_choices_match_nested_plaintexts(self) -> None:
+        """SecretStr-wrapped nested choices compare by their plaintext."""
+
+        class Config(DotEnvConfig):
+            items: list[SecretStr] = Field(choices=[[SecretStr("alpha"), SecretStr("beta")]])
+
+        config = Config.load_from_dict({"ITEMS": "alpha,beta"})
+
+        assert config.items == [SecretStr("alpha"), SecretStr("beta")]
+
+    def test_container_kind_still_decides_choice_membership(self) -> None:
+        """A list value does not match a tuple choice even when plaintexts agree."""
+
+        class Config(DotEnvConfig):
+            items: list[SecretStr] = Field(choices=[("alpha", "beta")])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"ITEMS": "alpha,beta"})
+
+        err = exc_info.value
+        assert err.constraint == "choices=['<secret>']"
+        for secret in ("alpha", "beta"):
+            assert secret not in str(err)
+            assert secret not in err.constraint
+            assert secret not in err.error_msg
+
+    def test_ordered_secret_mapping_choice_still_compares_entry_order(self) -> None:
+        """Unwrapping secrets does not make an ordered mapping unordered."""
+        default = OrderedDict(
+            [("first", SecretStr("alpha-secret")), ("second", SecretStr("beta-secret"))]
+        )
+        choice = OrderedDict([("second", "beta-secret"), ("first", "alpha-secret")])
+
+        class Config(DotEnvConfig):
+            items: object = Field(default=default, choices=[choice], sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(exc_info.value, "alpha-secret", "beta-secret")
+
+    @pytest.mark.parametrize(
+        ("default", "choice"),
+        [
+            pytest.param(
+                OrderedDict([("first", SecretStr("alpha")), ("second", SecretStr("beta"))]),
+                OrderedDict([("first", "alpha"), ("second", "beta")]),
+                id="wrapped-default-plain-choice",
+            ),
+            pytest.param(
+                OrderedDict([("first", "alpha"), ("second", "beta")]),
+                OrderedDict([("first", SecretStr("alpha")), ("second", SecretStr("beta"))]),
+                id="plain-default-wrapped-choice",
+            ),
+        ],
+    )
+    def test_ordered_mapping_choice_matches_same_order_secret_members(
+        self, default: Any, choice: Any
+    ) -> None:
+        """Same-order OrderedDict choices match across SecretStr wrappers both ways."""
+
+        class Config(DotEnvConfig):
+            items: object = Field(default=default, choices=[choice], sensitive=True)
+
+        config = Config.load_from_dict({})
+
+        assert isinstance(config.items, OrderedDict)
+        assert config.items == default
+
+    def test_ordered_secret_key_collision_preserves_cardinality_and_rejects_larger_mixture(
+        self,
+    ) -> None:
+        """Colliding wrapped and plain OrderedDict keys keep both entries and reject fewer."""
+        default = OrderedDict(
+            [
+                (SecretStr("shared-key"), "wrapped-value"),
+                ("shared-key", "plain-value"),
+            ]
+        )
+        choice = OrderedDict([("shared-key", "plain-value")])
+
+        class Config(DotEnvConfig):
+            items: object = Field(default=default, choices=[choice], sensitive=True)
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(
+            exc_info.value, "shared-key", "wrapped-value", "plain-value"
+        )
+
+    def test_ordered_mapping_collision_still_unwraps_other_keys_and_values(self) -> None:
+        """Colliding OrderedDict keys keep cardinality while other entries still unwrap."""
+        default = OrderedDict(
+            [
+                (SecretStr("shared-key"), "wrapped-value"),
+                ("shared-key", "plain-value"),
+                (SecretStr("other-key"), SecretStr("other-secret")),
+            ]
+        )
+        choice = OrderedDict(
+            [
+                (SecretStr("shared-key"), "wrapped-value"),
+                ("shared-key", "plain-value"),
+                ("other-key", "other-secret"),
+            ]
+        )
+
+        class Config(DotEnvConfig):
+            items: object = Field(default=default, choices=[choice], sensitive=True)
+
+        config = Config.load_from_dict({})
+
+        assert isinstance(config.items, OrderedDict)
+        assert len(config.items) == 3
+        assert config.items == default
+
+    def test_secret_key_normalization_does_not_collapse_mapping_entries(self) -> None:
+        """Plaintext-equivalent keys cannot make a larger mapping match a smaller choice."""
+        default = {SecretStr("shared-key"): "wrapped-value", "shared-key": "plain-value"}
+
+        class Config(DotEnvConfig):
+            items: dict[SecretStr, str] = Field(
+                default=default,
+                choices=[{"shared-key": "plain-value"}],
+            )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        assert_secret_absent_from_chain(
+            exc_info.value, "shared-key", "wrapped-value", "plain-value"
+        )
+
+    def test_mapping_key_collision_still_unwraps_other_keys_and_values(self) -> None:
+        """A key collision does not block secret matching in unaffected entries."""
+        default = {
+            SecretStr("shared-key"): "wrapped-value",
+            "shared-key": "plain-value",
+            SecretStr("other-key"): SecretStr("other-secret"),
+        }
+        choice = {
+            SecretStr("shared-key"): "wrapped-value",
+            "shared-key": "plain-value",
+            "other-key": "other-secret",
+        }
+
+        class Config(DotEnvConfig):
+            items: dict[SecretStr, SecretStr] = Field(default=default, choices=[choice])
+
+        config = Config.load_from_dict({})
+
+        assert config.items == default
+
+    @pytest.mark.parametrize(
+        ("field_type", "container_type"),
+        [
+            pytest.param(set[SecretStr], set, id="set"),
+            pytest.param(frozenset[SecretStr], frozenset, id="frozenset"),
+        ],
+    )
+    def test_secret_normalization_does_not_collapse_set_entries(
+        self, field_type: Any, container_type: Any
+    ) -> None:
+        """Plaintext-equivalent members cannot make a larger set match a smaller choice."""
+        default = container_type({SecretStr("shared-value"), "shared-value"})
+        choice = container_type({"shared-value"})
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"items": field_type},
+                "items": Field(default=default, choices=[choice]),
+            },
+        )
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            config_cls.load_from_dict({})
+
+        assert_secret_absent_from_chain(exc_info.value, "shared-value")
+
+    @pytest.mark.parametrize(
+        ("field_type", "container_type"),
+        [
+            pytest.param(set[SecretStr], set, id="set"),
+            pytest.param(frozenset[SecretStr], frozenset, id="frozenset"),
+        ],
+    )
+    def test_set_collision_still_unwraps_other_members(
+        self, field_type: Any, container_type: Any
+    ) -> None:
+        """A member collision does not block secret matching in unaffected members."""
+        default = container_type(
+            {SecretStr("shared-value"), "shared-value", SecretStr("other-secret")}
+        )
+        choice = container_type({SecretStr("shared-value"), "shared-value", "other-secret"})
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"items": field_type},
+                "items": Field(default=default, choices=[choice]),
+            },
+        )
+
+        config = config_cls.load_from_dict({})
+
+        assert cast(Any, config).items == default
+
+    def test_invalid_nested_choice_keeps_secret_values_masked(self) -> None:
+        """A mismatched secret collection choice masks choices and value in the error."""
+
+        class Config(DotEnvConfig):
+            items: list[SecretStr] = Field(choices=[["alpha", "beta"]])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"ITEMS": "alpha,gamma"})
+
+        err = exc_info.value
+        message = str(err)
+        for secret in ("alpha", "beta", "gamma"):
+            assert secret not in message
+            assert secret not in err.constraint
+            assert secret not in err.error_msg
+        assert err.constraint == "choices=['<secret>']"
+        assert_secret_absent_from_chain(err, "alpha", "beta", "gamma")
+
+
+class TestDeepAndCyclicChoiceComparison:
+    """Deep and cyclic values fail choice validation instead of leaking RecursionError."""
+
+    def test_deep_json_value_not_matching_a_choice_raises_constraint_violation(self) -> None:
+        """A deeply nested JSON value raises the established violation without recursing."""
+
+        class Config(DotEnvConfig):
+            items: Json[object] = Field(choices=[["leaf"]])
+
+        deep_json = "[" * 1100 + '"leaf"' + "]" * 1100
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({"ITEMS": deep_json})
+
+        err = exc_info.value
+        assert err.constraint == "choices=[['leaf']]"
+        assert "ITEMS" in str(err)
+
+    @pytest.mark.parametrize("case", ["cyclic-default", "cyclic-choice", "both-cyclic"])
+    def test_cyclic_default_or_choice_raises_constraint_violation(self, case: str) -> None:
+        """A cyclic default or choice reports a choice violation instead of recursing."""
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+        default: object = cyclic if case in ("cyclic-default", "both-cyclic") else ["leaf"]
+        choice: object = cyclic if case in ("cyclic-choice", "both-cyclic") else ["leaf"]
+
+        class Config(DotEnvConfig):
+            items: Json[object] = Field(default=default, choices=[choice])
+
+        with pytest.raises(ConstraintViolationError) as exc_info:
+            Config.load_from_dict({})
+
+        err = exc_info.value
+        assert "choices=" in err.constraint
+        assert "Value must be one of" in str(err)
 
 
 class TestDsnChoices:

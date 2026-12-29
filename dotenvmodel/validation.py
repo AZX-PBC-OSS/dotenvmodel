@@ -2,6 +2,8 @@
 
 import math
 import operator
+from collections import Counter, OrderedDict
+from collections.abc import Mapping
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final
@@ -612,9 +614,157 @@ def _validate_string(
         )
 
 
+# Maximum container nesting traversed for choice comparison. A deeper subtree
+# is represented by an identity-only marker so comparison fails closed instead
+# of recursing into Python container equality and raising RecursionError.
+_MAX_CHOICE_NESTING: Final = 128
+
+_CONTAINER_TYPES = (Mapping, list, tuple, set, frozenset)
+
+
+class _UnwrapFrame:
+    """One container being normalized bottom-up by ``_unwrap_secret``."""
+
+    __slots__ = ("children", "depth", "node", "results")
+    node: Any
+    depth: int
+    children: list[Any]
+    results: list[Any]
+
+    def __init__(self, node: Any, depth: int, children: list[Any]) -> None:
+        self.node = node
+        self.depth = depth
+        self.children = children
+        self.results = []
+
+
+def _unwrap_children(value: Any) -> list[Any]:
+    """Return the child values of a supported container in visit order."""
+    if isinstance(value, Mapping):
+        children: list[Any] = []
+        for key, item in value.items():
+            children.append(key)
+            children.append(item)
+        return children
+    return list(value)
+
+
+def _build_unwrapped(frame: _UnwrapFrame) -> Any:
+    """Reassemble *frame* from its normalized children, preserving container kinds."""
+    value = frame.node
+    results = frame.results
+    if isinstance(value, Mapping):
+        original_items = list(value.items())
+        normalized_items = [
+            (results[index * 2], results[index * 2 + 1]) for index in range(len(original_items))
+        ]
+        if all(
+            normalized_key is key and normalized_item is item
+            for (normalized_key, normalized_item), (key, item) in zip(
+                normalized_items, original_items, strict=True
+            )
+        ):
+            return value
+        normalized = dict(normalized_items)
+        if len(normalized) == len(normalized_items):
+            if isinstance(value, OrderedDict):
+                return type(value)(normalized_items)
+            return normalized
+        key_counts = Counter(key for key, _ in normalized_items)
+        collision_safe_items = [
+            (
+                key if key_counts[normalized_key] > 1 else normalized_key,
+                normalized_item,
+            )
+            for (normalized_key, normalized_item), (key, _) in zip(
+                normalized_items, original_items, strict=True
+            )
+        ]
+        if isinstance(value, OrderedDict):
+            return type(value)(collision_safe_items)
+        return dict(collision_safe_items)
+    if isinstance(value, list):
+        if all(new is old for new, old in zip(results, value, strict=True)):
+            return value
+        return results
+    if isinstance(value, tuple):
+        normalized_tuple = tuple(results)
+        if all(new is old for new, old in zip(normalized_tuple, value, strict=True)):
+            return value
+        return normalized_tuple
+    original_items = list(value)
+    if all(new is old for new, old in zip(results, original_items, strict=True)):
+        return value
+    normalized_set = type(value)(results)
+    if len(normalized_set) == len(original_items):
+        return normalized_set
+    member_counts = Counter(results)
+    return type(value)(
+        original if member_counts[new] > 1 else new
+        for new, original in zip(results, original_items, strict=True)
+    )
+
+
 def _unwrap_secret(value: Any) -> Any:
-    """Return the plaintext of a ``SecretStr``, or the value unchanged."""
-    return value.get_secret_value() if isinstance(value, SecretStr) else value
+    """Iteratively replace ``SecretStr`` wrappers with their plaintext.
+
+    A loaded collection holds ``SecretStr`` members while its declared
+    ``choices`` usually holds the plain strings the author wrote, so comparison
+    must cross the wrapper at any nesting depth. Containers without wrappers
+    are returned unchanged. Unwrapping preserves built-in sequence and set
+    types and ``OrderedDict``; other mappings with wrappers compare as plain
+    dicts. Colliding mapping keys or set members keep their original wrappers
+    so normalization cannot drop an entry; unaffected entries still unwrap.
+
+    Traversal is iterative and memoized, so shared references keep their
+    identity and cycles cannot recurse. A back edge or a subtree beyond the
+    comparison depth bound becomes a fresh identity-only marker; two such
+    markers never compare equal, so cyclic and over-deep values fail closed as
+    non-matches through the choice validation and reconciliation error paths.
+    """
+    if isinstance(value, SecretStr):
+        return value.get_secret_value()
+    if not isinstance(value, _CONTAINER_TYPES):
+        return value
+
+    memo: dict[int, Any] = {}
+    active: set[int] = set()
+    stack: list[_UnwrapFrame] = []
+    incoming: Any = value
+    incoming_depth = 1
+
+    while True:
+        if isinstance(incoming, SecretStr):
+            result: Any = incoming.get_secret_value()
+        elif not isinstance(incoming, _CONTAINER_TYPES):
+            result = incoming
+        elif incoming_depth > _MAX_CHOICE_NESTING or id(incoming) in active:
+            result = object()
+        elif id(incoming) in memo:
+            result = memo[id(incoming)]
+        else:
+            children = _unwrap_children(incoming)
+            if children:
+                frame = _UnwrapFrame(incoming, incoming_depth, children)
+                active.add(id(incoming))
+                stack.append(frame)
+                incoming = children[0]
+                incoming_depth += 1
+                continue
+            result = incoming
+        while stack:
+            parent = stack[-1]
+            parent.results.append(result)
+            if len(parent.results) < len(parent.children):
+                incoming = parent.children[len(parent.results)]
+                incoming_depth = parent.depth + 1
+                break
+            stack.pop()
+            active.remove(id(parent.node))
+            result = _build_unwrapped(parent)
+            memo[id(parent.node)] = result
+        else:
+            return result
 
 
 def _matches_choice(value: Any, choice: Any) -> bool:
@@ -623,13 +773,17 @@ def _matches_choice(value: Any, choice: Any) -> bool:
     Identity succeeds without calling ``==`` and the allowed choice is the
     left operand, matching ``value in choices``. A ``Decimal`` signaling NaN
     otherwise raises ``decimal.InvalidOperation`` on ``==``; that signal means
-    "not a choice" rather than escaping the validation pipeline.
+    "not a choice" rather than escaping the validation pipeline. A custom
+    equality that exceeds the interpreter recursion limit also means "not a
+    choice" rather than leaking ``RecursionError``.
     """
     if value is choice:
         return True
     try:
         return bool(choice == value)
     except InvalidOperation:
+        return False
+    except RecursionError:
         return False
 
 
@@ -645,10 +799,11 @@ def _validate_choices(
 ) -> None:
     """Validate that value is in allowed choices.
 
-    Comparison unwraps secrets on both sides: a ``SecretStr`` never compares
-    equal to a plain string, so the value and each choice are reduced to
-    their plaintext before comparing. With ``case_sensitive=False``, string
-    values and exact plain-``str`` choices also compare through ``str.casefold()``.
+    Comparison unwraps secrets recursively on both sides: a ``SecretStr``
+    never compares equal to a plain string, so the value and each choice are
+    reduced to their plaintext at every nesting depth before comparing. With
+    ``case_sensitive=False``, string values and exact plain-``str`` choices
+    also compare through ``str.casefold()``.
     Loading normally canonicalizes first; this comparison also lets an exact
     Literal member satisfy differently cased choices without being re-spelled
     outside its declared type. The error reports ``report_value`` (the original
@@ -659,34 +814,39 @@ def _validate_choices(
     """
     reported = value if report_value is None else report_value
     choices = field_info.choices
-    if (
-        choices is not None
-        and not any(
-            _matches_choice(_unwrap_secret(value), _unwrap_secret(choice)) for choice in choices
-        )
-        and not (
-            not field_info.case_sensitive
-            and isinstance(value, str)
-            and canonical_spelling(plain_str_members(choices), value) is not None
-        )
+    if choices is None:
+        return
+    normalized_value = _unwrap_secret(value)
+    if any(_matches_choice(normalized_value, _unwrap_secret(choice)) for choice in choices) or (
+        not field_info.case_sensitive
+        and isinstance(value, str)
+        and canonical_spelling(plain_str_members(choices), value) is not None
     ):
-        redacted_choices = [
-            _redact_choice_value(
-                choice,
-                sensitive=field_info.sensitive,
-                field_type=field_type,
-                type_sensitive=sensitive,
-                mask_plain_type_sensitive=False,
-            )
-            for choice in choices
-        ]
-        raise ConstraintViolationError(
-            field_name=field_name,
-            value=reported,
-            constraint=f"choices={redacted_choices!r}",
-            error_msg=f"Value must be one of: {redacted_choices}",
-            env_var_name=env_var_name,
+        return
+    redacted_choices = [
+        _redact_choice_value(
+            choice,
+            sensitive=field_info.sensitive,
+            field_type=field_type,
+            type_sensitive=sensitive,
+            mask_plain_type_sensitive=False,
         )
+        for choice in choices
+    ]
+    try:
+        rendered_choices = repr(redacted_choices)
+    except RecursionError:
+        # ``repr`` recurses for a deeply nested acyclic choice. Fall back to a
+        # count-only placeholder so formatting the established violation cannot
+        # raise RecursionError or expose any entry.
+        rendered_choices = f"<{len(redacted_choices)} choices>"
+    raise ConstraintViolationError(
+        field_name=field_name,
+        value=reported,
+        constraint=f"choices={rendered_choices}",
+        error_msg=f"Value must be one of: {rendered_choices}",
+        env_var_name=env_var_name,
+    )
 
 
 def _validate_collection_size(

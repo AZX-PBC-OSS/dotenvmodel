@@ -42,13 +42,21 @@ def _format_field_type(field_type: TypeForm[Any]) -> str:
 
 
 def _value_repr(value: Any) -> str:
-    """Repr a field value for error messages, redacting URL passwords."""
+    """Repr a field value for error messages, redacting URL passwords.
+
+    A container too deeply nested for ``repr`` falls back to its type name so
+    formatting the established validation error cannot raise ``RecursionError``
+    and hide the failure.
+    """
     if isinstance(value, str):
         return repr(redact_url_password(str.__str__(value)))
     if type(value) is int:
         # An int's repr is its decimal spelling; Decimal bypasses the int limit.
         return str(Decimal(value))
-    return repr(value)
+    try:
+        return repr(value)
+    except RecursionError:
+        return f"<{type(value).__name__}>"
 
 
 class DotEnvModelError(Exception):
