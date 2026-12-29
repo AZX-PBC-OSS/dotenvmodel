@@ -1287,6 +1287,8 @@ all_docs = describe_configs([DatabaseConfig, RedisConfig], output_format="markdo
 print(all_docs)
 ```
 
+Every entry is validated before any rendering or file I/O: a non-class entry, a bare `DotEnvConfig`, or a non-sequence argument raises `TypeError` naming only the offending type. An unknown `output_format` raises `ValueError` before any schema walk, `default_factory` call, or output write, and when validation passes and the sequence is empty, `describe_configs()` returns the `"No configuration classes provided."` placeholder.
+
 ### Practical Use Cases
 
 **1. Generate `.env.example` files for onboarding:**

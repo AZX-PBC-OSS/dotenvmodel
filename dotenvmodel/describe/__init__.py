@@ -5,6 +5,7 @@ Public API:
     - describe_configs: Generate docs for multiple config classes
     - generate_env_example: Convenience wrapper for .env.example generation
     - FieldDescription: The immutable, formatted field row every renderer receives
+    - OutputFormat: The literal set of supported output formats
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import json
 import os
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, assert_never, get_args
 
 from dotenvmodel.describe.env_example import render_env_example
 from dotenvmodel.describe.formatters import FieldDescription as FieldDescription
@@ -35,12 +36,28 @@ if TYPE_CHECKING:
 
 OutputFormat = Literal["table", "markdown", "json", "html", "dotenv"]
 
+# Runtime membership set derived from the public literal so the guard cannot
+# drift from the supported format annotation.
+_SUPPORTED_FORMATS: frozenset[str] = frozenset(get_args(OutputFormat))
+
 # Formats that render every value in full unless truncation is forced. Table
 # and markdown get bounded rendering by default to keep prose readable.
 _FULL_VALUE_FORMATS = ("json", "dotenv", "html")
 
 # Formats that have somewhere to put grouped section headings.
 _GROUPED_FORMATS = ("markdown", "dotenv")
+
+
+def _validate_output_format(output_format: object) -> None:
+    """Reject an unsupported output format before any schema walk or file I/O.
+
+    A non-string value is reported by type name only, because a mistyped
+    argument may be a mapping that holds real values.
+    """
+    if not isinstance(output_format, str):
+        raise ValueError(f"Unknown output_format: {type(output_format).__name__}")
+    if output_format not in _SUPPORTED_FORMATS:
+        raise ValueError(f"Unknown output_format: {output_format!r}")
 
 
 def _resolve_truncate(output_format: OutputFormat, truncate: bool | None) -> bool:
@@ -76,43 +93,61 @@ def _validate_layout(
         validate_heading_level(heading_level)
 
 
-def _resolve_config_classes(
-    config_cls: type[DotEnvConfig] | Sequence[type[DotEnvConfig]],
-) -> tuple[type[DotEnvConfig], ...]:
-    """Validate and normalise a single config class or a sequence of them.
+def _validate_config_class(entry: object, *, parameter: str, single: bool) -> type[DotEnvConfig]:
+    """Validate one concrete ``DotEnvConfig`` subclass, naming only its type.
 
-    Runs before any rendering or file I/O, so a bad entry can never leave a
-    half-written file behind. Messages carry type names only: a mistyped
-    entry may be a mapping that holds real values.
+    ``parameter`` and ``single`` shape the message for the calling entry point.
+    A mistyped entry may be a mapping that holds real values, so the message
+    never includes the value or its repr.
     """
     # Function-local import: config.py imports this module lazily from its
     # describe methods, so a module-level config import here would be circular.
     from dotenvmodel.config import DotEnvConfig
 
-    raw_entries: tuple[object, ...]
-    if isinstance(config_cls, type):
-        raw_entries = (config_cls,)
-    elif isinstance(config_cls, (str, bytes, bytearray)) or not isinstance(config_cls, Sequence):
-        raise TypeError(
-            "config_cls must be a DotEnvConfig subclass or a sequence of them, "
-            f"got {type(config_cls).__name__}"
+    subject = parameter if single else f"{parameter} entries"
+    if not isinstance(entry, type) or not issubclass(entry, DotEnvConfig):
+        expected = "a DotEnvConfig subclass" if single else "DotEnvConfig subclasses"
+        raise TypeError(f"{subject} must be {expected}, got {type(entry).__name__}")
+    if entry is DotEnvConfig:
+        concrete = (
+            "a concrete DotEnvConfig subclass" if single else "concrete DotEnvConfig subclasses"
         )
-    else:
-        raw_entries = tuple(config_cls)
+        raise TypeError(
+            f"{subject} must be {concrete}, not DotEnvConfig itself, which declares no fields"
+        )
+    return entry
 
-    resolved: list[type[DotEnvConfig]] = []
-    for entry in raw_entries:
-        if not isinstance(entry, type) or not issubclass(entry, DotEnvConfig):
-            raise TypeError(
-                f"config_cls entries must be DotEnvConfig subclasses, got {type(entry).__name__}"
-            )
-        if entry is DotEnvConfig:
-            raise TypeError(
-                "config_cls entries must be concrete DotEnvConfig subclasses, not "
-                "DotEnvConfig itself, which declares no fields"
-            )
-        resolved.append(entry)
-    return tuple(resolved)
+
+def _resolve_config_classes(
+    config_classes: object,
+    *,
+    parameter: str,
+    allow_single: bool,
+) -> tuple[type[DotEnvConfig], ...]:
+    """Validate and normalise a config class or a sequence of them.
+
+    Runs before any rendering or file I/O, so a bad entry can never leave a
+    half-written file behind. ``parameter`` names the calling argument in error
+    messages. Messages carry type names only: a mistyped entry may be a mapping
+    that holds real values.
+    """
+    raw_entries: tuple[object, ...]
+    if allow_single and isinstance(config_classes, type):
+        raw_entries = (config_classes,)
+    elif isinstance(config_classes, (str, bytes, bytearray)) or not isinstance(
+        config_classes, Sequence
+    ):
+        expected = (
+            "a DotEnvConfig subclass or a sequence of them"
+            if allow_single
+            else "a sequence of DotEnvConfig subclasses"
+        )
+        raise TypeError(f"{parameter} must be {expected}, got {type(config_classes).__name__}")
+    else:
+        raw_entries = tuple(config_classes)
+    return tuple(
+        _validate_config_class(entry, parameter=parameter, single=False) for entry in raw_entries
+    )
 
 
 def describe_single(
@@ -130,7 +165,7 @@ def describe_single(
     """Generate documentation for a single config class.
 
     Args:
-        config_cls: The DotEnvConfig subclass to describe
+        config_cls: The concrete DotEnvConfig subclass to describe
         output_format: Output format - "table" (default), "markdown", "json", "html", or "dotenv"
         output: Optional file path to save the output to
         line_ending: Line ending to use. If None, uses platform default (os.linesep)
@@ -159,14 +194,18 @@ def describe_single(
         Formatted string describing the configuration
 
     Raises:
-        TypeError: If `heading_level` is not an `int`, or any boolean option
+        TypeError: If `config_cls` is not a concrete `DotEnvConfig` subclass,
+            `heading_level` is not an `int`, or any boolean option
             (`truncate` when not None, `recursive`, `group_by_section`,
             `include_validators`) is not a `bool`. Boolean options are checked
-            before layout validation, schema walk, factory calls, or output
-            writes.
+            before format, layout, schema walk, factory calls, or output
+            writes; `config_cls` is checked before the schema walk, factory
+            calls, or output writes.
         ValueError: If output_format is not recognized, `heading_level` is
             outside 1-6, `group_by_section` is requested for a format without
-            section headings, or a Markdown grouping would exceed level 6
+            section headings, or a Markdown grouping would exceed level 6. An
+            unrecognized format is rejected before layout validation, the
+            schema walk, factory calls, or output writes.
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
@@ -182,7 +221,9 @@ def describe_single(
     recursive = _require_bool(recursive, "recursive")
     group_by_section = _require_bool(group_by_section, "group_by_section")
     include_validators = _require_bool(include_validators, "include_validators")
+    _validate_output_format(output_format)
     _validate_layout(output_format, heading_level, group_by_section)
+    config_cls = _validate_config_class(config_cls, parameter="config_cls", single=True)
     line_ending = line_ending if line_ending is not None else os.linesep
 
     resolved_truncate = _resolve_truncate(output_format, truncate)
@@ -223,7 +264,7 @@ def describe_single(
         elif output_format == "html":
             result = render_html(class_name, prefix, fields, line_ending)
         else:
-            raise ValueError(f"Unknown output_format: {output_format}")
+            assert_never(output_format)  # pragma: no cover - guarded by _validate_output_format
 
     if output:
         Path(output).write_text(result, encoding="utf-8", newline="")
@@ -246,9 +287,10 @@ def describe_configs(
     """Generate documentation for multiple config classes.
 
     Args:
-        config_classes: The DotEnvConfig subclasses to describe, as any
-            sequence (a list, tuple, or custom `Sequence`); the classes are
-            read in order and the sequence is not modified
+        config_classes: The concrete DotEnvConfig subclasses to describe, as
+            any sequence (a list, tuple, or custom `Sequence`); entries are
+            validated before rendering or file I/O, read in order, and the
+            sequence is not modified
         output_format: Output format - "table", "markdown", "json", "html", or "dotenv"
         output: Optional file path to save the output to
         line_ending: Line ending to use. If None, uses platform default
@@ -265,15 +307,22 @@ def describe_configs(
             constraints column (see `describe_single()`)
 
     Returns:
-        Formatted string describing all configurations
+        Formatted string describing all configurations, or
+        `"No configuration classes provided."` when validation passes and
+        the sequence is empty
 
     Raises:
-        TypeError: If `heading_level` or any boolean option (`truncate` when
-            not None, `recursive`, `group_by_section`, `include_validators`)
-            has the wrong type. Boolean options are checked even for an empty
-            `config_classes` sequence and before any output write.
+        TypeError: If `config_classes` is not a sequence of concrete
+            `DotEnvConfig` subclasses, `heading_level` or any boolean option
+            (`truncate` when not None, `recursive`, `group_by_section`,
+            `include_validators`) has the wrong type. Boolean options are
+            checked even for an empty `config_classes` sequence; boolean and
+            class validation run before any rendering, factory calls, or
+            output writes.
         ValueError: If output_format is not recognized or a layout option is
-            not supported by it
+            not supported by it. An unrecognized format is rejected before
+            layout validation, the empty-sequence shortcut, the schema walk,
+            factory calls, or output writes.
         TypeAliasResolutionError: If a field annotation contains a type alias
             that cannot be expanded
 
@@ -287,7 +336,11 @@ def describe_configs(
     recursive = _require_bool(recursive, "recursive")
     group_by_section = _require_bool(group_by_section, "group_by_section")
     include_validators = _require_bool(include_validators, "include_validators")
+    _validate_output_format(output_format)
     _validate_layout(output_format, heading_level, group_by_section)
+    config_classes = _resolve_config_classes(
+        config_classes, parameter="config_classes", allow_single=False
+    )
     if not config_classes:
         return "No configuration classes provided."
 
@@ -421,7 +474,7 @@ def generate_env_example(
                              output=".env.example", comment_required=True)
         ```
     """
-    config_classes = _resolve_config_classes(config_cls)
+    config_classes = _resolve_config_classes(config_cls, parameter="config_cls", allow_single=True)
     recursive = _require_bool(recursive, "recursive")
     comment_required = _require_bool(comment_required, "comment_required")
     include_header = _require_bool(include_header, "include_header")
