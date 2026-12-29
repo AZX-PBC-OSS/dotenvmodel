@@ -463,6 +463,75 @@ def smart_deepcopy(value: Any, memo: dict[int, Any] | None = None) -> Any:
     return copy.deepcopy(value, memo)
 
 
+def _copy_declarative_value(value: Any, memo: dict[int, Any]) -> Any:
+    """Copy a declaration value's built-in container structure for isolation.
+
+    Introspection snapshots must not share mutable built-in containers with the
+    class declaration, while arbitrary user values stay opaque: a lock, module,
+    custom object, or callable is shared by reference and its copy protocols
+    (``__deepcopy__``, ``__copy__``, ``__reduce__``) are never invoked. Exact
+    built-in containers are copied cycle-safely through *memo*: ``list``,
+    ``dict`` values, ``set`` elements, ``bytearray``, ``tuple`` elements, and a
+    ``MappingProxyType`` over a fresh copied ``dict``. Every other value, from
+    exact immutable scalars to subclasses and opaque objects, is returned
+    unchanged.
+
+    Args:
+        value: The declared value to copy.
+        memo: Maps ``id`` of an already-copied container to its copy so cycles
+            and shared references inside one snapshot stay consistent.
+
+    Returns:
+        An independent copy of built-in container structure, or *value* itself.
+    """
+    value_type = type(value)
+    if value_type not in (
+        list,
+        dict,
+        set,
+        bytearray,
+        tuple,
+        MappingProxyType,
+    ):
+        return value
+    if id(value) in memo:
+        return memo[id(value)]
+    if value_type is list:
+        copied_list: list[Any] = []
+        memo[id(value)] = copied_list
+        copied_list.extend(_copy_declarative_value(item, memo) for item in value)
+        return copied_list
+    if value_type is dict:
+        copied_dict: dict[Any, Any] = {}
+        memo[id(value)] = copied_dict
+        for key, item in value.items():
+            copied_dict[key] = _copy_declarative_value(item, memo)
+        return copied_dict
+    if value_type is set:
+        copied_set: set[Any] = set()
+        memo[id(value)] = copied_set
+        copied_set.update(_copy_declarative_value(item, memo) for item in value)
+        return copied_set
+    if value_type is bytearray:
+        copied_bytes = bytearray(value)
+        memo[id(value)] = copied_bytes
+        return copied_bytes
+    if value_type is tuple:
+        copied_tuple = tuple(_copy_declarative_value(item, memo) for item in value)
+        # A tuple containing mutable containers that refer back to it is
+        # memoized by the inner visit; returning that copy keeps the cycle exact.
+        if id(value) in memo:
+            return memo[id(value)]
+        memo[id(value)] = copied_tuple
+        return copied_tuple
+    copied_mapping: dict[Any, Any] = {}
+    proxy: MappingProxyType = MappingProxyType(copied_mapping)
+    memo[id(value)] = proxy
+    for key, item in value.items():
+        copied_mapping[key] = _copy_declarative_value(item, memo)
+    return proxy
+
+
 # Every value a `ge`/`le`/`gt`/`lt` bound may compare against: the numeric
 # family plus the temporal scalars. `bool` is excluded on purpose (it is an
 # `int` subclass but never a meaningful bound).
@@ -580,9 +649,12 @@ def _normalize_choices(choices: Sequence[Any] | None) -> list[Any] | None:
     string/bytes value: iterating one of those would silently turn it into a
     per-character member list. Sets and other non-sequences are rejected for
     the same reason — there is no ordered member list to validate against —
-    and every accepted sequence is copied so later mutation of the caller's
-    container cannot change the declared members or introduce a casefold
-    collision after construction.
+    and every accepted sequence is copied, including any nested built-in
+    containers (`list`, `dict`, `set`, `bytearray`, `tuple` elements, and
+    `MappingProxyType` over a copied dict), so later mutation of the caller's
+    containers cannot change the declared members or introduce a casefold
+    collision after construction. Opaque objects and callables are shared by
+    reference.
 
     The rejection message carries the type name only, never an entry: the
     values may belong to a sensitive field, and `Field()` runs before the
@@ -607,7 +679,7 @@ def _normalize_choices(choices: Sequence[Any] | None) -> list[Any] | None:
             "choices must be a Sequence of allowed values (such as a list or tuple), "
             f"got {type(choices).__name__}"
         )
-    return list(choices)
+    return _copy_declarative_value(list(choices), {})
 
 
 def _validate_example(example: str | None) -> str | None:
@@ -664,8 +736,11 @@ class FieldInfo:
             column of `describe()` output and in generated `.env.example`
             files. Never read from a runtime value or a secret default.
         metadata: Read-only, user-defined mapping (for example ownership or
-            classification tags). Never rendered by `describe()`,
-            `generate_env_example()`, or any `repr()`
+            classification tags). Nested built-in containers inside its values
+            are copied at declaration, so later mutation of the caller's
+            containers cannot change the declaration; opaque values are shared
+            by reference and must be treated as read-only. Never rendered by
+            `describe()`, `generate_env_example()`, or any `repr()`
         ge: Greater-than-or-equal constraint (>=). A numeric bound for
             `int`/`float`/`Decimal` fields, or a `timedelta`, `datetime`, or
             `date` bound for the matching temporal field.
@@ -682,8 +757,10 @@ class FieldInfo:
         ends_with: Required string suffix
         strip: Strip mode for raw string and date values (bool, char-set str, or re.Pattern)
         choices: Snapshot of the declared allowed values, stored as a `list`
-            so later mutation of the caller's sequence cannot change the
-            declared members. `None` when no choices were declared
+            so later mutation of the caller's sequence or of nested built-in
+            containers inside it cannot change the declared members. Opaque
+            entries are shared by reference. `None` when no choices were
+            declared
         case_sensitive: Whether plain-string matching (``Literal[...]`` members
             and ``choices`` entries) is case-sensitive (default True). When
             False, inputs match via ``str.casefold()`` and normalize to the
@@ -1053,9 +1130,10 @@ class FieldInfo:
         # has to defend against a line-breaking value.
         normalized_example = _validate_example(example)
 
-        # Validate user metadata. A shallow snapshot isolates the stored mapping
-        # from later mutation of the caller's dict, and the read-only proxy makes
-        # the exposed value immutable without copying it on every access.
+        # Snapshot user metadata so later mutation of the caller's mapping or
+        # of nested built-in containers inside its values cannot change the
+        # declaration. Opaque values stay shared by reference; the read-only
+        # proxy makes the exposed mapping immutable without per-access copying.
         if metadata is None:
             normalized_metadata: Mapping[str, Any] = MappingProxyType({})
         elif not isinstance(metadata, Mapping):
@@ -1064,7 +1142,7 @@ class FieldInfo:
             for key in metadata:
                 if not isinstance(key, str):
                     raise TypeError(f"metadata keys must be str, got {type(key).__name__}")
-            normalized_metadata = MappingProxyType(dict(metadata))
+            normalized_metadata = MappingProxyType(_copy_declarative_value(dict(metadata), {}))
 
         # Validate contradictory constraints
         if ge is not None and le is not None and _bounds_conflict(ge, le, inclusive=False):
@@ -1202,7 +1280,13 @@ class FieldInfo:
 
     @property
     def url_unquote(self) -> bool:
-        """The public option value; assigning it pins the field instead of inheriting."""
+        """The public option value.
+
+        Assigning this on a live declaration `FieldInfo` used in a class
+        definition pins that field instead of inheriting. Assigning it on a
+        snapshot returned by `get_fields()` or `iter_fields()` changes only
+        that snapshot and does not affect the class.
+        """
         return self._url_unquote
 
     @url_unquote.setter
@@ -1214,7 +1298,13 @@ class FieldInfo:
 
     @property
     def interpolate(self) -> bool:
-        """The public option value; assigning it pins the field instead of inheriting."""
+        """The public option value.
+
+        Assigning this on a live declaration `FieldInfo` used in a class
+        definition pins that field instead of inheriting. Assigning it on a
+        snapshot returned by `get_fields()` or `iter_fields()` changes only
+        that snapshot and does not affect the class.
+        """
         return self._interpolate
 
     @interpolate.setter
@@ -1223,6 +1313,35 @@ class FieldInfo:
             raise TypeError(f"interpolate must be bool, got {type(value).__name__}")
         self._interpolate = value
         self._interpolate_inherited = False
+
+    def _isolated_copy(self) -> "FieldInfo":
+        """Return an independent snapshot of this declaration for introspection.
+
+        Built-in mutable containers are isolated: the `default` through
+        `smart_deepcopy` (preserving the `_MISSING` sentinel identity and the
+        documented loud failure on an uncopyable literal default), `choices` and
+        `metadata` values through the structural declarative copier, and the
+        validator-hook lists as fresh lists. Frozen `_ValidatorHook` objects,
+        callables, immutable scalars, bounds, regexes, types, and opaque metadata
+        values or choice entries remain shared by reference and must be treated
+        as read-only; mutating a shared opaque object can still affect matching,
+        rendering, or loading where it is read. `default_factory` is not
+        invoked.
+
+        Mutating copied snapshot containers or snapshot attributes cannot
+        change the declaring class's schema, loading, redaction, `describe()`
+        output, or generated `.env.example`. Runtime configuration belongs in
+        `Field(...)` declarations, not in mutation of an inspection result.
+        """
+        snapshot = copy.copy(self)
+        snapshot.default = _MISSING if self.default is _MISSING else smart_deepcopy(self.default)
+        memo: dict[int, Any] = {}
+        if self.choices is not None:
+            snapshot.choices = _copy_declarative_value(self.choices, memo)
+        snapshot.metadata = MappingProxyType(_copy_declarative_value(dict(self.metadata), memo))
+        snapshot.before_validators = list(self.before_validators)
+        snapshot.after_validators = list(self.after_validators)
+        return snapshot
 
     def with_class_defaults(
         self,
@@ -1259,10 +1378,12 @@ class FieldInfo:
             inherited_sensitive: Whether an enclosing nested section is
                 declared `sensitive=True`. The resolved snapshot is sensitive
                 when either the enclosing section or this field is.
-            always_copy: When True, always return an independent shallow
-                snapshot (with copied `choices` and validator-hook lists) so
-                public introspection callers cannot mutate the class's live
-                declaration.
+            always_copy: When True, always return an isolated snapshot from
+                `_isolated_copy()` with the resolved values applied, so public
+                introspection callers cannot mutate the class's live
+                declaration. When False, keep the cheap shallow-copy path that
+                returns this same object when every option already holds its
+                effective value.
 
         Returns:
             This same object when *always_copy* is False and every option
@@ -1270,7 +1391,9 @@ class FieldInfo:
             resolved values.
 
         Raises:
-            TypeError: If any boolean option is not a `bool`.
+            TypeError: If any boolean option is not a `bool`, or if
+                *always_copy* is True and the literal default cannot be
+                deep-copied.
         """
         for option_name, option_value in (
             ("url_unquote", url_unquote),
@@ -1294,18 +1417,13 @@ class FieldInfo:
             and self.sensitive == effective_sensitive
         ):
             return self
-        resolved = copy.copy(self)
+        resolved = self._isolated_copy() if always_copy else copy.copy(self)
         resolved._url_unquote = effective_url_unquote
         resolved._interpolate = effective_interpolate
         resolved._url_unquote_inherited = False
         resolved._interpolate_inherited = False
         resolved.finite = effective_finite
         resolved.sensitive = effective_sensitive
-        if always_copy:
-            if resolved.choices is not None:
-                resolved.choices = list(resolved.choices)
-            resolved.before_validators = list(resolved.before_validators)
-            resolved.after_validators = list(resolved.after_validators)
         return resolved
 
     def __eq__(self, other: object) -> bool:
@@ -1542,8 +1660,10 @@ def Field(
             including `Optional[T]` and `Optional[NestedConfig]` annotations
             (equivalent to `Required` and bare `...`). Use a value for optional
             fields with a default. Literal defaults must be deep-copyable
-            (deep-copied per load); use `default_factory` for values that are
-            not (locks, sockets).
+            (deep-copied per load and when inspection snapshots are built), so
+            an uncopyable literal default raises `TypeError` on inspection
+            (`get_fields()`, `iter_fields()`) as well as at load; use
+            `default_factory` for values that are not (locks, sockets).
         default_factory: Callable that returns a default value. Prefer this over a
             mutable `default` (e.g. a list or dict) to avoid the per-load deep-copy
             cost; the factory is invoked on every load and its result is normally
@@ -1577,9 +1697,12 @@ def Field(
             `FieldInfo.metadata` and `FieldSpec.metadata`. Keys must be
             `str`; the mapping is snapshotted into an immutable
             `MappingProxyType`, so later mutation of the caller's dict does
-            not change it, and redeclaring the field replaces it. It is never
-            rendered by `describe()`, `generate_env_example()`, or any
-            `repr()`. Example: `metadata={"owner": "platform"}`
+            not change it, and redeclaring the field replaces it. Nested
+            built-in containers inside its values are copied, while opaque
+            values (for example locks, modules, or custom objects) and
+            callables are shared references and must be treated as read-only.
+            It is never rendered by `describe()`, `generate_env_example()`, or
+            any `repr()`. Example: `metadata={"owner": "platform"}`
         ge: Greater than or equal to (>=). For int, float, Decimal, timedelta,
             datetime, and date fields; the bound's value family must match the
             field's declared type.
@@ -1644,9 +1767,12 @@ def Field(
             sequence). The env var value must be one of them (after type
             coercion). The declaration is snapshotted into `FieldInfo.choices`
             as a `list`, so mutating the sequence you passed afterwards cannot
-            change the field's allowed values. A `str`, `bytes`, `bytearray`,
-            `memoryview`, set, dict, generator, or scalar is rejected — none of
-            them is an ordered list of allowed values.
+            change the field's allowed values; nested built-in containers
+            inside the entries are copied, while opaque entries are shared
+            references and must be treated as read-only. A `str`, `bytes`,
+            `bytearray`, `memoryview`, set, dict, generator, or scalar is
+            rejected, because none of them is an ordered list of allowed
+            values.
             Example: `choices=["dev", "test", "prod"]`
         case_sensitive: Whether plain-string matching is case-sensitive.
             Default True: a `Literal[...]` member or `choices` entry must be

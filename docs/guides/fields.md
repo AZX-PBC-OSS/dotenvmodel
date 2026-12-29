@@ -47,7 +47,7 @@ class Config(DotEnvConfig):
 | `ends_with` | `str \| None` | Required string suffix. For `str` and `SecretStr`. |
 | `reject_blank` | `bool` | Reject a resolved value that is empty or contains only Unicode whitespace. For exact `str` and `SecretStr` (including their `Optional` forms and type aliases); an unsupported resolvable annotation raises `TypeError` at class definition, while a deferred alias that resolves to one raises `TypeCoercionError` at load. Default: `False`. See [Blank Rejection](validation.md#blank-rejection). |
 | `strip` | `bool \| str \| re.Pattern \| None` | Strip mode applied to the raw string before coercion. `None` inherits the class-level `strip_strings`; `True` strips whitespace; `False` disables; a non-empty `str` is a char set (`value.strip(chars)`); a compiled pattern removes every match. |
-| `choices` | `Sequence[Any] \| None` | Allowed values, as a list, tuple, or any other sequence (validated after type coercion). Stored as a `list` snapshot on `FieldInfo.choices`, so mutating the sequence afterwards does not change the field's allowed values. `str`/`bytes`-like, set, dict, generator, and scalar values are rejected with `TypeError`. |
+| `choices` | `Sequence[Any] \| None` | Allowed values, as a list, tuple, or any other sequence (validated after type coercion). Stored as a `list` snapshot on `FieldInfo.choices`, with nested built-in containers copied, so mutating the sequence or its nested containers afterwards does not change the field's allowed values. Opaque entries are shared references. `str`/`bytes`-like, set, dict, generator, and scalar values are rejected with `TypeError`. |
 | `case_sensitive` | `bool` | Whether plain-string matching for `choices` and `Literal[...]` is case-sensitive. `False` matches inputs with `str.casefold()` and normalizes them to the declared spelling. Default: `True`. See [Case-Insensitive Matching](#case-insensitive-matching). |
 | `validator` | `Callable[[Any, ValidatorContext], Any] \| None` | Custom hook receiving the coerced, validated value plus context; its return value becomes the final value. |
 | `min_items` | `int \| None` | Minimum items in a collection (`list`, `set`, `tuple`, `dict`). |
@@ -187,7 +187,7 @@ There are three ways to mark a field as required. All produce identical runtime 
 
 === "`default` — Immutable values"
 
-    Use `default` for immutable values like `str`, `int`, `float`, `bool`, and `None`. Literal mutable defaults (`list`, `dict`, `set`) are safe too — each `load()` deep-copies them, so instances never share the same object. Literal defaults must be deep-copyable: a default holding state that `copy.deepcopy` cannot handle (a lock, a socket) raises at load time. Use `default_factory` for such values.
+    Use `default` for immutable values like `str`, `int`, `float`, `bool`, and `None`. Literal mutable defaults (`list`, `dict`, `set`) are safe too; each `load()` deep-copies them, so instances never share the same object. Literal defaults must be deep-copyable: a default holding state that `copy.deepcopy` cannot handle (a lock, a socket) raises `TypeError` at load time and from inspection (`get_fields()`, `iter_fields()`). Use `default_factory` for such values.
 
     ```python
     class Config(DotEnvConfig):
@@ -335,10 +335,26 @@ field_info.metadata["owner"]  # "platform"
 
 Keys must be `str` (a non-`str` key raises `TypeError`, as does a value that is not a
 `Mapping`). The mapping is snapshotted into an immutable `MappingProxyType` when the
-field is declared, so mutating the dict you passed later cannot change the field.
-Metadata follows normal field inheritance: an inherited field keeps it, while
-redeclaring the field with a fresh `Field(...)` replaces it (it is not merged with
-the base declaration).
+field is declared, and nested built-in containers inside its values are copied, so
+mutating the dict or nested containers you passed later cannot change the field.
+Opaque values (for example locks, modules, or custom objects) and callables are
+stored as shared references and must be treated as read-only. Metadata follows
+normal field inheritance: an inherited field keeps it, while redeclaring the field
+with a fresh `Field(...)` replaces it (it is not merged with the base declaration).
+
+Inspection results are isolated snapshots. `get_fields()` returns a fresh
+dictionary with a distinct `FieldInfo` per field, and each `FieldSpec.field_info`
+from `iter_fields()` is an equally isolated snapshot whose policy options are
+resolved for its section. Built-in containers (the literal default, `choices`,
+nested containers inside metadata values, and validator-hook lists) are copied;
+literal defaults follow the existing deep-copy contract, so an uncopyable literal
+default raises `TypeError`. Opaque metadata values, opaque choice entries, and
+validator callables are shared references and must be treated as read-only;
+mutating a shared opaque object can still affect matching, rendering, or loading
+where it is read. Mutating a copied snapshot container or snapshot attribute
+cannot change the class schema, loading, redaction, `describe()`, or generated
+`.env.example`; runtime configuration belongs in `Field(...)` declarations, not
+in mutation of an inspection result.
 
 ---
 

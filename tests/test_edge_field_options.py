@@ -203,6 +203,32 @@ class TestFieldMetadata:
         with pytest.raises(TypeError):
             field.metadata["owner"] = "changed"
 
+    def test_nested_metadata_containers_are_isolated_from_later_caller_mutation(self) -> None:
+        owners = ["platform"]
+        regions = ["us"]
+        nested = {"regions": regions}
+        source: dict[str, Any] = {"owners": owners, "nested": nested}
+        field = Field(metadata=source)
+
+        owners.append("changed")
+        regions.append("eu")
+        nested["regions"] = ["mutated"]
+        source["added"] = True
+
+        assert field.metadata == {"owners": ["platform"], "nested": {"regions": ["us"]}}
+
+    def test_metadata_keeps_opaque_values_and_callables_by_reference(self) -> None:
+        marker = object()
+
+        def callback() -> str:
+            return "ok"
+
+        field = Field(metadata={"marker": marker, "nested": [marker], "callback": callback})
+
+        assert field.metadata["marker"] is marker
+        assert field.metadata["nested"][0] is marker
+        assert field.metadata["callback"] is callback
+
     @pytest.mark.parametrize(
         "value",
         [[("owner", "platform")], "owner=platform", 3, {("owner", "platform")}],
@@ -285,6 +311,28 @@ class TestFieldMetadata:
         rendered.append(Config.generate_env_example())
 
         assert all("platform-team" not in document for document in rendered)
+
+
+class TestChoiceSnapshotIsolation:
+    """Declared choices copy nested built-in containers and share opaque entries."""
+
+    def test_nested_choice_containers_are_isolated_from_later_caller_mutation(self) -> None:
+        first = {"name": "dev"}
+        choices = [first, {"name": "prod"}]
+        field = Field(choices=choices)
+
+        first["name"] = "mutated"
+        choices.append({"name": "injected"})
+
+        assert field.choices == [{"name": "dev"}, {"name": "prod"}]
+
+    def test_opaque_choice_entries_are_shared_by_reference(self) -> None:
+        marker = object()
+
+        field = Field(choices=[marker, "plain"])
+
+        assert field.choices is not None
+        assert field.choices[0] is marker
 
 
 class TestAliasDeclarations:
@@ -535,6 +583,33 @@ class TestPathOptionMetadata:
         assert "require_file" not in rendered
         assert "require_dir" not in rendered
         assert "resolve_relative_to" not in rendered
+
+
+class TestClassDefaultResolutionSnapshot:
+    """`always_copy=True` returns an isolated snapshot of the declarative containers."""
+
+    def test_with_class_defaults_always_copy_snapshots_declarative_containers(self) -> None:
+        field = FieldInfo(
+            default={"hosts": ["a"]},
+            choices=[{"name": "dev"}],
+            metadata={"tags": ["one"]},
+        )
+
+        resolved = field.with_class_defaults(
+            url_unquote=True,
+            interpolate=True,
+            allow_non_finite=True,
+            always_copy=True,
+        )
+
+        assert resolved is not field
+        assert resolved.choices is not None
+        resolved.default["hosts"].append("mutated")
+        resolved.choices[0]["name"] = "mutated"
+        resolved.metadata["tags"].append("mutated")
+        assert field.default == {"hosts": ["a"]}
+        assert field.choices == [{"name": "dev"}]
+        assert field.metadata == {"tags": ["one"]}
 
 
 class TestClassDefaultOptionValidation:
