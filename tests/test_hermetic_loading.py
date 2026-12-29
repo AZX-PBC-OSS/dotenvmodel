@@ -15,6 +15,7 @@ import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import IO, Any
 
 import pytest
@@ -36,7 +37,7 @@ from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestEnvironIsolationFixture:
-    """The autouse os.environ snapshot/scrub fixture in tests/conftest.py."""
+    """The autouse os.environ clear/snapshot fixture in tests/conftest.py."""
 
     def test_isolate_environ_applies_to_every_test(self, request: pytest.FixtureRequest) -> None:
         """``_isolate_environ`` is autouse: no test opts in, so none can opt out.
@@ -48,118 +49,124 @@ class TestEnvironIsolationFixture:
         """
         assert "_isolate_environ" in request.fixturenames
 
-    def test_setup_pops_the_knob_vars(self) -> None:
-        """Setup removes ENV/DOTENV_* so ambient values cannot steer the test."""
-        from tests.conftest import _snapshot_and_restore_environ
+    def test_setup_clears_ambient_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Setup clears knobs, field collisions, and scanned prefixes alike.
 
-        os.environ["ENV"] = "prod"
-        os.environ["DOTENV_DIR"] = "/somewhere"
-        os.environ["DOTENV_OVERRIDE"] = "true"
-        os.environ["DOTENV_READ_DOTFILES"] = "false"
-        os.environ["DOTENV_LOAD_LOCAL"] = "true"
-        os.environ["DOTENV_READ_ENVIRON"] = "false"
-
-        gen = _snapshot_and_restore_environ()
-        next(gen)  # setup
-
-        for var in (
-            "ENV",
-            "DOTENV_DIR",
-            "DOTENV_OVERRIDE",
-            "DOTENV_READ_DOTFILES",
-            "DOTENV_LOAD_LOCAL",
-            "DOTENV_READ_ENVIRON",
-        ):
-            assert var not in os.environ
-
-        with pytest.raises(StopIteration):
-            next(gen)  # teardown restores the pre-test snapshot
-
-        assert os.environ["ENV"] == "prod"
-        assert os.environ["DOTENV_DIR"] == "/somewhere"
-        assert os.environ["DOTENV_OVERRIDE"] == "true"
-        assert os.environ["DOTENV_READ_DOTFILES"] == "false"
-        assert os.environ["DOTENV_LOAD_LOCAL"] == "true"
-        assert os.environ["DOTENV_READ_ENVIRON"] == "false"
-
-    def test_setup_pops_the_ambient_field_vars(self) -> None:
-        """Setup removes field-name collisions so ambient values cannot win.
-
-        ``NAME`` is exported from the hostname by Debian/WSL profiles —
-        verified to break a template-default test on such a machine — and
-        the rest of ``_AMBIENT_FIELD_ENV_VARS`` are common container or
-        dev-shell exports. Iterating the tuple keeps this test in sync
-        with the scrub list.
+        POSIX keeps no ambient variables, so even PATH is gone while the test
+        runs; only the deterministic HOME remains.
         """
-        from tests.conftest import _AMBIENT_FIELD_ENV_VARS, _snapshot_and_restore_environ
-
-        os.environ["NAME"] = "ambient-hostname-value"
-        os.environ["PORT"] = "8080"
-
-        gen = _snapshot_and_restore_environ()
-        next(gen)  # setup
-
-        for var in _AMBIENT_FIELD_ENV_VARS:
-            assert var not in os.environ
-
-        with pytest.raises(StopIteration):
-            next(gen)  # teardown restores the pre-test snapshot
-
-        assert os.environ["NAME"] == "ambient-hostname-value"
-        assert os.environ["PORT"] == "8080"
-
-    def test_setup_pops_the_ambient_scanned_prefixes(self) -> None:
-        """Setup removes ambient variables under scanned test prefixes and restores them."""
-        from tests.conftest import _AMBIENT_SCANNED_PREFIXES, _snapshot_and_restore_environ
-
-        sample_vars = [f"{prefix}AMBIENT_SENTINEL" for prefix in _AMBIENT_SCANNED_PREFIXES]
-        for var in sample_vars:
-            os.environ[var] = "from-shell"
-
-        gen = _snapshot_and_restore_environ()
-        next(gen)  # setup
-
-        for var in sample_vars:
-            assert var not in os.environ
-
-        with pytest.raises(StopIteration):
-            next(gen)  # teardown restores the pre-test snapshot
-
-        for var in sample_vars:
-            assert os.environ[var] == "from-shell"
-
-    def test_setup_pops_case_mismatched_scanned_prefixes(self) -> None:
-        """Case-folded scans must not see ambient keys the setup meant to exclude."""
-        from tests.conftest import _AMBIENT_SCANNED_PREFIXES, _snapshot_and_restore_environ
-
-        sample_vars = [f"{prefix.lower()}ambient_sentinel" for prefix in _AMBIENT_SCANNED_PREFIXES]
-        for var in sample_vars:
-            os.environ[var] = "from-shell"
-
-        gen = _snapshot_and_restore_environ()
-        next(gen)  # setup
-
-        for var in sample_vars:
-            assert var not in os.environ
-
-        with pytest.raises(StopIteration):
-            next(gen)  # teardown restores the pre-test snapshot
-
-        for var in sample_vars:
-            assert os.environ[var] == "from-shell"
-
-    def test_teardown_restores_the_exact_snapshot(self) -> None:
-        """Values added or removed during the test do not survive it."""
         from tests.conftest import _snapshot_and_restore_environ
 
-        os.environ["HERMETIC_PRESENT"] = "kept"  # in the snapshot, deleted mid-test
+        monkeypatch.setattr("tests.conftest.os", SimpleNamespace(name="posix", environ=os.environ))
+        os.environ.clear()
+        os.environ.update(
+            {
+                "ENV": "prod",
+                "DOTENV_DIR": "/somewhere",
+                "DOTENV_OVERRIDE": "true",
+                "DOTENV_READ_DOTFILES": "false",
+                "DOTENV_LOAD_LOCAL": "true",
+                "DOTENV_READ_ENVIRON": "false",
+                "API_KEY": "ambient",
+                "NAME": "ambient-hostname-value",
+                "PORT": "8080",
+                "APP_SERVICE_NAME": "ambient",
+                "app_service_name": "ambient",
+                "PATH": "/usr/bin",
+            }
+        )
+        before = dict(os.environ)
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+
+        assert dict(os.environ) == {"HOME": "/home/dotenvmodel"}
+
+        with pytest.raises(StopIteration):
+            next(gen)  # teardown restores the pre-test snapshot
+
+        assert dict(os.environ) == before
+
+    @pytest.mark.parametrize("name", ["VALUE", "API_URL", "REGION", "MODE", "LEVEL"])
+    def test_setup_clears_arbitrary_ambient_field_names(
+        self, monkeypatch: pytest.MonkeyPatch, name: str
+    ) -> None:
+        """Any ambient name is cleared during setup and restored afterward.
+
+        These are ordinary field names that a selective scrub table missed.
+        """
+        from tests.conftest import _snapshot_and_restore_environ
+
+        monkeypatch.setattr("tests.conftest.os", SimpleNamespace(name="posix", environ=os.environ))
+        os.environ.clear()
+        os.environ[name] = "ambient"
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+
+        assert name not in os.environ
+
+        with pytest.raises(StopIteration):
+            next(gen)  # teardown restores the pre-test snapshot
+
+        assert os.environ[name] == "ambient"
+
+    @pytest.mark.parametrize("uppercase_keys", [False, True], ids=["mixed-case", "uppercase"])
+    def test_setup_keeps_windows_platform_allowlist_and_sets_home(
+        self, monkeypatch: pytest.MonkeyPatch, uppercase_keys: bool
+    ) -> None:
+        """Windows keeps startup variables and replaces the ambient home with a test home.
+
+        Real Windows ``os.environ`` stores uppercase keys, while lookup is
+        case-insensitive; exercise both that mapping and a mixed-case one.
+        """
+        from tests.conftest import _snapshot_and_restore_environ
+
+        monkeypatch.setattr("tests.conftest.os", SimpleNamespace(name="nt", environ=os.environ))
+        os.environ.clear()
+        ambient = {
+            "SystemRoot": r"C:\Windows",
+            "Path": r"C:\Windows\System32",
+            "UserProfile": r"C:\Users\ambient",
+            "TEMP": r"C:\Temp",
+            "tmp": r"C:\Temp",
+            "VALUE": "ambient",
+            "DOTENV_OVERRIDE": "true",
+        }
+        if uppercase_keys:
+            ambient = {name.upper(): value for name, value in ambient.items()}
+        os.environ.update(ambient)
+        before = dict(os.environ)
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+
+        assert {name.casefold(): value for name, value in os.environ.items()} == {
+            "systemroot": r"C:\Windows",
+            "userprofile": r"C:\Users\dotenvmodel-tests",
+            "temp": r"C:\Temp",
+            "tmp": r"C:\Temp",
+        }
+
+        with pytest.raises(StopIteration):
+            next(gen)  # teardown restores the pre-test snapshot
+
+        assert dict(os.environ) == before
+
+    def test_teardown_restores_the_exact_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Values added or overwritten during the test do not survive it."""
+        from tests.conftest import _snapshot_and_restore_environ
+
+        monkeypatch.setattr("tests.conftest.os", SimpleNamespace(name="posix", environ=os.environ))
+        os.environ.clear()
+        os.environ["HERMETIC_PRESENT"] = "kept"  # in the snapshot, overwritten mid-test
         before = dict(os.environ)
 
         gen = _snapshot_and_restore_environ()
         next(gen)  # setup
 
         os.environ["HERMETIC_LEAK"] = "leaked"
-        del os.environ["HERMETIC_PRESENT"]
+        os.environ["HERMETIC_PRESENT"] = "overwritten"
 
         with pytest.raises(StopIteration):
             next(gen)  # teardown
@@ -167,6 +174,25 @@ class TestEnvironIsolationFixture:
         assert dict(os.environ) == before
         assert "HERMETIC_LEAK" not in os.environ
         assert os.environ["HERMETIC_PRESENT"] == "kept"
+
+    def test_teardown_restores_when_the_test_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A failure during the yield still restores the exact snapshot."""
+        from tests.conftest import _snapshot_and_restore_environ
+
+        monkeypatch.setattr("tests.conftest.os", SimpleNamespace(name="posix", environ=os.environ))
+        os.environ.clear()
+        os.environ["HERMETIC_PRESENT"] = "kept"
+        before = dict(os.environ)
+
+        gen = _snapshot_and_restore_environ()
+        next(gen)  # setup
+        os.environ["HERMETIC_LEAK"] = "leaked"
+        os.environ["HERMETIC_PRESENT"] = "overwritten"
+
+        with pytest.raises(RuntimeError, match="test failed"):
+            gen.throw(RuntimeError("test failed"))
+
+        assert dict(os.environ) == before
 
 
 class TestNonMutation:
