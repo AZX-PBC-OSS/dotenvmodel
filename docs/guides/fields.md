@@ -331,6 +331,10 @@ field_type, field_info = Config.get_fields()["database_password"]
 field_info.metadata["owner"]  # "platform"
 ```
 
+`get_fields()` returns independent inspection snapshots: changing their defaults,
+choices, metadata or validator lists does not modify the live configuration
+schema. To configure field options, declare them with `Field(...)` instead.
+
 Keys must be `str` (a non-`str` key raises `TypeError`, as does a value that is not a
 `Mapping`). The mapping is snapshotted into an immutable `MappingProxyType` when the
 field is declared, so mutating the dict you passed later cannot change the field.

@@ -2253,7 +2253,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
     def get_fields(cls) -> builtins.dict[str, tuple[Any, FieldInfo]]:
         """Get all fields defined on this configuration class.
 
-        Returns a copy of the fields dictionary to prevent external modification.
+        Returns a new dictionary containing independent declaration snapshots.
+        Mutating a returned `FieldInfo` does not change the class schema;
+        inherited field options are not resolved by this helper.
 
         This is an inspection helper only: `describe()`, `generate_env_example()`,
         `load()`, `load_from_dict()`, and `reload()` read the metaclass-assembled
@@ -2273,7 +2275,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
         See Also:
             - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Field metadata class.
         """
-        return cls._fields.copy()
+        return {
+            name: (field_type, field_info._inspection_snapshot())
+            for name, (field_type, field_info) in cls._fields.items()
+        }
 
     @classmethod
     def iter_fields(cls, *, recursive: bool = True) -> Iterator[FieldSpec]:

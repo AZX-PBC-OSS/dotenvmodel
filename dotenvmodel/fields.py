@@ -1224,6 +1224,18 @@ class FieldInfo:
         self._interpolate = value
         self._interpolate_inherited = False
 
+    def _inspection_snapshot(self) -> "FieldInfo":
+        """Copy the declaration without resolving inherited field options."""
+        snapshot = copy.copy(self)
+        if self.default is not _MISSING:
+            snapshot.default = smart_deepcopy(self.default)
+        if self.choices is not None:
+            snapshot.choices = smart_deepcopy(self.choices)
+        snapshot.metadata = MappingProxyType(smart_deepcopy(dict(self.metadata)))
+        snapshot.before_validators = list(self.before_validators)
+        snapshot.after_validators = list(self.after_validators)
+        return snapshot
+
     def with_class_defaults(
         self,
         *,

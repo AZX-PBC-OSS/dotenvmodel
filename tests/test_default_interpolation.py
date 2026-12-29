@@ -1150,18 +1150,21 @@ class TestInterpolationOptOut:
         assert FieldInfo().interpolate is True
         assert FieldInfo(interpolate=False).interpolate is False
 
-    def test_assigning_the_public_bool_pins_the_field_option(self, tmp_path: Path) -> None:
-        """Direct FieldInfo metadata assignment opts out just like Field(interpolate=False)."""
+    def test_assigning_snapshot_does_not_pin_the_class_field_option(self, tmp_path: Path) -> None:
+        """Direct FieldInfo assignment pins the snapshot, not the class declaration."""
         (tmp_path / ".env").write_text("BASE=value\nOPAQUE=${BASE}\n")
 
         class Config(DotEnvConfig):
             opaque: str = Field()
 
-        Config.get_fields()["opaque"][1].interpolate = False
+        snapshot = Config.get_fields()["opaque"][1]
+        snapshot.interpolate = False
+        assert snapshot.interpolate is False
+        assert Config.get_fields()["opaque"][1].interpolate is True
 
         config = Config.load(env_dir=tmp_path)
 
-        assert config.opaque == "${BASE}"
+        assert config.opaque == "value"
 
     @pytest.mark.parametrize(
         "bad_value",

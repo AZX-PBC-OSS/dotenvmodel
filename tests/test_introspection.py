@@ -29,6 +29,8 @@ from dotenvmodel import (
     PostgresDsn,
     RedisDsn,
     SecretStr,
+    ValidatorContext,
+    field_validator,
 )
 
 
@@ -176,6 +178,69 @@ class TestFieldSpecProperties:
 
         loaded = Config.load_from_dict({"APP_MODE": "prod", "MUTATED_ALIAS": "injected"})
         assert loaded.mode == "prod"
+
+
+class TestGetFieldsSnapshots:
+    """Public inspection cannot change the live field declarations."""
+
+    def test_assigning_metadata_does_not_change_loading_or_description(self) -> None:
+        class Config(DotEnvConfig):
+            value: int = Field(default=1)
+            token: str = Field(default="snapshot-secret", sensitive=True)
+
+        original_description = Config.describe(output_format="json")
+        fields = Config.get_fields()
+        assert fields["value"][0] is int
+        fields["value"][1].default = 42
+        fields["token"][1].sensitive = False
+
+        assert Config.get_fields()["value"][1].default == 1
+        assert Config.get_fields()["token"][1].sensitive is True
+        assert Config.load_from_dict({}).value == 1
+        assert Config.describe(output_format="json") == original_description
+        assert "snapshot-secret" not in original_description
+
+    def test_mutating_containers_does_not_change_schema(self) -> None:
+        class Config(DotEnvConfig):
+            mode: str = Field(default="dev", choices=["dev", "prod"])
+            data: dict[str, list[str]] = Field(default={"items": ["original"]})
+            tagged: str = Field(default="x", metadata={"tags": ["original"]})
+
+        fields = Config.get_fields()
+        mode = fields["mode"][1]
+        assert mode.choices is not None
+        mode.choices.append("injected")
+        fields["data"][1].default["items"].append("injected")
+        fields["tagged"][1].metadata["tags"].append("injected")
+
+        fresh = Config.get_fields()
+        assert fresh["mode"][1].choices == ["dev", "prod"]
+        assert fresh["data"][1].default == {"items": ["original"]}
+        assert fresh["tagged"][1].metadata == {"tags": ["original"]}
+        assert Config.load_from_dict({}).data == {"items": ["original"]}
+
+    def test_validator_lists_are_independent_and_hooks_are_preserved(self) -> None:
+        class Config(DotEnvConfig):
+            mode: str = Field()
+
+            @field_validator("mode", mode="before")
+            def normalize(self, value: str, ctx: ValidatorContext) -> str:
+                return value.strip()
+
+            @field_validator("mode")
+            def uppercase(self, value: str, ctx: ValidatorContext) -> str:
+                return value.upper()
+
+        field = Config.get_fields()["mode"][1]
+        fresh = Config.get_fields()["mode"][1]
+        assert field == fresh
+        assert field.required
+        assert field.before_validators[0] is fresh.before_validators[0]
+        assert field.after_validators[0] is fresh.after_validators[0]
+        field.before_validators.clear()
+        field.after_validators.clear()
+
+        assert Config.load_from_dict({"MODE": " dev "}).mode == "DEV"
 
 
 class TestFieldSpecRepr:

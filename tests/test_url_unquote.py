@@ -379,17 +379,20 @@ class TestUrlUnquoteFieldOption:
         assert FieldInfo().url_unquote is True
         assert FieldInfo(url_unquote=False).url_unquote is False
 
-    def test_assigning_the_public_bool_pins_the_field_option(self) -> None:
-        """Existing callers can adjust FieldInfo metadata without a private inheritance flag."""
+    def test_assigning_snapshot_does_not_pin_the_class_field_option(self) -> None:
+        """Direct FieldInfo assignment pins the snapshot, not the class declaration."""
 
         class Config(DotEnvConfig):
             api_key: SecretStr = Field()
 
-        Config.get_fields()["api_key"][1].url_unquote = False
+        snapshot = Config.get_fields()["api_key"][1]
+        snapshot.url_unquote = False
+        assert snapshot.url_unquote is False
+        assert Config.get_fields()["api_key"][1].url_unquote is True
 
         config = Config.load_from_dict({"API_KEY": "a%2Fb"})
 
-        assert config.api_key.get_secret_value() == "a%2Fb"
+        assert config.api_key.get_secret_value() == "a/b"
 
     @pytest.mark.parametrize(
         "bad_value",
