@@ -30,11 +30,14 @@ from dotenvmodel import (
     ConstraintViolationError,
     DotEnvConfig,
     Field,
+    HttpUrl,
     Json,
+    MultipleValidationErrors,
     PostgresDsn,
     SecretStr,
     TypeCoercionError,
 )
+from dotenvmodel._constants import SENSITIVE_MASK
 from tests.conftest import assert_secret_absent_from_chain, forbid_path_filesystem_access
 
 type LogPathList = list[Path]
@@ -952,3 +955,120 @@ class TestDefaultCoercionDisjointLiteralUnion:
 
         with pytest.raises(TypeCoercionError):
             Config.load_from_dict({})
+
+
+class TestNonOptionalEmptyStringDefaultRejected:
+    """Non-Optional string defaults that coerce to None must fail coercion."""
+
+    @pytest.mark.parametrize(
+        ("field_type", "field_kwargs", "is_sensitive"),
+        [
+            pytest.param(int, {"default": "", "ge": 1}, False, id="int"),
+            pytest.param(Path, {"default": "", "require_exists": True}, False, id="path"),
+            pytest.param(SecretStr, {"default": "", "reject_blank": True}, True, id="secretstr"),
+            pytest.param(PostgresDsn, {"default": ""}, True, id="postgres-dsn"),
+            pytest.param(HttpUrl, {"default": ""}, True, id="http-url"),
+            pytest.param(
+                int | Literal["auto"], {"default": "", "ge": 1}, False, id="disjoint-union"
+            ),
+            pytest.param(Json[int], {"default": ""}, False, id="json-scalar"),
+        ],
+    )
+    def test_empty_string_default_rejected_for_non_optional_types(
+        self,
+        field_type: Any,
+        field_kwargs: dict[str, Any],
+        is_sensitive: bool,
+    ) -> None:
+        config_cls = type(
+            "Config",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"value": field_type},
+                "value": Field(**field_kwargs),
+            },
+        )
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            config_cls.load_from_dict({})
+
+        err = exc_info.value
+        assert err.field_name == "value"
+        if is_sensitive:
+            assert SENSITIVE_MASK in str(err)
+            assert err.__cause__ is None
+            assert err.__context__ is None
+
+    def test_empty_string_defaults_aggregate_across_non_optional_fields(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default="", ge=1)
+            key: SecretStr = Field(default="", reject_blank=True)
+            path: Path = Field(default="", require_exists=True)
+
+        with pytest.raises(MultipleValidationErrors) as exc_info:
+            Config.load_from_dict({})
+
+        errors = exc_info.value.errors
+        assert [error.field_name for error in errors] == ["port", "key", "path"]
+        assert all(isinstance(error, TypeCoercionError) for error in errors)
+
+    def test_template_default_resolving_to_empty_rejected_with_template_reported(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default="${APP_PORT}")
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load(read_dotfiles=False, read_environ=False)
+
+        err = exc_info.value
+        assert err.value == "${APP_PORT}"
+        assert "${APP_PORT}" in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
+    @pytest.mark.parametrize(
+        "default_value",
+        [pytest.param("", id="empty-literal"), pytest.param("${APP_PORT}", id="empty-template")],
+    )
+    def test_sensitive_empty_default_masks_error_and_detaches_chain(
+        self, default_value: str
+    ) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default=default_value, sensitive=True)
+
+        try:
+            raise RuntimeError("ambient-secret-context")
+        except RuntimeError:
+            with pytest.raises(TypeCoercionError) as exc_info:
+                Config.load(read_dotfiles=False, read_environ=False)
+
+        err = exc_info.value
+        assert err.value == SENSITIVE_MASK
+        assert err.__cause__ is None
+        assert err.__context__ is None
+        assert_secret_absent_from_chain(err, "ambient-secret-context")
+
+    def test_factory_returning_empty_string_rejected_for_non_optional_scalar(self) -> None:
+        class Config(DotEnvConfig):
+            port: int = Field(default_factory=lambda: "", ge=1)
+
+        with pytest.raises(TypeCoercionError) as exc_info:
+            Config.load_from_dict({})
+
+        assert exc_info.value.field_name == "port"
+
+    def test_optional_empty_string_default_still_resolves_none(self) -> None:
+        """Control: Optional non-str fields keep the empty default -> None contract."""
+
+        class Config(DotEnvConfig):
+            port: int | None = Field(default="")
+
+        assert Config.load_from_dict({}).port is None
+
+    def test_bool_empty_string_default_stays_false(self) -> None:
+        """Control: an empty default on a non-Optional bool coerces to False, not None."""
+
+        class Config(DotEnvConfig):
+            debug: bool = Field(default="")
+
+        config = Config.load_from_dict({})
+        assert config.debug is False

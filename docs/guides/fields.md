@@ -215,6 +215,8 @@ There are three ways to mark a field as required. All produce identical runtime 
 !!! note "`str` defaults are coerced and validated for non-`str` field types"
     A `str` default for a non-`str` field type is coerced to the declared type and run through validation at load — e.g. a `bool` default of `'false'` becomes `False`, a `SecretStr` default becomes a masked `SecretStr`, and a `PostgresDsn` default is validated (a bad scheme raises at load) with its password redacted in `repr`. Non-`str` defaults (e.g. `int 8000`, `default_factory=list`) and `str` defaults for `str`-typed fields are left untouched.
 
+    An empty `str` default (`""`, a `default_factory` returning `""`, or a `${VAR}` reference resolving to `""`) follows the ordinary empty-string coercion rules. If coercion produces `None`, an `Optional[T]` field loads `None`, while a non-`Optional` field raises `TypeCoercionError` rather than silently loading `None` and skipping validation. Other non-`None` results, such as `False` for `bool`, an empty collection, or a declared empty `Literal`/enum member, load normally.
+
 !!! note "`str` defaults are interpolation templates"
     `${VAR}` and `${VAR:-default}` references in a `str` default resolve at load time against the fully merged `.env` cascade over the process environment — every merged key is visible to every reference, unlike `.env` values themselves, which resolve progressively in merged-key order. `default_factory` results are never interpolated, and resolution re-runs on every `load()` / `reload()`. See [Variable Interpolation](loading.md#variable-interpolation) for the full semantics.
 
