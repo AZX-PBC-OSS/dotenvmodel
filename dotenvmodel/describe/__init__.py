@@ -28,6 +28,7 @@ from dotenvmodel.describe.renderers import (
     validate_heading_level,
     validate_markdown_layout,
 )
+from dotenvmodel.loading import _require_bool, _require_optional_bool
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -158,7 +159,11 @@ def describe_single(
         Formatted string describing the configuration
 
     Raises:
-        TypeError: If `heading_level` is not an `int`
+        TypeError: If `heading_level` is not an `int`, or any boolean option
+            (`truncate` when not None, `recursive`, `group_by_section`,
+            `include_validators`) is not a `bool`. Boolean options are checked
+            before layout validation, schema walk, factory calls, or output
+            writes.
         ValueError: If output_format is not recognized, `heading_level` is
             outside 1-6, `group_by_section` is requested for a format without
             section headings, or a Markdown grouping would exceed level 6
@@ -173,6 +178,10 @@ def describe_single(
         AppConfig.describe(output_format="dotenv")
         ```
     """
+    truncate = _require_optional_bool(truncate, "truncate")
+    recursive = _require_bool(recursive, "recursive")
+    group_by_section = _require_bool(group_by_section, "group_by_section")
+    include_validators = _require_bool(include_validators, "include_validators")
     _validate_layout(output_format, heading_level, group_by_section)
     line_ending = line_ending if line_ending is not None else os.linesep
 
@@ -259,7 +268,10 @@ def describe_configs(
         Formatted string describing all configurations
 
     Raises:
-        TypeError: If `heading_level` has the wrong type
+        TypeError: If `heading_level` or any boolean option (`truncate` when
+            not None, `recursive`, `group_by_section`, `include_validators`)
+            has the wrong type. Boolean options are checked even for an empty
+            `config_classes` sequence and before any output write.
         ValueError: If output_format is not recognized or a layout option is
             not supported by it
         TypeAliasResolutionError: If a field annotation contains a type alias
@@ -271,6 +283,10 @@ def describe_configs(
                          output="docs/configuration.md")
         ```
     """
+    truncate = _require_optional_bool(truncate, "truncate")
+    recursive = _require_bool(recursive, "recursive")
+    group_by_section = _require_bool(group_by_section, "group_by_section")
+    include_validators = _require_bool(include_validators, "include_validators")
     _validate_layout(output_format, heading_level, group_by_section)
     if not config_classes:
         return "No configuration classes provided."
@@ -387,7 +403,10 @@ def generate_env_example(
 
     Raises:
         TypeError: If `config_cls` is not a `DotEnvConfig` subclass or a
-            sequence of them, or an entry is not a concrete subclass
+            sequence of them, an entry is not a concrete subclass, or any
+            boolean option (`recursive`, `comment_required`, `include_header`,
+            `include_descriptions`, `include_examples`, `include_validators`,
+            `group_by_section`) is not a `bool`.
         ValueError: If two compatible-looking declarations of one env var
             disagree on a dimension that cannot be reconciled. Raised before
             `output` is written, and the message names only the variable, the
@@ -403,6 +422,13 @@ def generate_env_example(
         ```
     """
     config_classes = _resolve_config_classes(config_cls)
+    recursive = _require_bool(recursive, "recursive")
+    comment_required = _require_bool(comment_required, "comment_required")
+    include_header = _require_bool(include_header, "include_header")
+    include_descriptions = _require_bool(include_descriptions, "include_descriptions")
+    include_examples = _require_bool(include_examples, "include_examples")
+    include_validators = _require_bool(include_validators, "include_validators")
+    group_by_section = _require_bool(group_by_section, "group_by_section")
     resolved_line_ending = line_ending if line_ending is not None else os.linesep
 
     result = render_env_example(

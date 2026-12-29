@@ -3024,3 +3024,98 @@ class TestOptionalNestedAliasesAndSecrets:
 
         active = Root.load_from_dict({"APP_SERVICE_OLD_TOKEN": "fallback-s3cret"})
         assert list(active.iter_sensitive_values()) == ["fallback-s3cret"]
+
+
+class TestNonBoolLoadKnobs:
+    """Diagnostics reject non-bool load knobs before any schema walk or file I/O."""
+
+    @staticmethod
+    def _scan(scan_name: str, configs: list[type[DotEnvConfig]], **kwargs: Any) -> object:
+        scan = inspect_env_vars if scan_name == "inspect_env_vars" else find_unknown_env_vars
+        return scan(configs, **kwargs)
+
+    @pytest.mark.parametrize("scan_name", ["inspect_env_vars", "find_unknown_env_vars"])
+    @pytest.mark.parametrize("configs", [[], [_AppConfig]], ids=["empty", "configured"])
+    @pytest.mark.parametrize(
+        "option_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_rejects_non_bool_load_knobs_before_io(
+        self,
+        tmp_path: Path,
+        scan_name: str,
+        configs: list[type[DotEnvConfig]],
+        option_name: str,
+        invalid: Any,
+    ) -> None:
+        kwargs: dict[str, Any] = {option_name: invalid, "env_dir": tmp_path / "missing"}
+
+        with pytest.raises(TypeError) as exc_info:
+            self._scan(scan_name, configs, **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize("scan_name", ["inspect_env_vars", "find_unknown_env_vars"])
+    @pytest.mark.parametrize(
+        "option_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_rejects_non_bool_explicit_knobs_alongside_a_params_record(
+        self, tmp_path: Path, scan_name: str, option_name: str, invalid: Any
+    ) -> None:
+        kwargs: dict[str, Any] = {option_name: invalid}
+
+        with pytest.raises(TypeError) as exc_info:
+            self._scan(scan_name, [_AppConfig], params=_load_params(tmp_path), **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize("scan_name", ["inspect_env_vars", "find_unknown_env_vars"])
+    @pytest.mark.parametrize("configs", [[], [_AppConfig]], ids=["empty", "configured"])
+    @pytest.mark.parametrize(
+        "field_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_hand_built_load_params_non_bool_fields_are_rejected(
+        self,
+        tmp_path: Path,
+        scan_name: str,
+        configs: list[type[DotEnvConfig]],
+        field_name: str,
+        invalid: Any,
+    ) -> None:
+        params = dataclasses.replace(_load_params(tmp_path), **{field_name: invalid})
+
+        with pytest.raises(TypeError) as exc_info:
+            self._scan(scan_name, configs, params=params)
+
+        message = str(exc_info.value)
+        assert f"params.{field_name}" in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_rejects_non_bool_read_dotfiles_before_dotenv_layer_promotion(
+        self, tmp_path: Path
+    ) -> None:
+        layer = DotenvLayer(values={"APP_PORT": "1"}, base_dir=tmp_path, files=())
+        invalid: Any = "false"
+
+        with pytest.raises(TypeError, match="read_dotfiles must be a bool or None"):
+            inspect_env_vars([_AppConfig], dotenv_layer=layer, read_dotfiles=invalid)
+
+    def test_rejects_non_bool_read_environ_before_environ_promotion(self) -> None:
+        invalid: Any = "false"
+
+        with pytest.raises(TypeError, match="read_environ must be a bool or None"):
+            inspect_env_vars(
+                [_AppConfig],
+                read_dotfiles=False,
+                environ={},
+                read_environ=invalid,
+            )

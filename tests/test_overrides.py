@@ -3849,3 +3849,24 @@ class TestNestedSensitiveSectionOverrides:
         assert repr(activated.section.creds) == "Creds(token='**********')"
         assert list(activated.section.creds.iter_sensitive_values()) == ["shared-secret"]
         assert resource.closed is False
+
+
+class TestWithOverridesNonBoolValidate:
+    """with_overrides() rejects non-bool validate before override validation or cloning."""
+
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, ["hunter2"]],
+        ids=["str", "int", "list"],
+    )
+    def test_rejects_non_bool_validate_before_applying_overrides(self, invalid: Any) -> None:
+        config = _loaded_root()
+
+        with pytest.raises(TypeError) as exc_info:
+            config.with_overrides({"missing": "hunter2"}, validate=invalid)
+
+        message = str(exc_info.value)
+        assert "validate" in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+        assert config.name == "base"

@@ -585,6 +585,9 @@ class TypeAliasResolutionError(DotEnvModelError, TypeError):
     def __init__(
         self, message: str, *, alias_chain: tuple[str, ...], is_cycle: bool = False
     ) -> None:
+        """Create an alias-resolution error with a strict boolean cycle marker."""
+        if not isinstance(is_cycle, bool):
+            raise TypeError(f"is_cycle must be a bool, got {type(is_cycle).__name__}")
         self.alias_chain = alias_chain
         self.is_cycle = is_cycle
         chain = " -> ".join(alias_chain)

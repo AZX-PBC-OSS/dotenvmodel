@@ -6,6 +6,7 @@ import os
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -25,6 +26,7 @@ from dotenvmodel.loading import (
     get_field_env_var_names,
     resolve_env_value_by_names,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestEnvFileLoading:
@@ -927,3 +929,22 @@ class TestReadEnvFile:
         assert "API_TOKEN" in repr(layer)
         assert "s3cr3t-first" not in repr(layer)
         assert "s3cr3t-second" not in repr(layer)
+
+    @pytest.mark.parametrize("option_name", ["read_environ", "interpolate", "missing_ok"])
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, ["hunter2"]],
+        ids=["str", "int", "list"],
+    )
+    def test_rejects_non_bool_options_before_stat(
+        self, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        kwargs: dict[str, Any] = {option_name: invalid}
+
+        with pytest.raises(TypeError) as exc_info:
+            read_env_file(tmp_path / "missing" / ".env", **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")

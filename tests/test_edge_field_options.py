@@ -14,6 +14,7 @@ from dotenvmodel import (
 )
 from dotenvmodel.fields import FieldInfo
 from dotenvmodel.types import SecretStr
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class TestSecretStrInCollections:
@@ -534,3 +535,23 @@ class TestPathOptionMetadata:
         assert "require_file" not in rendered
         assert "require_dir" not in rendered
         assert "resolve_relative_to" not in rendered
+
+
+class TestClassDefaultOptionValidation:
+    """Class-default resolution rejects non-bool options instead of storing their truthiness."""
+
+    @pytest.mark.parametrize(
+        "option_name",
+        ["url_unquote", "interpolate", "allow_non_finite", "inherited_sensitive", "always_copy"],
+    )
+    def test_rejects_non_bool_options(self, option_name: str) -> None:
+        options: dict[str, Any] = {"url_unquote": True, "interpolate": True}
+        options[option_name] = ["hunter2"]
+
+        with pytest.raises(TypeError) as exc_info:
+            FieldInfo().with_class_defaults(**options)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")

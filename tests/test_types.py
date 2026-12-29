@@ -27,9 +27,11 @@ from dotenvmodel.types import (
     SecretStr,
     coerce_timedelta,
     contains_sensitive_type,
+    is_field_sensitive,
     is_sensitive_type,
     parse_timedelta,
 )
+from tests.conftest import assert_secret_absent_from_chain
 
 
 class EnumWithSensitiveValues(Enum):
@@ -924,6 +926,17 @@ class TestContainsSensitiveType:
 
         assert contains_sensitive_type(_PlainToken) is False
         assert contains_sensitive_type(_PlainBox[int]) is False
+
+    def test_field_sensitivity_rejects_non_bool_explicit_flag(self) -> None:
+        invalid: Any = ["hunter2"]
+
+        with pytest.raises(TypeError) as exc_info:
+            is_field_sensitive(sensitive=invalid)
+
+        message = str(exc_info.value)
+        assert "sensitive" in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
 
 class TestRootTypeExports:

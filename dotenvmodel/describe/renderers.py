@@ -12,6 +12,7 @@ from dotenvmodel.describe.formatters import (
     MAX_WIDTHS,
     FieldDescription,
 )
+from dotenvmodel.loading import _require_bool
 
 
 def build_json_data(class_name: str, prefix: str, fields: list[FieldDescription]) -> dict[str, Any]:
@@ -94,7 +95,14 @@ def validate_markdown_layout(heading_level: object, group_by_section: bool) -> i
     Grouped sections render one level below the root heading, so depth 6 has
     no room for them; rejecting that combination keeps the emitted document
     hierarchy from collapsing section titles onto the root level.
+
+    Raises:
+        TypeError: If `group_by_section` is not a `bool`, or `heading_level`
+            is not an `int`. `group_by_section` is checked first.
+        ValueError: If `heading_level` is outside 1-6, or grouping is requested
+            at depth 6.
     """
+    group_by_section = _require_bool(group_by_section, "group_by_section")
     level = validate_heading_level(heading_level)
     if group_by_section and level == 6:
         raise ValueError(
@@ -175,7 +183,12 @@ def render_table(
     their ``MAX_WIDTHS`` entry while column 0 (``ENV Variable``) stays full
     width so variable names remain copyable and unambiguous. With ``truncate``
     false every column grows to fit its content.
+
+    Raises:
+        TypeError: If `truncate` is not a `bool`. Validated even when `fields`
+            is empty.
     """
+    truncate = _require_bool(truncate, "truncate")
     if not fields:
         return f"{class_name}{line_ending}{'=' * len(class_name)}{line_ending}{line_ending}No fields defined.{line_ending}"
 
@@ -306,6 +319,12 @@ def render_markdown(
     followed by its own table, so the generated document can be embedded in a
     larger Markdown hierarchy. Sections derive from the already-flattened
     ``field_name`` paths.
+
+    Raises:
+        TypeError: If `group_by_section` is not a `bool`, or `heading_level`
+            is not an `int`.
+        ValueError: If `heading_level` is outside 1-6, or grouping is requested
+            at depth 6.
     """
     level = validate_markdown_layout(heading_level, group_by_section)
     hashes = "#" * level
@@ -379,7 +398,17 @@ def render_dotenv(
     example comments and before the value line, so they stay attached to their
     field through section grouping and are independent of
     ``include_descriptions``/``include_examples``.
+
+    Raises:
+        TypeError: If `include_descriptions`, `include_examples`,
+            `comment_required`, `include_header`, or `group_by_section` is not
+            a `bool`.
     """
+    include_descriptions = _require_bool(include_descriptions, "include_descriptions")
+    include_examples = _require_bool(include_examples, "include_examples")
+    comment_required = _require_bool(comment_required, "comment_required")
+    include_header = _require_bool(include_header, "include_header")
+    group_by_section = _require_bool(group_by_section, "group_by_section")
     lines: list[str] = []
 
     if include_header:

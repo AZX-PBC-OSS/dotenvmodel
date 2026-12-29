@@ -235,6 +235,8 @@ Section subheadings render one level below the root heading, so `heading_level=6
 
 The same controls exist on `describe_single()` and `describe_configs()`. `group_by_section` is supported by the `markdown` and `dotenv` formats; asking for it with `table`, `html`, or `json` raises `ValueError` rather than silently producing an ungrouped table.
 
+Boolean options on the documentation entry points (`describe()`, `describe_single()`, `describe_configs()`, `describe_fields()`, `generate_env_example()`) and the public renderer/formatter helpers must be real `bool` values. A non-bool such as `"false"`, `0`, or a container raises `TypeError` naming the option and offending type before any schema walk, `default_factory` call, layout `ValueError`, or output write, including for an empty `config_classes`/`config_cls` sequence. `truncate=None` opts into the per-format default on `describe()`, `describe_single()`, `describe_configs()`, `describe_class()`, and `format_default()`, while `describe_fields(truncate=...)`, `render_table(truncate=...)`, and `format_constraints(truncate=...)` accept only a `bool`.
+
 `include_validators=False` removes every `validator=<name>` entry from the constraints column. The remaining constraints are unchanged, so internal hook names stay out of published documentation without losing the documented rules:
 
 ```python

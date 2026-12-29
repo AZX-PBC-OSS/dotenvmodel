@@ -64,6 +64,7 @@ from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
     _interpolate,
+    _require_bool,
     interpolate_value,
     read_env_files,
     resolve_load_params,
@@ -649,8 +650,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Instance of the config class with all fields populated and validated
 
         Raises:
-            TypeError: If `overrides` is not a mapping, or a nested section is
-                overridden with a non-mapping.
+            TypeError: If `overrides` is not a mapping, a nested section is
+                overridden with a non-mapping, or `override`,
+                `read_dotfiles`, `read_environ`, or `load_local` is neither a
+                `bool` nor `None`. Boolean options are checked before any
+                file I/O.
             MissingFieldError: If a required field is not set in any source
             TypeCoercionError: If a value cannot be coerced to the field type
             ConstraintViolationError: If a value fails validation constraints
@@ -886,8 +890,11 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Self (the same instance with reloaded values, useful for method chaining)
 
         Raises:
-            TypeError: If `overrides` is not a mapping, or a nested section is
-                overridden with a non-mapping.
+            TypeError: If `overrides` is not a mapping, a nested section is
+                overridden with a non-mapping, or `override`,
+                `read_dotfiles`, `read_environ`, or `load_local` is neither a
+                `bool` nor `None`. Boolean options are checked before any
+                file I/O or state mutation.
             MissingFieldError: If a required field is not set after reload
             TypeCoercionError: If a value cannot be coerced after reload
             ConstraintViolationError: If a value fails validation after reload
@@ -1146,8 +1153,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             RuntimeError: If this instance was never loaded.
             TypeError: If *overrides* is not a mapping; if a nested section is
                 overridden with a non-mapping (including a whole
-                `DotEnvConfig` instance); or if a field is named both
-                positionally and as a keyword argument.
+                `DotEnvConfig` instance); if a field is named both
+                positionally and as a keyword argument; or if *validate* is
+                not a `bool`. *validate* is checked before any override is
+                merged, validated, or cloned.
             ValueError: If an override key is not a field name (an unknown
                 field, a dotted path such as `"db.port"`, or an environment
                 variable name), or if a targeted nested section was deleted,
@@ -1186,6 +1195,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 "instance produced by load(), load_from_dict(), reload(), or a loaded "
                 "nested section"
             )
+        _require_bool(validate, "validate")
         merged = merge_override_updates(overrides, updates)
         # Structural mistakes are caller errors, not validation failures, so
         # they fail fast here before the copy is cloned or any value is
@@ -1298,8 +1308,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
 
         Raises:
             TypeError: If `data` is not a `Mapping`, or a key or value in it
-                is not a `str`. Checked before any field is resolved,
-                independent of `validate`
+                is not a `str`, or `validate` is not a `bool`. Checked before
+                any field is resolved, independent of `validate`
             MissingFieldError: If a required field is missing from the mapping
             TypeCoercionError: If a value cannot be coerced to the field type
             ConstraintViolationError: If a value fails validation constraints
@@ -1322,6 +1332,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - [`load`][dotenvmodel.config.DotEnvConfig.load]: For production loading.
         """
         _validate_dict_source(data)
+        _require_bool(validate, "validate")
         instance = cls()
         # read_environ=True keeps the documented dict-load behavior: the dict
         # is the field-value source, and template defaults resolve against
@@ -1559,10 +1570,13 @@ class DotEnvConfig(metaclass=ConfigMeta):
         Raises:
             TypeError: If *params* is not a `LoadParams` instance or None,
                 *dotenv_layer* is not a `DotenvLayer` or None, *environ* is not
-                a `Mapping` (or carries a non-`str` key or value), or
-                *require_explicit* is not a `bool`. The message names only the
-                offending type, never the value, so a mistyped record, layer,
-                mapping, or flag cannot leak a secret into a diagnostic.
+                a `Mapping` (or carries a non-`str` key or value), *validate*
+                or *require_explicit* is not a `bool`, or *override*,
+                *read_dotfiles*, *read_environ*, or *load_local* is neither a
+                `bool` nor `None`. The message names only the offending type,
+                never the value, so a mistyped record, layer, mapping, or flag
+                cannot leak a secret into a diagnostic. All checks run before
+                the schema walk or any file I/O.
             ValueError: If `field_name` is not a leaf field path of this schema
                 (an unknown name, an environment variable name, or a nested
                 section container), if `env` contains invalid characters, if
@@ -1701,9 +1715,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             it: `"environ"`, `"dotenv"`, or `"default"`.
 
         Raises:
-            TypeError: If *params*, *dotenv_layer*, *environ*, or
-                *require_explicit* has the wrong type; the message names only
-                the offending type.
+            TypeError: If *params*, *dotenv_layer*, *environ*, *validate*,
+                *require_explicit*, or any boolean load knob has the wrong
+                type; the message names only the offending type. All checks
+                run before the schema walk or any file I/O.
             ValueError: If `field_name` is not a leaf field path, `env`
                 contains invalid characters, the config tree contains a cyclic
                 nested section, an explicit `read_dotfiles=False` is combined
@@ -1929,7 +1944,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 `RecursionError`). This guard also covers a reentrant call made
                 while an expired entry is being refreshed.
             TypeError: If the class's [`cached_ttl`][dotenvmodel.config.DotEnvConfig.cached_ttl]
-                is neither `None`, a `timedelta`, nor a number of seconds.
+                is neither `None`, a `timedelta`, nor a number of seconds, or if
+                `override`, `read_dotfiles`, `read_environ`, or `load_local` is
+                neither a `bool` nor `None`. Boolean options are checked on every
+                path, including a warm cache or `cached_override()` block.
 
         Example:
             ```python
@@ -2335,6 +2353,8 @@ class DotEnvConfig(metaclass=ConfigMeta):
             One `FieldSpec` per leaf, in declaration order.
 
         Raises:
+            TypeError: If *recursive* is not a `bool`. Checked eagerly at call
+                time, before the generator is created.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2350,6 +2370,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
               the same leaves as formatted, redacted documentation rows rather
               than raw declarations.
         """
+        _require_bool(recursive, "recursive")
         return leaf_fields(cls, recursive=recursive, include_nested_sections=False)
 
     @classmethod
@@ -2371,6 +2392,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             The distinct env var names, as a frozenset.
 
         Raises:
+            TypeError: If *recursive* is not a `bool`.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2402,6 +2424,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             The distinct non-empty prefixes, as a frozenset.
 
         Raises:
+            TypeError: If *recursive* is not a `bool`.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2420,6 +2443,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             AppConfig.env_prefixes()  # frozenset({'APP_', 'APP_SECTION_'})
             ```
         """
+        _require_bool(recursive, "recursive")
         if not recursive:
             return frozenset({cls.env_prefix}) if cls.env_prefix else frozenset()
         return frozenset(env_schema(cls).owned_prefixes)
@@ -2484,8 +2508,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             traversal order.
 
         Raises:
-            TypeError: If `include_dsn_credentials` is not a `bool`. The
-                argument is validated eagerly, before iteration starts.
+            TypeError: If `recursive` or `include_dsn_credentials` is not a
+                `bool`. Both arguments are validated eagerly, before iteration
+                starts.
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2503,6 +2528,7 @@ class DotEnvConfig(metaclass=ConfigMeta):
             - [`iter_fields`][dotenvmodel.config.DotEnvConfig.iter_fields]: The
               schema this walk is driven by.
         """
+        _require_bool(recursive, "recursive")
         if not isinstance(include_dsn_credentials, bool):
             raise TypeError(
                 f"include_dsn_credentials must be bool, got {type(include_dsn_credentials).__name__}"
@@ -2625,7 +2651,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             Formatted string describing the configuration
 
         Raises:
-            TypeError: If `heading_level` is not an `int`
+            TypeError: If `heading_level` is not an `int`, or any boolean
+                option (`truncate` when not None, `recursive`,
+                `group_by_section`, `include_validators`) is not a `bool`.
             ValueError: If output_format is not recognized, `heading_level` is
                 outside 1-6, `group_by_section` is requested for a format
                 without section headings, or Markdown grouping would exceed
@@ -2717,6 +2745,9 @@ class DotEnvConfig(metaclass=ConfigMeta):
             per rendered row, in declaration order.
 
         Raises:
+            TypeError: If `recursive`, `truncate`, `dotenv`, or
+                `include_validators` is not a `bool`. `truncate` is strictly a
+                `bool` here (`None` is rejected).
             ValueError: If the config tree contains a cyclic nested section.
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded.
@@ -2732,6 +2763,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
                 print(row.env_var, row.type_name, row.required, row.env_vars)
             ```
         """
+        _require_bool(recursive, "recursive")
+        _require_bool(truncate, "truncate")
+        _require_bool(dotenv, "dotenv")
+        _require_bool(include_validators, "include_validators")
         # Function-local import, as describe() and generate_env_example() do:
         # the describe package is only needed by callers that ask for it.
         from dotenvmodel.describe.formatters import describe_class
@@ -2799,6 +2834,10 @@ class DotEnvConfig(metaclass=ConfigMeta):
             .env.example file content
 
         Raises:
+            TypeError: If a boolean option (`recursive`, `comment_required`,
+                `include_header`, `include_descriptions`, `include_examples`,
+                `include_validators`, `group_by_section`) is not a `bool`.
+                Validated before rendering or writing `output`.
             ValueError: If two declarations of one env var cannot be reconciled
             TypeAliasResolutionError: If a field annotation contains a type
                 alias that cannot be expanded

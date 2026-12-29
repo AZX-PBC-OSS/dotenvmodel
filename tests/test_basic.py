@@ -761,6 +761,29 @@ class TestLoadFromDictMappingInputs:
             assert_secret_absent_from_chain(exc_info.value, *needles)
             assert side_effects == []
 
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", "true", 0, 1, ["hunter2"]],
+        ids=["str-false", "str-true", "int-zero", "int-one", "list"],
+    )
+    def test_rejects_non_bool_validate_option(self, invalid: Any) -> None:
+        side_effects: list[str] = []
+
+        class Config(DotEnvConfig):
+            value: str = Field(default_factory=lambda: side_effects.append("default") or "default")
+
+            def post_load(self) -> None:
+                side_effects.append("post_load")
+
+        with pytest.raises(TypeError) as exc_info:
+            Config.load_from_dict({"VALUE": "x"}, validate=invalid)
+
+        message = str(exc_info.value)
+        assert "validate" in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+        assert side_effects == []
+
 
 def test_empty_string_with_default():
     """Test empty string behavior with default values."""

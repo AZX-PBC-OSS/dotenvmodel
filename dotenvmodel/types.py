@@ -1671,7 +1671,12 @@ def is_field_sensitive(
 
     Returns:
         True if the field is sensitive by explicit flag or declared type
+
+    Raises:
+        TypeError: If `sensitive` is not a `bool`.
     """
+    if not isinstance(sensitive, bool):
+        raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
     return sensitive or (field_type is not None and contains_sensitive_type(field_type))
 
 

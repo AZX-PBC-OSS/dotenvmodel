@@ -39,6 +39,8 @@ from dotenvmodel.config import DotEnvConfig
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
+    _require_bool,
+    _require_optional_bool,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
     _validate_environ,
@@ -292,12 +294,13 @@ def inspect_env_vars(
         disjoint and retain no source values.
 
     Raises:
-        TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
-            is not a `bool`, an ignore iterable is a bare
-            `str`/`bytes`/`bytearray` or holds a non-`str` item, *params* is
-            not a `LoadParams` record, *environ* is not a `str`-keyed mapping,
-            or *configs* is not an iterable of concrete `DotEnvConfig`
-            subclasses.
+        TypeError: If *include_suggestions*, *include_ignored_in_suggestions*,
+            *override*, *read_dotfiles*, *read_environ*, or *load_local* is
+            not a `bool` (the load knobs may also be `None`), an ignore
+            iterable is a bare `str`/`bytes`/`bytearray` or holds a non-`str`
+            item, *params* is not a `LoadParams` record or carries a non-bool
+            boolean field, *environ* is not a `str`-keyed mapping, or
+            *configs* is not an iterable of concrete `DotEnvConfig` subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
             *include_suggestions* is False, an ignore entry is blank,
             *read_dotfiles* is False while *dotenv_layer* is given,
@@ -355,6 +358,10 @@ def inspect_env_vars(
     _validate_load_params(params)
     _validate_environ(environ)
     _validate_dotenv_layer(dotenv_layer)
+    _require_optional_bool(override, "override")
+    _require_optional_bool(read_dotfiles, "read_dotfiles")
+    _require_optional_bool(read_environ, "read_environ")
+    _require_optional_bool(load_local, "load_local")
     _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
     _validate_environ_conflict(read_environ, environ)
 
@@ -591,12 +598,13 @@ def find_unknown_env_vars(
         understood or out of scope.
 
     Raises:
-        TypeError: If *include_suggestions* or *include_ignored_in_suggestions*
-            is not a `bool`, an ignore iterable is a bare
-            `str`/`bytes`/`bytearray` or holds a non-`str` item, *params* is
-            not a `LoadParams` record, *environ* is not a `str`-keyed mapping,
-            or *configs* is not an iterable of concrete `DotEnvConfig`
-            subclasses.
+        TypeError: If *include_suggestions*, *include_ignored_in_suggestions*,
+            *override*, *read_dotfiles*, *read_environ*, or *load_local* is
+            not a `bool` (the load knobs may also be `None`), an ignore
+            iterable is a bare `str`/`bytes`/`bytearray` or holds a non-`str`
+            item, *params* is not a `LoadParams` record or carries a non-bool
+            boolean field, *environ* is not a `str`-keyed mapping, or
+            *configs* is not an iterable of concrete `DotEnvConfig` subclasses.
         ValueError: If *include_ignored_in_suggestions* is True while
             *include_suggestions* is False, a hand-built *params* record still
             has unresolved (`None`) fields after explicit keyword overrides
@@ -648,20 +656,6 @@ def find_unknown_env_vars(
             include_ignored_in_suggestions=include_ignored_in_suggestions,
         ).unknown
     )
-
-
-def _require_bool(value: object, name: str) -> bool:
-    """Return *value* if it is strictly a `bool`; reject `1`/`"yes"` and friends.
-
-    A truthy non-bool here usually means a caller passed a flag through a
-    string tier by mistake, and silently accepting it would make the scan's
-    output depend on Python truthiness rather than the documented switch.
-    """
-    if not isinstance(value, bool):
-        # Type name only: a mistyped flag may be a mapping that holds real
-        # environment values, so no `repr` of it may reach the message.
-        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
-    return value
 
 
 def _validate_ignore_entries(raw: Iterable[str], name: str) -> tuple[str, ...]:

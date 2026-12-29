@@ -1463,3 +1463,40 @@ class TestSensitiveValues:
         assert secrets == ["never-logged-secret"]
         assert caplog.records == []
         assert "never-logged-secret" not in caplog.text
+
+
+class TestNonBoolIntrospectionOptions:
+    """Introspection methods reject a non-bool recursive flag eagerly."""
+
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, None, ["hunter2"]],
+        ids=["str", "int", "none", "list"],
+    )
+    @pytest.mark.parametrize("call_name", ["iter_fields", "env_var_names", "env_prefixes"])
+    def test_recursive_must_be_bool_at_call_time(self, call_name: str, invalid: Any) -> None:
+        method = getattr(_Outer, call_name)
+
+        with pytest.raises(TypeError) as exc_info:
+            method(recursive=invalid)
+
+        message = str(exc_info.value)
+        assert "recursive must be a bool" in message
+        assert type(invalid).__name__ in message
+        assert "hunter2" not in message
+
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, None, ["hunter2"]],
+        ids=["str", "int", "none", "list"],
+    )
+    def test_iter_sensitive_values_rejects_non_bool_recursive_eagerly(self, invalid: Any) -> None:
+        config = _Outer.load_from_dict({})
+
+        with pytest.raises(TypeError) as exc_info:
+            config.iter_sensitive_values(recursive=invalid)
+
+        message = str(exc_info.value)
+        assert "recursive must be a bool" in message
+        assert type(invalid).__name__ in message
+        assert "hunter2" not in message

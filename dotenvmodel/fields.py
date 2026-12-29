@@ -1268,7 +1268,20 @@ class FieldInfo:
             This same object when *always_copy* is False and every option
             already holds its effective value, else a copy carrying the
             resolved values.
+
+        Raises:
+            TypeError: If any boolean option is not a `bool`.
         """
+        for option_name, option_value in (
+            ("url_unquote", url_unquote),
+            ("interpolate", interpolate),
+            ("allow_non_finite", allow_non_finite),
+            ("inherited_sensitive", inherited_sensitive),
+            ("always_copy", always_copy),
+        ):
+            if not isinstance(option_value, bool):
+                raise TypeError(f"{option_name} must be bool, got {type(option_value).__name__}")
+
         effective_url_unquote = url_unquote if self._url_unquote_inherited else self.url_unquote
         effective_interpolate = interpolate if self._interpolate_inherited else self.interpolate
         effective_finite = self.finite if self.finite is not None else not allow_non_finite
