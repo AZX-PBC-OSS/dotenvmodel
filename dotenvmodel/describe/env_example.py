@@ -560,9 +560,15 @@ def _constraint_signature(spec: FieldSpec) -> tuple[object, ...]:
         tuple(spec.field_info.after_validators),
         strip_signature,
         # An Enum's automatic choices are derived from its annotation, which
-        # `_canonical_type()` already compares. Their display order follows
-        # Literal arm order and is not a load-relevant constraint difference.
-        *(entry for entry in constraint_entries if not entry.startswith("choices: ")),
+        # `_canonical_type()` already compares, and explicit choices render as
+        # ``choices=[...]``. Display order and secret masking are not load-
+        # relevant differences; `_choices_are_equivalent()` compares the
+        # declared choices semantically instead.
+        *(
+            entry
+            for entry in constraint_entries
+            if not entry.startswith(("choices: ", "choices=["))
+        ),
     )
 
 
@@ -571,8 +577,9 @@ def _choices_are_equivalent(first: list[Any] | None, second: list[Any] | None) -
 
     Redacted rendering hides genuine differences between secret choices, while
     direct list equality would reject a plain string and a ``SecretStr`` that
-    the loader treats as the same choice. Only the comparison result is used;
-    choice values never reach conflict diagnostics.
+    the loader treats as the same choice, at the top level or nested inside a
+    collection. Only the comparison result is used; choice values never reach
+    conflict diagnostics.
     """
     if first is None or second is None:
         return first is second

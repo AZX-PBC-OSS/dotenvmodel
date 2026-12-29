@@ -4,6 +4,7 @@ import math
 import subprocess
 import sys
 import typing
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -341,6 +342,17 @@ class TestValidation:
             setting: Value = Field(default=Value(), choices=[Choice()])
 
         assert isinstance(Config.load_from_dict({}).setting, Value)
+
+    def test_choices_preserve_ordered_mapping_equality(self) -> None:
+        """Ordered mappings still compare their entry order during choice validation."""
+        default = OrderedDict([("first", 1), ("second", 2)])
+        choice = OrderedDict([("second", 2), ("first", 1)])
+
+        class Config(DotEnvConfig):
+            setting: object = Field(default=default, choices=[choice])
+
+        with pytest.raises(ConstraintViolationError):
+            Config.load_from_dict({})
 
     @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "NaN", "Infinity"])
     def test_numeric_constraint_rejects_non_finite_float(self, raw: str) -> None:

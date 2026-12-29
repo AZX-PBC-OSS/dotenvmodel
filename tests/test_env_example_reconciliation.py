@@ -573,6 +573,116 @@ class TestSharedVariableReconciliation:
         assert "shared-choice" not in output
 
     @pytest.mark.parametrize(
+        ("field_type", "wrapped_choice", "plain_choice"),
+        [
+            pytest.param(
+                list[SecretStr],
+                [SecretStr("shared-choice")],
+                ["shared-choice"],
+                id="list-choice",
+            ),
+            pytest.param(
+                dict[str, SecretStr],
+                {"key": SecretStr("shared-choice")},
+                {"key": "shared-choice"},
+                id="dict-choice",
+            ),
+        ],
+    )
+    def test_equivalent_nested_secret_collection_choices_remain_compatible(
+        self, field_type: Any, wrapped_choice: Any, plain_choice: Any
+    ) -> None:
+        wrapped = type(
+            "Wrapped",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"tokens": field_type},
+                "tokens": Field(alias="SHARED_TOKENS", choices=[wrapped_choice]),
+            },
+        )
+        plain = type(
+            "Plain",
+            (DotEnvConfig,),
+            {
+                "__annotations__": {"tokens": field_type},
+                "tokens": Field(alias="SHARED_TOKENS", choices=[plain_choice]),
+            },
+        )
+
+        output = generate_env_example([wrapped, plain], line_ending="\n")
+
+        assert output.count("\nSHARED_TOKENS=\n") == 1
+        assert "shared-choice" not in output
+
+    @pytest.mark.parametrize("sensitive", [False, True], ids=["loosely-typed", "sensitive"])
+    def test_equivalent_nested_secret_choices_reconcile_for_loosely_typed_fields(
+        self, sensitive: bool
+    ) -> None:
+        """Wrapped and plain nested choices reconcile on loosely typed and sensitive fields."""
+
+        class Wrapped(DotEnvConfig):
+            items: Any = Field(
+                alias="SHARED_ITEMS",
+                default=["shared-choice"],
+                choices=[[SecretStr("shared-choice")]],
+                sensitive=sensitive,
+            )
+
+        class Plain(DotEnvConfig):
+            items: Any = Field(
+                alias="SHARED_ITEMS",
+                default=["shared-choice"],
+                choices=[["shared-choice"]],
+                sensitive=sensitive,
+            )
+
+        assert Wrapped.load_from_dict({}).items == ["shared-choice"]
+        assert Plain.load_from_dict({}).items == ["shared-choice"]
+
+        output = generate_env_example([Wrapped, Plain], line_ending="\n")
+
+        assert output.count("SHARED_ITEMS=") == 1
+        if sensitive:
+            assert "shared-choice" not in output
+        else:
+            assert "shared-choice" in output
+
+    def test_cyclic_defaults_and_choices_conflict_instead_of_recursing(self) -> None:
+        """Cyclic defaults and choices fail reconciliation as a constraint conflict."""
+
+        cyclic: list[object] = []
+        cyclic.append(cyclic)
+
+        class First(DotEnvConfig):
+            items: Json[object] = Field(alias="SHARED_CYCLE", default=cyclic, choices=[cyclic])
+
+        class Second(DotEnvConfig):
+            items: Json[object] = Field(alias="SHARED_CYCLE", default=cyclic, choices=[cyclic])
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([First, Second])
+
+        message = str(exc_info.value)
+        assert "SHARED_CYCLE" in message
+        assert "differ in constraints" in message
+
+    def test_mismatched_nested_secret_collection_choices_still_conflict(self) -> None:
+        class First(DotEnvConfig):
+            tokens: list[SecretStr] = Field(alias="SHARED_TOKENS", choices=[["first-choice"]])
+
+        class Second(DotEnvConfig):
+            tokens: list[SecretStr] = Field(alias="SHARED_TOKENS", choices=[["second-choice"]])
+
+        with pytest.raises(ValueError) as exc_info:
+            generate_env_example([First, Second])
+
+        message = str(exc_info.value)
+        assert "SHARED_TOKENS" in message
+        assert "differ in constraints" in message
+        assert "first-choice" not in message
+        assert "second-choice" not in message
+
+    @pytest.mark.parametrize(
         ("first_type", "second_type", "factory"),
         [
             (typing.List[str], list[str], list),  # noqa: UP006  # tests legacy typing.List compatibility
