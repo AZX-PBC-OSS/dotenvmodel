@@ -621,6 +621,17 @@ class TestSensitiveChoicesErrorRedaction:
         assert "plain-enum-secret" not in str(err)
         assert err.constraint == "choices=['<secret>']"
 
+    def test_validate_field_rejects_non_bool_sensitive_before_none_return(self) -> None:
+        invalid: Any = ["hunter2"]
+
+        with pytest.raises(TypeError) as exc_info:
+            validate_field("value", None, FieldInfo(), "VALUE", sensitive=invalid)
+
+        message = str(exc_info.value)
+        assert "sensitive" in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
 
 def _build_unresolved_aliases() -> dict[str, Any]:
     """Build string-bodied and cyclic PEP 695 aliases from source.

@@ -24,8 +24,14 @@ from dotenvmodel import (
     Required,
     SecretStr,
     describe_configs,
+    generate_env_example,
 )
-from dotenvmodel.describe import FieldDescription, describe_class, describe_single
+from dotenvmodel.describe import (
+    FieldDescription,
+    describe_class,
+    describe_single,
+    render_env_example,
+)
 from dotenvmodel.describe.formatters import (
     TRUNCATE_THRESHOLD_MEDIUM,
     format_constraints,
@@ -34,13 +40,15 @@ from dotenvmodel.describe.formatters import (
     generate_constraint_examples,
 )
 from dotenvmodel.describe.renderers import (
+    render_dotenv,
     render_html,
     render_json,
     render_markdown,
     render_table,
+    validate_markdown_layout,
 )
 from dotenvmodel.fields import FieldInfo
-from tests.conftest import forbid_path_filesystem_access
+from tests.conftest import assert_secret_absent_from_chain, forbid_path_filesystem_access
 
 type _AliasedPortList = list[int]
 type _AliasedPort = int
@@ -4621,3 +4629,284 @@ class TestDsnLiteralMemberRedaction:
         rendered = format_type_name(_type_form(field_type))
         assert rendered == "Literal[<secret>]"
         assert secret not in rendered
+
+
+class TestNonBoolDocumentationOptions:
+    """Documentation entry points reject non-bool options before factories, layout, or writes."""
+
+    @staticmethod
+    def _config_cls(side_effects: list[str]) -> type[DotEnvConfig]:
+        class Config(DotEnvConfig):
+            value: str = Field(default_factory=lambda: side_effects.append("factory") or "value")
+
+        return Config
+
+    @staticmethod
+    def _assert_option_error(
+        exc_info: pytest.ExceptionInfo[TypeError], option_name: str, invalid: Any
+    ) -> None:
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize("entry_point", ["describe", "describe_single"])
+    @pytest.mark.parametrize(
+        "option_name", ["truncate", "recursive", "group_by_section", "include_validators"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_single_config_entry_points_reject_non_bool_options(
+        self, tmp_path: Path, entry_point: str, option_name: str, invalid: Any
+    ) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+        output = tmp_path / "out.txt"
+        kwargs: dict[str, Any] = {option_name: invalid, "output": output}
+
+        with pytest.raises(TypeError) as exc_info:
+            if entry_point == "describe":
+                config_cls.describe(**kwargs)
+            else:
+                describe_single(config_cls, **kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+        assert not output.exists()
+
+    @pytest.mark.parametrize(
+        "option_name", ["truncate", "recursive", "group_by_section", "include_validators"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    @pytest.mark.parametrize("empty", [False, True], ids=["configured", "empty"])
+    def test_describe_configs_rejects_non_bool_options(
+        self, tmp_path: Path, option_name: str, invalid: Any, empty: bool
+    ) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+        classes: list[type[DotEnvConfig]] = [] if empty else [config_cls]
+        output = tmp_path / "out.txt"
+        kwargs: dict[str, Any] = {option_name: invalid, "output": output}
+
+        with pytest.raises(TypeError) as exc_info:
+            describe_configs(classes, **kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+        assert not output.exists()
+
+    @pytest.mark.parametrize(
+        "option_name", ["recursive", "truncate", "dotenv", "include_validators"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_describe_fields_rejects_non_bool_options(self, option_name: str, invalid: Any) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+
+        with pytest.raises(TypeError) as exc_info:
+            config_cls.describe_fields(**{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+
+    def test_describe_fields_rejects_none_truncate(self) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+        invalid: Any = None
+
+        with pytest.raises(TypeError) as exc_info:
+            config_cls.describe_fields(truncate=invalid)
+
+        self._assert_option_error(exc_info, "truncate", invalid)
+        assert side_effects == []
+
+    @pytest.mark.parametrize(
+        "option_name", ["truncate", "recursive", "dotenv", "include_validators"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_describe_class_rejects_non_bool_options(self, option_name: str, invalid: Any) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+
+        with pytest.raises(TypeError) as exc_info:
+            describe_class(config_cls, **{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+
+    @pytest.mark.parametrize(
+        "option_name",
+        [
+            "recursive",
+            "comment_required",
+            "include_header",
+            "include_descriptions",
+            "include_examples",
+            "include_validators",
+            "group_by_section",
+        ],
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    @pytest.mark.parametrize("empty", [False, True], ids=["configured", "empty"])
+    def test_generate_env_example_rejects_non_bool_options(
+        self, tmp_path: Path, option_name: str, invalid: Any, empty: bool
+    ) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+        target: Any = [] if empty else config_cls
+        output = tmp_path / "out.env"
+        kwargs: dict[str, Any] = {option_name: invalid, "output": output}
+
+        with pytest.raises(TypeError) as exc_info:
+            generate_env_example(target, **kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+        assert not output.exists()
+
+    @pytest.mark.parametrize(
+        "option_name",
+        [
+            "recursive",
+            "comment_required",
+            "include_header",
+            "include_descriptions",
+            "include_examples",
+            "include_validators",
+            "group_by_section",
+        ],
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_generate_env_example_classmethod_rejects_non_bool_options(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        side_effects: list[str] = []
+        config_cls = self._config_cls(side_effects)
+
+        with pytest.raises(TypeError) as exc_info:
+            config_cls.generate_env_example(**{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+
+    @pytest.mark.parametrize(
+        "option_name",
+        [
+            "recursive",
+            "comment_required",
+            "include_header",
+            "include_descriptions",
+            "include_examples",
+            "include_validators",
+            "group_by_section",
+        ],
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    @pytest.mark.parametrize("configs_kind", ["configured", "empty", "fieldless"])
+    def test_render_env_example_rejects_non_bool_options(
+        self, option_name: str, invalid: Any, configs_kind: str
+    ) -> None:
+        side_effects: list[str] = []
+        configured = self._config_cls(side_effects)
+        if configs_kind == "configured":
+            config_classes: list[type[DotEnvConfig]] = [configured]
+        elif configs_kind == "empty":
+            config_classes = []
+        else:
+
+            class Fieldless(DotEnvConfig):
+                pass
+
+            config_classes = [Fieldless]
+        kwargs: dict[str, Any] = {
+            "line_ending": "\n",
+            "recursive": True,
+            "comment_required": False,
+            "include_header": True,
+            "include_descriptions": True,
+            "include_examples": True,
+            "include_validators": True,
+            "group_by_section": False,
+            option_name: invalid,
+        }
+
+        with pytest.raises(TypeError) as exc_info:
+            render_env_example(config_classes, **kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_validate_markdown_layout_rejects_non_bool_grouping_before_heading_range(
+        self, invalid: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            validate_markdown_layout(6, invalid)
+
+        self._assert_option_error(exc_info, "group_by_section", invalid)
+
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_render_table_rejects_non_bool_truncate_on_empty_fields(self, invalid: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            render_table("Config", "", [], "\n", truncate=invalid)
+
+        self._assert_option_error(exc_info, "truncate", invalid)
+
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_render_markdown_rejects_non_bool_grouping(self, invalid: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            render_markdown("Config", "", [], "\n", group_by_section=invalid)
+
+        self._assert_option_error(exc_info, "group_by_section", invalid)
+
+    @pytest.mark.parametrize(
+        "option_name",
+        [
+            "include_descriptions",
+            "include_examples",
+            "comment_required",
+            "include_header",
+            "group_by_section",
+        ],
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_render_dotenv_rejects_non_bool_options(self, option_name: str, invalid: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            render_dotenv("Config", "", [], "\n", **{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)
+
+    @pytest.mark.parametrize("option_name", ["mask_sensitive_values", "mask_plain_values"])
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_format_type_name_rejects_non_bool_options(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            format_type_name(int, **{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)
+
+    @pytest.mark.parametrize("option_name", ["truncate", "dotenv"])
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_format_default_rejects_non_bool_options_before_factory(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        side_effects: list[str] = []
+        field_info = FieldInfo(default_factory=lambda: side_effects.append("factory") or "value")
+
+        with pytest.raises(TypeError) as exc_info:
+            format_default(field_info, str, **{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert side_effects == []
+
+    @pytest.mark.parametrize(
+        "option_name", ["truncate", "class_strip_strings", "include_validators"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_format_constraints_rejects_non_bool_options(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            format_constraints(FieldInfo(ge=1), **{option_name: invalid})
+
+        self._assert_option_error(exc_info, option_name, invalid)

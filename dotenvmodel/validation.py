@@ -106,12 +106,16 @@ def validate_field(
             raised `ConstraintViolationError` messages.
 
     Raises:
+        TypeError: If `sensitive` is not a `bool`.
         ConstraintViolationError: If any constraint is violated
 
     See Also:
         - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Contains all constraint definitions.
         - [`ConstraintViolationError`][dotenvmodel.exceptions.ConstraintViolationError]: Exception on failure.
     """
+    if not isinstance(sensitive, bool):
+        raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
+
     # Skip validation for None values (handled by type coercion)
     if value is None:
         return

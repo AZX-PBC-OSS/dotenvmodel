@@ -44,6 +44,8 @@ from dotenvmodel.exceptions import MultipleValidationErrors, ValidationError
 from dotenvmodel.loading import (
     DotenvLayer,
     LoadParams,
+    _require_bool,
+    _require_optional_bool,
     _validate_dotenv_layer,
     _validate_dotenv_layer_conflict,
     _validate_environ,
@@ -266,10 +268,12 @@ def _load_field(
     # The mapping's values are read here, so they are checked too; every guard
     # reports type names only, because the mapping may hold real secrets.
     _validate_environ(environ, check_values=True)
-    if not isinstance(require_explicit, bool):
-        # Type name only: a mistyped flag could be a container holding real
-        # values, so no `repr` of it may reach the message.
-        raise TypeError(f"require_explicit must be a bool, got {type(require_explicit).__name__}")
+    _require_optional_bool(override, "override")
+    _require_optional_bool(read_dotfiles, "read_dotfiles")
+    _require_optional_bool(read_environ, "read_environ")
+    _require_optional_bool(load_local, "load_local")
+    _require_bool(validate, "validate")
+    _require_bool(require_explicit, "require_explicit")
     _validate_dotenv_layer_conflict(read_dotfiles, dotenv_layer)
     _validate_environ_conflict(read_environ, environ)
 

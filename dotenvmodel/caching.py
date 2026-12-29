@@ -82,7 +82,7 @@ from dotenvmodel._constants import LOGGER_NAME
 # resolve_load_params deliberately lives in loading (not config): config.py
 # imports caching at runtime, so importing it from config here would be
 # circular.
-from dotenvmodel.loading import resolve_load_params
+from dotenvmodel.loading import _require_optional_bool, resolve_load_params
 
 if TYPE_CHECKING:
     from dotenvmodel.config import DotEnvConfig
@@ -347,6 +347,10 @@ def acquire_cached(
             never raises it. Also raised if ``cls.cached_ttl`` is not finite
             or not positive.
     """
+    _require_optional_bool(override, "override")
+    _require_optional_bool(read_dotfiles, "read_dotfiles")
+    _require_optional_bool(read_environ, "read_environ")
+    _require_optional_bool(load_local, "load_local")
     cached = get_cached(cls)
     if cached is not None:
         # An instance installed via cached_override() that never went through

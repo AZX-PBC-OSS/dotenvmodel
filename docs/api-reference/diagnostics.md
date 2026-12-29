@@ -142,11 +142,14 @@ Two caveats follow from reading dotfiles via
 ## Fail-fast validation
 
 All argument validation happens before any dotfile is read: non-`bool`
-`include_suggestions` / `include_ignored_in_suggestions`,
-`include_ignored_in_suggestions=True` with `include_suggestions=False`, bare
-`str`/`bytes`/`bytearray` ignore iterables, blank ignore entries, a `params`
-that is not a `LoadParams` record (which raises `TypeError` even when `configs`
-is empty), a non-`str`-keyed `environ` (`os.environb` is rejected),
+`include_suggestions` / `include_ignored_in_suggestions`, a load knob
+(`override`, `read_dotfiles`, `read_environ`, `load_local`) that is neither a
+`bool` nor `None`, `include_ignored_in_suggestions=True` with
+`include_suggestions=False`, bare `str`/`bytes`/`bytearray` ignore iterables,
+blank ignore entries, a `params` that is not a `LoadParams` record or has a
+boolean field that is neither a `bool` nor `None` (both raise `TypeError` even
+when `configs` is empty), a non-`str`-keyed `environ`
+(`os.environb` is rejected),
 non-`DotEnvConfig` entries in `configs`, cyclic config trees, conflicting
 `env_selector_var` settings without an explicit `env` or a supplied record when
 the scan reads the dotfile cascade, and the `read_dotfiles=False` +
@@ -157,8 +160,10 @@ recorded `env` and a hand-built `LoadParams` record that still has unresolved
 `environ` promotions raise `ValueError` before the per-root scope checks and
 before any dotfile is read, while a valid explicit override replaces the
 offending field. An empty `configs` iterable returns `EnvScanReport()` (and
-`[]` from `find_unknown_env_vars()`) without touching the filesystem or
-validating the fields inside a `LoadParams` record.
+`[]` from `find_unknown_env_vars()`) without touching the filesystem or checking
+whether a `LoadParams` record's fields are resolved. Boolean fields and explicit
+load knobs are still type-checked before that return; unresolved (`None`) fields
+are checked only when `configs` is non-empty.
 
 ## API Reference
 

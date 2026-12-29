@@ -9,7 +9,7 @@ import threading
 import typing
 from datetime import timedelta
 from pathlib import Path
-from typing import ClassVar, assert_type
+from typing import Any, ClassVar, assert_type
 
 import pytest
 
@@ -25,6 +25,7 @@ from dotenvmodel import (
     ValidatorContext,
 )
 from dotenvmodel.caching import _CacheEntry, has_cached
+from tests.conftest import assert_secret_absent_from_chain
 
 # A project-wide autouse fixture in tests/conftest.py snapshots and restores
 # _cached_entry on every alive DotEnvConfig subclass after each test.
@@ -2005,3 +2006,95 @@ class TestCrossClassDeadlockRegression:
             )
         assert result.returncode == 0, f"child failed:\n{result.stderr}"
         assert "CHILD_OK" in result.stdout
+
+
+class TestCachedNonBoolOptions:
+    """cached() rejects non-bool load knobs on every path before touching cache state or files."""
+
+    @staticmethod
+    def _assert_option_error(
+        exc_info: pytest.ExceptionInfo[TypeError], option_name: str, invalid: Any
+    ) -> None:
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "option_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_cached_rejects_non_bool_options_on_cold_path(
+        self, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+        kwargs: dict[str, Any] = {option_name: invalid, "env_dir": tmp_path / "missing"}
+
+        with pytest.raises(TypeError) as exc_info:
+            Config.cached(**kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert not Config.is_cached()
+
+    @pytest.mark.parametrize(
+        "option_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_cached_rejects_non_bool_options_on_warm_path(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        class Config(DotEnvConfig):
+            env_prefix = "CACHED_WARM_BOOL_"
+            value: str = Field(default="x")
+
+        monkeypatch.setenv("CACHED_WARM_BOOL_VALUE", "loaded")
+        first = Config.cached(read_dotfiles=False, read_environ=True)
+        kwargs: dict[str, Any] = {option_name: invalid, "env_dir": tmp_path / "missing"}
+
+        with pytest.raises(TypeError) as exc_info:
+            Config.cached(**kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert Config.cached(read_dotfiles=False, read_environ=True) is first
+
+    @pytest.mark.parametrize(
+        "option_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_cached_rejects_non_bool_options_with_a_dict_installed_override(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="x")
+
+        override = Config.load_from_dict({"VALUE": "override"})
+        with Config.cached_override(override):
+            with pytest.raises(TypeError) as exc_info:
+                Config.cached(**{option_name: invalid})
+
+            self._assert_option_error(exc_info, option_name, invalid)
+            assert Config.cached() is override
+
+    @pytest.mark.parametrize(
+        "option_name", ["override", "read_dotfiles", "read_environ", "load_local"]
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_cached_rejects_non_bool_options_before_evicting_an_expired_entry(
+        self, clock: _FakeMonotonicClock, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        class Config(DotEnvConfig):
+            cached_ttl = 10.0
+            value: str = Field(default="x")
+
+        Config.cached()
+        entry = Config.__dict__["_cached_entry"]
+        clock.advance(10.0)
+        kwargs: dict[str, Any] = {option_name: invalid, "env_dir": tmp_path / "missing"}
+
+        with pytest.raises(TypeError) as exc_info:
+            Config.cached(**kwargs)
+
+        self._assert_option_error(exc_info, option_name, invalid)
+        assert Config.__dict__["_cached_entry"] is entry

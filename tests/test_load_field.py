@@ -3055,3 +3055,77 @@ class TestEnvDirPathAnchor:
         value = Config.load_field("storage.data_dir", env_dir=tmp_path, read_environ=False)
 
         assert value == (tmp_path / "var/data").resolve()
+
+
+class TestLoadFieldNonBoolOptions:
+    """Single-field entry points reject non-bool load options before schema walks or I/O."""
+
+    @pytest.mark.parametrize("method_name", ["load_field", "load_field_with_source"])
+    @pytest.mark.parametrize(
+        "option_name",
+        ["override", "read_dotfiles", "read_environ", "load_local", "validate"],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", ["hunter2"]],
+        ids=["str", "list"],
+    )
+    def test_rejects_non_bool_options_before_schema_walk_and_io(
+        self, tmp_path: Path, method_name: str, option_name: str, invalid: Any
+    ) -> None:
+        method = getattr(App, method_name)
+        kwargs: dict[str, Any] = {option_name: invalid, "env_dir": tmp_path / "missing"}
+
+        with pytest.raises(TypeError) as exc_info:
+            method("no_such_field", **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "option_name",
+        ["override", "read_dotfiles", "read_environ", "load_local", "validate"],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", ["hunter2"]],
+        ids=["str", "list"],
+    )
+    def test_rejects_non_bool_options_in_the_hermetic_branch(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        kwargs: dict[str, Any] = {
+            "read_dotfiles": False,
+            "environ": {},
+            option_name: invalid,
+        }
+
+        with pytest.raises(TypeError) as exc_info:
+            App.load_field("log_level", **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    def test_rejects_non_bool_read_dotfiles_before_dotenv_layer_promotion(
+        self, tmp_path: Path
+    ) -> None:
+        layer = DotenvLayer(values={"LF_LOG_LEVEL": "DEBUG"}, base_dir=tmp_path, files=())
+        invalid: Any = "false"
+
+        with pytest.raises(TypeError, match="read_dotfiles must be a bool or None"):
+            App.load_field("log_level", dotenv_layer=layer, read_dotfiles=invalid)
+
+    def test_rejects_non_bool_read_environ_before_environ_promotion(self) -> None:
+        invalid: Any = "false"
+
+        with pytest.raises(TypeError, match="read_environ must be a bool or None"):
+            App.load_field(
+                "log_level",
+                read_dotfiles=False,
+                environ={},
+                read_environ=invalid,
+            )

@@ -54,7 +54,12 @@ from dotenvmodel.exceptions import (
     _raise_without_context,
 )
 from dotenvmodel.fields import _MISSING, FieldInfo, _format_bound, _validator_name
-from dotenvmodel.loading import _escape_interpolation, interpolate_value
+from dotenvmodel.loading import (
+    _escape_interpolation,
+    _require_bool,
+    _require_optional_bool,
+    interpolate_value,
+)
 from dotenvmodel.types import (
     _NOT_JSON,
     BaseDsn,
@@ -204,12 +209,18 @@ def format_type_name(
     DSN values to their established password-redacted rendering. Both apply
     recursively while type names stay visible.
 
+    Raises:
+        TypeError: If `mask_sensitive_values` or `mask_plain_values` is not a
+            `bool`.
+
     Examples:
         int -> "int"
         list[str] -> "list[str]"
         str | None -> "str | None"
         LogLevel -> "LogLevel (debug, info, warning, error)"
     """
+    _require_bool(mask_sensitive_values, "mask_sensitive_values")
+    _require_bool(mask_plain_values, "mask_plain_values")
     try:
         return _format_type_name(
             field_type,
@@ -574,7 +585,14 @@ def format_constraints(
     ``include_validators=False`` omits the ``validator=<name>`` entry, which
     keeps a generated document or ``.env.example`` free of internal hook names
     while every other constraint still renders.
+
+    Raises:
+        TypeError: If `truncate`, `class_strip_strings`, or
+            `include_validators` is not a `bool`.
     """
+    _require_bool(truncate, "truncate")
+    _require_bool(class_strip_strings, "class_strip_strings")
+    _require_bool(include_validators, "include_validators")
     constraints = _format_constraint_entries(
         field_info,
         truncate,
@@ -1715,7 +1733,13 @@ def format_default(
     wire form ``coerce_value`` reads back (ISO-8601
     duration, ISO-8601 timestamp or calendar date, plain decimal, canonical UUID) —
     top-level and as collection items and ``dict`` keys and values.
+
+    Raises:
+        TypeError: If `truncate` is neither a `bool` nor `None`, or `dotenv`
+            is not a `bool`. Validated before `default_factory` is invoked.
     """
+    _require_optional_bool(truncate, "truncate")
+    _require_bool(dotenv, "dotenv")
     if field_info.default is _MISSING and field_info.default_factory is None:
         return "-"
 
@@ -1953,7 +1977,16 @@ def describe_class(
 
     Returns:
         Tuple of (class_name, env_prefix, list of FieldDescription)
+
+    Raises:
+        TypeError: If `truncate` is neither a `bool` nor `None`, or
+            `recursive`, `dotenv`, or `include_validators` is not a `bool`.
+            Validated before any schema walk or `default_factory` call.
     """
+    _require_optional_bool(truncate, "truncate")
+    _require_bool(recursive, "recursive")
+    _require_bool(dotenv, "dotenv")
+    _require_bool(include_validators, "include_validators")
     class_name, prefix, leaves = _describe_class_leaves(
         config_cls,
         truncate,

@@ -21,6 +21,7 @@ from dotenvmodel.coercion import (
     _coerce_set,
     _coerce_tuple,
     _rebase_relative_path,
+    apply_strip,
     coerce_value,
     contains_path_type,
 )
@@ -314,6 +315,30 @@ class TestCoerceValue:
             "TEST_FIELD",
         )
         assert result == {"key": "value"}
+
+    def test_rejects_non_bool_sensitive_option(self) -> None:
+        invalid: Any = ["hunter2"]
+
+        with pytest.raises(TypeError) as exc_info:
+            coerce_value("value", "x", str, "VALUE", sensitive=invalid)
+
+        message = str(exc_info.value)
+        assert "sensitive" in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+
+class TestApplyStrip:
+    def test_rejects_invalid_mode_type(self) -> None:
+        invalid: Any = ["hunter2"]
+
+        with pytest.raises(TypeError) as exc_info:
+            apply_strip(" value ", invalid)
+
+        message = str(exc_info.value)
+        assert "mode" in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
 
 class TestCoerceBool:

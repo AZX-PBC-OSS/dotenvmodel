@@ -13,8 +13,9 @@ import os
 import sys
 import threading
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 import pytest
 
@@ -260,6 +261,153 @@ class TestSharedBoundaryValidation:
                 params={"env": "dev"},  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
                 dotenv_layer=object(),  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]
             )
+
+    @pytest.mark.parametrize(
+        "option_name",
+        ["override", "read_dotfiles", "read_environ", "load_local"],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", "true", 0, 1, ["hunter2"]],
+        ids=["str-false", "str-true", "int-zero", "int-one", "list"],
+    )
+    def test_load_rejects_non_bool_options_before_file_io(
+        self, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        """Non-bool load knobs raise TypeError before reading dotfiles or checking env_dir."""
+
+        class Config(DotEnvConfig):
+            value: str = Field(default="default")
+
+        kwargs: dict[str, Any] = {option_name: invalid}
+        with pytest.raises(TypeError) as exc_info:
+            Config.load(env_dir=tmp_path / "missing", **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "option_name",
+        ["override", "read_dotfiles", "read_environ", "load_local"],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, ["hunter2"]],
+        ids=["str", "int", "list"],
+    )
+    def test_resolve_load_params_rejects_non_bool_options_before_env_resolution(
+        self, option_name: str, invalid: Any
+    ) -> None:
+        kwargs: dict[str, Any] = {option_name: invalid}
+
+        with pytest.raises(TypeError) as exc_info:
+            resolve_load_params(env="../invalid", env_dir=Path.cwd(), **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "resolver_name",
+        ["resolve_env_value", "resolve_env_value_by_names"],
+    )
+    @pytest.mark.parametrize("option_name", ["override", "read_environ", "interpolate"])
+    def test_resolve_env_value_rejects_non_bool_options(
+        self, tmp_path: Path, resolver_name: str, option_name: str
+    ) -> None:
+        resolver = (
+            resolve_env_value
+            if resolver_name == "resolve_env_value"
+            else resolve_env_value_by_names
+        )
+        target: Any = "VALUE" if resolver_name == "resolve_env_value" else ["VALUE"]
+        layer = DotenvLayer(values={}, base_dir=tmp_path, files=())
+        kwargs: dict[str, Any] = {option_name: ["hunter2"]}
+
+        with pytest.raises(TypeError) as exc_info:
+            resolver(target, dotenv_layer=layer, **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "field_name",
+        ["override", "read_dotfiles", "read_environ", "load_local"],
+    )
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    @pytest.mark.parametrize(
+        "call_name",
+        ["resolve_env_value", "resolve_env_value_by_names", "read_env_files"],
+    )
+    def test_hand_built_load_params_non_bool_fields_are_rejected(
+        self, tmp_path: Path, field_name: str, invalid: Any, call_name: str
+    ) -> None:
+        base = LoadParams(
+            env="dev",
+            override=False,
+            env_dir=tmp_path,
+            read_dotfiles=False,
+            read_environ=False,
+            load_local=False,
+        )
+        params = replace(base, **{field_name: invalid})
+
+        def invoke() -> object:
+            if call_name == "resolve_env_value":
+                return resolve_env_value("VALUE", params=params)
+            if call_name == "resolve_env_value_by_names":
+                return resolve_env_value_by_names(["VALUE"], params=params)
+            return read_env_files(params=params)
+
+        with pytest.raises(TypeError) as exc_info:
+            invoke()
+
+        message = str(exc_info.value)
+        assert f"params.{field_name}" in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "option_name",
+        ["load_local", "read_environ", "read_dotfiles", "interpolate"],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, ["hunter2"]],
+        ids=["str", "int", "list"],
+    )
+    def test_read_env_files_rejects_non_bool_options_before_any_io(
+        self, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        kwargs: dict[str, Any] = {option_name: invalid}
+
+        with pytest.raises(TypeError) as exc_info:
+            read_env_files(env_dir=tmp_path / "missing", **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize("option_name", ["load_local", "read_environ", "interpolate"])
+    @pytest.mark.parametrize("invalid", ["false", ["hunter2"]], ids=["str", "list"])
+    def test_read_env_files_validates_options_after_read_dotfiles_false_before_return(
+        self, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        kwargs: dict[str, Any] = {option_name: invalid}
+
+        with pytest.raises(TypeError) as exc_info:
+            read_env_files(env_dir=tmp_path / "missing", read_dotfiles=False, **kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
 
 
 class TestPrecedence:
@@ -3072,3 +3220,29 @@ class TestResolveBool:
             assert resolve_bool(None, "DOTENV_TEST_FLAG", default=True) is True
 
         assert list(caplog.records) == []
+
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", "true", 0, 1, ["false"], {"secret": "hunter2"}],
+        ids=["str-false", "str-true", "int-zero", "int-one", "list", "dict"],
+    )
+    def test_rejects_non_bool_explicit_value(self, invalid: Any) -> None:
+        with pytest.raises(TypeError) as exc_info:
+            resolve_bool(invalid, "DOTENV_TEST_FLAG", default=False)
+
+        message = str(exc_info.value)
+        assert "bool" in message.lower()
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, ["hunter2"]],
+        ids=["str", "int", "list"],
+    )
+    def test_rejects_non_bool_default(self, invalid: Any) -> None:
+        with pytest.raises(TypeError, match="default must be a bool") as exc_info:
+            resolve_bool(False, "DOTENV_TEST_FLAG", default=invalid)
+
+        assert type(invalid).__name__ in str(exc_info.value)
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")

@@ -45,6 +45,7 @@ from dotenvmodel.describe.formatters import (
 )
 from dotenvmodel.describe.renderers import render_dotenv
 from dotenvmodel.exceptions import TypeAliasResolutionError
+from dotenvmodel.loading import _require_bool
 from dotenvmodel.validation import _matches_choice, _unwrap_secret
 
 if TYPE_CHECKING:
@@ -245,10 +246,21 @@ def render_env_example(
     declared no fields keeps its existing header-only rendering.
 
     Raises:
+        TypeError: If any boolean option (`recursive`, `comment_required`,
+            `include_header`, `include_descriptions`, `include_examples`,
+            `include_validators`, `group_by_section`) is not a `bool`.
+            Validated before any factory call, schema walk, or rendering.
         ValueError: If two declarations of one env var are incompatible. The
             message names the variable, the declaring classes (or fields), and
             the differing dimensions only.
     """
+    recursive = _require_bool(recursive, "recursive")
+    comment_required = _require_bool(comment_required, "comment_required")
+    include_header = _require_bool(include_header, "include_header")
+    include_descriptions = _require_bool(include_descriptions, "include_descriptions")
+    include_examples = _require_bool(include_examples, "include_examples")
+    include_validators = _require_bool(include_validators, "include_validators")
+    group_by_section = _require_bool(group_by_section, "group_by_section")
     # One factory cache for the whole document: a default_factory reached
     # through two roots is invoked once, so its two renders agree.
     factory_cache: dict[tuple[type, str], object] = {}

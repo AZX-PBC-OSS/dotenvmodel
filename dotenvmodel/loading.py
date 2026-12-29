@@ -202,10 +202,8 @@ class DotenvLayer:
             - [`read_env_files`][dotenvmodel.loading.read_env_files]: The merged cascade this layer came from.
             - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: The same interpolated/raw view rule, for one key.
         """
-        if not isinstance(override, bool):
-            raise TypeError(f"override must be a bool, got {type(override).__name__}")
-        if not isinstance(interpolate, bool):
-            raise TypeError(f"interpolate must be a bool, got {type(interpolate).__name__}")
+        _require_bool(override, "override")
+        _require_bool(interpolate, "interpolate")
         allowlist: frozenset[str] | None = None
         if keys is not None:
             if isinstance(keys, (str, bytes, bytearray)):
@@ -255,6 +253,24 @@ def _empty_layer(base_dir: Path) -> DotenvLayer:
     return DotenvLayer(values=empty, base_dir=base_dir, files=(), raw_values=empty)
 
 
+def _require_bool(value: object, name: str) -> bool:
+    """Return *value* if it is strictly a `bool`; reject `1`/`"yes"` and friends.
+
+    Type name only: a mistyped flag may be a mapping that holds real values,
+    so no `repr` of it may reach the message.
+    """
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _require_optional_bool(value: object, name: str) -> bool | None:
+    """Return *value* when it is `None` or a strict `bool`; reject other values."""
+    if value is not None and not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool or None, got {type(value).__name__}")
+    return value
+
+
 def _validate_load_params(params: object) -> None:
     """Reject a *params* that is not a `LoadParams` record or `None`.
 
@@ -266,11 +282,21 @@ def _validate_load_params(params: object) -> None:
     config materialisation, and any filesystem I/O. Type name only: a mistyped
     record may be a mapping that holds real values, so no `repr` of it can
     appear in the message.
+
+    Any non-`None` boolean field on the record must be a strict `bool`.
+    `None` fields are left untouched so a hand-built record can still be
+    diagnosed with the `ValueError` contract.
     """
-    if params is not None and not isinstance(params, LoadParams):
+    if params is None:
+        return
+    if not isinstance(params, LoadParams):
         raise TypeError(
             f"params must be a LoadParams instance or None, got {type(params).__name__}"
         )
+    _require_optional_bool(params.override, "params.override")
+    _require_optional_bool(params.read_dotfiles, "params.read_dotfiles")
+    _require_optional_bool(params.read_environ, "params.read_environ")
+    _require_optional_bool(params.load_local, "params.load_local")
 
 
 def _validate_dotenv_layer(dotenv_layer: object) -> None:
@@ -449,12 +475,16 @@ def resolve_bool(value: bool | None, env_var: str, default: bool) -> bool:
         - Called by `resolve_load_params()` for every boolean parameter
 
     Args:
-        value: Explicit argument; anything but None wins immediately.
+        value: Explicit `bool`, or None to consult the environment/default tiers.
         env_var: Environment variable consulted when `value` is None.
         default: Value used when the env var is unset — or unparseable.
 
     Returns:
         The resolved boolean.
+
+    Raises:
+        TypeError: If `value` is neither a `bool` nor `None`, or `default`
+            is not a `bool`. The message names only the offending type.
 
     Note:
         A stray env var never raises: values are stripped, then parsed
@@ -464,6 +494,8 @@ def resolve_bool(value: bool | None, env_var: str, default: bool) -> bool:
         anything else logs a warning naming the variable but never its value,
         then falls back to `default`.
     """
+    _require_optional_bool(value, "value")
+    _require_bool(default, "default")
     if value is not None:
         return value
     raw = os.getenv(env_var)
@@ -540,6 +572,9 @@ def resolve_load_params(
         The fully resolved `LoadParams`.
 
     Raises:
+        TypeError: If `override`, `read_dotfiles`, `read_environ`, or
+            `load_local` is neither a `bool` nor `None`; validated before
+            `env` resolution or any filesystem access.
         ValueError: If the resolved environment name is invalid (see
             `resolve_env_name`).
 
@@ -547,6 +582,10 @@ def resolve_load_params(
         - [`DotEnvConfig.load`][dotenvmodel.config.DotEnvConfig.load]: Consumes these params.
         - [`LoadParams`][dotenvmodel.loading.LoadParams]: The record type.
     """
+    _require_optional_bool(override, "override")
+    _require_optional_bool(read_dotfiles, "read_dotfiles")
+    _require_optional_bool(read_environ, "read_environ")
+    _require_optional_bool(load_local, "load_local")
     resolved_env = resolve_env_name(env, env_selector_var=env_selector_var)
     return LoadParams(
         env=resolved_env,
@@ -611,6 +650,9 @@ def _resolve_env_value_with_source(
     # keeps reporting itself first whatever else the caller mistyped.
     _validate_load_params(params)
     _validate_dotenv_layer(dotenv_layer)
+    _require_optional_bool(override, "override")
+    _require_optional_bool(read_environ, "read_environ")
+    _require_bool(interpolate, "interpolate")
 
     effective_override = (
         override if override is not None else (params.override if params is not None else False)
@@ -702,9 +744,12 @@ def resolve_env_value_by_names(
 
     Raises:
         TypeError: If *env_var_names* is a single string or not a sequence,
-            *params* is not a `LoadParams` instance or None, or
-            *dotenv_layer* is not a `DotenvLayer` or None. The message names
-            only the offending type, never the value.
+            *params* is not a `LoadParams` instance or None,
+            *dotenv_layer* is not a `DotenvLayer` or None, a non-`None`
+            boolean field of *params* is not a `bool`, or *override*,
+            *read_environ*, or *interpolate* is not a `bool` (or `None` for
+            the optional knobs). The message names only the offending type,
+            never the value.
         ValueError: If *env_var_names* is empty.
     """
     resolved = _resolve_env_value_with_source(
@@ -779,9 +824,12 @@ def resolve_env_value(
         The winning raw value, or None when no layer has the variable.
 
     Raises:
-        TypeError: If *params* is not a `LoadParams` instance or None, or
-            *dotenv_layer* is not a `DotenvLayer` or None. The message names
-            only the offending type, never the value.
+        TypeError: If *params* is not a `LoadParams` instance or None,
+            *dotenv_layer* is not a `DotenvLayer` or None, a non-`None`
+            boolean field of *params* is not a `bool`, or *override*,
+            *read_environ*, or *interpolate* is not a `bool` (or `None` for
+            the optional knobs). The message names only the offending type,
+            never the value.
 
     Example:
         ```python
@@ -1172,7 +1220,11 @@ def read_env_files(
         merged text
 
     Raises:
-        TypeError: If *params* is supplied and is not a `LoadParams` instance
+        TypeError: If *params* is supplied and is not a `LoadParams` instance,
+            a non-`None` boolean field of *params* is not a `bool`, or
+            *load_local*, *read_environ*, or *read_dotfiles* is not a `bool`
+            (or `None`), or *interpolate* is not a `bool`. Validated before
+            any filesystem probing.
         ValueError: If `env` contains invalid characters (only alphanumeric,
             hyphens, and underscores allowed — prevents path traversal)
         FileNotFoundError: If dotfiles are read and the resolved base
@@ -1213,6 +1265,10 @@ def read_env_files(
         - [`get_env_var`][dotenvmodel.loading.get_env_var]: Get a single env var by field name.
     """
     _validate_load_params(params)
+    _require_optional_bool(load_local, "load_local")
+    _require_optional_bool(read_environ, "read_environ")
+    _require_optional_bool(read_dotfiles, "read_dotfiles")
+    _require_bool(interpolate, "interpolate")
     if params is not None:
         # A record fills only the knobs left unset, so one explicit keyword can
         # override a single recorded setting while the rest are reused.
@@ -1413,6 +1469,8 @@ def read_env_file(
         `raw_values`.
 
     Raises:
+        TypeError: If *read_environ*, *interpolate*, or *missing_ok* is not a
+            `bool`. Validated before the path is stat-ed or opened.
         IsADirectoryError: If the resolved path is a directory, regardless of
             `missing_ok` (`.errno == errno.EISDIR`).
         FileNotFoundError: If the file does not exist and `missing_ok` is
@@ -1449,6 +1507,9 @@ def read_env_file(
         - [`resolve_env_value`][dotenvmodel.loading.resolve_env_value]: Read
           one key from the layer, interpolated or as written.
     """
+    _require_bool(read_environ, "read_environ")
+    _require_bool(interpolate, "interpolate")
+    _require_bool(missing_ok, "missing_ok")
     resolved_path = _absolutize_path(path)
 
     try:

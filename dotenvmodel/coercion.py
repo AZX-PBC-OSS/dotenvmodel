@@ -450,7 +450,12 @@ def apply_strip(value: str, mode: bool | str | re.Pattern[str]) -> str:
 
     Returns:
         The stripped string
+
+    Raises:
+        TypeError: If `mode` is not a `bool`, `str`, or compiled pattern.
     """
+    if not isinstance(mode, (bool, str, re.Pattern)):
+        raise TypeError(f"mode must be bool, str, or re.Pattern, got {type(mode).__name__}")
     if mode is False:
         return value
     if mode is True:
@@ -1583,6 +1588,7 @@ def coerce_value(
         accepts one only when `""` is an allowed member.
 
     Raises:
+        TypeError: If `sensitive` is not a `bool`.
         TypeCoercionError: If coercion fails (with helpful error message),
             including for an unsupported non-optional multi-member union or an
             invalid/overlapping ``Literal | Scalar`` union.
@@ -1591,6 +1597,9 @@ def coerce_value(
         - [`FieldInfo`][dotenvmodel.fields.FieldInfo]: Provides separator and other options.
         - [`TypeCoercionError`][dotenvmodel.exceptions.TypeCoercionError]: Exception on failure.
     """
+    if not isinstance(sensitive, bool):
+        raise TypeError(f"sensitive must be bool, got {type(sensitive).__name__}")
+
     # Handle None/Optional types
     try:
         field_type = resolve_type_aliases(field_type)

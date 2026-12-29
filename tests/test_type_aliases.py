@@ -1368,3 +1368,14 @@ class TestDescribeAliases:
             assert isinstance(exc_info.value, TypeError)
             assert exc_info.value.is_cycle is True
             assert exc_info.value.alias_chain == ("TreeCycle", "TreeCycle")
+
+    def test_type_alias_resolution_error_rejects_non_bool_cycle_flag(self) -> None:
+        invalid: Any = ["hunter2"]
+
+        with pytest.raises(TypeError) as exc_info:
+            TypeAliasResolutionError("bad alias", alias_chain=("Broken",), is_cycle=invalid)
+
+        message = str(exc_info.value)
+        assert "is_cycle" in message
+        assert "list" in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")

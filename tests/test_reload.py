@@ -2147,3 +2147,43 @@ class TestReloadNestedSensitiveSections:
         assert child.reload() is child
         assert repr(child) == "Creds(token='**********')"
         assert list(child.iter_sensitive_values()) == ["b" * 40]
+
+
+class TestReloadNonBoolOptions:
+    """reload() validates boolean load knobs before file I/O and leaves state intact."""
+
+    @pytest.mark.parametrize(
+        "option_name",
+        ["override", "read_dotfiles", "read_environ", "load_local"],
+    )
+    @pytest.mark.parametrize(
+        "invalid",
+        ["false", 0, ["hunter2"]],
+        ids=["str", "int", "list"],
+    )
+    def test_reload_rejects_non_bool_options_before_file_io(
+        self, tmp_path: Path, option_name: str, invalid: Any
+    ) -> None:
+        class Config(DotEnvConfig):
+            value: str = Field(default="default")
+
+        present_dir = tmp_path / "present"
+        present_dir.mkdir()
+        (present_dir / ".env").write_text("VALUE=from-dotfile\n", encoding="utf-8")
+        config = Config.load(
+            env_dir=present_dir,
+            read_dotfiles=True,
+            read_environ=False,
+            load_local=False,
+        )
+        assert config.value == "from-dotfile"
+        kwargs: dict[str, Any] = {option_name: invalid, "env_dir": tmp_path / "missing"}
+
+        with pytest.raises(TypeError) as exc_info:
+            config.reload(**kwargs)
+
+        message = str(exc_info.value)
+        assert option_name in message
+        assert type(invalid).__name__ in message
+        assert_secret_absent_from_chain(exc_info.value, "hunter2")
+        assert config.value == "from-dotfile"
