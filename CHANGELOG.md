@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.12.0...v1.13.0) (2026-12-31)
+
+
+### Features
+
+* **introspection:** isolate get_fields() and iter_fields() snapshots ([#245](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/245)) ([9637983](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/9637983d2ea653f3d8d9e451e1ef601592f74c73))
+
+
+### Bug Fixes
+
+* **defaults:** reject empty string defaults that coerce to None on non-Optional fields ([#242](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/242)) ([28eabc2](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/28eabc2e2016ca93569529386b9a1e6c57d927c3))
+* **describe:** validate output format and config classes before rendering ([#247](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/247)) ([d26f4f4](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/d26f4f44f2826c85bd33d778c209dea67456f6be))
+* **fields:** validate default_factory and separator at declaration ([#248](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/248)) ([0ed618f](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/0ed618ff73b3e7554abdb6e24c231c3767abdbb6))
+* **loading:** validate public boolean options strictly instead of via truthiness ([#244](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/244)) ([1aeca70](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/1aeca7025f6cbfc394e6f274283c6c8639768158))
+* **load:** validate load_from_dict data before field resolution ([#243](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/243)) ([68f32bf](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/68f32bfce8976b22b5452beccebdc3a3619977e0))
+* **tests:** replace vacuous assertions and pin uncovered branches ([4f8cfa8](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/4f8cfa854af3238dd648958b712daf1e1878311e))
+* **tests:** run every test against a cleared process environment ([#249](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/249)) ([615fe62](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/615fe6243437ed39b496e75d42c958516d391fa3))
+* **validation:** unwrap SecretStr recursively when comparing collection choices ([#246](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/246)) ([609156f](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/609156fac93e23b8030ca657509e9b3d0bec2f4a))
+
+
+### Documentation
+
+* fix inaccurate examples and claims across documentation ([acb200c](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/acb200cb8ca6930ba638fcbe8541e467329ac997))
+
+
+### Build System
+
+* **deps:** bump actions/upload-pages-artifact from 5.0.0 to 5.0.1 ([#229](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/229)) ([41e50d3](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/41e50d3a8faaa7d7842493f18b72b5198bed13c0))
+* **deps:** bump googleapis/release-please-action from 5.0.0 to 5.0.3 ([#227](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/227)) ([b4b4c53](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/b4b4c537e2161a7dd8f2e212113699fcedc0ce28))
+* **deps:** bump googleapis/release-please-action from 5.0.3 to 5.0.4 ([#230](https://github.com/AZX-PBC-OSS/dotenvmodel/issues/230)) ([f2bcf69](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/f2bcf69fdfcad4fc3f5f3d1dcdd0c3adcaafaf75))
+* **uv:** raise tooling pin to the 0.14 series ([bccb087](https://github.com/AZX-PBC-OSS/dotenvmodel/commit/bccb087cd2c2a5d572819d53067a04c33bfba653))
+
 ## [1.12.0](https://github.com/AZX-PBC-OSS/dotenvmodel/compare/v1.11.0...v1.12.0) (2026-12-15)
 
 
