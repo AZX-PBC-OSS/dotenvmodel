@@ -42,10 +42,10 @@ package = true
 exclude-newer = "48h"
 constraint-dependencies = ["pygments>=2.21.0"]
 # Single source for the uv version: uv enforces it on every local
-# invocation and astral-sh/setup-uv resolves it in CI. ~=0.13.13 means
-# >=0.13.13,<0.14, so patch releases are picked up automatically and a
+# invocation and astral-sh/setup-uv resolves it in CI. ~=0.14.0 means
+# >=0.14.0,<0.15, so patch releases are picked up automatically and a
 # minor bump is a deliberate change here.
-required-version = "~=0.13.13"
+required-version = "~=0.14.0"
 
 [tool.hatch.build.targets.wheel]
 packages = ["dotenvmodel"]
